@@ -78,11 +78,17 @@ export function SentTransfer({ transfer }: { readonly transfer: OutgoingOwnershi
     <div className="flex flex-wrap items-center justify-between gap-3">
       <div className="min-w-0 space-y-1 break-words text-13 text-muted-foreground">
         <p className="type-row-title text-foreground"><bdi>{transfer.resource_kind === "handover" ? translateUi("Handover") : transfer.resource_name}</bdi></p>
+        {transfer.takeover_org_id && <>
+          <p className="font-medium text-foreground">{translateUi("Administrative takeover")} · <bdi>{transfer.invitation_id}</bdi></p>
+          <p>{translateUi("Organization {{org}} · Former member {{source}}", {
+            org: transfer.takeover_org_id, source: transfer.previous_owner_user_id,
+          })}</p>
+        </>}
         <p>{translateUi("To {{recipient}}", { recipient: transfer.new_owner_user_id })}</p>
         <time dateTime={transfer.expires_at}>
           {translateUi("Expires {{date}}", { date: formatDateTime(transfer.expires_at) })}
         </time>
-        {transfer.resource_kind === "handover" && <OfferedHandover transfer={transfer} />}
+        {transfer.resource_kind === "handover" && <OfferedHandover transfer={transfer} takeover={!!transfer.takeover_org_id} />}
       </div>
       <CloseTransfer transfer={transfer} action="withdraw" />
     </div>

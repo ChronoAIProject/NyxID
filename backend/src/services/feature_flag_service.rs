@@ -273,6 +273,12 @@ const SHARED_AGENTS_FLAG: FeatureFlagDef = FeatureFlagDef {
 };
 
 pub const COMBINED_OFFER: &str = "handovers:combined-offer";
+pub const ADMIN_TAKEOVER: &str = "handovers:admin-takeover";
+const ADMIN_TAKEOVER_FLAG: FeatureFlagDef = FeatureFlagDef {
+    key: ADMIN_TAKEOVER,
+    description: "Allow organization administrators to offer a former member's automations.",
+    default_enabled: false,
+};
 const COMBINED_OFFER_FLAG: FeatureFlagDef = FeatureFlagDef {
     key: COMBINED_OFFER,
     description: "Allow personal owners to offer multiple resources together.",
@@ -662,6 +668,7 @@ pub const FEATURE_FLAGS: &[FeatureFlagDef] = &[
     ORG_AGENTS_FLAG,
     ORG_AGENT_ACCESS_FLAG,
     COMBINED_OFFER_FLAG,
+    ADMIN_TAKEOVER_FLAG,
     AUTOMATION_TRANSFER_FLAG,
     SPECIALIST_TRANSFER_FLAG,
     ORG_SPECIALIST_CHANNELS_FLAG,
@@ -755,6 +762,7 @@ pub const FEATURE_FLAGS: &[FeatureFlagDef] = &[
     ORG_AGENTS_FLAG,
     ORG_AGENT_ACCESS_FLAG,
     COMBINED_OFFER_FLAG,
+    ADMIN_TAKEOVER_FLAG,
     AUTOMATION_TRANSFER_FLAG,
     SPECIALIST_TRANSFER_FLAG,
     ORG_SPECIALIST_CHANNELS_FLAG,
@@ -3981,6 +3989,7 @@ mod tests {
                 "assistant:org-agents",
                 "assistant:org-agent-access-lists-v1",
                 "handovers:combined-offer",
+                "handovers:admin-takeover",
                 "automations:ownership-transfer",
                 "assistant:specialist-transfer",
                 "nyxbot:org-specialist-channels",

@@ -2427,6 +2427,18 @@ async fn ensure_service_indexes(db: &Database) -> Result<(), mongodb::error::Err
         .await?;
     let transfers =
         db.collection::<Document>(crate::models::ownership_transfer::PENDING_COLLECTION_NAME);
+    transfers
+        .create_index(
+            IndexModel::builder()
+                .keys(doc! {"takeover_notices.0":1})
+                .options(
+                    IndexOptions::builder()
+                        .partial_filter_expression(doc! {"takeover_notices.0":{"$exists":true}})
+                        .build(),
+                )
+                .build(),
+        )
+        .await?;
     for field in ["platform_authority", "previous_owner_user_id"] {
         transfers
             .create_index(

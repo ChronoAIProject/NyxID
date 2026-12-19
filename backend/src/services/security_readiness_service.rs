@@ -189,6 +189,7 @@ pub const CAPABILITIES: &[&str] = &[
     "assistant:org-agents",
     super::feature_flag_service::ORG_AGENT_ACCESS_FLAG_KEY,
     super::feature_flag_service::COMBINED_OFFER,
+    super::ownership_transfer_service::takeover::READINESS,
     super::ownership_transfer_service::reconnect::READINESS,
     super::feature_flag_service::AUTOMATION_TRANSFER,
     super::feature_flag_service::SPECIALIST_TRANSFER,
@@ -1045,6 +1046,12 @@ pub async fn require_flag_enable(db: &Database, key: &str) -> AppResult<()> {
     ];
     let required = if key == super::assistant_platform_model::own::FLAG {
         return super::assistant_platform_model::own::require_ready(db).await;
+    } else if key == super::feature_flag_service::ADMIN_TAKEOVER {
+        &[
+            super::ownership_transfer_service::takeover::READINESS,
+            super::feature_flag_service::COMBINED_OFFER,
+            super::ownership_transfer_service::reconnect::READINESS,
+        ][..]
     } else if key == super::billing::transfers::FLAG {
         &[super::billing::transfers::READINESS][..]
     } else if key == super::saved_login_service::receipt_create::FLAG {

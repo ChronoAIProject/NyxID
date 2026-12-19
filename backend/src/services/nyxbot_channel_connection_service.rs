@@ -327,15 +327,11 @@ pub(crate) async fn connect_direct(
     .map_err(|_| "route_create_failed")
 }
 
-pub(crate) async fn stage_transfer(
+pub(crate) async fn retire_transfer_assignment(
     state: &AppState,
     session: &mut mongodb::ClientSession,
     old: &NyxbotChannel,
-    owner: &str,
-    agent: &crate::models::assistant_agent::AssistantAgent,
-    org_binding: Option<crate::models::org_channel::Binding>,
-    move_bot: bool,
-) -> AppResult<()> {
+) -> AppResult<Vec<String>> {
     let db = &state.db;
     let releases = releases::retire_for_transfer(state, old, session).await?;
     releases::retire_keys_in_session(db, old, session).await?;
@@ -356,14 +352,29 @@ pub(crate) async fn stage_transfer(
         .session(&mut *session)
         .await?;
     let now = Utc::now();
-    if db.collection::<bson::Document>(CHANNELS).update_one(doc!{"_id":&old.id,"status":"active","agent_id":&old.agent_id},
+    if db.collection::<bson::Document>(CHANNELS).update_one(doc!{"_id":&old.id,"status":&old.status,"agent_id":&old.agent_id,"user_id":&old.user_id,"channel_bot_id":&old.channel_bot_id},
         doc!{"$set":{"status":"disconnected","updated_at":bson::DateTime::from_chrono(now)},"$inc":{"execution_policy_revision":1_i64,"notification_epoch":1_i64},
         "$unset":{"agent_key_ciphertext":"",channel_key::VERSION_PATH:"","pending_agent_api_key_id":"","pending_route_api_key_id":"","gateway_setup_release_id":"","link_code_hash":"","link_code_expires_at":""}}).session(&mut *session).await?.matched_count!=1 {
         return Err(AppError::Conflict("Channel assignment changed".into()))
     }
+    Ok(releases)
+}
+
+pub(crate) async fn stage_transfer(
+    state: &AppState,
+    session: &mut mongodb::ClientSession,
+    old: &NyxbotChannel,
+    owner: &str,
+    agent: &crate::models::assistant_agent::AssistantAgent,
+    org_binding: Option<crate::models::org_channel::Binding>,
+    move_bot: bool,
+) -> AppResult<()> {
+    let db = &state.db;
+    let releases = retire_transfer_assignment(state, session, old).await?;
     if !move_bot {
         return Ok(());
     }
+    let now = Utc::now();
     let bot_owner_id = agent.user_id.clone();
     let bot = db
         .collection::<ChannelBot>(crate::models::channel_bot::COLLECTION_NAME)

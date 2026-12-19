@@ -1,10 +1,10 @@
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useAuthStore } from "@/stores/auth-store";
 import { api } from "@/lib/api-client";
 import type { HandoverManifest, HandoverReceipt } from "@/types/ownership-transfers";
 
 interface Choice {
-  readonly kind: "specialist" | "connection" | "automation";
+  readonly kind: "specialist" | "connection" | "automation" | "channel_bot";
   readonly id: string;
   readonly name: string;
 }
@@ -13,6 +13,7 @@ export interface Selection {
   new_owner_user_id: string;
   specialists: Record<string, boolean>;
   connections: string[];
+  channel_bots: string[];
   automations: string[];
   exclude: string[];
 }
@@ -81,16 +82,66 @@ export function useReconnect(invitation: string, slot: string) {
   return { review, confirm };
 }
 
-export function useHandoverDialog() {
+export interface Person {
+  readonly id: string;
+  readonly name: string;
+}
+
+export interface Takeover {
+  readonly org: string;
+  readonly source: Person;
+}
+
+interface Notice {
+  readonly organization: string;
+  readonly admin: string;
+  readonly recipient: string;
+  readonly outcome: string;
+  readonly counts: Record<string, number>;
+  readonly at: string;
+}
+
+function usePages<T>(path: string, enabled = true) {
+  const actor = useAuthStore((state) => state.user?.id);
+  const query = useInfiniteQuery({
+    queryKey: ["ownership", "handovers", path, actor],
+    initialPageParam: "",
+    queryFn: ({ pageParam }) => api.get<{ items: T[]; next_cursor: string | null }>(
+      path + (pageParam ? `?cursor=${encodeURIComponent(pageParam)}` : ""),
+    ),
+    getNextPageParam: (page) => page.next_cursor,
+    enabled: Boolean(actor) && enabled,
+    retry: false,
+    gcTime: 0,
+  });
+  return { ...query, data: query.data?.pages.flatMap((page) => page.items) };
+}
+
+function departed(org: string) {
+  return `/orgs/${encodeURIComponent(org)}/departed-members`;
+}
+
+export function useFormerMembers(org: string) {
+  return usePages<Person>(departed(org));
+}
+
+export function useTakeoverHistory() {
+  return usePages<Notice>("/handovers/history");
+}
+
+export function useHandoverDialog(takeover?: Takeover) {
   const client = useQueryClient();
-  const inventory = useHandoverQuery<Choice[]>("inventory");
+  const base = takeover ? `${departed(takeover.org)}/${encodeURIComponent(takeover.source.id)}/handovers` : "/handovers";
+  const personal = useHandoverQuery<Choice[]>("inventory", !takeover);
+  const former = usePages<Choice>(`${base}/inventory`, !!takeover);
+  const recipients = usePages<Person>(`${base}/recipients`, !!takeover);
   const preview = useMutation({
-    mutationFn: (body: Selection) => api.post<HandoverManifest>("/handovers/preview", body),
+    mutationFn: (body: Selection) => api.post<HandoverManifest>(`${base}/preview`, takeover ? body : { ...body, channel_bots: undefined }),
   });
   const offer = useMutation({
     mutationFn: (body: { preview_id: string; expected_version: string; request_id: string }) =>
-      api.post("/handovers", body),
+      api.post<{ invitation_id: string; pending: boolean }>(base, body),
     onSuccess: () => client.invalidateQueries({ queryKey: ["ownership"] }),
   });
-  return { inventory, preview, offer };
+  return { inventory: takeover ? former : personal, former, recipients, preview, offer };
 }

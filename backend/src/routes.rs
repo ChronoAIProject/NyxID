@@ -2452,6 +2452,26 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
         )
         .route("/{org_id}/leave", post(handlers::orgs::leave_org))
         .route(
+            "/{org_id}/departed-members",
+            get(handlers::admin_ownership::departed_members),
+        )
+        .route(
+            "/{org_id}/departed-members/{member_id}/handovers/recipients",
+            get(handlers::admin_ownership::takeover_recipients),
+        )
+        .route(
+            "/{org_id}/departed-members/{member_id}/handovers/inventory",
+            get(handlers::admin_ownership::takeover_inventory),
+        )
+        .route(
+            "/{org_id}/departed-members/{member_id}/handovers/preview",
+            post(handlers::admin_ownership::takeover_preview),
+        )
+        .route(
+            "/{org_id}/departed-members/{member_id}/handovers",
+            post(handlers::admin_ownership::takeover_offer),
+        )
+        .route(
             "/{org_id}/members/{member_id}/removal-impact",
             get(handlers::orgs::removal_impact),
         )
@@ -4181,6 +4201,10 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
         .layer(middleware::from_fn(reject_relay_tokens));
 
     let ownership_routes = Router::new()
+        .route(
+            "/handovers/history",
+            get(handlers::admin_ownership::takeover_history),
+        )
         .route(
             "/handovers/{direction}/{invitation_id}",
             get(handlers::admin_ownership::handover_detail),

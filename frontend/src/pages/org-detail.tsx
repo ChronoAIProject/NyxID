@@ -71,7 +71,7 @@ import {
   parseTab,
 } from "@/lib/url-tabs";
 import { useOrg, useUpdateOrg, useDeleteOrg, useMembershipDecision, useRemovalImpact, type PersonalItem } from "@/hooks/use-orgs";
-import { HandoverDialog } from "@/components/shared/handover-dialog";
+import { FormerMembers, HandoverDialog } from "@/components/shared/handover-dialog";
 import {
   useOrgMembers,
   useUpdateMember,
@@ -537,6 +537,7 @@ export function OrgDetailPage() {
               </div>
             </>
           )}
+          {isAdmin && <FormerMembers key={org.id} org={org.id} />}
         </TabsContent>
 
         <TabsContent value="role-permissions" className="mt-6">

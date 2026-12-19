@@ -29,6 +29,7 @@ pub(crate) struct Options {
     pub state: Option<std::sync::Arc<AppState>>,
     pub memory: Option<bool>,
     pub handover_exclusions: Option<BTreeSet<String>>,
+    pub takeover: bool,
     pub cancel: Option<Cancel>,
     pub pin_check: Option<PinCheck>,
     pub mappings: BTreeMap<String, String>,
@@ -125,6 +126,8 @@ pub(crate) struct Manifest {
     skills: Vec<Pin>,
     grants: Vec<Grant>,
     pub bots: Vec<Bot>,
+    #[serde(skip)]
+    pub(super) incomplete: Vec<NyxbotChannel>,
     organization: bool,
     #[serde(skip)]
     pub owner: String,
@@ -170,6 +173,8 @@ pub(crate) struct Bot {
     pub routes_to_retire: u64,
     pub(super) blockers: Vec<String>,
     moves_oauth_credential: bool,
+    #[serde(skip)]
+    pub(super) setup_only: bool,
     #[serde(skip)]
     row: Box<NyxbotChannel>,
     #[serde(skip)]
@@ -529,6 +534,7 @@ pub(super) async fn review(
     let grants = grants(db, tx, &a, None, material).await?;
     let choice = a.model_choice.as_deref().unwrap_or(&a.model);
     let mut bots = Vec::new();
+    let mut incomplete = Vec::new();
     let mut cursor = db
         .collection::<Document>(CHANNELS)
         .find(link_filter(&a.id))
@@ -540,7 +546,7 @@ pub(super) async fn review(
     for raw_link in links {
         let row: NyxbotChannel = bson::from_document(raw_link.clone()).map_err(|_| invalid())?;
         let id = &row.channel_bot_id;
-        if row.status != "active" {
+        if row.status != "active" && !options.takeover {
             blockers.push(
                 "Finish setup or unlink incomplete channel assignments before transferring".into(),
             );
@@ -556,6 +562,11 @@ pub(super) async fn review(
                 .is_some_and(|owner| owner != &a.user_id)
         {
             blockers.push("Unlink bots owned by another account before transferring".into());
+            continue;
+        }
+        if options.takeover && row.status != "active" && row.org_specialist.is_none() {
+            material.push(doc! {"route":&row.route_id, "policy":row.execution_policy_revision});
+            incomplete.push(row);
             continue;
         }
         let Some(bot) = db
@@ -602,15 +613,18 @@ pub(super) async fn review(
         material.push(
             doc! {"active":bot.is_active,"owner":&bot.user_id,"generation":bot.ownership_version},
         );
-        if !options
-            .handover_exclusions
-            .as_ref()
-            .is_some_and(|excluded| excluded.contains(id))
+        let setup_only = options.takeover && super::takeover::personal_oauth(&bot.platform, &asset);
+        if !setup_only
+            && !options
+                .handover_exclusions
+                .as_ref()
+                .is_some_and(|excluded| excluded.contains(id))
         {
             material.push(doc! {"bot_version":&asset.version,"route":&row.route_id,
             "transport":&row.transport,"policy":row.execution_policy_revision});
         }
         bots.push(Bot {
+            setup_only,
             id: id.clone(),
             label: asset.name.clone(),
             platform: row.platform.clone(),
@@ -642,6 +656,7 @@ pub(super) async fn review(
         skills,
         grants,
         bots,
+        incomplete,
         organization,
         owner: a.user_id.clone(),
         recipient_revision: None,
@@ -1128,12 +1143,24 @@ pub(super) async fn stage(
         .session(&mut **tx)
         .await?;
     // Retire the keys and gateway registration in this transaction's snapshot.
+    for link in &current.incomplete {
+        let state = options.state.as_deref().ok_or_else(invalid)?;
+        Box::pin(
+            crate::services::nyxbot_channel_connection_service::retire_transfer_assignment(
+                state, tx, link,
+            ),
+        )
+        .await?;
+    }
     for bot in &current.bots {
         let prepared = plan
             .bots
             .iter()
             .find(|b| b.id == bot.id && b.row.id == bot.row.id);
         let state = options.state.as_deref().ok_or_else(invalid)?;
+        if prepared.is_some() && bot.setup_only {
+            return Err(invalid());
+        }
         if prepared.is_some() {
             super::move_asset(db, tx, &bot.asset, keys, None, now).await?;
         }

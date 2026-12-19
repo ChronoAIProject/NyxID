@@ -57,7 +57,7 @@ pub(super) fn receipt_conflict(
     AppError::Conflict("Transfer request ID was already used for another operation".into())
 }
 
-fn live() -> Document {
+pub(super) fn live() -> Document {
     let now = bson::DateTime::now();
     #[cfg(test)]
     let now = DEADLINE_CLOCK.try_with(|time| *time).unwrap_or(now);
@@ -218,6 +218,7 @@ pub(crate) struct OutgoingQuery {
 pub(crate) async fn outgoing(
     db: &Database,
     actor: &AuditActor,
+    session_id: Option<&str>,
     platform: access::OwnershipPlatformAccess,
     query: OutgoingQuery,
 ) -> AppResult<(Vec<PendingTransfer>, Option<String>)> {
@@ -242,6 +243,7 @@ pub(crate) async fn outgoing(
     let owners = admin_owners(db, person, true).await?;
     let mut filter = live();
     let mut own = doc! {"platform_authority":false,"previous_owner_user_id":{"$in":owners}};
+    own.insert("handover.takeover", bson::Bson::Null);
     if let Some(key) = &actor.api_key_id {
         own.extend(doc! {"actor_user_id":person, "actor_api_key_id":key});
         filter.extend(own);
@@ -250,7 +252,15 @@ pub(crate) async fn outgoing(
         if !admin {
             privileged.insert("actor_user_id", person);
         }
-        filter.insert("$or", vec![own, privileged]);
+        let mut branches = vec![own, privileged];
+        if let Some(id) = session_id {
+            let orgs = super::takeover::sent_organizations(db, person, id).await?;
+            if !orgs.is_empty() {
+                branches.push(doc! {"actor_user_id":person,"resource_kind":"handover",
+                "handover.takeover.org_id":{"$in":orgs}});
+            }
+        }
+        filter.insert("$or", branches);
     }
     if let Some(kind) = query.resource_kind {
         filter.insert("resource_kind", kind.name());
@@ -470,6 +480,19 @@ impl Closure {
     ) -> AppResult<()> {
         let person = &self.actor.user_id;
         let key = self.actor.api_key_id.as_deref();
+        if let Some(d) = super::takeover::departure(row) {
+            if key.is_some()
+                || person != &row.actor_user_id
+                || !super::takeover::live_organization(db, tx, &d.org_id).await?
+                || !org_membership_authority::fence_owner_write_in_session(
+                    db, tx, person, &d.org_id,
+                )
+                .await?
+            {
+                return Err(unavailable());
+            }
+            return Ok(());
+        }
         if key.is_some() && (row.actor_user_id != *person || row.actor_api_key_id.as_deref() != key)
         {
             return Err(unavailable());
@@ -585,6 +608,14 @@ impl Closure {
             CloseOutcome::Declined => "ownership_transfer_declined",
             CloseOutcome::Withdrawn => "ownership_transfer_withdrawn",
         };
+        if super::takeover::departure(&row).is_some() {
+            let outcome = match self.outcome {
+                CloseOutcome::Declined => "declined",
+                CloseOutcome::Withdrawn => "withdrawn",
+            };
+            super::takeover::record(db, tx, &row, outcome).await?;
+            return Ok(Some(row));
+        }
         if row.handover.is_some() {
             super::handover::audit(db, tx, &row, &self.actor.user_id, event).await?;
             return Ok(Some(row));
@@ -660,6 +691,9 @@ pub(crate) async fn notify(
 ) -> AppResult<()> {
     let db = &state.db;
     let targets = match action.outcome {
+        CloseOutcome::Declined if super::takeover::departure(row).is_some() => {
+            vec![row.actor_user_id.clone()]
+        }
         CloseOutcome::Withdrawn => notice_targets(db, &row.new_owner_user_id, None).await?,
         CloseOutcome::Declined => {
             let mut targets =

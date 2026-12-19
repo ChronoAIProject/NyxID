@@ -65,6 +65,7 @@ vi.mock("@/components/orgs/org-avatar", () => ({
 vi.mock("@/hooks/use-handovers", () => ({
   useHandoverAccess: () => ({ data: { can_transfer: false } }),
   useHandoverReceipts: () => ({ data: [] }),
+  useTakeoverHistory: () => ({ data: [] }),
 }));
 
 vi.mock("@/hooks/use-ownership-transfers", () => ({

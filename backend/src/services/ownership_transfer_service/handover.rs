@@ -46,6 +46,8 @@ pub(crate) struct Selection {
     #[serde(default)]
     pub connections: BTreeSet<String>,
     #[serde(default)]
+    pub channel_bots: BTreeSet<String>,
+    #[serde(default)]
     pub automations: BTreeSet<String>,
     #[serde(default)]
     pub exclude: BTreeSet<String>,
@@ -158,6 +160,7 @@ pub(super) struct Mappings {
 }
 #[derive(Default)]
 struct Graph {
+    standalone_links: HashMap<String, crate::models::nyxbot_channel::NyxbotChannel>,
     reconnect: Vec<ReconnectSlot>,
     reviews: Vec<TransferPreview>,
     items: Vec<HandoverItem>,
@@ -169,6 +172,11 @@ struct Graph {
 
 fn slot(kind: &str, id: &str) -> String {
     format!("{kind}:{id}")
+}
+
+fn opaque_bot(preview_id: &str, id: &str) -> String {
+    let digest = Sha256::digest(format!("handover-bot:{preview_id}:{id}").as_bytes());
+    format!("channel_bot:{}", hex::encode(digest))
 }
 
 pub(super) fn opaque_connection(preview_id: &str, id: &str) -> String {
@@ -260,6 +268,9 @@ impl Graph {
             .filter(|a| a.action != "link_bot")
             .filter_map(|a| {
                 let mut action = a.clone();
+                if action.action == "connect_bot" {
+                    action.slot = opaque_bot(preview_id, a.slot.strip_prefix("channel_bot:")?);
+                }
                 if let Some(id) = a.slot.strip_prefix("connection:") {
                     action.affected.retain(|affected| {
                         !reviewed.reviews.iter().any(|r| {
@@ -269,7 +280,7 @@ impl Graph {
                                     .is_some_and(|plan| specialist::kept_connection(plan, id))
                         })
                     });
-                    if action.affected.is_empty() {
+                    if action.affected.is_empty() && !a.affected.is_empty() {
                         return None;
                     }
                     action.slot = opaque_connection(preview_id, id);
@@ -314,6 +325,12 @@ impl Graph {
     }
 
     fn routes_to_retire(&self) -> u64 {
+        let standalone: u64 = self
+            .reviews
+            .iter()
+            .filter(|r| r.kind == ResourceKind::ChannelBot)
+            .map(|r| r.routes_to_retire)
+            .sum();
         self.reviews
             .iter()
             .filter_map(|r| r.specialist.as_ref())
@@ -324,7 +341,8 @@ impl Graph {
                     .any(|i| i.kind == "channel_bot" && i.source_id == b.id)
             })
             .map(|b| b.routes_to_retire)
-            .sum()
+            .sum::<u64>()
+            + standalone
     }
 
     fn manifest(mut self, id: String, recipient: bool) -> Manifest {
@@ -355,9 +373,9 @@ impl Graph {
 
 #[derive(Serialize)]
 pub(crate) struct Choice {
-    kind: String,
-    id: String,
-    name: String,
+    pub kind: String,
+    pub id: String,
+    pub name: String,
 }
 pub(crate) async fn inventory(db: &Database, owner: &str) -> AppResult<Vec<Choice>> {
     gate(db, owner).await?;
@@ -416,28 +434,40 @@ async fn inspect_graph(
     leases: &[LeaseToken],
 ) -> AppResult<Graph> {
     let db = &state.db;
-    let owner = &row.actor_user_id;
+    let owner = &row.previous_owner_user_id;
+    let actor = &row.actor_user_id;
     let dest = &row.new_owner_user_id;
     let data = row.handover.as_ref().ok_or_else(stale)?;
-    gate(db, owner).await?;
-    access::authorize(
-        db,
-        tx,
-        owner,
-        None,
-        owner,
-        false,
-        access::OwnershipPlatformAccess::Absent,
-    )
-    .await?;
+    if data.takeover.is_some() {
+        takeover::fence(db, tx, row).await?;
+        if data.specialists.values().any(|memory| !memory) {
+            return Err(stale());
+        }
+    } else {
+        if actor != owner {
+            return Err(stale());
+        }
+        gate(db, owner).await?;
+        access::authorize(
+            db,
+            tx,
+            owner,
+            None,
+            owner,
+            false,
+            access::OwnershipPlatformAccess::Absent,
+        )
+        .await?;
+    }
     let mut graph = Graph::default();
     let mut granted = BTreeMap::<String, Vec<String>>::new();
     let mut automations: BTreeSet<_> = data.automations.iter().cloned().collect();
     let mut connections: BTreeSet<_> = data.connections.iter().cloned().collect();
     let mut dependencies = Vec::new();
-    let specialist_enabled = enabled(specialist::gate(db, owner).await)?;
+    let specialist_enabled = enabled(specialist::gate(db, actor).await)?;
     for (id, memory) in &data.specialists {
         let options = specialist::Options {
+            takeover: data.takeover.is_some(),
             memory: Some(*memory),
             handover_exclusions: Some(
                 data.exclude
@@ -482,8 +512,13 @@ async fn inspect_graph(
         }
         for bot in &plan.bots {
             let key = slot("channel_bot", &bot.id);
-            let selected = !data.exclude.contains(&key);
-            if selected {
+            let excluded = data.exclude.contains(&key);
+            let selected = !excluded && !bot.setup_only;
+            let mut blockers = bot.blockers.clone();
+            if bot.setup_only && !excluded {
+                graph.action(key.clone(), None, "connect_bot", parent.clone());
+                blockers = vec![takeover::OAUTH_BOT.into()];
+            } else if selected {
                 graph.action(key.clone(), None, "verify_bot", parent.clone());
             } else {
                 graph.action(key.clone(), None, "link_bot", parent.clone());
@@ -492,7 +527,7 @@ async fn inspect_graph(
                 &bot.asset,
                 selected,
                 vec![parent.clone()],
-                bot.blockers.clone(),
+                blockers,
                 None,
                 bot.label.clone(),
             )?;
@@ -520,7 +555,94 @@ async fn inspect_graph(
                 .to_owned(),
         );
     }
-    let connection_enabled = enabled(connection::require_enabled(db, owner).await)?;
+    if data.takeover.is_some() {
+        for id in &data.channel_bots {
+            let key = slot("channel_bot", id);
+            if graph.display.iter().any(|item| item.slot == key) {
+                continue;
+            }
+            let bot = db
+                .collection::<Document>(BOTS)
+                .find_one(doc! {"_id":id,"is_active":true,"user_id":owner})
+                .projection(doc! {"platform":1,"ownership_version":1})
+                .session(&mut *tx)
+                .await?
+                .ok_or_else(stale)?;
+            let mut selected = !data.exclude.contains(&key);
+            let mut review = Box::pin(inspect(
+                db,
+                tx,
+                None,
+                ResourceKind::ChannelBot,
+                id,
+                dest,
+                None,
+                &Default::default(),
+                leases,
+            ))
+            .await?;
+            if review.previous_owner_user_id != *owner {
+                return Err(stale());
+            }
+            if selected
+                && takeover::personal_oauth(bot.get_str("platform").map_err(|_| stale())?, &review)
+            {
+                selected = false;
+                review.blockers = vec![takeover::OAUTH_BOT.into()];
+                graph.actions.push(HandoverAction {
+                    slot: key.clone(),
+                    slug: None,
+                    action: "connect_bot".into(),
+                    affected: vec![],
+                });
+            } else if selected {
+                crate::services::platform_bot_authority::refuse_platform_bot(db, id).await?;
+                match takeover::standalone_assignment(
+                    db,
+                    tx,
+                    owner,
+                    id,
+                    bot.get_i64("ownership_version").unwrap_or_default(),
+                )
+                .await?
+                {
+                    takeover::Assignment::Incomplete => {
+                        selected = false;
+                        review.blockers = vec![takeover::INCOMPLETE_BOT.into()];
+                    }
+                    takeover::Assignment::Unassigned => {}
+                    takeover::Assignment::Active(link) => {
+                        let binding = serde_json::to_vec(&(
+                            &review.version,
+                            &link.id,
+                            &link.agent_id,
+                            &link.route_id,
+                            &link.transport,
+                            link.execution_policy_revision,
+                        ))
+                        .map_err(|_| stale())?;
+                        review.version = hex::encode(Sha256::digest(binding));
+                        graph.standalone_links.insert(id.clone(), *link);
+                    }
+                }
+            }
+            if selected {
+                graph.action(key.clone(), None, "verify_bot", key);
+            }
+            graph.push(
+                &review,
+                selected,
+                vec![],
+                review.blockers.clone(),
+                None,
+                review.name.clone(),
+            )?;
+            if selected {
+                graph.reviews.push(review);
+            }
+        }
+    }
+    let connection_enabled = enabled(connection::require_enabled(db, actor).await)?;
     let mut moved = BTreeSet::new();
     for id in connections {
         let key = slot("connection", &id);
@@ -561,9 +683,12 @@ async fn inspect_graph(
         let mut blockers = r.blockers.clone();
         // A refresh must not silently remove a previously selected grant
         // (or add a previously omitted one) while rechecking the revision.
-        let selected = if r.connection.as_ref().is_some_and(|m| m.refreshing)
-            && !row.preview_version.is_empty()
-        {
+        let manifest = r.connection.as_ref().ok_or_else(stale)?;
+        let selected = if data.takeover.is_some() {
+            // The unit classifies only dedicated app credentials. A busy
+            // classified credential remains selected and blocks publication.
+            !data.exclude.contains(&key) && manifest.credential_class.is_some()
+        } else if manifest.refreshing && !row.preview_version.is_empty() {
             data.items.iter().any(|i| i.slot == key)
         } else {
             !data.exclude.contains(&key) && (explicit || blockers.is_empty())
@@ -573,6 +698,18 @@ async fn inspect_graph(
         }
         dependencies.push((key.clone(), r.version.clone(), selected));
         if !selected {
+            if data.takeover.is_some()
+                && explicit
+                && parents.is_empty()
+                && !data.exclude.contains(&key)
+            {
+                graph.actions.push(HandoverAction {
+                    slot: key.clone(),
+                    slug: Some(r.name.clone()),
+                    action: "reconnect".into(),
+                    affected: vec![],
+                });
+            }
             for p in &parents {
                 graph.action(key.clone(), Some(r.name.clone()), "reconnect", p.clone())
             }
@@ -584,7 +721,7 @@ async fn inspect_graph(
             graph.reviews.push(r);
         }
     }
-    let automation_enabled = enabled(automation::gate(db, owner).await)?;
+    let automation_enabled = enabled(automation::gate(db, actor).await)?;
     for id in automations {
         let key = slot("automation", &id);
         let raw = db
@@ -694,11 +831,36 @@ async fn inspect_graph(
                     guest_operations: source.guest_operation_scopes.get(id).cloned(),
                     guest_level: source.guest_access.get(id).copied().unwrap_or_default(),
                 });
-            } else {
+            } else if parent.starts_with("automation:") {
                 snapshot.automations.push(parent.clone());
             }
         }
         graph.reconnect.push(snapshot);
+    }
+    if data.takeover.is_some() {
+        for action in &graph.actions {
+            let kind = match action.action.as_str() {
+                "reconnect" => "connection_setup",
+                "connect_bot" => "channel_bot_setup",
+                _ => continue,
+            };
+            graph.items.push(HandoverItem {
+                kind: kind.into(),
+                slot: action.slot.clone(),
+                source_id: action.slot.split_once(':').ok_or_else(stale)?.1.into(),
+                version: String::new(),
+                include_memory: None,
+                destination_id: None,
+            });
+        }
+        if graph.items.len() > CAP {
+            return Err(oversized());
+        }
+        if graph.items.is_empty() {
+            graph
+                .blockers
+                .push("Select an eligible item for the handover.".into());
+        }
     }
     let canonical = serde_json::to_vec(&(
         owner,
@@ -713,7 +875,22 @@ async fn inspect_graph(
         &graph.reconnect,
     ))
     .map_err(|_| stale())?;
-    graph.version = hex::encode(Sha256::digest(canonical));
+    let mut digest = Sha256::new();
+    if let Some(d) = &data.takeover {
+        digest.update(
+            serde_json::to_vec(&(
+                actor,
+                &d.org_id,
+                &d.membership_id,
+                &data.channel_bots,
+                d.revoked_at.timestamp_millis(),
+                d.eligibility_revision,
+            ))
+            .map_err(|_| stale())?,
+        );
+    }
+    digest.update(canonical);
+    graph.version = hex::encode(digest.finalize());
     Ok(graph)
 }
 
@@ -737,13 +914,29 @@ pub(crate) async fn preview(
     session: &str,
     input: Selection,
 ) -> AppResult<Manifest> {
+    Box::pin(preview_for(state, owner, session, input, None)).await
+}
+
+pub(crate) async fn preview_for(
+    state: &AppState,
+    owner: &str,
+    session: &str,
+    input: Selection,
+    initiator: Option<&takeover::Initiator>,
+) -> AppResult<Manifest> {
     valid_id(&input.new_owner_user_id)?;
-    if input.specialists.is_empty() || input.new_owner_user_id == owner {
+    if (initiator.is_none() && (!input.channel_bots.is_empty() || input.specialists.is_empty()))
+        || input.new_owner_user_id == initiator.map_or(owner, |admin| admin.source.as_str())
+    {
         return Err(AppError::ValidationError(
             "Choose a specialist and a different destination.".into(),
         ));
     }
-    if input.specialists.len() + input.connections.len() + input.automations.len() > CAP
+    if input.specialists.len()
+        + input.connections.len()
+        + input.automations.len()
+        + input.channel_bots.len()
+        > CAP
         || input.exclude.len() > 512
     {
         return Err(oversized());
@@ -752,6 +945,7 @@ pub(crate) async fn preview(
         .specialists
         .keys()
         .chain(&input.connections)
+        .chain(&input.channel_bots)
         .chain(&input.automations)
     {
         valid_id(id)?;
@@ -762,6 +956,11 @@ pub(crate) async fn preview(
         };
         valid_id(id)?;
     }
+    let takeover = match initiator {
+        Some(i) if i.admin == owner && i.session == session => Some(i.departure(&state.db).await?),
+        Some(_) => return Err(stale()),
+        None => None,
+    };
     let id = Uuid::new_v4().to_string();
     let mut row = PendingTransfer {
         request_id: id.clone(),
@@ -770,7 +969,7 @@ pub(crate) async fn preview(
         resource_id: id.clone(),
         resource_name: "Handover".into(),
         actor_user_id: owner.into(),
-        previous_owner_user_id: owner.into(),
+        previous_owner_user_id: initiator.map_or(owner, |i| &i.source).into(),
         new_owner_user_id: input.new_owner_user_id,
         first_party_human: true,
         actor_session_id: Some(session.into()),
@@ -787,11 +986,13 @@ pub(crate) async fn preview(
         include_memory: None,
         expires_at: Utc::now() + chrono::Duration::minutes(30),
         handover: Some(Handover {
+            takeover: takeover.map(Box::new),
             draft: true,
             counts: Default::default(),
             has_required_actions: false,
             specialists: input.specialists,
             connections: input.connections.into_iter().collect(),
+            channel_bots: input.channel_bots.into_iter().collect(),
             automations: input.automations.into_iter().collect(),
             exclude: input.exclude.into_iter().collect(),
             items: vec![],
@@ -819,42 +1020,107 @@ pub(crate) async fn offer(
     session: &str,
     request: &Offer,
 ) -> AppResult<String> {
-    let db = &state.db;
+    Box::pin(offer_for(state, owner, session, request, None)).await
+}
+pub(crate) async fn offer_for(
+    state: &AppState,
+    owner: &str,
+    session: &str,
+    request: &Offer,
+    initiator: Option<&takeover::Initiator>,
+) -> AppResult<String> {
     if !Uuid::parse_str(&request.request_id).is_ok_and(|id| id.get_version_num() == 4) {
         return Err(AppError::ValidationError(
             "A request UUID is required.".into(),
         ));
     }
-    transaction::run_send(db,&(state,owner,session,request),|tx,(state,owner,session,request)| Box::pin(async move{
-        let result:AppResult<String>=async {
-            let db=&state.db;
-            let rows=db.collection::<PendingTransfer>(PENDING);
-            session_fence(db,tx,owner,session).await?;
-            if let Some(old)=rows.find_one(doc!{"_id":&request.request_id}).session(&mut **tx).await? {
-                if old.actor_user_id==*owner && old.resource_id==request.preview_id && old.preview_version==request.expected_version &&
-                    old.handover.is_some_and(|h|!h.draft) && old.closed.is_none() && old.expires_at>Utc::now() {
-                    return Ok(old.invitation_id)
+    let proposal = Proposal {
+        state,
+        actor: owner,
+        session,
+        request,
+        initiator,
+    };
+    transaction::run_send(&state.db, &proposal, |tx, proposal| {
+        Box::pin(async move { transaction_result(proposal.apply(tx).await) })
+    })
+    .await
+    .map_err(map_transaction_error)
+}
+
+struct Proposal<'a> {
+    state: &'a AppState,
+    actor: &'a str,
+    session: &'a str,
+    request: &'a Offer,
+    initiator: Option<&'a takeover::Initiator>,
+}
+
+impl Proposal<'_> {
+    fn matches(&self, row: &PendingTransfer) -> bool {
+        row.actor_user_id == self.actor
+            && row.resource_id == self.request.preview_id
+            && row.preview_version == self.request.expected_version
+            && match self.initiator {
+                Some(i) => i.matches(row),
+                None => {
+                    takeover::departure(row).is_none() && row.previous_owner_user_id == self.actor
                 }
-                return Err(stale())
             }
-            let mut row=rows.find_one_and_delete(doc!{"_id":&request.preview_id,"preview_version":&request.expected_version,
-                "actor_user_id":*owner,"handover.draft":true,"expires_at":{"$gt":bson::DateTime::now()}}).session(&mut **tx).await?.ok_or_else(stale)?;
-            let graph=Box::pin(inspect_graph(state,tx,&row,&[])).await?;
-            graph.check(&row)?;
-            let data=row.handover.as_mut().ok_or_else(stale)?;
-            data.draft=false;
-            for item in &data.items { *data.counts.entry(item.kind.clone()).or_default()+=1; }
-            data.has_required_actions=graph.requires_setup(db,tx,&row.new_owner_user_id).await?;
-            row.request_id=request.request_id.clone();
-            row.invitation_id=Uuid::new_v4().to_string();
-            row.actor_session_id=Some(session.to_string());
-            row.expires_at=Utc::now()+chrono::Duration::hours(24);
-            rows.insert_one(&row).session(&mut **tx).await?;
-            audit(db,tx,&row,owner,"handover_offered").await?;
-            Ok(row.invitation_id)
-        }.await;
-        transaction_result(result)
-    })).await.map_err(map_transaction_error)
+    }
+
+    async fn apply(&self, tx: &mut ClientSession) -> AppResult<String> {
+        let db = &self.state.db;
+        let request = self.request;
+        let rows = db.collection::<PendingTransfer>(PENDING);
+        session_fence(db, tx, self.actor, self.session).await?;
+        if let Some(old) = rows
+            .find_one(doc! {"_id":&request.request_id})
+            .session(&mut *tx)
+            .await?
+        {
+            if !self.matches(&old)
+                || old.handover.as_ref().is_none_or(|h| h.draft)
+                || old.closed.is_some()
+                || old.expires_at <= Utc::now()
+            {
+                return Err(stale());
+            }
+            if self.initiator.is_some() {
+                takeover::fence(db, tx, &old).await?;
+            }
+            return Ok(old.invitation_id);
+        }
+        let mut row=rows.find_one_and_delete(doc!{
+            "_id":&request.preview_id,"preview_version":&request.expected_version,
+            "actor_user_id":self.actor,"handover.draft":true,"expires_at":{"$gt":bson::DateTime::now()}
+        }).session(&mut *tx).await?.ok_or_else(stale)?;
+        if !self.matches(&row) {
+            return Err(stale());
+        }
+        row.actor_session_id = Some(self.session.into());
+        let graph = Box::pin(inspect_graph(self.state, tx, &row, &[])).await?;
+        graph.check(&row)?;
+        takeover::check_overlap(db, tx, &row).await?;
+        let data = row.handover.as_mut().ok_or_else(stale)?;
+        data.draft = false;
+        for item in &data.items {
+            if !matches!(item.kind.as_str(), "connection_setup" | "channel_bot_setup") {
+                *data.counts.entry(item.kind.clone()).or_default() += 1;
+            }
+        }
+        data.has_required_actions = graph.requires_setup(db, tx, &row.new_owner_user_id).await?;
+        row.request_id = request.request_id.clone();
+        row.invitation_id = Uuid::new_v4().to_string();
+        row.expires_at = Utc::now() + chrono::Duration::hours(24);
+        rows.insert_one(&row).session(&mut *tx).await?;
+        if self.initiator.is_some() {
+            takeover::record(db, tx, &row, "offered").await?;
+        } else {
+            audit(db, tx, &row, self.actor, "handover_offered").await?;
+        }
+        Ok(row.invitation_id)
+    }
 }
 
 pub(super) async fn audit(
@@ -973,6 +1239,7 @@ pub(crate) async fn review(
 pub(crate) async fn detail(
     state: &AppState,
     person: &str,
+    session: &str,
     direction: &str,
     invitation: &str,
     options: &specialist::Options,
@@ -988,9 +1255,14 @@ pub(crate) async fn detail(
             "outgoing" => {
                 let row=db.collection::<PendingTransfer>(PENDING).find_one(doc!{
                 "invitation_id":invitation,"resource_kind":"handover","handover.draft":false,
-                "actor_user_id":person,"previous_owner_user_id":person,
+                "actor_user_id":person,
                 "expires_at":{"$gt":bson::DateTime::now()},"closed":null,"accepted_at":null
             }).await?.ok_or_else(hidden)?;
+                if let Some(d) = takeover::departure(&row) {
+                    takeover::authorize_admin(db, &d.org_id, person, session).await?;
+                } else if row.previous_owner_user_id != person {
+                    return Err(hidden());
+                }
                 (row, None)
             }
             _ => return Err(hidden()),
@@ -1083,6 +1355,11 @@ async fn live_receipts(
         let owned =
             |doc: &&Document| doc.get_str("user_id").ok() == Some(row.new_owner_user_id.as_str());
         for action in &mut view.checklist {
+            if action.action == "connect_bot" {
+                action.href = Some("/channel-bots".into());
+                action.resolved = Some(false);
+                continue;
+            }
             if action.action == "reconnect" {
                 action.resolved = data
                     .reconnect
@@ -1236,6 +1513,34 @@ impl Acceptance<'_> {
         let graph = Box::pin(inspect_graph(self.state, tx, row, &self.leases)).await?;
         graph.check(row)?;
         let data = row.handover.as_ref().ok_or_else(stale)?;
+        for bot in graph
+            .reviews
+            .iter()
+            .filter(|r| r.kind == ResourceKind::ChannelBot)
+        {
+            specialist::require_leases(bot, &self.leases)?;
+        }
+        if !data.channel_bots.is_empty() {
+            let demand = specialist::Demand {
+                specialists: data.specialists.len() as u64,
+                bots: graph
+                    .items
+                    .iter()
+                    .filter(|i| i.kind == "channel_bot")
+                    .count() as u64,
+            };
+            let blockers = specialist::capacity_blockers(
+                db,
+                tx,
+                dest,
+                self.state.config.channel_relay_max_bots_per_user,
+                demand,
+            )
+            .await?;
+            if !blockers.is_empty() {
+                return Err(AppError::Conflict(blockers.join(". ")));
+            }
+        }
         for plan in graph.reviews.iter().filter_map(|r| r.specialist.as_ref()) {
             for bot in plan.bots.iter().filter(|b| selected(data, &b.id)) {
                 specialist::require_leases(&bot.asset, &self.leases)?;
@@ -1286,6 +1591,7 @@ impl Acceptance<'_> {
         for kind in [
             ResourceKind::Connection,
             ResourceKind::Specialist,
+            ResourceKind::ChannelBot,
             ResourceKind::Automation,
         ] {
             for r in graph.reviews.iter().filter(|r| r.kind == kind) {
@@ -1297,6 +1603,13 @@ impl Acceptance<'_> {
                             Box::pin(connection::stage(db, tx, keys, r, Some(key), now)).await?;
                         map.connections.insert(old.clone(), id.clone());
                         id
+                    }
+                    ResourceKind::ChannelBot => {
+                        Box::pin(super::move_asset(db, tx, r, keys, None, now)).await?;
+                        if let Some(link) = graph.standalone_links.get(old) {
+                            Box::pin(crate::services::nyxbot_channel_connection_service::retire_transfer_assignment(self.state,tx,link)).await?;
+                        }
+                        old.clone()
                     }
                     ResourceKind::Specialist => {
                         let mut plan = self
@@ -1346,6 +1659,12 @@ impl Acceptance<'_> {
             }
         }
         for i in &mut items {
+            if i.kind == "connection_setup" {
+                i.slot = opaque_connection(&row.resource_id, &i.source_id);
+            }
+            if i.kind == "channel_bot_setup" {
+                i.slot = opaque_bot(&row.resource_id, &i.source_id);
+            }
             if i.kind == "channel_bot" {
                 i.destination_id = Some(i.source_id.clone())
             }
@@ -1372,7 +1691,7 @@ impl Acceptance<'_> {
             tool_transfer: false,
             resource_kind: row.resource_kind.clone(),
             resource_id: row.resource_id.clone(),
-            previous_owner_user_id: row.actor_user_id.clone(),
+            previous_owner_user_id: row.previous_owner_user_id.clone(),
             new_owner_user_id: dest.clone(),
             preview_version: row.preview_version.clone(),
             retired_routes,
@@ -1388,7 +1707,11 @@ impl Acceptance<'_> {
             .insert_one(&receipt)
             .session(&mut **tx)
             .await?;
-        audit(db, tx, row, person, "handover_accepted").await?;
+        if takeover::departure(row).is_some() {
+            takeover::record(db, tx, row, "accepted").await?;
+        } else {
+            audit(db, tx, row, person, "handover_accepted").await?;
+        }
         Ok(receipt)
     }
     async fn execute(&self) -> AppResult<OwnershipTransfer> {
@@ -1400,7 +1723,7 @@ impl Acceptance<'_> {
         let cancel = self.options.cancel.ok_or_else(stale)?;
         for r in &self.prepared.reviews {
             if r.kind == ResourceKind::Specialist {
-                cancel(self.state, &self.row.actor_user_id, &r.resource_id).await;
+                cancel(self.state, &self.row.previous_owner_user_id, &r.resource_id).await;
             }
         }
         transaction::run_send(db, self, |tx, ctx| {
@@ -1433,8 +1756,10 @@ pub(crate) async fn accept(
                     );
                 }
             }
+        } else if let Some(key) = &r.oauth_credential_id {
+            names.insert(crate::services::user_token_service::user_api_key_refresh_lease_name(key));
         } else if r.kind == ResourceKind::Connection {
-            let key = connection::refresh_key(db, &r.resource_id, &row.actor_user_id)
+            let key = connection::refresh_key(db, &r.resource_id, &row.previous_owner_user_id)
                 .await?
                 .ok_or_else(stale)?;
             names

@@ -369,6 +369,20 @@ tokio::task_local! {
     pub(crate) static DECISION_NOTICES: std::cell::RefCell<Vec<serde_json::Value>>;
 }
 
+pub(crate) async fn send_takeover(
+    state: &crate::AppState,
+    user_id: &str,
+    outcome: &str,
+    body: String,
+) -> AppResult<NotificationResult> {
+    let rendered = RenderedConnectionExpiredNotification {
+        title: format!("Administrative handover {outcome}"),
+        body,
+        data: HashMap::from([("type".into(), format!("handover_takeover_{outcome}"))]),
+    };
+    deliver_ownership(state, user_id, rendered).await
+}
+
 pub(crate) async fn send_ownership_decision(
     state: &crate::AppState,
     user_id: &str,
@@ -388,6 +402,14 @@ pub(crate) async fn send_ownership_decision(
             ("invitation_id".into(), invitation.to_owned()),
         ]),
     };
+    deliver_ownership(state, user_id, rendered).await
+}
+
+async fn deliver_ownership(
+    state: &crate::AppState,
+    user_id: &str,
+    rendered: RenderedConnectionExpiredNotification,
+) -> AppResult<NotificationResult> {
     #[cfg(test)]
     if DECISION_NOTICES
         .try_with(|events| {

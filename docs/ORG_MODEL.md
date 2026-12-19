@@ -521,6 +521,11 @@ Every direct add, including one initiated by a platform administrator with organ
 | POST | `/orgs/{id}/leave` | Revoke the caller’s membership. A sole active administrator receives 409. |
 | GET | `/orgs/{id}/members/{member_id}/removal-impact` | Preview the effect of leaving or removing an active member. |
 
+The [administrative handover](ADMIN_OWNERSHIP_TRANSFERS.md#administrative-takeover)
+list uses revoked memberships only. The reactivation transaction cancels
+outstanding offers from that departure and records their cancellation.
+Reactivation leaves completed transfers intact.
+
 The first-party member or an active organization administrator can preview
 the warning before confirming. `bots` lists active organization bot labels for
 live links to the member's personal specialists. `connections` lists active
