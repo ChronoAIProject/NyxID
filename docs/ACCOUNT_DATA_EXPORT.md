@@ -78,6 +78,13 @@ MIME type, byte size, creation and expiry timestamps).
 
 ### Export ownership
 
+The [ownership consent actions](ADMIN_OWNERSHIP_TRANSFERS.md#asset-api) use
+transient invitations. Neither party exports these rows, including
+`tool_transfer`, `accepted_at`, `closed`, the decision fingerprint or the
+outgoing listing indexes. Each owner sees only their own activity type and timestamp
+through the audit projection. It excludes invitation IDs, actor details,
+the other owner's identity, labels and resource contents.
+
 [Transferred connections](ADMIN_OWNERSHIP_TRANSFERS.md#connections) use the
 ordinary services allowlist under each row's current owner. The sender can
 export their tombstone, the recipient their new bundle. Pending offers,

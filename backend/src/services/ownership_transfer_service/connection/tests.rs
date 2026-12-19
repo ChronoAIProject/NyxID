@@ -14,7 +14,7 @@ use crate::{
 };
 use axum::{
     Json,
-    extract::{Path, State},
+    extract::{Path, Query, State},
 };
 
 fn id() -> String {
@@ -783,6 +783,85 @@ async fn accepting_person_replays_after_sender_departure() {
         .await
         .unwrap();
     assert!(f.accept(&invitation).await.is_err());
+}
+
+#[tokio::test]
+async fn connection_closure_requires_sessions_and_blocks_both_invitations_with_flag_off() {
+    let f = Fixture::new(false).await;
+    crate::services::role_service::seed_system_roles(&f.state.db)
+        .await
+        .unwrap();
+    let (_, _, first) = f.invite().await;
+    let (_, _, second) = f.invite().await;
+    f.enable(false).await;
+    let state = || State(f.state.clone());
+    let mut recipient = test_utils::test_auth_user(&f.recipient);
+    recipient.session_id = Some(Uuid::new_v4());
+    let mut no_session = f.sender();
+    no_session.session_id = None;
+    let mut guest = recipient.clone();
+    guest.session_id = None;
+    assert!(matches!(
+        api::decline(state(), guest, Path(first.clone())).await,
+        Err(AppError::Forbidden(_))
+    ));
+    assert!(matches!(
+        api::withdraw(state(), no_session, Path(second.clone())).await,
+        Err(AppError::Forbidden(_))
+    ));
+    assert_eq!(
+        api::outgoing(state(), f.sender(), Query(Default::default()))
+            .await
+            .unwrap()
+            .0
+            .items
+            .len(),
+        2
+    );
+    assert!(
+        api::decline(state(), recipient, Path(first.clone()))
+            .await
+            .is_ok()
+    );
+    assert!(
+        api::withdraw(state(), f.sender(), Path(second.clone()))
+            .await
+            .is_ok()
+    );
+    assert!(
+        api::outgoing(state(), f.sender(), Query(Default::default()))
+            .await
+            .unwrap()
+            .0
+            .items
+            .is_empty()
+    );
+    f.enable(true).await;
+    for (invitation, outcome) in [(first, "declined"), (second, "withdrawn")] {
+        let stored = f
+            .state
+            .db
+            .collection::<Document>(crate::models::ownership_transfer::PENDING_COLLECTION_NAME)
+            .find_one(doc! {"invitation_id":&invitation})
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            stored
+                .get_document("closed")
+                .unwrap()
+                .get_str("outcome")
+                .unwrap(),
+            outcome
+        );
+        assert!(!stored.contains_key("accepted_at"));
+        assert!(matches!(
+            f.accept(&invitation).await,
+            Err(AppError::Conflict(_))
+        ));
+    }
+    let (_, _, fresh) = f.invite().await;
+    f.accept(&fresh).await.unwrap();
 }
 
 #[tokio::test]

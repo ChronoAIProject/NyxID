@@ -7,12 +7,16 @@ const mock = vi.hoisted(() => ({
   user: { id: "admin", is_admin: true, role: "admin" },
   dialog: vi.fn(),
   allowed: true,
+  offers: vi.fn(),
+  withdraw: vi.fn(),
 }));
 vi.mock("@/stores/auth-store", () => ({
   useAuthStore: (selector: (state: { user: typeof mock.user }) => unknown) =>
     selector({ user: mock.user }),
 }));
 vi.mock("@/hooks/use-ownership-transfers", () => ({
+  useOutgoingTransfers: () => ({ data: mock.offers() }),
+  useCloseTransfer: () => ({ mutate: mock.withdraw, reset: vi.fn() }),
   useOwnershipTransferAuthorization: () => ({
     data: { can_transfer: mock.allowed },
   }),
@@ -33,7 +37,25 @@ const resource = {
 beforeEach(() => {
   vi.clearAllMocks();
   mock.allowed = true;
+  mock.offers.mockReturnValue([]);
   mock.user = { id: "admin", is_admin: true, role: "admin" };
+});
+
+it("shows only matching offers and allows withdrawal with creation disabled", async () => {
+  mock.allowed = false;
+  const offer = {
+    invitation_id: "offer", resource_kind: "connection", resource_id: resource.id,
+    resource_name: "orders", new_owner_user_id: "recipient", expires_at: "2030-06-01T00:00:00Z",
+  };
+  mock.offers.mockReturnValue([offer, { ...offer, resource_kind: "service" }, { ...offer, resource_id: "other" }]);
+  const user = userEvent.setup();
+  render(<OwnershipTransferCard kind="connection" resource={resource} />);
+  expect(screen.queryByText("Transfer connection")).not.toBeInTheDocument();
+  expect(screen.getByText("To recipient")).toBeVisible();
+  expect(screen.getByText(/Expires/)).toHaveAttribute("datetime", offer.expires_at);
+  await user.click(screen.getByRole("button", { name: "Withdraw" }));
+  await user.click(screen.getByRole("button", { name: "Confirm withdrawal" }));
+  expect(mock.withdraw).toHaveBeenCalledWith("offer", expect.anything());
 });
 
 it("offers the personal connection separately from its catalog definition", async () => {

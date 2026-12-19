@@ -136,18 +136,26 @@ export interface OwnershipDestination {
   readonly is_active: boolean;
 }
 
-export interface IncomingOwnershipTransfer {
-  readonly sender_display_name?: string;
-  readonly sender_email?: string;
-  readonly blockers?: readonly string[];
-  readonly automation?: AutomationManifest;
-  readonly specialist?: SpecialistManifest;
+export interface OutgoingOwnershipTransfer {
   readonly invitation_id: string;
   readonly resource_name: string;
   readonly resource_id: string;
   readonly resource_kind: OwnershipResourceKind;
   readonly previous_owner_user_id: string;
   readonly new_owner_user_id: string;
-  readonly routes_to_retire: number;
   readonly expires_at: string;
+}
+
+export interface IncomingOwnershipTransfer extends OutgoingOwnershipTransfer {
+  readonly sender_display_name?: string;
+  readonly sender_email?: string;
+  readonly blockers?: readonly string[];
+  readonly automation?: AutomationManifest;
+  readonly specialist?: SpecialistManifest;
+  readonly routes_to_retire: number;
+}
+
+export interface ClosedOwnershipTransfer {
+  readonly invitation_id: string;
+  readonly outcome: "declined" | "withdrawn";
 }

@@ -364,6 +364,58 @@ pub(crate) async fn send_bot_replacement_notice(
     .await
 }
 
+#[cfg(test)]
+tokio::task_local! {
+    pub(crate) static DECISION_NOTICES: std::cell::RefCell<Vec<serde_json::Value>>;
+}
+
+pub(crate) async fn send_ownership_decision(
+    state: &crate::AppState,
+    user_id: &str,
+    invitation: &str,
+    outcome: crate::models::ownership_transfer::CloseOutcome,
+) -> AppResult<NotificationResult> {
+    use crate::models::ownership_transfer::CloseOutcome;
+    let outcome = match outcome {
+        CloseOutcome::Declined => "declined",
+        CloseOutcome::Withdrawn => "withdrawn",
+    };
+    let rendered = RenderedConnectionExpiredNotification {
+        title: format!("Ownership transfer {outcome}"),
+        body: format!("Invitation {invitation}"),
+        data: HashMap::from([
+            ("type".into(), format!("ownership_transfer_{outcome}")),
+            ("invitation_id".into(), invitation.to_owned()),
+        ]),
+    };
+    #[cfg(test)]
+    if DECISION_NOTICES
+        .try_with(|events| {
+            events.borrow_mut().push(serde_json::json!({
+                "user":user_id,"title":rendered.title,"body":rendered.body,"data":rendered.data
+            }))
+        })
+        .is_ok()
+    {
+        return Ok(NotificationResult {
+            channels: Vec::new(),
+            telegram_chat_id: None,
+            telegram_message_id: None,
+        });
+    }
+    deliver_best_effort(
+        &state.db,
+        &state.config,
+        &state.http_client,
+        state.fcm_auth.as_deref(),
+        state.apns_auth.as_deref(),
+        user_id,
+        &rendered,
+        "ownership transfer",
+    )
+    .await
+}
+
 pub async fn send_mfa_disabled_notification(
     state: &crate::AppState,
     user_id: &str,

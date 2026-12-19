@@ -2373,11 +2373,16 @@ async fn ensure_service_indexes(db: &Database) -> Result<(), mongodb::error::Err
         .await?;
     let transfers =
         db.collection::<Document>(crate::models::ownership_transfer::PENDING_COLLECTION_NAME);
-    for field in [
-        "actor_user_id",
-        "previous_owner_user_id",
-        "new_owner_user_id",
-    ] {
+    for field in ["platform_authority", "previous_owner_user_id"] {
+        transfers
+            .create_index(
+                IndexModel::builder()
+                    .keys(doc! {field:1,"expires_at":1,"invitation_id":1})
+                    .build(),
+            )
+            .await?;
+    }
+    for field in ["actor_user_id", "new_owner_user_id"] {
         transfers
             .create_index(
                 IndexModel::builder()

@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { ArrowRightLeft, RefreshCw } from "lucide-react";
-import { useOwnershipTransferAuthorization } from "@/hooks/use-ownership-transfers";
+import { useOutgoingTransfers, useOwnershipTransferAuthorization } from "@/hooks/use-ownership-transfers";
+import { MoreSentTransfers, SentTransfer } from "./ownership-transfer-actions";
 import { useRotateTriggerSecret } from "@/hooks/use-triggers";
 import { translateUi, useUiTranslation } from "@/i18n/use-ui-translation";
 import { useAuthStore } from "@/stores/auth-store";
@@ -70,13 +71,17 @@ export function AutomationTransferAction({ row }: { readonly row: TriggerRespons
   const actor = useAuthStore((state) => state.user?.id);
   const { data } = useOwnershipTransferAuthorization("automation", row.id, actor);
   const [open, setOpen] = useState(false);
-  if (!data?.can_transfer || !data.resource) return null;
+  const outgoing = useOutgoingTransfers("automation", row.id);
+  const resource = data?.can_transfer ? data.resource : null;
+  if (!resource && !outgoing.data?.length) return null;
   return (
     <>
-      <Button size="sm" variant="outline" onClick={() => setOpen(true)}>
+      {outgoing.data?.map((transfer) => <SentTransfer key={transfer.invitation_id} transfer={transfer} />)}
+      <MoreSentTransfers query={outgoing} />
+      {resource && <Button size="sm" variant="outline" onClick={() => setOpen(true)}>
         <ArrowRightLeft aria-hidden />{translateUi("Transfer ownership")}
-      </Button>
-      {open && <OwnershipTransferDialog resource={data.resource} kind="automation" onClose={() => setOpen(false)} />}
+      </Button>}
+      {open && resource && <OwnershipTransferDialog resource={resource} kind="automation" onClose={() => setOpen(false)} />}
     </>
   );
 }

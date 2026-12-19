@@ -3,7 +3,8 @@ import { translateUi } from "@/i18n/use-ui-translation";
 import { useState } from "react";
 import { ArrowRightLeft } from "lucide-react";
 import { useAuthStore } from "@/stores/auth-store";
-import { useOwnershipTransferAuthorization } from "@/hooks/use-ownership-transfers";
+import { useOutgoingTransfers, useOwnershipTransferAuthorization } from "@/hooks/use-ownership-transfers";
+import { MoreSentTransfers, SentTransfer } from "./ownership-transfer-actions";
 import type {
   OwnershipResource,
   OwnershipResourceKind,
@@ -26,13 +27,27 @@ export function OwnershipTransferCard(props: OwnershipTransferCardProps) {
     props.resource.id,
     user?.id,
   );
-  if (!authorization.data?.can_transfer) return null;
+  const outgoing = useOutgoingTransfers(props.kind, props.resource.id);
+  const offers = outgoing.data?.filter((offer) =>
+    offer.resource_kind === props.kind && offer.resource_id === props.resource.id,
+  );
+  if (!offers?.length && !authorization.data?.can_transfer) return null;
 
   return (
-    <TransferCard
-      key={`${user?.id}:${props.kind}:${props.resource.id}:${props.resource.owner_user_id}`}
-      {...props}
-    />
+    <DetailSection title={props.kind === "connection" ? translateUi("Connection") : translateUi("Ownership transfer")}>
+      {offers?.map((transfer) => (
+        <div className="p-5" key={transfer.invitation_id}>
+          <SentTransfer transfer={transfer} />
+        </div>
+      ))}
+      <MoreSentTransfers query={outgoing} />
+      {authorization.data?.can_transfer && (
+        <TransferCard
+          key={`${user?.id}:${props.kind}:${props.resource.id}:${props.resource.owner_user_id}`}
+          {...props}
+        />
+      )}
+    </DetailSection>
   );
 }
 
@@ -45,7 +60,7 @@ function TransferCard({
   const [open, setOpen] = useState(false);
 
   return (
-    <DetailSection title={kind === "connection" ? translateUi("Connection") : translateUi("Ownership transfer")}>
+    <>
       <div className="flex flex-col gap-4 p-5 sm:flex-row sm:items-start sm:justify-between">
         <div className="max-w-2xl space-y-2 text-13 text-muted-foreground">
           <p>{translateUi("Transfer ")}{kind === "service" ? translateUi("the catalog definition for ") : ""}
@@ -75,6 +90,6 @@ function TransferCard({
           onTransferred={onTransferred}
         />
       )}
-    </DetailSection>
+    </>
   );
 }

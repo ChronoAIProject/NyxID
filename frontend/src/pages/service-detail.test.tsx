@@ -60,6 +60,7 @@ vi.mock("@tanstack/react-router", () => ({
 }));
 
 vi.mock("@/hooks/use-ownership-transfers", () => ({
+  useOutgoingTransfers: () => ({ data: [] }),
   useOwnershipTransferAuthorization: () => ({ data: { can_transfer: false } }),
 }));
 

@@ -45,8 +45,29 @@ described below.
    another destination without exposing the full platform directory. Platform
    admins retain global destination search.
 3. Review the authoritative current owner, destination, effects, and blockers.
-4. Confirm to issue a transfer request. The resource stays with its current owner. The recipient opens **Organizations → Incoming ownership transfers**, reviews the resource, owners and routes to retire, and chooses **Accept transfer** within 24 hours.
+4. Confirm to issue a transfer request. The resource stays with its current owner. The recipient opens **Organizations → Incoming ownership transfers**, reviews the resource, owners and routes to retire, and chooses **Accept transfer** or confirms **Decline** within 24 hours. The sender can confirm **Withdraw** on the resource or under **Organizations → Sent**. Each pending offer shows the recipient ID and expiry.
 5. Acceptance rechecks the preview version, sender authority, recipient authority, dependencies and capacity. Claim, resource mutation, route retirement, receipt and chained audit commit in one transaction.
+
+Accept, decline and withdraw compete for the same pending, unexpired invitation.
+Only one decision commits. Expiry closes an undecided offer at its deadline,
+independent of TTL cleanup. Decline, withdrawal and expiry leave ownership and
+the source intact. Proposals hold no slug, capacity, credential lease or relink
+state. Those checks and writes belong to acceptance. A new offer needs a fresh
+request UUID. No kind flag gates listing, decline or withdrawal, even when
+acceptance is disabled. Closing requires [fleet support](#asset-api).
+
+Decline and withdrawal each append one chained event per owner in the decision
+transaction. Events identify the owner, actor, acting key ID when applicable,
+invitation, kind, resource ID and outcome. After commit the existing best-effort
+Telegram and push delivery path informs the active proposer of a decline
+even if the previous owner is inactive.
+For an organization source, it informs live administrators and the proposer
+if still a member. A platform-authorized proposal also informs the current
+asset owner. Withdrawal informs the recipient. Organization owners and
+recipients use live administrators. Each active person receives one notice.
+Notices contain only the outcome and invitation ID. The request waits up to
+three seconds for delivery to all targets. Failure or timeout leaves the
+decision intact and replay sends no further notice.
 
 A stale preview returns 409 and requires another review. MongoDB transactions
 commit the resource change, route retirement, and an `ownership_transfers` receipt
@@ -80,6 +101,42 @@ The asset routes accept human sessions and eligible Agent Keys:
 - `POST /api/v1/ownership/{kind}/{id}/transfer` — body `{ "new_owner_user_id": "UUID", "expected_version": "preview version", "request_id": "UUID v4" }`.
 
 A proposal returns 202 with `pending: true`. `GET /api/v1/ownership/incoming` lists live proposals for the recipient, and `POST /api/v1/ownership/incoming/{invitation_id}/accept` performs the transfer. The server-generated invitation ID binds the action to this particular proposal. Upgrade or drain all replicas serving transfer writes before enforcing recipient acceptance on the original route and its admin alias. Older readers do not treat proposals as completed transfer receipts.
+
+- `GET /api/v1/ownership/outgoing` lists live sent offers ordered by expiry then invitation ID. The response contains `items` and a nullable `next_cursor`. Pass that value as `cursor` for the next page. `limit` defaults to 25 and accepts 1 through 100. Optional `resource_kind` and `resource_id` filter the list. Items include the invitation ID, resource kind, ID and name, both owner IDs and expiry. Recipient identity is limited to the ID.
+- `POST /api/v1/ownership/incoming/{invitation_id}/decline` requires the same first-party human recipient authority as acceptance. A blocked review still permits decline.
+- `POST /api/v1/ownership/outgoing/{invitation_id}/withdraw` uses the same sender authority as Sent. For ordinary offers, a first-party human can withdraw their personal offers, including ones made with their keys. An unrestricted active source organization Admin can withdraw an ordinary organization offer. Eligible Agent Keys see and withdraw only offers made by the same key under its owner's current asset authority.
+
+Platform-authorized offers require a live first-party platform Admin with
+the required MFA. For a non-Tool offer the original proposing person also
+retains access after demotion or before step-up, even for another owner's
+asset. Source ownership or organization administration alone grants no
+access to another person's platform offer. Tools require platform authority.
+If an ordinary service becomes a Tool, Sent omits its ordinary offers and
+withdrawal returns 404. Withdrawal returns `mfa_step_up_required` when only
+step-up is missing. Connection decisions require a first-party session ID.
+Automation decisions validate the live acting session. Neither an old sender
+session nor a fresh resource preview is required.
+
+The two closing actions take no body. HTTP 200 returns `invitation_id` and
+`outcome` (`declined` or `withdrawn`). The same authorized person or exact key
+can replay the same decision while the invitation is retained. An invisible
+or removed invitation returns 404. A competing action or another authorized
+actor receives 409 naming the outcome. A visible expired offer returns 410
+(`ownership_transfer_expired`). Accept keeps its existing expiry and receipt
+rules. Initial lookup hides expired invitations with 404. A closed invitation
+or a missed pending claim after lookup returns 409. Only the accepting user
+can replay acceptance. Another authorized destination administrator receives
+409 indicating that another administrator accepted the transfer.
+
+Both closing POSTs require automatic [serving readiness](SECURITY_ROLLOUT_READINESS.md#feature-configuration-and-execution)
+for `ownership:offer-closure-v1` and return 503 `security_readiness_unavailable`
+while unready. This capability places no gate on listing or acceptance.
+Rollback to a reader that ignores `closed` allows acceptance of closed
+invitations until their original deadlines. Stop closing traffic, drain
+admitted decisions and retain compatible acceptance writers until all closed
+offers expire (up to 24 hours) before such a downgrade. Loss of readiness
+blocks further decisions on upgraded replicas but cannot protect earlier
+decisions on an older writer.
 
 `kind` is `service`, `channel_bot`, `connection`, `specialist` or `automation`. The existing `/admin/ownership` inventory
 and preview/transfer aliases remain for compatibility; the admin inventory is
@@ -231,7 +288,9 @@ Sender verification, private routes and chat history stay behind. See
 Acceptance acquires the specialist and required credential leases and rechecks
 source and consent before requesting upstream turn cancellation
 before key revocation. Cancellation is best effort and can take effect even
-if a later write fails. The transaction destroys the source, clears its chat
+if a later write fails. The preliminary claim is aborted before cancellation.
+A decline or withdrawal that wins before the final transactional claim leaves
+ownership intact but cannot restart cancelled turns. The transaction destroys the source, clears its chat
 overrides and stops follows on other bots, retires old channel keys and routes,
 and stages the new assignments. Source threads remain readable until purged.
 The receipt pairs the source and new IDs under the transfer ID. Chained
@@ -248,6 +307,8 @@ Preview blocks organizations because they lack an execution principal, funding
 lane and delivery policy. Recreate Developer triggers without assistant
 delivery under the new owner. The [rollout gate](SECURITY_ROLLOUT_READINESS.md#automation-transfers)
 applies to the sender throughout review and first acceptance.
+The [shared closing actions](#asset-api) remain available with the automation
+flag off. Decline and withdrawal leave the source, schedule and ingress intact.
 
 The 24-hour offer binds the source ID and owner, label, enabled state,
 source, schedule and bounds, overlap, assistant target, delivery including

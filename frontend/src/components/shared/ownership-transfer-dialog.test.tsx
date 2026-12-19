@@ -44,6 +44,8 @@ const specialist = {
 };
 
 vi.mock("@/hooks/use-ownership-transfers", () => ({
+  useOutgoingTransfers: () => ({ data: [] }),
+  useCloseTransfer: () => ({ mutate: vi.fn() }),
   useIncomingTransfers: () => ({
     data: mock.incoming(),
   }),
