@@ -432,15 +432,17 @@ jobs:
           CHANGELOG: "${{ steps.changelog.outputs.changes }}"
           RELEASE_COMMIT: "${{ github.sha }}"
         run: |
+          # Match the SemVer image tags from publish-images.yml.
+          image_tag="${GITHUB_REF_NAME#v}"
           # Write and read notes from a file to avoid quoting breaking things
           {
             printf '%s\n\n' "$ANNOUNCEMENT_BODY"
             printf '## Changes\n\n%s\n\n' "$CHANGELOG"
             printf '## Container images\n\n'
             printf 'Multi-arch (linux/amd64, linux/arm64) images for this release are published to GitHub Container Registry by the `Publish Images` workflow:\n\n'
-            printf -- '- `ghcr.io/chronoaiproject/nyxid/backend:%s`\n' "${{ github.ref_name }}"
-            printf -- '- `ghcr.io/chronoaiproject/nyxid/frontend:%s`\n' "${{ github.ref_name }}"
-            printf -- '- `ghcr.io/chronoaiproject/nyxid/node-agent:%s`\n' "${{ github.ref_name }}"
+            printf -- '- `ghcr.io/chronoaiproject/nyxid/backend:%s`\n' "$image_tag"
+            printf -- '- `ghcr.io/chronoaiproject/nyxid/frontend:%s`\n' "$image_tag"
+            printf -- '- `ghcr.io/chronoaiproject/nyxid/node-agent:%s`\n' "$image_tag"
           } > $RUNNER_TEMP/notes.txt
 
           gh release create "${{ needs.plan.outputs.tag }}" \

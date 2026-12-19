@@ -46,6 +46,8 @@ cargo-dist publishes:
 - `nyxid-cli-installer.sh`
 - Generated GitHub release notes, with NyxID changelog and container image notes appended by the workflow
 
+For Git tag `vX.Y.Z`, the release notes list container images with tag `X.Y.Z` to match the `Publish Images` workflow.
+
 ## Attestations
 
 The release workflow uses GitHub Artifact Attestations with Sigstore-backed keyless signing. There are no minisign keys, no signing keys in the repository, and no signing material in GitHub Secrets.
