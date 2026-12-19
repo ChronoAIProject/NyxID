@@ -302,6 +302,25 @@ impl McpSessionStore {
 mod tests {
     use super::*;
 
+    // A slow database can exhaust a creator's wait budget, which callers see
+    // as a retryable 429. Retry only that outcome, as a client would.
+    async fn create_retrying(store: &McpSessionStore, owner: &str) -> Option<String> {
+        for _ in 0..100 {
+            match store.create(owner).await {
+                Ok(id) => return id,
+                Err(error) => {
+                    match crate::services::api_key_mutation_service::map_transaction_error(error) {
+                        AppError::ServiceConcurrencyLimited => {
+                            tokio::time::sleep(Duration::from_millis(10)).await;
+                        }
+                        other => panic!("unexpected session admission error: {other}"),
+                    }
+                }
+            }
+        }
+        panic!("session admission kept exhausting its wait budget");
+    }
+
     #[tokio::test]
     async fn concurrent_session_admission_fills_each_slot_once() {
         use crate::test_utils::connect_transaction_test_database;
@@ -314,12 +333,13 @@ mod tests {
             McpSessionStore::with_db(db.clone()),
             McpSessionStore::with_db(db.clone()),
         ];
-        let results =
-            join_all((0..MAX_PER_USER_SESSIONS).map(|i| stores[i % stores.len()].create(&owner)))
-                .await;
+        let results = join_all(
+            (0..MAX_PER_USER_SESSIONS).map(|i| create_retrying(&stores[i % stores.len()], &owner)),
+        )
+        .await;
         let ids: HashSet<_> = results
             .into_iter()
-            .map(|result| result.unwrap().expect("available slot"))
+            .map(|result| result.expect("available slot"))
             .collect();
         assert_eq!(ids.len(), MAX_PER_USER_SESSIONS);
         assert_eq!(stores[0].create(&owner).await.unwrap(), None);
