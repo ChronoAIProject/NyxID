@@ -11,7 +11,7 @@ aho-corasick = "1.1"
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = "0.10"
-hmac = "0.12"
+hmac = "0.13"
 hex = "0.4"
 base64 = "0.22"
 zeroize = "1"

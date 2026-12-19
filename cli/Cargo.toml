@@ -62,7 +62,7 @@ russh = "0.65.1"
 toml = "1.0"
 base64 = "0.22"
 sha2 = "0.10"
-hmac = "0.12"
+hmac = "0.13"
 hkdf = "0.12"
 aes-gcm = "0.10"
 zeroize = { version = "1", features = ["derive", "serde"] }
