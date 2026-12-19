@@ -488,6 +488,9 @@ default-header, billing-price and skill-curation changes), and connection
 credential-binding, platform-connection activation/cosmetics and per-user
 default-header changes. [Combined handover acceptance](ADMIN_OWNERSHIP_TRANSFERS.md#handovers)
 uses intents for both owner audits and all gateway release events. Combined
+administrative handovers also enqueue [offer, cancellation and acceptance
+events](ADMIN_OWNERSHIP_TRANSFERS.md#administrative-takeover) for the
+organization and each distinct party. Combined
 and individual specialist transfers enqueue gateway release queued, settled
 and review-required events, including matching provisional and in-progress
 setup releases. The individual specialist transfer chains its own audits

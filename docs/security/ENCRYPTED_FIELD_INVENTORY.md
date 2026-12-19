@@ -84,6 +84,11 @@ IDs including the reserved service, slot, consent digest and epoch. The local
 return invitation is an ID. The hosted token uses the existing
 hash field. Neither the receipt nor trigger setup stores credential material.
 An installed grant references the destination credential in its existing context.
+The [administrative handover](../ADMIN_OWNERSHIP_TRANSFERS.md#administrative-takeover)
+departure record and delivery queue contain no encrypted fields. Eligible
+app and bot moves reuse the same owner-bound credential writes as ordinary
+transfers. Personal OAuth user tokens stay in their original context,
+including X connection keys and embedded Instagram account grants.
 
 [Automation transfer](../ADMIN_OWNERSHIP_TRANSFERS.md#automations) creates
 fresh verification material under the destination trigger context and

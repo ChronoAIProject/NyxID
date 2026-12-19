@@ -498,6 +498,17 @@ slot references, original service slugs and action codes. No profile,
 instructions, notes, webhook URLs or credentials enter these fields.
 Destination assets follow their new owner independently.
 
+[Administrative handovers](../ADMIN_OWNERSHIP_TRANSFERS.md#administrative-takeover)
+use the same indexed actor, previous owner and new owner fields. Each person
+fences admission. Pending `handover.takeover` holds the organization ID,
+membership ID, revoked BSON time and eligibility revision. The bot selection
+and temporary `takeover_notices` outcome queue expire with the invitation
+or disappear with any party's local cleanup. The queue has a partial index
+on its first entry. Receipt connection and new-bot setup slots use the
+existing retention policy. The new-bot action exposes only an opaque slot
+and any affected specialist references to the recipient.
+The source history reads retained audit metadata. Names resolve at read time.
+
 Pending ownership transfers expire after 24 hours. The same TTL applies to
 `tool_transfer`, `accepted_at` and the optional `closed` decision (outcome and invitation-bound
 keyed actor fingerprint). Local erasure uses `actor_user_id` and

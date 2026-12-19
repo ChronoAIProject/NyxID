@@ -4103,6 +4103,31 @@ Deactivate a service binding.
 
 ---
 
+### Administrative handover
+
+The [takeover contract](ADMIN_OWNERSHIP_TRANSFERS.md#administrative-takeover)
+requires an organization Admin in a live first-party human session.
+GET `/api/v1/orgs/{org_id}/departed-members` returns former members.
+Append `/{member_id}/handovers` using the former member's user ID.
+
+| Method | Suffix | Result |
+| --- | --- | --- |
+| GET | `/recipients` | Active Members and Admins with `id` and `name` |
+| GET | `/inventory` | Personal choices with `kind`, `id` and `name` |
+| POST | `/preview` | Combined manifest for `new_owner_user_id`, `specialists` (all true), optional `automations`, `connections`, `channel_bots` and `exclude` |
+| POST | Collection | HTTP 202 with `invitation_id` and `pending` for the reviewed `preview_id`, `expected_version` and new v4 `request_id` |
+
+Incoming summaries include `takeover_admin` for these offers. The initiating
+Admin's paginated Sent list includes `takeover_org_id` and `invitation_id`.
+GET `/api/v1/handovers/outgoing/{invitation_id}` opens the review and POST
+`/api/v1/ownership/outgoing/{invitation_id}/withdraw` withdraws it. All
+three operations require current Admin authority. The `connect_bot`
+checklist action directs the recipient to connect their own bot.
+A first-party
+human reads their own source events at GET `/api/v1/handovers/history`.
+All four new lists return `items` and nullable `next_cursor`. Supply that
+value as `cursor`. The default `limit` is 25 and the range is 1 through 100.
+
 ### Third-party Connector Integration
 
 Only a first-party accepting human can request a handover connection.

@@ -324,6 +324,8 @@ fn completed_response(
 #[derive(Serialize, utoipa::ToSchema)]
 pub struct IncomingTransfer {
     #[serde(skip_serializing_if = "Option::is_none")]
+    takeover_admin: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     handover_summary: Option<handover::Summary>,
     #[serde(skip_serializing_if = "Option::is_none")]
     automation: Option<transfers::automation::Manifest>,
@@ -367,7 +369,12 @@ pub async fn incoming(
                 "connection" | "specialist" | "automation" | "handover"
             )
         })
-        .map(|row| row.previous_owner_user_id.as_str())
+        .flat_map(|row| {
+            [
+                row.previous_owner_user_id.as_str(),
+                row.actor_user_id.as_str(),
+            ]
+        })
         .collect();
     let senders = if sender_ids.is_empty() {
         Default::default()
@@ -426,6 +433,16 @@ pub async fn incoming(
             )
         });
         incoming.push(IncomingTransfer {
+            takeover_admin: row
+                .handover
+                .as_ref()
+                .and_then(|h| h.takeover.as_ref())
+                .map(|_| {
+                    senders
+                        .get(&row.actor_user_id)
+                        .and_then(|u| u.name.clone())
+                        .unwrap_or_else(|| row.actor_user_id.clone())
+                }),
             handover_summary: handover::summary(&row),
             automation,
             sender_display_name: sender.and_then(|s| s.name.clone()),
@@ -447,6 +464,8 @@ pub async fn incoming(
 
 #[derive(Serialize, utoipa::ToSchema)]
 pub struct OutgoingTransfer {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    takeover_org_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     handover_summary: Option<handover::Summary>,
     invitation_id: String,
@@ -489,11 +508,18 @@ pub async fn outgoing(
 ) -> AppResult<Json<OutgoingPage>> {
     let platform = sender_access(&state, &auth).await?;
     let actor = audit_service::AuditActor::from_auth_user(&auth);
+    let session = auth.session_id.map(|id| id.to_string());
     let (offers, next_cursor) =
-        transfers::consent::outgoing(&state.db, &actor, platform, query).await?;
+        transfers::consent::outgoing(&state.db, &actor, session.as_deref(), platform, query)
+            .await?;
     let mut items = Vec::new();
     for row in offers {
         items.push(OutgoingTransfer {
+            takeover_org_id: row
+                .handover
+                .as_ref()
+                .and_then(|h| h.takeover.as_ref())
+                .map(|d| d.org_id.clone()),
             handover_summary: handover::summary(&row),
             invitation_id: row.invitation_id,
             resource_name: row.resource_name,
@@ -928,7 +954,114 @@ pub async fn destinations(
     Ok(Json(DestinationList { users, total }))
 }
 
-use transfers::handover;
+use transfers::{handover, takeover};
+
+fn initiator(auth: &AuthUser, org: String, source: String) -> AppResult<takeover::Initiator> {
+    let session = human_session(auth)?;
+    auth.ensure_write_scope()?;
+    Ok(takeover::Initiator {
+        admin: auth.user_id.to_string(),
+        session,
+        org,
+        source,
+    })
+}
+
+pub(crate) async fn departed_members(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path(org): Path<String>,
+    Query(query): Query<takeover::Query>,
+) -> AppResult<Json<takeover::Page<takeover::Person>>> {
+    let actor = initiator(&auth, org, String::new())?;
+    Ok(Json(
+        takeover::people(
+            &state.db,
+            &actor.org,
+            &actor.admin,
+            &actor.session,
+            None,
+            query,
+        )
+        .await?,
+    ))
+}
+pub(crate) async fn takeover_recipients(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path((org, source)): Path<(String, String)>,
+    Query(query): Query<takeover::Query>,
+) -> AppResult<Json<takeover::Page<takeover::Person>>> {
+    let actor = initiator(&auth, org, source)?;
+    Ok(Json(
+        takeover::people(
+            &state.db,
+            &actor.org,
+            &actor.admin,
+            &actor.session,
+            Some(actor.source),
+            query,
+        )
+        .await?,
+    ))
+}
+pub(crate) async fn takeover_inventory(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path((org, source)): Path<(String, String)>,
+    Query(query): Query<takeover::Query>,
+) -> AppResult<Json<takeover::Page<handover::Choice>>> {
+    let actor = initiator(&auth, org, source)?;
+    Ok(Json(takeover::inventory(&state.db, &actor, query).await?))
+}
+pub(crate) async fn takeover_preview(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path((org, source)): Path<(String, String)>,
+    Json(input): Json<handover::Selection>,
+) -> AppResult<Json<handover::Manifest>> {
+    let actor = initiator(&auth, org, source)?;
+    Ok(Json(
+        Box::pin(handover::preview_for(
+            &state,
+            &actor.admin,
+            &actor.session,
+            input,
+            Some(&actor),
+        ))
+        .await?,
+    ))
+}
+pub(crate) async fn takeover_offer(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path((org, source)): Path<(String, String)>,
+    Json(input): Json<handover::Offer>,
+) -> AppResult<(axum::http::StatusCode, Json<serde_json::Value>)> {
+    let actor = initiator(&auth, org, source)?;
+    let id = Box::pin(handover::offer_for(
+        &state,
+        &actor.admin,
+        &actor.session,
+        &input,
+        Some(&actor),
+    ))
+    .await?;
+    Ok((
+        axum::http::StatusCode::ACCEPTED,
+        Json(serde_json::json!({"invitation_id":id,"pending":true})),
+    ))
+}
+pub(crate) async fn takeover_history(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Query(query): Query<takeover::Query>,
+) -> AppResult<Json<takeover::Page<takeover::Notice>>> {
+    human_session(&auth)?;
+    Ok(Json(
+        takeover::history(&state.db, &auth.user_id.to_string(), query).await?,
+    ))
+}
 use transfers::reconnect;
 
 pub(crate) async fn reconnect_review(
@@ -1013,12 +1146,13 @@ pub(crate) async fn handover_detail(
     auth: AuthUser,
     Path((direction, id)): Path<(String, String)>,
 ) -> AppResult<Json<handover::Manifest>> {
-    human_session(&auth)?;
+    let session = human_session(&auth)?;
     let options = specialist_options(&state, ResourceKind::Specialist, None)?;
     Ok(Json(
         Box::pin(handover::detail(
             &state,
             &auth.user_id.to_string(),
+            &session,
             &direction,
             &id,
             &options,

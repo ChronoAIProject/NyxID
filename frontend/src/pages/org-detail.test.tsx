@@ -157,6 +157,7 @@ vi.mock("@tanstack/react-router", () => ({
 }));
 
 vi.mock("@/components/shared/handover-dialog", () => ({
+  FormerMembers: () => <h3>Former members</h3>,
   HandoverDialog: ({ specialist }: { specialist?: string }) => <div>Selected {specialist}</div>,
 }));
 vi.mock("@/hooks/use-orgs", () => ({

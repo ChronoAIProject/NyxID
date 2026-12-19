@@ -11,6 +11,7 @@ pub(crate) mod automation;
 pub(crate) mod connection;
 pub(crate) mod handover;
 pub(crate) mod reconnect;
+pub(crate) mod takeover;
 
 use super::api_key_mutation_service::{map_transaction_error, transaction_result};
 use super::ownership_transfer_access as access;

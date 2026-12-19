@@ -604,6 +604,31 @@ certify missing history. Delivery, admission and money are unaffected.
 
 ## Handovers
 
+[Administrative takeover](ADMIN_OWNERSHIP_TRANSFERS.md#administrative-takeover)
+uses the default-off `handovers:admin-takeover` flag for the initiating
+Admin with current membership overrides. Flag enablement and execution
+require serving support for `handovers:admin-takeover-v1`,
+`handovers:combined-offer` and `handovers:reconnect-v1`. Enable the combined
+flag and applicable kind flags for the Admin. Deploy authority checks,
+membership reactivation, notification delivery and receipt readers to every
+replica first. Disabling takeover hides initiation and stops new previews,
+offers, detail review and first acceptance. Shared decisions, source history,
+receipt reads and recipient reconnect retain their own gates.
+
+Pre-takeover combined readers ignore the additive departure fields. They
+can show an ordinary invitation without Admin attribution. They rebuild
+the graph using the actor as source, so the takeover version cannot match.
+They can still close offers without the required events or reactivate
+membership without cancellation. Before rollback disable the flag, drain
+in-flight requests and keep compatible decision, membership and notification
+writers until the last draft (30 minutes) and invitation (24 hours) have
+closed or expired. Verify delivery work and pending takeover rows have
+drained, including TTL lag, and let the security effect relay finish.
+Retain compatible history and checklist readers for completed transfers.
+Earlier readers lack administrative attribution and may misinterpret
+`connect_bot` checklist actions. Follow the bound-link
+drain below when rolling back reconnect support as well.
+
 `handovers:combined-offer` is a default-off personal flag with a same-name
 serving capability. Require all serving replicas to support hidden previews,
 whole-offer decisions and atomic publication before enabling. The sender's

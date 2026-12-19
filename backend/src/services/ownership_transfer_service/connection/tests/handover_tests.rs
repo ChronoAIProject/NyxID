@@ -12,6 +12,8 @@ use crate::{
 };
 use chrono::Utc;
 
+mod takeover_tests;
+
 struct Bundle {
     f: Fixture,
     recipient: AuthUser,
