@@ -75,6 +75,10 @@ A collection may use separate adapters for different fields.
 | `channel_messages` | `thread_id` | [Discord guest reply handle](../../backend/src/services/channel_guest_access/relay.rs) | Implemented |
 | `gemini_call_signatures` | `signature_encrypted` | [Gemini function-call storage](../../backend/src/services/platform_model_execution/signatures.rs) | Implemented |
 
+[Automation transfer](../ADMIN_OWNERSHIP_TRANSFERS.md#automations) creates
+fresh verification material under the destination trigger context and
+copies no delivery secret.
+
 For `channel_messages.thread_id`, the walk selects sealed Discord guest reply
 handles with the `guest-interaction.v3:` prefix. The relay adapter authenticates
 the record binding and rewraps eligible handles under the current key.

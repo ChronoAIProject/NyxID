@@ -7,6 +7,7 @@ use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use uuid::Uuid;
 
+pub(crate) mod automation;
 pub(crate) mod connection;
 
 use super::api_key_mutation_service::{map_transaction_error, transaction_result};
@@ -30,6 +31,7 @@ use crate::models::{
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq, utoipa::ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ResourceKind {
+    Automation,
     Connection,
     Service,
     ChannelBot,
@@ -39,6 +41,7 @@ pub enum ResourceKind {
 impl ResourceKind {
     pub fn name(self) -> &'static str {
         match self {
+            Self::Automation => "automation",
             Self::Connection => "connection",
             Self::Service => "service",
             Self::ChannelBot => "channel_bot",
@@ -48,6 +51,7 @@ impl ResourceKind {
 
     pub fn collection(self) -> &'static str {
         match self {
+            Self::Automation => crate::models::trigger::COLLECTION_NAME,
             Self::Connection => USER_SERVICES,
             Self::Service => SERVICES,
             Self::ChannelBot => BOTS,
@@ -57,6 +61,7 @@ impl ResourceKind {
 
     pub(super) fn live_filter(self, id: &str) -> Document {
         match self {
+            Self::Automation => doc! {"_id":id},
             Self::Specialist => doc! {"_id":id,"kind":"specialist","destroyed_at":null},
             _ => doc! {"_id":id,"is_active":true},
         }
@@ -96,6 +101,7 @@ pub async fn require_current_bot(db: &Database, bot: &ChannelBot) -> AppResult<(
 
 #[derive(Clone, Debug)]
 pub struct TransferPreview {
+    pub(crate) automation: Option<automation::Manifest>,
     pub connection: Option<connection::Manifest>,
     pub specialist: Option<specialist::Manifest>,
     pub kind: ResourceKind,
@@ -424,9 +430,23 @@ async fn inspect(
     let mut oauth_connection_id = None;
     let mut oauth_credential_updated_at = None;
     let mut moves_oauth_credential = false;
+    let mut automation = None;
     let mut specialist = None;
     let mut connection = None;
     let (owner, name) = match kind {
+        ResourceKind::Automation => {
+            let trigger = automation::source(&raw)?;
+            automation = automation::review(
+                db,
+                session,
+                &trigger,
+                &destination_user,
+                &mut blockers,
+                &mut version_material,
+            )
+            .await?;
+            (trigger.user_id, trigger.label)
+        }
         ResourceKind::Connection => {
             let manifest = Box::pin(connection::inspect(
                 db,
@@ -569,7 +589,10 @@ async fn inspect(
     let mut hash = Sha256::new();
     hash.update(b"nyxid-ownership-transfer-v1\0");
     let source_version;
-    let versioned = if kind == ResourceKind::Specialist {
+    let versioned = if kind == ResourceKind::Automation {
+        source_version = automation::source_version(&raw);
+        &source_version
+    } else if kind == ResourceKind::Specialist {
         source_version = specialist::source_version(&raw);
         &source_version
     } else if kind == ResourceKind::ChannelBot && capacity.is_none() {
@@ -597,6 +620,7 @@ async fn inspect(
         "person"
     };
     Ok(TransferPreview {
+        automation,
         connection,
         specialist,
         tool_transfer: kind == ResourceKind::Service
@@ -607,7 +631,7 @@ async fn inspect(
         previous_owner_user_id: owner,
         previous_owner_name,
         new_owner_user_id: destination.into(),
-        destination_name: if kind == ResourceKind::Connection
+        destination_name: if matches!(kind, ResourceKind::Connection | ResourceKind::Automation)
             && destination_user.user_type == UserType::Person
         {
             destination.into()
@@ -741,6 +765,7 @@ pub(crate) enum TransferDecision {
     Accept {
         invitation_id: String,
         recipient: crate::services::audit_service::AuditActor,
+        recipient_session: Option<String>,
         enforce_admin_mfa: bool,
     },
     #[cfg(test)]
@@ -828,7 +853,9 @@ pub(crate) async fn transfer_with_platform(
     let request_id = request_id.to_owned();
     let expected_version = expected_version.to_owned();
     let accepting_person = match &decision {
-        TransferDecision::Accept { recipient, .. } if kind == ResourceKind::Connection => {
+        TransferDecision::Accept { recipient, .. }
+            if matches!(kind, ResourceKind::Connection | ResourceKind::Automation) =>
+        {
             Some(recipient.user_id.clone())
         }
         _ => None,
@@ -1094,14 +1121,17 @@ pub(crate) async fn transfer_with_platform(
             }
             let acceptance_audit = match &decision {
                 TransferDecision::Propose { session_id, audit_actor } => {
-                    if kind == ResourceKind::Connection {
+                    if matches!(kind,ResourceKind::Connection | ResourceKind::Automation) {
                         connection::fence_sender(&db, transaction, &reviewed, session_id.as_deref()).await?;
                     }
                     let pending = consent::propose(&db, transaction, &reviewed, &request_id, audit_actor,
                         first_party_human, platform_authority, session_id.as_deref()).await?;
                     return Ok(TransferOutcome::Pending(pending));
                 }
-                TransferDecision::Accept {invitation_id, recipient, enforce_admin_mfa} => {
+                TransferDecision::Accept {invitation_id, recipient, enforce_admin_mfa, recipient_session} => {
+                    if kind == ResourceKind::Automation {
+                        automation::fence_acceptance(&db, transaction, &reviewed, recipient, recipient_session.as_deref()).await?;
+                    }
                     Some(consent::claim(&db, transaction, &request_id, invitation_id, &recipient.user_id, &destination, *enforce_admin_mfa).await?)
                 }
                 #[cfg(test)]
@@ -1129,7 +1159,12 @@ pub(crate) async fn transfer_with_platform(
                 bson::DateTime::now().timestamp_millis().max(latest_timestamp),
             );
 
-            let (retired_routes, destination_agent_id,destination_resource) = if kind == ResourceKind::Connection {
+            let destination_automation_id = if kind == ResourceKind::Automation {
+                Some(Box::pin(automation::commit(&db,transaction,keys,&reviewed,now)).await?)
+            } else { None };
+            let (retired_routes, destination_agent_id,destination_resource) = if destination_automation_id.is_some() {
+                (0,None,None)
+            } else if kind == ResourceKind::Connection {
                 let id=Box::pin(connection::commit(&db, transaction, keys, &reviewed, refresh_key_id.as_deref(), now)).await?;
                 (0,None,Some(id))
             } else if let Some(plan) = prepared.as_deref() {
@@ -1145,8 +1180,11 @@ pub(crate) async fn transfer_with_platform(
                 _ => None,
             };
             let receipt = OwnershipTransfer {
+                destination_automation_id,
+                reconfigure_webhook: reviewed.automation.as_ref().map(|a| a.webhook),
+                reset_policies: reviewed.automation.as_ref().map(|a| a.reset_policies.clone()).unwrap_or_default(),
                 invitation_id: match &decision {
-                    TransferDecision::Accept {invitation_id,..} if kind==ResourceKind::Specialist => Some(invitation_id.clone()),
+                    TransferDecision::Accept {invitation_id,..} if matches!(kind,ResourceKind::Specialist | ResourceKind::Automation) => Some(invitation_id.clone()),
                     _ => None,
                 },
                 accepted_by,
@@ -1169,7 +1207,9 @@ pub(crate) async fn transfer_with_platform(
                 .insert_one(&receipt)
                 .session(&mut **transaction)
                 .await?;
-            if let Some(id) = destination_resource {
+            if kind == ResourceKind::Automation {
+                automation::audit(&db,transaction,&receipt,acceptance_audit.as_ref(),&decision).await?;
+            } else if let Some(id) = destination_resource {
                 let TransferDecision::Accept { recipient, .. } = &decision else { return Err(connection::changed()) };
                 connection::audit(&db, transaction, &receipt, &id, acceptance_audit.as_ref().ok_or_else(connection::changed)?, recipient).await?;
             } else if let Some(plan) = prepared.as_deref() {
@@ -1309,8 +1349,8 @@ async fn move_asset(
 
     let mut retired_routes = 0;
     let owner_field = match kind {
-        ResourceKind::Specialist | ResourceKind::Connection => {
-            unreachable!("specialists and connections use fresh identities")
+        ResourceKind::Automation | ResourceKind::Specialist | ResourceKind::Connection => {
+            unreachable!("personal transfers use fresh identities")
         }
         ResourceKind::Service => "owner_user_id",
         ResourceKind::ChannelBot => {
@@ -1396,8 +1436,8 @@ async fn move_asset(
     }
     let mut resource_filter = doc! { "_id": resource_id, "is_active": true };
     match kind {
-        ResourceKind::Specialist | ResourceKind::Connection => {
-            unreachable!("specialists and connections use fresh identities")
+        ResourceKind::Automation | ResourceKind::Specialist | ResourceKind::Connection => {
+            unreachable!("personal transfers use fresh identities")
         }
         ResourceKind::Service => {
             resource_filter.insert(
@@ -1472,7 +1512,10 @@ pub async fn list_resources(
     search: Option<&str>,
     offset: u64,
 ) -> AppResult<Vec<Document>> {
-    if matches!(kind, ResourceKind::Connection | ResourceKind::Specialist) {
+    if matches!(
+        kind,
+        ResourceKind::Connection | ResourceKind::Specialist | ResourceKind::Automation
+    ) {
         return Err(AppError::Forbidden(
             "Personal transfers have no admin inventory".into(),
         ));
@@ -1484,7 +1527,10 @@ pub async fn list_resources(
             ResourceKind::Service => {
                 filter.insert("$and", vec![catalog_owner_filter(owner)]);
             }
-            ResourceKind::ChannelBot | ResourceKind::Connection | ResourceKind::Specialist => {
+            ResourceKind::ChannelBot
+            | ResourceKind::Connection
+            | ResourceKind::Specialist
+            | ResourceKind::Automation => {
                 filter.insert("user_id", owner);
             }
         }

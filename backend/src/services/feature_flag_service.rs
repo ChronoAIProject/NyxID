@@ -272,6 +272,13 @@ const SHARED_AGENTS_FLAG: FeatureFlagDef = FeatureFlagDef {
     default_enabled: false,
 };
 
+pub const AUTOMATION_TRANSFER: &str = "automations:ownership-transfer";
+const AUTOMATION_TRANSFER_FLAG: FeatureFlagDef = FeatureFlagDef {
+    key: AUTOMATION_TRANSFER,
+    description: "Allow personal automation transfers with recipient review and paused setup.",
+    default_enabled: false,
+};
+
 pub const SPECIALIST_TRANSFER: &str = "assistant:specialist-transfer";
 const SPECIALIST_TRANSFER_FLAG: FeatureFlagDef = FeatureFlagDef {
     key: SPECIALIST_TRANSFER,
@@ -647,6 +654,7 @@ pub const FEATURE_FLAGS: &[FeatureFlagDef] = &[
     ASSISTANT_NOTIFICATIONS_FLAG,
     ORG_AGENTS_FLAG,
     ORG_AGENT_ACCESS_FLAG,
+    AUTOMATION_TRANSFER_FLAG,
     SPECIALIST_TRANSFER_FLAG,
     ORG_SPECIALIST_CHANNELS_FLAG,
     SHARED_AGENTS_FLAG,
@@ -738,6 +746,7 @@ pub const FEATURE_FLAGS: &[FeatureFlagDef] = &[
     ASSISTANT_NOTIFICATIONS_FLAG,
     ORG_AGENTS_FLAG,
     ORG_AGENT_ACCESS_FLAG,
+    AUTOMATION_TRANSFER_FLAG,
     SPECIALIST_TRANSFER_FLAG,
     ORG_SPECIALIST_CHANNELS_FLAG,
     SHARED_AGENTS_FLAG,
@@ -3962,6 +3971,7 @@ mod tests {
                 "assistant:notifications",
                 "assistant:org-agents",
                 "assistant:org-agent-access-lists-v1",
+                "automations:ownership-transfer",
                 "assistant:specialist-transfer",
                 "nyxbot:org-specialist-channels",
                 "assistant:shared-agents",

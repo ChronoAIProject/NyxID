@@ -509,6 +509,12 @@ the first three rows. `HistoryActor.id` can be an API-key id, so cleanup uses
 store `name`; legacy `display_name`, `email` and `email_address` aliases at those
 same actor paths are also covered. Missing or null name fields remain so.
 
+[Automation transfers](../ADMIN_OWNERSHIP_TRANSFERS.md#automations) fence
+both people before acceptance. The recipient owns the fresh trigger including
+`schedule_state.transfer_setup`. Sender runs, deliveries and images retain
+their owner. Erasure follows each record independently. Shared receipts retain
+the invitation and trigger IDs, policy reset list and webhook setup indicator.
+
 The other retained/shared attribution models carry opaque ids only:
 `downstream_services` (creator/owner), `catalog_skill_revisions` and
 `catalog_skill_operations` (actor kind/id), `ownership_transfers` (actor and

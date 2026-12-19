@@ -48,6 +48,8 @@ pub struct ListTriggersQuery {
 
 #[derive(Serialize)]
 pub struct TriggerResponse {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub transfer_setup: Option<crate::models::trigger_schedule::TransferSetup>,
     pub source: TriggerSource,
     pub last_run: Option<RunResponse>,
     pub schedule: Option<ScheduleDto>,
@@ -582,6 +584,7 @@ pub(crate) fn response(state: &AppState, trigger: Trigger, zone: &str) -> Trigge
         last_run: trigger.schedule_state.last_run.map(run_response),
         next_runs,
         next_run_at: trigger.schedule_state.next_due_at.map(|t| t.to_rfc3339()),
+        transfer_setup: trigger.schedule_state.transfer_setup,
         pause_reason: trigger.schedule_state.pause_reason,
         source: trigger.source,
         schedule: trigger.schedule.map(Into::into),

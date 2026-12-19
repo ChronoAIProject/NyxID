@@ -348,6 +348,11 @@ The pending memory choice, shared receipt identifiers, link generation,
 retry claim, schedule, count and failure code are internal lifecycle
 metadata excluded from the export.
 
+Transferred automations include the recipient's setup state in `schedule_state`
+(prior status, policy resets, delivery and rotation requirements, connection slug and
+availability). Shared invitation and receipt metadata stay outside export.
+Sender history follows the original account.
+
 ## Orphan cleanup operations
 
 The operator orphan sweep starts a persisted leased job and returns HTTP 202; poll by job ID for its report. It scans bounded keyset pages and checks liveness in batches. Run a dry run, apply its digest, and repeat the dry run until it reports no candidates; children of parents removed during an apply appear on the next pass. See `API.md` for the start/poll contract and transactional mutation fences.
@@ -394,7 +399,7 @@ They intentionally omit unknown fields during round-trip validation.
 | `platform_guide_selections` | `platform_setup_service::guide_select_current`: binding/generation selection counter. |
 | `platform_native_replies` | `platform_binding_service::admit_native_reply_in_session`: provider reply deduplication document. |
 | `platform_personal_decision_spacing` | `platform_link_intent_service::admit_decision`: per-person timestamp counter. |
-| `trigger_owner_limits` | `trigger_service::create`: atomic owner version counter. |
+| `trigger_owner_limits` | Creation and automation transfer serialize on the owner version counter. |
 | `trigger_work` | `trigger_schedule::insert_run/set_schedule_job`: queued scheduled occurrence document. |
 | `org_channel_lanes` | `org_channel_service::transcript::lane`: actor/routing selectors and generated conversation id. |
 | `org_channel_link_challenges` | `org_channel_service::links::issue`: one-time link challenge document. |

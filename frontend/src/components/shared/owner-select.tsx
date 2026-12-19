@@ -111,7 +111,7 @@ export function OwnerSelect({
               onValueChange={setSearch}
               aria-label={translateUi("Search owners")}
               placeholder={
-                ownerType === "person" && kind === "connection"
+                ownerType === "person" && (kind === "connection" || kind === "automation")
                   ? translateUi("Enter the recipient’s account ID…")
                   : ownerType === "person"
                   ? translateUi("Search people or enter an account ID…")

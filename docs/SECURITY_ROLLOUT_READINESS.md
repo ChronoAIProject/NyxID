@@ -596,6 +596,15 @@ and HTTP serving. The observation-floor limitations above still apply to invisib
 pre-protocol builds. No lease checkpoint, manual activation or provider total can
 certify missing history. Delivery, admission and money are unaffected.
 
+## Automation transfers
+
+`automations:ownership-transfer` defaults off. Deploy enforcing readers,
+writers and workers throughout the fleet. Check `serving_ready` for this
+capability before enabling the flag for senders. Lost readiness hides the
+action and blocks new moves. Disable the flag before rollback and retain
+readers that enforce [paused setup](NYXBOT_SCHEDULES.md#transferred-automations)
+while any transferred automation awaits review.
+
 ## Specialist transfers
 
 `assistant:specialist-transfer` defaults off. Deploy readers and writers, verify

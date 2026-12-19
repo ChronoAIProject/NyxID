@@ -115,7 +115,7 @@ export function useAcceptTransfer() {
       api.post<OwnershipTransferResult>(`/ownership/incoming/${encodeURIComponent(typeof input === "string" ? input : input.id)}/accept`,
         typeof input === "string" ? {} : { grant_mappings: input.grant_mappings }),
     onSuccess: async () => {
-      await Promise.all(["ownership", "catalog", "channel-bots", "services", "keys", "external-api-keys", "assistant", "nyxbot"].map(
+      await Promise.all(["ownership", "catalog", "channel-bots", "services", "keys", "external-api-keys", "assistant", "nyxbot", "triggers"].map(
         (key) => client.invalidateQueries({ queryKey: [key] }),
       ));
     },
