@@ -25,6 +25,7 @@ Before running anything, observe these constraints:
 The commands below assume a Unix-like shell with:
 
 - `bash`
+- The released Linux arm64 binary needs the system D-Bus runtime. On minimal Debian or Ubuntu images, install `libdbus-1-3` if the loader reports `libdbus-1.so.3` missing. Rerun the installer, then run `nyxid --version`.
 - `curl`
 - `git` — only if you use the sparse-checkout fetch in Step 2
 - `cargo` — only if the installer falls back to a source build (rare; most platforms have a prebuilt release)
