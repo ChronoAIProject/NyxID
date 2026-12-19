@@ -2224,6 +2224,7 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
         .route("/setup/{id}", get(handlers::triggers::setup))
         .route("/preview", post(handlers::triggers::preview))
         .route("/{id}/runs", get(handlers::triggers::runs))
+        .route("/{id}/runs/{run_id}", get(handlers::triggers::run_detail))
         .route("/{id}/run", post(handlers::triggers::run_now))
         .route(
             "/",

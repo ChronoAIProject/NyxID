@@ -1516,6 +1516,8 @@ pub struct SourceDto {
     pub group_id: Option<String>,
     pub channel_id: Option<String>,
     pub trigger_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
     pub agent_id: Option<String>,
 }
 
@@ -2285,6 +2287,12 @@ fn item(
             group_id: row.source.group_id.clone(),
             channel_id: row.source.channel_id.clone(),
             trigger_id: row.source.trigger_id.clone(),
+            run_id: match row.kind {
+                NotificationKind::AutomationResult | NotificationKind::AutomationProblem => {
+                    row.source.run_id.clone()
+                }
+                _ => None,
+            },
             agent_id: row.source.agent_id.clone(),
         },
         actor: NotificationActor::system(),
@@ -4184,6 +4192,10 @@ where
         ("notification_id".to_owned(), claimed.row.id.clone()),
         ("deeplink".to_owned(), built.url.clone()),
     ]);
+    if let (Some(trigger_id), Some(run_id)) = (&built.source.trigger_id, &built.source.run_id) {
+        data.insert("trigger_id".to_owned(), trigger_id.clone());
+        data.insert("run_id".to_owned(), run_id.clone());
+    }
     if let Some(conversation) = claimed.row.source.conversation_id.as_ref() {
         data.insert("conversation_id".to_owned(), conversation.clone());
     }

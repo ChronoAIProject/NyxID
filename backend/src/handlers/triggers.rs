@@ -839,6 +839,17 @@ pub async fn runs(
     Ok(Json(RunsResponse { runs, next_cursor }))
 }
 
+pub async fn run_detail(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path((id, run_id)): Path<(String, String)>,
+) -> AppResult<Json<RunResponse>> {
+    require_first_party_human(&auth)?;
+    let trigger = trigger_service::get_for_actor(&state.db, &auth.user_id.to_string(), &id).await?;
+    let run = schedules::get_run(&state.db, &trigger, &run_id).await?;
+    Ok(Json(run_response(run)))
+}
+
 pub async fn run_now(
     State(state): State<AppState>,
     auth: AuthUser,
