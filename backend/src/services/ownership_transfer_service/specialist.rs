@@ -87,9 +87,10 @@ pub(crate) async fn replay(
     }
     let bytes = serde_json::to_vec(&(recipient, mappings)).map_err(|_| invalid())?;
     let digest = hex::encode(Sha256::digest(bytes));
-    if receipt.accepted_by.as_deref() != Some(recipient)
-        || receipt.mapping_digest.as_deref() != Some(&digest)
-    {
+    if receipt.accepted_by.as_deref() != Some(recipient) {
+        return Err(consent::receipt_conflict(&receipt, Some(recipient)));
+    }
+    if receipt.mapping_digest.as_deref() != Some(&digest) {
         return Err(AppError::Conflict(
             "This transfer has already been accepted".into(),
         ));

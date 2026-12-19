@@ -1,8 +1,10 @@
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api } from "@/lib/api-client";
 import { useAuthStore } from "@/stores/auth-store";
 import type {
+  ClosedOwnershipTransfer,
   IncomingOwnershipTransfer,
+  OutgoingOwnershipTransfer,
   OwnershipResourceKind,
   OwnershipResource,
   OwnershipResourceList,
@@ -105,6 +107,40 @@ export function useIncomingTransfers() {
     queryKey: ["ownership", "incoming", actorId],
     gcTime: 0,
     queryFn: () => api.get<IncomingOwnershipTransfer[]>("/ownership/incoming"),
+  });
+}
+
+export function useOutgoingTransfers(kind?: OwnershipResourceKind, resourceId?: string) {
+  const actorId = useAuthStore((state) => state.user?.id);
+  return useInfiniteQuery({
+    queryKey: ["ownership", "outgoing", actorId, kind, resourceId],
+    enabled: Boolean(actorId),
+    gcTime: 0,
+    initialPageParam: "",
+    queryFn: ({ pageParam }) => {
+      const params = new URLSearchParams();
+      if (kind) params.set("resource_kind", kind);
+      if (resourceId) params.set("resource_id", resourceId);
+      if (pageParam) params.set("cursor", pageParam);
+      return api.get<{ items: OutgoingOwnershipTransfer[]; next_cursor: string | null }>(
+        `/ownership/outgoing${params.size ? `?${params}` : ""}`,
+      );
+    },
+    getNextPageParam: (page) => page.next_cursor,
+    select: (data) => data.pages.flatMap((page) => page.items),
+  });
+}
+
+export function useCloseTransfer(action: "decline" | "withdraw") {
+  const client = useQueryClient();
+  const direction = action === "decline" ? "incoming" : "outgoing";
+  return useMutation({
+    mutationFn: (invitation: string) =>
+      api.post<ClosedOwnershipTransfer>(
+        `/ownership/${direction}/${encodeURIComponent(invitation)}/${action}`,
+        {},
+      ),
+    onSettled: () => client.invalidateQueries({ queryKey: ["ownership"] }),
   });
 }
 

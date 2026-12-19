@@ -2494,7 +2494,7 @@ pub static ENTRIES: &[Entry] = &[
         erasure: Erasure::LocalInventory,
         export: Export::Excluded(ExclusionReason::TransientCoordination),
         export_selector: ExportSelector::None,
-        why: "pending_ownership_transfers stores 24-hour proposals including the specialist memory choice outside export. Erasure deletes proposals involving the departing account. The completed receipt preserves attribution.",
+        why: "pending_ownership_transfers stores 24-hour proposals, specialist memory choice, tool_transfer, accepted_at and closed outcome with invitation-bound actor fingerprint outside export. Local erasure deletes offers involving the departing account. Indexes on platform_authority or previous_owner_user_id followed by expires_at and invitation_id serve outgoing pages. Completed receipts preserve attribution.",
     },
     Entry {
         collection: "permission_key_policies",

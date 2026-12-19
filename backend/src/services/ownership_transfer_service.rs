@@ -853,11 +853,7 @@ pub(crate) async fn transfer_with_platform(
     let request_id = request_id.to_owned();
     let expected_version = expected_version.to_owned();
     let accepting_person = match &decision {
-        TransferDecision::Accept { recipient, .. }
-            if matches!(kind, ResourceKind::Connection | ResourceKind::Automation) =>
-        {
-            Some(recipient.user_id.clone())
-        }
+        TransferDecision::Accept { recipient, .. } => Some(recipient.user_id.clone()),
         _ => None,
     };
     let accept_digest = options.accept_digest(kind, &decision)?;
@@ -906,8 +902,9 @@ pub(crate) async fn transfer_with_platform(
             session.commit_transaction().await?;
             Ok(TransferOutcome::Completed(receipt))
         } else {
-            Err(AppError::Conflict(
-                "Transfer request ID was already used for another operation".into(),
+            Err(consent::receipt_conflict(
+                &receipt,
+                accepting_person.as_deref(),
             ))
         };
     }
@@ -1087,14 +1084,14 @@ pub(crate) async fn transfer_with_platform(
                 .await?
             {
                 if !receipt_matches(&receipt) {
-                    return Err(AppError::Conflict(
-                        "Transfer request ID was already used for another operation".into(),
-                    ));
+                    return Err(consent::receipt_conflict(&receipt, accepting_person.as_deref()));
                 }
                 access::authorize_replay(&db, transaction, &receipt, accepting_person.as_deref(), first_party_human, platform_access).await?;
                 return Ok(TransferOutcome::Completed(receipt));
             }
             let owner = access::resource_owner(&db, transaction, kind, &resource_id).await?;
+            #[cfg(test)]
+            consent::after_reads().await;
             let platform_authority = access::authorize_resource(&db, transaction, &actor, api_key_id.as_deref(), first_party_human, kind, &resource_id, &owner, true, platform_access).await?;
             let reviewed = inspect(
                 &db,
@@ -1261,8 +1258,9 @@ pub(crate) async fn transfer_with_platform(
                     session.commit_transaction().await?;
                     Ok(TransferOutcome::Completed(receipt))
                 }
-                Some(_) => Err(AppError::Conflict(
-                    "Transfer request ID was already used for another operation".into(),
+                Some(receipt) => Err(consent::receipt_conflict(
+                    &receipt,
+                    accepting_person.as_deref(),
                 )),
                 None => Err(AppError::Internal(
                     "Ownership transfer outcome is uncertain; retry with the same request ID"

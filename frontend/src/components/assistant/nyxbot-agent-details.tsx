@@ -153,7 +153,8 @@ import {
   type AssistantAgentProfile,
 } from "@/schemas/assistant-nyxagent";
 import { OwnershipTransferDialog } from "@/components/shared/ownership-transfer-dialog";
-import { useOwnershipTransferAuthorization } from "@/hooks/use-ownership-transfers";
+import { useOutgoingTransfers, useOwnershipTransferAuthorization } from "@/hooks/use-ownership-transfers";
+import { MoreSentTransfers, SentTransfer } from "@/components/shared/ownership-transfer-actions";
 import { useAuthStore } from "@/stores/auth-store";
 
 function errorMessage(error: unknown, fallback: string): string {
@@ -779,13 +780,23 @@ function SpecialistTransferAction({ id, name }: { readonly id: string; readonly 
   const actor = useAuthStore((state) => state.user?.id);
   const authorization = useOwnershipTransferAuthorization("specialist", id, actor);
   const [open, setOpen] = useState(false);
-  if (!actor || !authorization.data?.can_transfer) return null;
+  const outgoing = useOutgoingTransfers("specialist", id);
+  const offers = outgoing.data?.filter((offer) =>
+    offer.resource_kind === "specialist" && offer.resource_id === id,
+  );
+  if (!actor || (!authorization.data?.can_transfer && !offers?.length)) return null;
   return (
     <>
-      <GroupedRow asChild>
+      {offers?.map((transfer) => (
+        <GroupedRow key={transfer.invitation_id}>
+          <SentTransfer transfer={transfer} />
+        </GroupedRow>
+      ))}
+      <MoreSentTransfers query={outgoing} />
+      {authorization.data?.can_transfer && <GroupedRow asChild>
         <button type="button" onClick={() => setOpen(true)}>{translateUi("Transfer")}</button>
-      </GroupedRow>
-      {open && <OwnershipTransferDialog kind="specialist"
+      </GroupedRow>}
+      {open && authorization.data?.can_transfer && <OwnershipTransferDialog kind="specialist"
         resource={{ id, name, owner_user_id: actor, slug: null, platform: null }}
         onClose={() => setOpen(false)} />}
     </>

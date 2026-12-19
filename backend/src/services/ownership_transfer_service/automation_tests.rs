@@ -858,6 +858,65 @@ async fn nonhuman_credentials_cannot_probe_propose_or_accept() {
 }
 
 #[tokio::test]
+async fn disabled_automation_offers_can_be_declined_and_withdrawn_with_live_sessions() {
+    let (f, t) = setup("automation_closure", false).await;
+    let first = offer(&f, &t.id).await;
+    let second = offer(&f, &t.id).await;
+    let state = || State(test_utils::test_app_state(f.db.clone()));
+    flags::set_platform_override(
+        &f.db,
+        flags::AUTOMATION_TRANSFER,
+        &flags::FlagTarget::Global,
+        false,
+        &f.admin,
+    )
+    .await
+    .unwrap();
+    let mut stale = auth(&f, &f.admin).await;
+    stale.session_id = Some(Uuid::new_v4());
+    assert!(matches!(
+        api::decline(state(), stale, Path(first.invitation_id.clone())).await,
+        Err(AppError::Forbidden(_))
+    ));
+    let sent = api::outgoing(
+        state(),
+        auth(&f, &f.owner).await,
+        axum::extract::Query(Default::default()),
+    )
+    .await
+    .unwrap()
+    .0;
+    assert_eq!(sent.items.len(), 2);
+    let _ = api::decline(
+        state(),
+        auth(&f, &f.admin).await,
+        Path(first.invitation_id.clone()),
+    )
+    .await
+    .unwrap();
+    let _ = api::withdraw(
+        state(),
+        auth(&f, &f.owner).await,
+        Path(second.invitation_id.clone()),
+    )
+    .await
+    .unwrap();
+    flags::set_platform_override(
+        &f.db,
+        flags::AUTOMATION_TRANSFER,
+        &flags::FlagTarget::Global,
+        true,
+        &f.admin,
+    )
+    .await
+    .unwrap();
+    for row in [first, second] {
+        assert!(matches!(accept(&f, &row).await, Err(AppError::Conflict(_))));
+    }
+    assert_eq!(get(&f, &t.id).await.user_id, f.owner);
+}
+
+#[tokio::test]
 async fn disabled_flag_blocks_pending_acceptance_but_not_receipts() {
     let (f, t) = setup("automation_pending_gate", false).await;
     let row = offer(&f, &t.id).await;

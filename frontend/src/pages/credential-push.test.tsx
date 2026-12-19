@@ -92,6 +92,7 @@ vi.mock("@/hooks/use-services", () => ({
 }));
 
 vi.mock("@/hooks/use-ownership-transfers", () => ({
+  useOutgoingTransfers: () => ({ data: [] }),
   useOwnershipTransferAuthorization: () => ({ data: { can_transfer: false } }),
 }));
 

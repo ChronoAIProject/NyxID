@@ -953,6 +953,9 @@ pub enum AppError {
     #[error("Saved login creation could not be confirmed. Retry with the same request ID.")]
     SavedLoginCreateRetry,
 
+    #[error("This ownership transfer has expired")]
+    OwnershipTransferExpired,
+
     #[error("Credit transfer unavailable: {0}")]
     CreditTransferUnsupported(String),
 
@@ -1047,6 +1050,7 @@ impl AppError {
             Self::CreditTransferUnsupported(_) => StatusCode::NOT_IMPLEMENTED,
             Self::SavedLoginCreateConflict => StatusCode::CONFLICT,
             Self::SavedLoginCreateUnavailable => StatusCode::GONE,
+            Self::OwnershipTransferExpired => StatusCode::GONE,
             Self::SavedLoginCreateRetry => StatusCode::SERVICE_UNAVAILABLE,
             Self::ToolOperationNotPublished => StatusCode::NOT_FOUND,
             Self::AssistantTurnRequired => StatusCode::CONFLICT,
@@ -1319,6 +1323,7 @@ impl AppError {
             Self::CreditTransferUnsupported(_) => 13600,
             Self::SavedLoginCreateConflict => 13700,
             Self::SavedLoginCreateUnavailable => 13701,
+            Self::OwnershipTransferExpired => 13800,
             Self::SavedLoginCreateRetry => 13702,
             Self::ToolOperationNotPublished => 12700,
             Self::ManagedExecutionPending(_) => 12800,
@@ -1640,6 +1645,7 @@ impl AppError {
             Self::CreditTransferUnsupported(_) => "credit_transfer_unsupported",
             Self::SavedLoginCreateConflict => "saved_login_create_conflict",
             Self::SavedLoginCreateUnavailable => "saved_login_create_unavailable",
+            Self::OwnershipTransferExpired => "ownership_transfer_expired",
             Self::SavedLoginCreateRetry => "saved_login_create_retry",
             Self::ToolOperationNotPublished => "tool_operation_not_published",
             Self::AssistantTurnRequired => "assistant_turn_required",

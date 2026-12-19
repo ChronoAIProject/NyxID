@@ -1,7 +1,9 @@
 import { AutomationReview } from "./automation-transfer";
 import { useState } from "react";
 import { SpecialistReview } from "./specialist-transfer";
-import { useAcceptTransfer, useIncomingTransfers } from "@/hooks/use-ownership-transfers";
+import { useAcceptTransfer, useIncomingTransfers, useOutgoingTransfers } from "@/hooks/use-ownership-transfers";
+import { CloseTransfer, MoreSentTransfers, SentTransfer } from "./ownership-transfer-actions";
+import { formatDateTime } from "@/lib/utils";
 import { translateUi, useUiTranslation } from "@/i18n/use-ui-translation";
 import { ErrorBanner } from "@/components/shared/error-banner";
 import { Button } from "@/components/ui/button";
@@ -10,6 +12,7 @@ export function IncomingOwnershipTransfers() {
   useUiTranslation();
   const [choices, setChoices] = useState<Record<string, Record<string, string>>>({});
   const incoming = useIncomingTransfers();
+  const outgoing = useOutgoingTransfers();
   const acceptTransfer = useAcceptTransfer();
   return (
     <>
@@ -29,6 +32,9 @@ export function IncomingOwnershipTransfers() {
               <p className="break-words">{translateUi("From {{sender}} to {{recipient}}", {
                 sender: transfer.previous_owner_user_id, recipient: transfer.new_owner_user_id,
               })}</p>
+              <time className="text-13 text-muted-foreground" dateTime={transfer.expires_at}>
+                {translateUi("Expires {{date}}", { date: formatDateTime(transfer.expires_at) })}
+              </time>
               {(transfer.resource_kind === "automation" || transfer.resource_kind === "connection" || transfer.resource_kind === "specialist") && (
                 <p className="break-words font-medium">
                   <bdi>{transfer.sender_display_name}</bdi>{" "}
@@ -53,15 +59,31 @@ export function IncomingOwnershipTransfers() {
               {transfer.blockers?.map((reason, index) => (
                 <p key={index} role="alert" className="text-13 text-destructive">{translateUi(reason)}</p>
               ))}
-              <Button disabled={acceptTransfer.isPending || Boolean(transfer.blockers?.length) ||
-                (transfer.resource_kind === "automation" && !transfer.automation) || (transfer.resource_kind === "specialist" && !transfer.specialist)} onClick={() => acceptTransfer.mutate(
-                transfer.specialist ? { id: transfer.invitation_id, grant_mappings: choices[transfer.invitation_id] ?? {} } : transfer.invitation_id,
-              )}>{translateUi("Accept transfer")}</Button>
+              <div className="flex flex-wrap gap-2">
+                <Button disabled={acceptTransfer.isPending || Boolean(transfer.blockers?.length) ||
+                  (transfer.resource_kind === "automation" && !transfer.automation) ||
+                  (transfer.resource_kind === "specialist" && !transfer.specialist)} onClick={() => acceptTransfer.mutate(
+                  transfer.specialist ? { id: transfer.invitation_id, grant_mappings: choices[transfer.invitation_id] ?? {} } : transfer.invitation_id,
+                )}>{translateUi("Accept transfer")}</Button>
+                <CloseTransfer transfer={transfer} action="decline" disabled={acceptTransfer.isPending} />
+              </div>
             </div>
           ))}
         </section>
       )}
       {acceptTransfer.error && <p role="alert">{acceptTransfer.error.message}</p>}
+      {outgoing.error && <ErrorBanner message={outgoing.error.message} onRetry={outgoing.refetch} />}
+      {outgoing.data && outgoing.data.length > 0 && (
+        <section className="space-y-3">
+          <h2 className="type-card-title">{translateUi("Sent")}</h2>
+          {outgoing.data.map((transfer) => (
+            <div key={transfer.invitation_id} className="rounded-lg border p-3">
+              <SentTransfer transfer={transfer} />
+            </div>
+          ))}
+          <MoreSentTransfers query={outgoing} />
+        </section>
+      )}
     </>
   );
 }

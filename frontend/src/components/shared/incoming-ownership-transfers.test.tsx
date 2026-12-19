@@ -5,7 +5,22 @@ import { IncomingOwnershipTransfers } from "./incoming-ownership-transfers";
 
 const incoming = vi.hoisted(() => vi.fn());
 const accept = vi.hoisted(() => vi.fn());
+const close = vi.hoisted(() => vi.fn());
+const fetchNextPage = vi.hoisted(() => vi.fn());
 vi.mock("@/hooks/use-ownership-transfers", () => ({
+  useCloseTransfer: (action: string) => ({
+    mutate: (id: string) => close(action, id),
+    reset: vi.fn(),
+  }),
+  useOutgoingTransfers: () => ({
+    hasNextPage: true,
+    fetchNextPage,
+    data: [{
+      invitation_id: "sent-id", resource_kind: "service", resource_id: "catalog-id",
+      resource_name: "Calendar", previous_owner_user_id: "person",
+      new_owner_user_id: "recipient-id", expires_at: "2030-06-01T00:00:00Z",
+    }],
+  }),
   useIncomingTransfers: () => ({
     data: incoming() ?? [{
       invitation_id: "invitation", resource_kind: "connection", resource_id: "source",
@@ -80,7 +95,31 @@ it("shows sender contact and provider access risk before acceptance", () => {
   const warning = screen.getByRole("note");
   expect(warning).toHaveTextContent("The sender can still see and use this credential at the provider");
   expect(warning).toHaveTextContent("Rotate the credential at the provider after accepting");
-  expect(warning.compareDocumentPosition(screen.getByRole("button")) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  expect(warning.compareDocumentPosition(screen.getByRole("button", { name: "Accept transfer" })) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+});
+
+it.each([
+  ["Decline", "Confirm decline", "decline", "invitation"],
+  ["Withdraw", "Confirm withdrawal", "withdraw", "sent-id"],
+])("confirms %s only for the selected offer", async (label, confirm, action, id) => {
+  close.mockClear();
+  const user = userEvent.setup();
+  render(<IncomingOwnershipTransfers />);
+  expect(screen.getByRole("heading", { name: "Sent" })).toBeVisible();
+  expect(screen.getByText("Calendar")).toBeVisible();
+  expect(screen.getByText("To recipient-id")).toBeVisible();
+  await user.click(screen.getByRole("button", { name: label }));
+  await user.click(screen.getByRole("button", { name: "Cancel" }));
+  expect(close).not.toHaveBeenCalled();
+  await user.click(screen.getByRole("button", { name: label }));
+  await user.click(screen.getByRole("button", { name: confirm }));
+  expect(close).toHaveBeenCalledExactlyOnceWith(action, id);
+});
+
+it("requests the next page of sent offers", async () => {
+  render(<IncomingOwnershipTransfers />);
+  await userEvent.setup().click(screen.getByRole("button", { name: "Show more" }));
+  expect(fetchNextPage).toHaveBeenCalledTimes(1);
 });
 
 it("identifies the incoming connection and accepts its invitation", async () => {

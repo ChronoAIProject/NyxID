@@ -1,3 +1,5 @@
+mod decisions;
+
 use super::ownership_transfer_service::*;
 use crate::services::credential_record_service::fixtures;
 use crate::{
@@ -822,6 +824,70 @@ mod specialists {
     async fn ready(f: &Fixture) {
         crate::services::security_readiness_service::ready_test_replica(&f.db).await;
         enable(f, flags::SPECIALIST_TRANSFER).await;
+    }
+
+    #[tokio::test]
+    async fn specialist_closures_with_flag_off_block_both_invitations_after_reactivation() {
+        let f = fixture("consent_specialist").await;
+        ready(&f).await;
+        let a = agent(&f).await;
+        let review = review(&f, &a.id, &f.admin, true).await.unwrap();
+        let first = propose(&f, &review, true).await;
+        let second = propose(&f, &review, true).await;
+        flags::set_platform_override(
+            &f.db,
+            flags::SPECIALIST_TRANSFER,
+            &flags::FlagTarget::Global,
+            false,
+            &f.admin,
+        )
+        .await
+        .unwrap();
+        let state = || State(test_utils::test_app_state(f.db.clone()));
+        assert!(
+            api::decline(
+                state(),
+                test_utils::test_auth_user(&f.admin),
+                Path(first.invitation_id.clone())
+            )
+            .await
+            .is_ok()
+        );
+        assert!(
+            api::withdraw(
+                state(),
+                test_utils::test_auth_user(&f.owner),
+                Path(second.invitation_id.clone())
+            )
+            .await
+            .is_ok()
+        );
+        assert!(consent::incoming(&f.db, &f.admin).await.unwrap().is_empty());
+        enable(&f, flags::SPECIALIST_TRANSFER).await;
+        for (row, outcome) in [(&first, "declined"), (&second, "withdrawn")] {
+            let stored = f
+                .db
+                .collection::<Document>(crate::models::ownership_transfer::PENDING_COLLECTION_NAME)
+                .find_one(doc! {"invitation_id":&row.invitation_id})
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                stored
+                    .get_document("closed")
+                    .unwrap()
+                    .get_str("outcome")
+                    .unwrap(),
+                outcome
+            );
+            assert!(!stored.contains_key("accepted_at"));
+            assert!(matches!(
+                accept(&f, row, &f.admin, None).await,
+                Err(AppError::Conflict(_))
+            ));
+        }
+        let fresh = propose(&f, &review, true).await;
+        assert!(accept(&f, &fresh, &f.admin, None).await.is_ok());
     }
 
     #[tokio::test]

@@ -11,6 +11,7 @@ use crate::services::{
 use crate::{
     AppState,
     errors::{AppError, AppResult},
+    models::ownership_transfer::CloseOutcome,
     mw::auth::AuthUser,
 };
 
@@ -435,6 +436,142 @@ pub async fn incoming(
     Ok(Json(incoming))
 }
 
+#[derive(Serialize, utoipa::ToSchema)]
+pub struct OutgoingTransfer {
+    invitation_id: String,
+    resource_name: String,
+    resource_id: String,
+    resource_kind: String,
+    previous_owner_user_id: String,
+    new_owner_user_id: String,
+    expires_at: String,
+}
+
+async fn sender_access(
+    state: &AppState,
+    auth: &AuthUser,
+) -> AppResult<access::OwnershipPlatformAccess> {
+    auth.ensure_write_scope()?;
+    if matches!(auth.auth_method, crate::mw::auth::AuthMethod::ApiKey) && auth.api_key_id.is_some()
+    {
+        return Ok(access::OwnershipPlatformAccess::Absent);
+    }
+    crate::mw::auth::require_first_party_human(auth)?;
+    platform_session_access(state, auth).await
+}
+
+#[derive(Serialize, utoipa::ToSchema)]
+pub struct OutgoingPage {
+    pub items: Vec<OutgoingTransfer>,
+    pub next_cursor: Option<String>,
+}
+
+#[utoipa::path(get, path = "/api/v1/ownership/outgoing",
+    params(transfers::consent::OutgoingQuery),
+    responses((status = 200, body = OutgoingPage), (status = 400, description = "Invalid page"),
+        (status = 403, description = "Sender authority required")),
+    tag = "Ownership")]
+pub async fn outgoing(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Query(query): Query<transfers::consent::OutgoingQuery>,
+) -> AppResult<Json<OutgoingPage>> {
+    let platform = sender_access(&state, &auth).await?;
+    let actor = audit_service::AuditActor::from_auth_user(&auth);
+    let (offers, next_cursor) =
+        transfers::consent::outgoing(&state.db, &actor, platform, query).await?;
+    Ok(Json(OutgoingPage {
+        next_cursor,
+        items: offers
+            .into_iter()
+            .map(|row| OutgoingTransfer {
+                invitation_id: row.invitation_id,
+                resource_name: row.resource_name,
+                resource_kind: row.resource_kind,
+                resource_id: row.resource_id,
+                previous_owner_user_id: row.previous_owner_user_id,
+                new_owner_user_id: row.new_owner_user_id,
+                expires_at: row.expires_at.to_rfc3339(),
+            })
+            .collect(),
+    }))
+}
+
+#[derive(Debug, Serialize, utoipa::ToSchema)]
+pub struct DecisionResponse {
+    invitation_id: String,
+    outcome: &'static str,
+}
+
+async fn close_offer(
+    state: AppState,
+    auth: AuthUser,
+    invitation: String,
+    outcome: CloseOutcome,
+) -> AppResult<Json<DecisionResponse>> {
+    let platform = match outcome {
+        CloseOutcome::Withdrawn => sender_access(&state, &auth).await?,
+        CloseOutcome::Declined => {
+            crate::mw::auth::require_first_party_human(&auth)?;
+            access::OwnershipPlatformAccess::Absent
+        }
+    };
+    let action = transfers::consent::Closure {
+        actor: audit_service::AuditActor::from_auth_user(&auth),
+        invitation,
+        outcome,
+        platform,
+        session_id: auth.session_id.map(|sid| sid.to_string()),
+    };
+    let target = transfers::consent::close(&state.db, &action).await?;
+    let response = DecisionResponse {
+        invitation_id: action.invitation.clone(),
+        outcome: match outcome {
+            CloseOutcome::Declined => "declined",
+            CloseOutcome::Withdrawn => "withdrawn",
+        },
+    };
+    if let Some(row) = target
+        && !matches!(
+            tokio::time::timeout(
+                std::time::Duration::from_secs(3),
+                transfers::consent::notify(&state, &row, &action),
+            )
+            .await,
+            Ok(Ok(()))
+        )
+    {
+        tracing::warn!("Ownership decision notification unavailable");
+    }
+    Ok(Json(response))
+}
+
+#[utoipa::path(post, path = "/api/v1/ownership/incoming/{invitation_id}/decline",
+    params(("invitation_id" = String, Path)),
+    responses((status = 200, body = DecisionResponse), (status = 403, description = "Invalid session or scope"),
+        (status = 404, description = "Transfer unavailable"), (status = 409, description = "Transfer decided"),
+        (status = 410, description = "Transfer expired"), (status = 503, description = "Closure readiness unavailable")), tag = "Ownership")]
+pub async fn decline(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path(id): Path<String>,
+) -> AppResult<Json<DecisionResponse>> {
+    close_offer(state, auth, id, CloseOutcome::Declined).await
+}
+
+#[utoipa::path(post, path = "/api/v1/ownership/outgoing/{invitation_id}/withdraw",
+    params(("invitation_id" = String, Path)),
+    responses((status = 200, body = DecisionResponse), (status = 403, description = "Invalid session or scope"),
+        (status = 404, description = "Transfer unavailable"), (status = 409, description = "Transfer decided"),
+        (status = 410, description = "Transfer expired"), (status = 503, description = "Closure readiness unavailable")), tag = "Ownership")]
+pub async fn withdraw(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path(id): Path<String>,
+) -> AppResult<Json<DecisionResponse>> {
+    close_offer(state, auth, id, CloseOutcome::Withdrawn).await
+}
+
 fn specialist_options(
     state: &AppState,
     kind: ResourceKind,
@@ -760,6 +897,13 @@ async fn ownership_platform_access(
     {
         return Ok(access::OwnershipPlatformAccess::Absent);
     }
+    platform_session_access(state, auth).await
+}
+
+async fn platform_session_access(
+    state: &AppState,
+    auth: &AuthUser,
+) -> AppResult<access::OwnershipPlatformAccess> {
     if state.config.admin_mfa_enforcement == crate::config::AdminMfaEnforcement::Off {
         return Ok(access::OwnershipPlatformAccess::Granted);
     }

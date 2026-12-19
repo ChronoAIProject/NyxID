@@ -234,6 +234,12 @@ revision, validation, funding, entitlement and protocol fences remain unchanged.
 
 ## Feature configuration and execution
 
+`ownership:offer-closure-v1` covers acceptance readers that honor closed
+invitations. Only the decline and withdrawal POSTs require serving readiness.
+Activation uses the shared automatic gate without a feature flag, roster or
+drain configuration. See [ownership rollback](ADMIN_OWNERSHIP_TRANSFERS.md#asset-api)
+before reintroducing older acceptance writers.
+
 `connections:ownership-transfer` is a default-off personal flag and a
 same-name capability. Flag enablement and [connection transfer](ADMIN_OWNERSHIP_TRANSFERS.md#connections)
 require serving readiness. Enable contextual record writes before use.

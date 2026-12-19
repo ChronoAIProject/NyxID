@@ -59,6 +59,7 @@ vi.mock("@/hooks/use-approvals", () => ({
 }));
 vi.mock("@/hooks/use-ownership-transfers", () => ({
   useOwnershipTransferAuthorization: mocks.authorization,
+  useOutgoingTransfers: () => ({ data: [] }),
   useOwnershipTransferPreview: () => ({}),
   useOwnershipTransfer: () => ({}),
   useOwnershipDestinations: () => ({ data: { users: [], total: 0 } }),

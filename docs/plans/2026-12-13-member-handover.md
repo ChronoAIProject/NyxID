@@ -29,14 +29,15 @@ and skills as untrusted. Require review before execution and never display
 credential material. Hash canonical IDs, revisions, owner generations,
 dependencies, choices and recipient into a server-held preview revision.
 
-Offering a reviewed revision creates a pending offer with an absolute database
-expiry (proposed 72 hours). It grants no access and does not pause the source.
-The giver can withdraw. Decline, withdrawal and expiry are terminal. Acceptance
-uses a compare-and-set on pending, unexpired revision and records the accepting
-actor. Conflicting decisions have one winner. Replays by the same authorized
-actor return the durable outcome. A stale manifest requires fresh preview,
-offer and acceptance. Check expiry at commit independent of TTL cleanup.
-Notify both parties on decisions without disclosing private content.
+Offering a reviewed revision uses the [ownership consent contract](../ADMIN_OWNERSHIP_TRANSFERS.md#review-and-commit)
+and its [decision API](../ADMIN_OWNERSHIP_TRANSFERS.md#asset-api). The 24-hour
+offer grants no access and does not pause the source. The giver can withdraw
+and the recipient can decline even when the kind is disabled. Each decision
+requires the pending, unexpired revision. Conflicting decisions have one winner.
+Replays by the same authorized actor return the durable outcome. A stale
+manifest requires fresh preview, offer and acceptance. Decline, withdrawal and
+expiry are terminal and leave no reservation or relink work. The deciding
+party receives the result and the other party receives a metadata-only notice.
 
 ## Transfer unit and model boundaries
 

@@ -4190,6 +4190,18 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
             post(handlers::admin_ownership::accept),
         )
         .route(
+            "/ownership/incoming/{invitation_id}/decline",
+            post(handlers::admin_ownership::decline),
+        )
+        .route(
+            "/ownership/outgoing",
+            get(handlers::admin_ownership::outgoing),
+        )
+        .route(
+            "/ownership/outgoing/{invitation_id}/withdraw",
+            post(handlers::admin_ownership::withdraw),
+        )
+        .route(
             "/ownership/{kind}/{id}/authorization",
             get(handlers::admin_ownership::authorization),
         )

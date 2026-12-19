@@ -474,7 +474,16 @@ The shared prepaid policy has no person selector. See
 [CMA billing recovery](../CMA_BILLING.md#ledger-and-provider-recovery)
 for collection names and model locations.
 
-Pending ownership transfers expire after 24 hours. Local erasure matches the initiating user and either owner. Account export excludes this transient offer. Completed transfers retain their separate attribution receipt.
+Pending ownership transfers expire after 24 hours. The same TTL applies to
+`tool_transfer`, `accepted_at` and the optional `closed` decision (outcome and invitation-bound
+keyed actor fingerprint). Local erasure uses `actor_user_id` and
+`new_owner_user_id` indexes followed by `expires_at`. The
+`previous_owner_user_id, expires_at, invitation_id` index covers source
+erasure and outgoing pages. The `platform_authority, expires_at, invitation_id`
+index serves platform listings. The fingerprint has no account lookup or
+independent retention. [Account export](../ACCOUNT_DATA_EXPORT.md#export-ownership)
+excludes the invitation. Completed transfers retain their separate attribution
+receipt and chained owner events remain immutable.
 
 After [connection transfer](../ADMIN_OWNERSHIP_TRANSFERS.md#connections),
 the sender owns the tombstone. The recipient owns all three fresh rows.

@@ -63,6 +63,7 @@ vi.mock("@/components/orgs/org-avatar", () => ({
 }));
 
 vi.mock("@/hooks/use-ownership-transfers", () => ({
+  useOutgoingTransfers: () => ({ data: [] }),
   useIncomingTransfers: () => ({ data: [] }),
   useAcceptTransfer: () => ({ mutate: vi.fn() }),
 }));

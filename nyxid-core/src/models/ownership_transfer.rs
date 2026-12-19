@@ -42,8 +42,29 @@ pub struct OwnershipTransfer {
 
 pub const PENDING_COLLECTION_NAME: &str = "pending_ownership_transfers";
 
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CloseOutcome {
+    Declined,
+    Withdrawn,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct ClosedTransfer {
+    pub outcome: CloseOutcome,
+    pub actor_fingerprint: String,
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub struct PendingTransfer {
+    #[serde(
+        default,
+        with = "super::bson_datetime::optional",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub accepted_at: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub closed: Option<ClosedTransfer>,
     #[serde(rename = "_id")]
     pub request_id: String,
     pub invitation_id: String,
@@ -60,6 +81,8 @@ pub struct PendingTransfer {
     pub actor_key_name: Option<String>,
     pub first_party_human: bool,
     pub platform_authority: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_transfer: Option<bool>,
     pub resource_kind: String,
     pub resource_id: String,
     pub resource_name: String,

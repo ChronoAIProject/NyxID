@@ -26,7 +26,7 @@ pub(crate) enum OwnershipPlatformAccess {
 }
 
 impl OwnershipPlatformAccess {
-    fn granted(self) -> bool {
+    pub(super) fn granted(self) -> bool {
         matches!(self, Self::Granted)
     }
 
@@ -408,7 +408,7 @@ pub async fn destination_candidates_for_kind(
     Ok((rows, total))
 }
 
-async fn require_tool_admin(
+pub(super) async fn require_tool_admin(
     db: &Database,
     session: &mut ClientSession,
     actor: &str,
