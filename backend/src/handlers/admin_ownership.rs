@@ -772,7 +772,9 @@ async fn accepted_response(
             }
         };
     }
+    let live = handover::live_receipt(&state.db, recipient, &receipt).await?;
     let mut response = completed_response(receipt, recipient);
+    response.handover = live;
     response.channels_paused = paused;
     Ok(Json(response))
 }
@@ -927,6 +929,54 @@ pub async fn destinations(
 }
 
 use transfers::handover;
+use transfers::reconnect;
+
+pub(crate) async fn reconnect_review(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path((id, slot)): Path<(String, String)>,
+) -> AppResult<Json<reconnect::Review>> {
+    human_session(&auth)?;
+    Ok(Json(
+        Box::pin(reconnect::review(
+            &state.db,
+            &auth.user_id.to_string(),
+            &id,
+            &slot,
+        ))
+        .await?,
+    ))
+}
+#[derive(Serialize)]
+pub(crate) struct ReconnectResult {
+    connect_url: Option<String>,
+}
+
+pub(crate) async fn reconnect_confirm(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path((id, slot)): Path<(String, String)>,
+    Json(input): Json<reconnect::Confirm>,
+) -> AppResult<Json<ReconnectResult>> {
+    let link = Box::pin(reconnect::confirm(
+        &state.db,
+        &auth.user_id.to_string(),
+        &human_session(&auth)?,
+        &id,
+        &slot,
+        input,
+    ))
+    .await?;
+    let connect_url = link
+        .map(|l| {
+            crate::services::connect_link_service::build_connect_url(
+                &state.config.frontend_url,
+                &l.raw_token,
+            )
+        })
+        .transpose()?;
+    Ok(Json(ReconnectResult { connect_url }))
+}
 fn human_session(auth: &AuthUser) -> AppResult<String> {
     crate::mw::auth::require_first_party_human(auth)?;
     auth.session_id

@@ -222,6 +222,37 @@ the [channel recovery rules](chat/09-nyxbot-orchestrator.md#organization-special
 Unresolved links stay paused. GET `/receipts` lists the accepting person's
 handovers subject to continuing destination authority.
 
+With the recipient's combined flag and [serving readiness](SECURITY_ROLLOUT_READINESS.md#handovers),
+the checklist shows live setup progress. Open the transferred automation to
+choose an agent or rotate its webhook, or open the bot to verify it. The
+original checklist stays in the receipt. For a missing catalog connection,
+review the exact operation and guest restrictions and automation associations.
+Confirm **Connect** for hosted setup or **Use existing** for a visible active
+connection owned by the destination. An organization requires a live Admin
+with management access. The accepting person alone can confirm.
+
+Acceptance snapshots the dropped restrictions, original slug, catalog,
+provider and required OAuth scopes. A receipt without this evidence cannot
+authorize a grant. Completion rechecks consent, ownership, authority, scope
+coverage, credential identity and epoch. One transaction installs all
+reviewed grants and associations, consumes the slot and bound link and queues
+one destination audit intent. Retries never replace existing grants. The
+review reports retained grants, including any potentially broader policy.
+New grants use the shared maintenance, guest policy and thread authority
+path. A default guest grant uses the ordinary Add checks. A non-default
+guest level or nonempty guest operation list requires organization specialist
+channel authority on an organization grant. Review and confirmation check
+that authority before hosted setup. Installation fences it again and keeps
+the reviewed restrictions intact. Platform-bound and automatically provisioned connections cannot be
+selected. Destroyed specialists and deleted automations drop out of the
+install and require renewed consent. A change of ownership blocks it.
+
+Only an active destination-owned service at the installed ID resolves a
+slot. Losing that service reopens the slot with a different review version.
+A dependent automation stays paused until its exact mapping is installed.
+A bot requires verification completed after acceptance. Receipt history
+checks the gate once per page and batches lookups by resource type.
+
 ## Connections
 
 The **Advanced** tab offers connection transfer to the active personal owner

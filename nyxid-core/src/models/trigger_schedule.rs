@@ -95,6 +95,8 @@ pub struct TransferSetup {
     pub rotate_webhook: bool,
     pub connection_slug: Option<String>,
     pub connection_missing: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handover_invitation: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]

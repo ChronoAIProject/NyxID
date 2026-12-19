@@ -96,6 +96,7 @@ export function AutomationTransferNote({ row }: { readonly row: TriggerResponse 
       {row.delivery.type === "assistant" && !row.delivery.agent_id && <> {translateUi(agentNote)}</>}
       {setup.choose_delivery && <> {translateUi(deliveryNote)}</>}
       {setup.connection_missing && <> {setup.connection_slug ? translateUi("Reconnect the service before turning on this automation.") : translateUi("The original connection is unavailable. Its reference is cleared. Review the instruction for service requirements.")} <bdi>{setup.connection_slug}</bdi></>}
+      {setup.connection_missing && setup.handover_invitation && <> <a className="underline" href={`/orgs#handover-${encodeURIComponent(setup.handover_invitation)}`}>{translateUi("Reconnect checklist")}</a></>}
       <PolicyResets policies={setup.reset_policies} />
       {setup.rotate_webhook && <> {translateUi(webhookNote)}</>}
     </span>

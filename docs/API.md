@@ -4105,6 +4105,33 @@ Deactivate a service binding.
 
 ### Third-party Connector Integration
 
+Only a first-party accepting human can request a handover connection.
+GET `/api/v1/handovers/receipts/{invitation_id}/{slot}` returns the
+reviewed grants, automation associations, consent version and compatible
+visible connections with their own versions. POST to the same route with
+`version` and optionally `connection_id` uses that connection's version
+to install immediately or returns a single-use `connect_url` for hosted
+setup when the ID is absent. A stale review returns 409.
+
+The internal binding fixes the receipt, invitation, opaque slot, actor,
+destination, consent and expiry. The raw token appears only in the hosted
+URL. No app callback or assistant intent participates. Provisioning preserves
+the exact slug. OAuth and device completion verify the pinned credential and
+epoch with the standard 30-minute pinned finalization grace. A slot reserves
+a fresh service ID before provisioning. A later attempt may resume that
+unreferenced pending placeholder. Other slug occupants appear by label
+in `blocked_by` during review. Review returns `unsupported` when additional
+scope requests are unavailable or the issued credential lacks scope evidence.
+`guest_policy_blocked` indicates that restoring the reviewed guest restrictions
+requires unavailable organization specialist channel authority. Confirmation
+returns 403 before minting a link or installing a grant. Recovery can pin a
+reserved placeholder only when the completion claim is absent or stale.
+`dropped` identifies absent members. Choices include key and endpoint labels
+and retained grant summaries. Authenticated completion and status return
+`handover_invitation` for local navigation to the checklist. No application
+callback participates. Completion commits with
+the [checklist install](ADMIN_OWNERSHIP_TRANSFERS.md#handovers).
+
 Service connect links are single use. `connect_links` stores string UUIDs
 and SHA-256 hashes of link tokens. Raw tokens appear only in the hosted URL
 and stay out of audit and logs. `expires_in` defaults to 900 seconds and is

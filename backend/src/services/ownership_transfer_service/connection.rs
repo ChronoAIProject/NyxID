@@ -156,7 +156,7 @@ pub(super) async fn fence_sender(
     fence_membership(db, tx, preview).await
 }
 
-async fn dependents(
+pub(super) async fn dependents(
     db: &Database,
     tx: &mut ClientSession,
     svc: &UserService,

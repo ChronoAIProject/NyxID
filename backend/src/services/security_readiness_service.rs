@@ -189,6 +189,7 @@ pub const CAPABILITIES: &[&str] = &[
     "assistant:org-agents",
     super::feature_flag_service::ORG_AGENT_ACCESS_FLAG_KEY,
     super::feature_flag_service::COMBINED_OFFER,
+    super::ownership_transfer_service::reconnect::READINESS,
     super::feature_flag_service::AUTOMATION_TRANSFER,
     super::feature_flag_service::SPECIALIST_TRANSFER,
     super::org_channel_service::FLAG,

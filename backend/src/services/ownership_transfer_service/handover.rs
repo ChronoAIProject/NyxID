@@ -6,7 +6,7 @@ use crate::{
         assistant_agent::COLLECTION_NAME as AGENTS,
         ownership_transfer::{
             Handover, HandoverAction, HandoverItem, HandoverReceipt,
-            PENDING_COLLECTION_NAME as PENDING, PendingTransfer,
+            PENDING_COLLECTION_NAME as PENDING, PendingTransfer, ReconnectGrant, ReconnectSlot,
         },
         trigger::COLLECTION_NAME as TRIGGERS,
     },
@@ -89,6 +89,10 @@ pub(crate) struct Item {
 
 #[derive(Serialize, Debug, utoipa::ToSchema)]
 pub(crate) struct Action {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    resolved: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    href: Option<String>,
     slot: String,
     slug: Option<String>,
     action: String,
@@ -98,6 +102,8 @@ impl From<&HandoverAction> for Action {
     fn from(a: &HandoverAction) -> Self {
         Self {
             slot: a.slot.clone(),
+            resolved: None,
+            href: None,
             slug: a.slug.clone(),
             action: a.action.clone(),
             affected: a.affected.clone(),
@@ -146,11 +152,13 @@ pub(crate) fn receipt(row: &OwnershipTransfer) -> Option<Receipt> {
 
 #[derive(Default)]
 pub(super) struct Mappings {
+    pub(super) invitation: Option<String>,
     pub(super) specialists: HashMap<String, String>,
     pub(super) connections: HashMap<String, String>,
 }
 #[derive(Default)]
 struct Graph {
+    reconnect: Vec<ReconnectSlot>,
     reviews: Vec<TransferPreview>,
     items: Vec<HandoverItem>,
     display: Vec<Item>,
@@ -660,6 +668,38 @@ async fn inspect_graph(
             graph.reviews.push(r);
         }
     }
+    for action in graph.actions.iter().filter(|a| a.action == "reconnect") {
+        let (Some(id), Some(slug)) = (
+            action.slot.strip_prefix("connection:"),
+            action.slug.as_ref(),
+        ) else {
+            continue;
+        };
+        let Some(mut snapshot) = reconnect::snapshot(db, tx, id, slug).await? else {
+            continue;
+        };
+        snapshot.slot = opaque_connection(&row.resource_id, id);
+        for parent in &action.affected {
+            if let Some(agent) = parent.strip_prefix("specialist:") {
+                let source = &graph
+                    .reviews
+                    .iter()
+                    .find(|r| r.kind == ResourceKind::Specialist && r.resource_id == agent)
+                    .and_then(|r| r.specialist.as_ref())
+                    .ok_or_else(stale)?
+                    .source;
+                snapshot.grants.push(ReconnectGrant {
+                    specialist: parent.clone(),
+                    operations: source.operation_scopes.get(id).cloned(),
+                    guest_operations: source.guest_operation_scopes.get(id).cloned(),
+                    guest_level: source.guest_access.get(id).copied().unwrap_or_default(),
+                });
+            } else {
+                snapshot.automations.push(parent.clone());
+            }
+        }
+        graph.reconnect.push(snapshot);
+    }
     let canonical = serde_json::to_vec(&(
         owner,
         dest,
@@ -670,13 +710,14 @@ async fn inspect_graph(
         &graph.items,
         &dependencies,
         &graph.actions,
+        &graph.reconnect,
     ))
     .map_err(|_| stale())?;
     graph.version = hex::encode(Sha256::digest(canonical));
     Ok(graph)
 }
 
-async fn session_fence(
+pub(super) async fn session_fence(
     db: &Database,
     tx: &mut ClientSession,
     person: &str,
@@ -965,7 +1006,149 @@ pub(crate) async fn receipts(db: &Database, person: &str) -> AppResult<Vec<Recei
     let rows:Vec<_>=db.collection::<OwnershipTransfer>(TRANSFERS)
         .find(doc!{"resource_kind":"handover","accepted_by":person,"new_owner_user_id":{"$in":owners}})
         .sort(doc!{"created_at":-1}).limit(50).await?.try_collect().await?;
-    Ok(rows.iter().filter_map(receipt).collect())
+    live_receipts(db, person, &rows).await
+}
+
+pub(crate) async fn live_receipt(
+    db: &Database,
+    person: &str,
+    row: &OwnershipTransfer,
+) -> AppResult<Option<Receipt>> {
+    Ok(live_receipts(db, person, std::slice::from_ref(row))
+        .await?
+        .pop())
+}
+
+async fn by_id(
+    db: &Database,
+    collection: &str,
+    ids: Vec<&str>,
+    projection: Document,
+) -> AppResult<HashMap<String, Document>> {
+    let mut found = HashMap::new();
+    if !ids.is_empty() {
+        let mut cursor = db
+            .collection::<Document>(collection)
+            .find(doc! {"_id":{"$in":ids}})
+            .projection(projection)
+            .await?;
+        while let Some(row) = cursor.try_next().await? {
+            found.insert(row.get_str("_id").map_err(|_| stale())?.to_owned(), row);
+        }
+    }
+    Ok(found)
+}
+
+async fn live_receipts(
+    db: &Database,
+    person: &str,
+    rows: &[OwnershipTransfer],
+) -> AppResult<Vec<Receipt>> {
+    if rows.is_empty() || reconnect::gate(db, person).await.is_err() {
+        return Ok(rows.iter().filter_map(receipt).collect());
+    }
+    let data: Vec<_> = rows.iter().filter_map(|r| r.handover.as_ref()).collect();
+    let item_ids = |kind: &str| {
+        data.iter()
+            .flat_map(|d| &d.items)
+            .filter(|i| i.kind == kind)
+            .filter_map(|i| i.destination_id.as_deref())
+            .collect::<Vec<_>>()
+    };
+    let installed = data
+        .iter()
+        .flat_map(|d| &d.reconnect)
+        .filter_map(|s| s.installed.as_deref())
+        .collect();
+    let connections = by_id(
+        db,
+        USER_SERVICES,
+        installed,
+        doc! {"user_id":1,"is_active":1,"deleted_at":1},
+    )
+    .await?;
+    let bots=by_id(db,BOTS,item_ids("channel_bot"),doc!{"user_id":1,"is_active":1,"last_verification.status":1,"last_verification.completed_at":1}).await?;
+    let triggers = by_id(
+        db,
+        TRIGGERS,
+        item_ids("automation"),
+        doc! {"user_id":1,"delivery.agent_id":1,"schedule_state.transfer_setup.rotate_webhook":1},
+    )
+    .await?;
+    let mut result = Vec::new();
+    for row in rows {
+        let (Some(mut view), Some(data)) = (receipt(row), row.handover.as_ref()) else {
+            continue;
+        };
+        let owned =
+            |doc: &&Document| doc.get_str("user_id").ok() == Some(row.new_owner_user_id.as_str());
+        for action in &mut view.checklist {
+            if action.action == "reconnect" {
+                action.resolved = data
+                    .reconnect
+                    .iter()
+                    .find(|s| s.slot == action.slot)
+                    .map(|s| {
+                        s.installed
+                            .as_ref()
+                            .and_then(|id| connections.get(id))
+                            .filter(owned)
+                            .is_some_and(|d| {
+                                d.get_bool("is_active").unwrap_or(false)
+                                    && d.get_datetime("deleted_at").is_err()
+                            })
+                    });
+                continue;
+            }
+            let Some(id) = data
+                .items
+                .iter()
+                .find(|i| i.slot == action.slot)
+                .and_then(|i| i.destination_id.as_deref())
+            else {
+                continue;
+            };
+            action.resolved = Some(match action.action.as_str() {
+                "verify_bot" => {
+                    action.href = Some(format!("/channel-bots/{id}"));
+                    bots.get(id)
+                        .filter(owned)
+                        .filter(|d| d.get_bool("is_active").unwrap_or(false))
+                        .and_then(|d| d.get_document("last_verification").ok())
+                        .is_some_and(|v| {
+                            v.get_str("status").ok() == Some("verified")
+                                && v.get_datetime("completed_at").is_ok_and(|at| {
+                                    at.timestamp_millis() > row.created_at.timestamp_millis()
+                                })
+                        })
+                }
+                "choose_agent" | "rotate_webhook" => {
+                    action.href = Some(
+                        crate::services::assistant_links::AssistantPage::Automations {
+                            setup: Some(id),
+                            agent: None,
+                        }
+                        .path(),
+                    );
+                    triggers.get(id).filter(owned).is_some_and(|t| {
+                        if action.action == "choose_agent" {
+                            t.get_document("delivery")
+                                .and_then(|d| d.get_str("agent_id"))
+                                .is_ok_and(|id| !id.is_empty())
+                        } else {
+                            !t.get_document("schedule_state")
+                                .and_then(|s| s.get_document("transfer_setup"))
+                                .and_then(|s| s.get_bool("rotate_webhook"))
+                                .unwrap_or(false)
+                        }
+                    })
+                }
+                _ => continue,
+            });
+        }
+        result.push(view)
+    }
+    Ok(result)
 }
 
 pub(crate) async fn replay(
@@ -1075,7 +1258,10 @@ impl Acceptance<'_> {
             }
         }
         let keys: Option<&crate::crypto::aes::EncryptionKeys> = Some(&self.state.encryption_keys);
-        let mut map = Mappings::default();
+        let mut map = Mappings {
+            invitation: Some(row.invitation_id.clone()),
+            ..Default::default()
+        };
         let dest = &row.new_owner_user_id;
         let person = &self.recipient.user_id;
         let decision = TransferDecision::Accept {
@@ -1164,8 +1350,20 @@ impl Acceptance<'_> {
                 i.destination_id = Some(i.source_id.clone())
             }
         }
+        let mut reconnect = graph.reconnect;
+        reconnect.retain_mut(|s| {
+            let Some(action) = checklist.iter().find(|a| a.slot == s.slot) else {
+                return false;
+            };
+            s.grants.retain(|g| action.affected.contains(&g.specialist));
+            true
+        });
         let receipt = OwnershipTransfer {
-            handover: Some(HandoverReceipt { items, checklist }),
+            handover: Some(HandoverReceipt {
+                items,
+                checklist,
+                reconnect,
+            }),
             accepted_by: Some(person.clone()),
             invitation_id: Some(row.invitation_id.clone()),
             id: row.request_id.clone(),

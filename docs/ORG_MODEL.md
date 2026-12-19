@@ -526,8 +526,17 @@ the warning before confirming. `bots` lists active organization bot labels for
 live links to the member's personal specialists. `connections` lists active
 organization connection slugs in scope referenced by live personal agent
 grants, model routes or enabled triggers. Each list counts organization
-resources once regardless of the number of references. No private names,
-identifiers or counts are returned. The preview is advisory and may change
+resources once regardless of the number of references. An administrator
+reviewing another member never receives private names, IDs or counts.
+With combined handovers enabled, only the member's own response can include
+`personal` choices for **Hand over first**. The member sees personal
+specialists on organization bots or groups and assistant automations
+delivering to organization channels. Each lookup reads at most 101 rows,
+using the extra row to detect truncation. The response includes at most 100
+items and sets `personal_truncated` if any lookup or the list is partial.
+The dialog preselects the item and leaves the recipient empty. Leaving
+remains optional at every step.
+The preview is advisory and may change
 before revocation. An unavailable preview is shown explicitly and does not
 prevent revocation.
 

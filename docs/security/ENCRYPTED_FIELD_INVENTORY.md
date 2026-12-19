@@ -79,6 +79,11 @@ A collection may use separate adapters for different fields.
 the same credential, channel, specialist and automation writes within one
 transaction. Drafts, offers, slot maps and checklists contain no encrypted
 fields or credential copies.
+Reconnect snapshots hold policy metadata. The link binding contains only
+IDs including the reserved service, slot, consent digest and epoch. The local
+return invitation is an ID. The hosted token uses the existing
+hash field. Neither the receipt nor trigger setup stores credential material.
+An installed grant references the destination credential in its existing context.
 
 [Automation transfer](../ADMIN_OWNERSHIP_TRANSFERS.md#automations) creates
 fresh verification material under the destination trigger context and

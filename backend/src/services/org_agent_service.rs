@@ -681,6 +681,16 @@ pub(crate) async fn authorize_guest_change(
     agent: &AssistantAgent,
     session: &mut mongodb::ClientSession,
 ) -> AppResult<()> {
+    check_guest_change(db, actor, agent, session, true).await
+}
+
+pub(crate) async fn check_guest_change(
+    db: &Database,
+    actor: &str,
+    agent: &AssistantAgent,
+    session: &mut mongodb::ClientSession,
+    fence: bool,
+) -> AppResult<()> {
     if actor == agent.user_id {
         return Ok(());
     }
@@ -698,7 +708,7 @@ pub(crate) async fn authorize_guest_change(
             doc! {"org_user_id":&agent.user_id,"member_user_id":actor,"role":"admin","revoked_at":null},
         ),
     ] {
-        super::org_channel_service::live_doc(db, session, collection, filter, true).await?;
+        super::org_channel_service::live_doc(db, session, collection, filter, fence).await?;
     }
     Ok(())
 }

@@ -687,6 +687,11 @@ for cleared chat delivery, reconnect missing services and rotate webhook
 verification before enabling. Resume rechecks the owner's settings and
 computes future work from the schedule and retained count without catch-up.
 The transfer note clears on successful activation.
+For combined handovers with a reconnect slot, activation requires the
+checklist install and checks the saved service ID for current destination
+ownership and active status. Renaming the service preserves the association.
+A missing or inactive connection reopens the slot for a fresh review.
+Only a confirmed install can reassociate a still-paused automation.
 
 ## Performance measurements
 

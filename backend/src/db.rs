@@ -1589,6 +1589,20 @@ async fn ensure_core_indexes(db: &Database) -> Result<(), mongodb::error::Error>
 
     // ── connect_links ──
     let connect_links = db.collection::<ConnectLink>(CONNECT_LINKS);
+    for field in ["handover.sender", "handover.actor", "handover.receipt"] {
+        connect_links
+            .create_index(
+                IndexModel::builder()
+                    .keys(doc! {field:1,"status":1})
+                    .options(
+                        IndexOptions::builder()
+                            .partial_filter_expression(doc! {field:{"$exists":true}})
+                            .build(),
+                    )
+                    .build(),
+            )
+            .await?;
+    }
     connect_links
         .create_index(
             IndexModel::builder()
@@ -2350,6 +2364,15 @@ async fn ensure_service_indexes(db: &Database) -> Result<(), mongodb::error::Err
     crate::services::org_channel_service::ensure_indexes(db).await?;
 
     let receipts = db.collection::<Document>(crate::models::ownership_transfer::COLLECTION_NAME);
+    for field in ["previous_owner_user_id", "new_owner_user_id"] {
+        receipts
+            .create_index(
+                IndexModel::builder()
+                    .keys(doc! {field:1,"resource_kind":1})
+                    .build(),
+            )
+            .await?;
+    }
     receipts
         .create_index(
             IndexModel::builder()

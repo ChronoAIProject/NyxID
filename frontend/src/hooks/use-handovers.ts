@@ -39,6 +39,48 @@ export function useHandoverReceipts() {
   return useHandoverQuery<HandoverReceipt[]>("receipts");
 }
 
+export interface ReviewedScope {
+  operations: { rule: { method: string; path_template: string }; inputs?: unknown }[];
+}
+
+interface Review {
+  owner: string;
+  version: string;
+  slug: string;
+  grants: {
+    specialist: string;
+    guest_level: "read" | "use" | "all";
+    operations: ReviewedScope | null;
+    guest_operations: ReviewedScope | null;
+  }[];
+  automations: string[];
+  dropped: string[];
+  blocked_by: string | null;
+  guest_policy_blocked: boolean;
+  unsupported: boolean;
+  choices: {
+    id: string;
+    version: string;
+    key_label: string;
+    endpoint_label: string;
+    existing: { specialist: string; broader: boolean }[];
+  }[];
+}
+
+export function useReconnect(invitation: string, slot: string) {
+  const path = `receipts/${encodeURIComponent(invitation)}/${encodeURIComponent(slot)}`;
+  const review = useHandoverQuery<Review>(path);
+  const client = useQueryClient();
+  const confirm = useMutation({
+    mutationFn: async (body: { version: string; connection_id?: string }) => {
+      const result = await api.post<{ connect_url: string | null }>(`/handovers/${path}`, body);
+      if (result.connect_url) window.location.assign(result.connect_url);
+    },
+    onSuccess: () => client.invalidateQueries({ queryKey: ["ownership", "handovers", "receipts"] }),
+  });
+  return { review, confirm };
+}
+
 export function useHandoverDialog() {
   const client = useQueryClient();
   const inventory = useHandoverQuery<Choice[]>("inventory");
