@@ -83,6 +83,13 @@ creates fresh authority and activation state. A client returning to a replaced
 session receives HTTP 404 and initializes again with its live credential.
 Sessions below capacity retain the existing 30-day idle lifetime.
 
+When concurrent writes prevent session admission, initialization retries
+aborted transactions with bounded, randomized backoff. If contention persists,
+the server returns HTTP 429 with `Retry-After: 1` and JSON-RPC `-32000`
+(`service_concurrency_limited`, code `12600`). The client can retry initialization
+after one second. The server never repeats admission when the commit outcome
+is unknown because the session may already exist.
+
 MCP session identifiers remain on the wire for client continuity while durable
 session rows use the domain-separated `mcp:session-id-hash-v1` storage key after
 that capability is durably activated by the security-readiness rollout. Readers

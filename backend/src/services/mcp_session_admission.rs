@@ -2,26 +2,42 @@
 use std::time::Duration;
 
 use chrono::Utc;
-use mongodb::{
-    bson::{self, doc},
-    options::ReturnDocument,
-};
+use mongodb::bson::{self, doc};
+use mongodb::error::{Error, ErrorKind, WriteFailure};
+use rand::{Rng, seq::IteratorRandom};
+use tokio::time::Instant;
 
+use crate::errors::AppError;
 use crate::models::{
     mcp_notification::{COLLECTION_NAME as MCP_NOTIFICATION_COLLECTION, McpSessionNotification},
     mcp_session::{
         MAX_PER_USER_SESSIONS, MCP_SESSION_COLLECTION, MCP_SESSION_MAX_IDLE_SECS,
         MCP_SESSION_SLOT_COLLECTION, McpSessionRecord, McpSessionSlot, McpSessionStore,
-        SESSION_RECLAIM_IDLE_SECS, is_duplicate_key_error,
+        SESSION_RECLAIM_IDLE_SECS,
     },
 };
 
 use super::{
-    api_key_mutation_service::transaction_result,
+    api_key_mutation_service::{abort_transaction, transaction_result},
     erasure_admission::{OwnerFenceCreationRace, fence_in_session},
+    mcp_session_storage::{self as storage, ConcurrentMcpClaim},
 };
 
-const SESSION_CREATE_ATTEMPTS: usize = 5;
+const SESSION_CREATE_ATTEMPTS: usize = 12;
+const SESSION_RETRY_BUDGET: Duration = Duration::from_millis(600);
+
+fn is_claim_race(error: &Error) -> bool {
+    error.get_custom::<OwnerFenceCreationRace>().is_some()
+        || error.get_custom::<ConcurrentMcpClaim>().is_some()
+}
+
+fn is_write_conflict(error: &Error) -> bool {
+    match error.kind.as_ref() {
+        ErrorKind::Command(command) => command.code == 112,
+        ErrorKind::Write(WriteFailure::WriteError(write)) => write.code == 112,
+        _ => false,
+    }
+}
 
 impl McpSessionStore {
     pub async fn create(&self, user_id: &str) -> Result<Option<String>, mongodb::error::Error> {
@@ -54,29 +70,41 @@ impl McpSessionStore {
             ));
         }
 
-        // Admission can contend on the owner fence or a slot across replicas.
-        // Only retry transactions MongoDB identifies as aborted; an unknown
-        // commit result must not create a second session.
+        // Serialize local attempts on the same owner fence. Bound queueing and
+        // backoff together, but never cancel an in-flight commit.
+        let deadline = Instant::now() + SESSION_RETRY_BUDGET;
+        let lock = self.admission_lock(user_id);
         for attempt in 0..SESSION_CREATE_ATTEMPTS {
-            match self
+            let guard = tokio::time::timeout_at(deadline, lock.lock())
+                .await
+                .map_err(|_| abort_transaction(AppError::ServiceConcurrencyLimited))?;
+            let result = self
                 .create_durable_session(
                     user_id,
                     proxy_authorized,
                     session_fallback_allowed,
                     parent_session_id,
                 )
-                .await
-            {
+                .await;
+            drop(guard);
+            match result {
+                // Retrying an indeterminate commit could create a second session.
                 Err(error)
-                    if attempt + 1 < SESSION_CREATE_ATTEMPTS
+                    if !error.contains_label("UnknownTransactionCommitResult")
                         && (error.contains_label("TransientTransactionError")
-                            || error.get_custom::<OwnerFenceCreationRace>().is_some()
-                            || error
-                                .get_custom::<super::mcp_session_storage::ConcurrentMcpClaim>()
-                                .is_some())
-                        && !error.contains_label("UnknownTransactionCommitResult") =>
+                            || is_claim_race(&error)) =>
                 {
-                    tokio::time::sleep(Duration::from_millis(10 << attempt)).await;
+                    let ceiling = 4_u64 << attempt.min(4);
+                    let delay = Duration::from_millis(rand::thread_rng().gen_range(0..=ceiling));
+                    if attempt + 1 == SESSION_CREATE_ATTEMPTS || Instant::now() + delay >= deadline
+                    {
+                        return Err(if is_claim_race(&error) || is_write_conflict(&error) {
+                            abort_transaction(AppError::ServiceConcurrencyLimited)
+                        } else {
+                            error
+                        });
+                    }
+                    tokio::time::sleep(delay).await;
                 }
                 result => return result,
             }
@@ -93,94 +121,95 @@ impl McpSessionStore {
     ) -> Result<Option<String>, mongodb::error::Error> {
         let db = self.db.as_ref().expect("durable session store");
 
-        for slot in 0..MAX_PER_USER_SESSIONS {
-            let now = Utc::now();
-            let expires_at = now + chrono::Duration::seconds(MCP_SESSION_MAX_IDLE_SECS as i64);
-            let session_id = uuid::Uuid::new_v4().to_string();
-            let slot_id = format!("{user_id}:{slot}");
-            let mut transaction = db.client().start_session().await?;
-            transaction.start_transaction().await?;
-            let storage_id =
-                super::mcp_session_storage::issuance_key(db, &mut transaction, &session_id).await?;
-            let record = McpSessionRecord {
-                id: storage_id.clone(),
-                user_id: user_id.to_string(),
-                client_info: None,
-                activated_service_ids: Vec::new(),
-                proxy_authorized,
-                session_fallback_allowed,
-                parent_session_id: parent_session_id.map(str::to_owned),
-                notification_sequence: 0,
-                created_at: now,
-                absolute_expires_at: None,
-                last_active_at: now,
-                expires_at,
-            };
-            let claim = db
-                .collection::<McpSessionSlot>(MCP_SESSION_SLOT_COLLECTION)
-                .find_one_and_update(
-                    doc! {
-                        "_id": &slot_id,
-                        "$or": [
-                            { "expires_at": { "$lte": bson::DateTime::from_chrono(now) } },
-                            { "session_id": &storage_id },
-                        ],
-                    },
-                    doc! { "$set": {
-                        "user_id": user_id,
-                        "session_id": &storage_id,
-                        "slot": slot as i32,
-                        "expires_at": bson::DateTime::from_chrono(expires_at),
-                    }},
-                )
-                .upsert(true)
-                .return_document(ReturnDocument::After)
-                .session(&mut transaction)
-                .await;
-            match claim {
-                Ok(Some(_)) => {}
-                Ok(None) => {
-                    transaction.abort_transaction().await?;
-                    continue;
-                }
-                Err(error) if is_duplicate_key_error(&error) => {
-                    let _ = transaction.abort_transaction().await;
-                    continue;
-                }
-                Err(error) => {
-                    let _ = transaction.abort_transaction().await;
-                    return Err(error);
-                }
-            }
-            if storage_id == session_id {
-                super::mcp_session_storage::fence_activation(db, &mut transaction).await?;
-            }
-            if let Err(error) =
-                transaction_result(fence_in_session(db, user_id, &mut transaction).await)
-            {
-                let _ = transaction.abort_transaction().await;
-                return Err(error);
-            }
-            if let Err(error) = db
-                .collection::<McpSessionRecord>(MCP_SESSION_COLLECTION)
-                .insert_one(&record)
-                .session(&mut transaction)
-                .await
-            {
-                let _ = transaction.abort_transaction().await;
-                return Err(error);
-            }
-            transaction.commit_transaction().await?;
-            self.hydrate(record);
-            return Ok(Some(session_id));
-        }
-        self.replace_oldest_idle_session(
+        let now = Utc::now();
+        let mut transaction = db.client().start_session().await?;
+        transaction.start_transaction().await?;
+        // Pick a candidate from one snapshot. The conditional upsert remains
+        // authoritative if another replica claims the slot concurrently.
+        let occupied = storage::occupied_slots(
+            db,
+            &mut transaction,
             user_id,
+            bson::DateTime::from_chrono(now),
+        )
+        .await?;
+        let slot = (0..MAX_PER_USER_SESSIONS as i32)
+            .filter(|n| !occupied.contains(n))
+            .choose(&mut rand::thread_rng());
+        let Some(slot) = slot else {
+            transaction.abort_transaction().await?;
+            return self
+                .replace_oldest_idle_session(
+                    user_id,
+                    proxy_authorized,
+                    session_fallback_allowed,
+                    parent_session_id,
+                )
+                .await;
+        };
+        let expires_at = now + chrono::Duration::seconds(MCP_SESSION_MAX_IDLE_SECS as i64);
+        let session_id = uuid::Uuid::new_v4().to_string();
+        let slot_id = format!("{user_id}:{slot}");
+        let storage_id = storage::issuance_key(db, &mut transaction, &session_id).await?;
+        let record = McpSessionRecord {
+            id: storage_id.clone(),
+            user_id: user_id.to_string(),
+            client_info: None,
+            activated_service_ids: Vec::new(),
             proxy_authorized,
             session_fallback_allowed,
-            parent_session_id,
-        )
-        .await
+            parent_session_id: parent_session_id.map(str::to_owned),
+            notification_sequence: 0,
+            created_at: now,
+            absolute_expires_at: None,
+            last_active_at: now,
+            expires_at,
+        };
+        if let Err(error) = db
+            .collection::<McpSessionSlot>(MCP_SESSION_SLOT_COLLECTION)
+            .update_one(
+                doc! {
+                    "_id": &slot_id,
+                    "$or": [
+                        { "expires_at": { "$lte": bson::DateTime::from_chrono(now) } },
+                        { "session_id": &storage_id },
+                    ],
+                },
+                doc! { "$set": {
+                    "user_id": user_id,
+                    "session_id": &storage_id,
+                    "slot": slot,
+                    "expires_at": bson::DateTime::from_chrono(expires_at),
+                }},
+            )
+            .upsert(true)
+            .session(&mut transaction)
+            .await
+        {
+            let _ = transaction.abort_transaction().await;
+            return Err(storage::claim_error(error));
+        }
+        if storage_id == session_id {
+            storage::fence_activation(db, &mut transaction).await?;
+        }
+        if let Err(error) =
+            transaction_result(fence_in_session(db, user_id, &mut transaction).await)
+        {
+            let _ = transaction.abort_transaction().await;
+            return Err(error);
+        }
+        if let Err(error) = db
+            .collection::<McpSessionRecord>(MCP_SESSION_COLLECTION)
+            .insert_one(&record)
+            .session(&mut transaction)
+            .await
+        {
+            let _ = transaction.abort_transaction().await;
+            return Err(error);
+        }
+        transaction.commit_transaction().await?;
+        self.hydrate(record);
+        Ok(Some(session_id))
     }
 
     /// At capacity, replace one idle session atomically with its admission slot.
@@ -272,6 +301,71 @@ impl McpSessionStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // A slow database can exhaust a creator's wait budget, which callers see
+    // as a retryable 429. Retry only that outcome, as a client would.
+    async fn create_retrying(store: &McpSessionStore, owner: &str) -> Option<String> {
+        for _ in 0..100 {
+            match store.create(owner).await {
+                Ok(id) => return id,
+                Err(error) => {
+                    match crate::services::api_key_mutation_service::map_transaction_error(error) {
+                        AppError::ServiceConcurrencyLimited => {
+                            tokio::time::sleep(Duration::from_millis(10)).await;
+                        }
+                        other => panic!("unexpected session admission error: {other}"),
+                    }
+                }
+            }
+        }
+        panic!("session admission kept exhausting its wait budget");
+    }
+
+    #[tokio::test]
+    async fn concurrent_session_admission_fills_each_slot_once() {
+        use crate::test_utils::connect_transaction_test_database;
+        use futures::{TryStreamExt, future::join_all};
+        use std::collections::HashSet;
+
+        let db = connect_transaction_test_database("mcp_concurrent_admission").await;
+        let owner = uuid::Uuid::new_v4().to_string();
+        let stores = [
+            McpSessionStore::with_db(db.clone()),
+            McpSessionStore::with_db(db.clone()),
+        ];
+        let results = join_all(
+            (0..MAX_PER_USER_SESSIONS).map(|i| create_retrying(&stores[i % stores.len()], &owner)),
+        )
+        .await;
+        let ids: HashSet<_> = results
+            .into_iter()
+            .map(|result| result.expect("available slot"))
+            .collect();
+        assert_eq!(ids.len(), MAX_PER_USER_SESSIONS);
+        assert_eq!(stores[0].create(&owner).await.unwrap(), None);
+
+        let sessions: HashSet<_> = db
+            .collection::<McpSessionRecord>(MCP_SESSION_COLLECTION)
+            .find(doc! {"user_id": &owner})
+            .await
+            .unwrap()
+            .map_ok(|session| session.id)
+            .try_collect()
+            .await
+            .unwrap();
+        let slots: HashSet<_> = db
+            .collection::<McpSessionSlot>(MCP_SESSION_SLOT_COLLECTION)
+            .find(doc! {"user_id": &owner})
+            .await
+            .unwrap()
+            .map_ok(|slot| slot.session_id)
+            .try_collect()
+            .await
+            .unwrap();
+        assert_eq!(sessions, ids);
+        assert_eq!(slots, ids);
+        db.drop().await.unwrap();
+    }
 
     #[tokio::test]
     async fn durable_admission_refuses_account_erasure_without_creating_or_replacing_a_session() {

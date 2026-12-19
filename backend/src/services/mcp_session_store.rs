@@ -1,5 +1,5 @@
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
@@ -31,8 +31,11 @@ pub struct McpSession {
     pub notification_tx: Option<mpsc::Sender<serde_json::Value>>,
 }
 
+type AdmissionLocks = Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>;
+
 #[derive(Clone)]
 pub struct McpSessionStore {
+    admission_locks: Arc<AdmissionLocks>,
     sessions: Arc<RwLock<HashMap<String, McpSession>>>,
     pending_receivers: Arc<RwLock<HashMap<String, mpsc::Receiver<serde_json::Value>>>>,
     pub(crate) db: Option<mongodb::Database>,
@@ -47,6 +50,18 @@ impl Default for McpSessionStore {
 }
 
 impl McpSessionStore {
+    // Only coalesce local contenders. Separate stores still arbitrate in MongoDB.
+    pub(super) fn admission_lock(&self, user_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut locks = self.admission_locks.lock().expect("MCP admission locks");
+        locks.retain(|_, lock| lock.strong_count() > 0);
+        let entry = locks.entry(user_id.to_owned()).or_default();
+        entry.upgrade().unwrap_or_else(|| {
+            let lock = Arc::new(tokio::sync::Mutex::new(()));
+            *entry = Arc::downgrade(&lock);
+            lock
+        })
+    }
+
     pub fn new() -> Self {
         Self::with_options(
             None,
@@ -85,6 +100,7 @@ impl McpSessionStore {
             "MCP notification poll interval must be positive"
         );
         Self {
+            admission_locks: Arc::default(),
             sessions: Arc::new(RwLock::new(HashMap::new())),
             pending_receivers: Arc::new(RwLock::new(HashMap::new())),
             db,

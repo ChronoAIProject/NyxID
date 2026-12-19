@@ -2754,6 +2754,10 @@ async fn handle_initialize(
                 if matches!(error, crate::errors::AppError::Conflict(_)) {
                     return rpc_error(request.id.clone(), -32000, "Account is unavailable");
                 }
+                if matches!(error, crate::errors::AppError::ServiceConcurrencyLimited) {
+                    tracing::warn!("MCP session admission contention exhausted the wait budget");
+                    return concurrency_limited_response(request.id.clone());
+                }
                 tracing::error!(%error, "Failed to persist MCP session");
                 return rpc_error(request.id.clone(), -32603, "Internal error");
             }
@@ -11994,6 +11998,61 @@ mod tests {
     #[test]
     fn jsonrpc_version_is_2_0() {
         assert_eq!(JSONRPC_VERSION, "2.0");
+    }
+
+    #[tokio::test]
+    async fn initialize_returns_retryable_capacity_error_when_owner_fence_is_held() {
+        use crate::models::mcp_session::{
+            MCP_SESSION_COLLECTION, MCP_SESSION_SLOT_COLLECTION, McpSessionStore,
+        };
+        let db = crate::test_utils::connect_transaction_test_database("mcp_busy_owner").await;
+        let mut state = test_app_state(db.clone());
+        state.mcp_sessions = std::sync::Arc::new(McpSessionStore::with_db(db.clone()));
+        let owner = uuid::Uuid::new_v4().to_string();
+        state.mcp_sessions.create(&owner).await.unwrap().unwrap();
+        let mut held = crate::services::erasure_admission::begin_write(&db, &owner)
+            .await
+            .unwrap();
+        let request = JsonRpcRequest {
+            jsonrpc: JSONRPC_VERSION.into(),
+            id: Some(serde_json::json!(7)),
+            method: "initialize".into(),
+            params: None,
+        };
+        let response = handle_initialize(
+            &state,
+            &owner,
+            &request,
+            false,
+            false,
+            None,
+            None,
+            None,
+            None,
+            None,
+            &TelemetryContext::default(),
+        )
+        .await;
+        held.abort_transaction().await.unwrap();
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(response.headers()["retry-after"], "1");
+        assert!(!response.headers().contains_key("mcp-session-id"));
+        let body = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["id"], 7);
+        assert_eq!(body["error"]["code"], -32000);
+        for name in [MCP_SESSION_COLLECTION, MCP_SESSION_SLOT_COLLECTION] {
+            assert_eq!(
+                db.collection::<bson::Document>(name)
+                    .count_documents(doc! {"user_id": &owner})
+                    .await
+                    .unwrap(),
+                1
+            );
+        }
+        db.drop().await.unwrap();
     }
 
     #[tokio::test]

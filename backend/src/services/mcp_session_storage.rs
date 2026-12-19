@@ -61,7 +61,7 @@ pub(crate) fn keys_for_stored(stored: &str) -> Vec<String> {
 #[derive(Debug)]
 pub(crate) struct ConcurrentMcpClaim;
 
-fn claim_error(error: mongodb::error::Error) -> mongodb::error::Error {
+pub(super) fn claim_error(error: mongodb::error::Error) -> mongodb::error::Error {
     if is_duplicate_key_error(&error) {
         mongodb::error::Error::custom(ConcurrentMcpClaim)
     } else {
@@ -200,15 +200,7 @@ async fn recover_slot(
         )
         .session(&mut *tx)
         .await?;
-    let mut cursor = slots
-        .find(doc! {"user_id":&row.user_id, "expires_at":{"$gt":bson::DateTime::now()}})
-        .session(&mut *tx)
-        .await?;
-    let occupied: std::collections::HashSet<i32> = cursor
-        .stream(&mut *tx)
-        .map_ok(|slot| slot.slot)
-        .try_collect()
-        .await?;
+    let occupied = occupied_slots(db, tx, &row.user_id, bson::DateTime::now()).await?;
     let Some(slot) = (0..MAX_PER_USER_SESSIONS as i32).find(|n| !occupied.contains(n)) else {
         return Ok(false);
     };
@@ -216,6 +208,24 @@ async fn recover_slot(
         doc!{"$set":{"user_id":&row.user_id, "session_id":&row.id, "slot":slot, "expires_at":expires}})
         .upsert(true).session(tx).await.map_err(claim_error)?;
     Ok(true)
+}
+
+pub(super) async fn occupied_slots(
+    db: &Database,
+    tx: &mut ClientSession,
+    user_id: &str,
+    now: bson::DateTime,
+) -> Result<std::collections::HashSet<i32>> {
+    let mut cursor = db
+        .collection::<McpSessionSlot>(SLOTS)
+        .find(doc! {"user_id":user_id, "expires_at":{"$gt":now}})
+        .session(&mut *tx)
+        .await?;
+    cursor
+        .stream(tx)
+        .map_ok(|slot| slot.slot)
+        .try_collect()
+        .await
 }
 
 pub(crate) async fn migrate_batch(db: &Database, after: &mut Option<String>) -> Result<usize> {
