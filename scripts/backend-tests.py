@@ -10,6 +10,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import socket
 import subprocess
@@ -46,6 +47,9 @@ def inventory_identities(inventory):
 
 
 def fixture_records(output):
+    # Nextest may append an ANSI color reset to captured test output. Remove
+    # presentation codes while keeping strict JSON validation of every record.
+    output = re.sub(r"\x1b\[[0-9;]*m", "", output)
     prefix = "NYXID_FIXTURE_METRIC "
     return [json.loads(line.split(prefix, 1)[1]) for line in output.splitlines() if prefix in line]
 
