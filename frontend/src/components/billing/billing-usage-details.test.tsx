@@ -71,6 +71,23 @@ describe("retained and permanent usage", () => {
       expect(summary.querySelector("small")?.textContent).toBe("3 metered units");
     }
   });
+  it("keeps one service in one category when its rows carry a connection slug", () => {
+    const catalog = [
+      { slug: "llm-one", name: "LLM One", inference: { protocol: "openai" } },
+      { slug: "connected-app", name: "Connected App", inference: null },
+    ] as unknown as Parameters<typeof ServiceUsage>[0]["catalog"];
+    const rows = [
+      billingRow({ service_id: "catalog-llm", service_slug: "llm-one", metric: "input_tokens" }),
+      billingRow({ service_id: "catalog-llm", service_slug: "my-llm-connection", metric: "requests" }),
+      billingRow({ service_id: "catalog-app", service_slug: "connected-app" }),
+    ];
+    const { container } = render(<ServiceUsage catalog={catalog} rows={rows} />);
+    const headings = Array.from(container.querySelectorAll("h4"), (node) => node.textContent);
+    expect(headings).toEqual(["AI models1 service", "Connected apps1 service"]);
+    expect(Array.from(container.querySelectorAll(".expandable-name strong"), (node) => node.textContent).sort())
+      .toEqual(["Connected App", "LLM One"]);
+    expect(screen.queryByText("my llm connection")).not.toBeInTheDocument();
+  });
   it("does not display zero allowance units when older units were not retained", () => {
     render(<AllowanceFunding rows={[billingRow({ detail_retained: false, allowance_quantity: 0 })]} />);
     expect(screen.getByText("Unavailable")).toBeInTheDocument();

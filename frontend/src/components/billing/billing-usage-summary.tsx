@@ -3,7 +3,7 @@ import { useUiTranslation } from "@/i18n/use-ui-translation";
 import { Card } from "@/components/ui/card";
 import type { BillingUsageRow } from "@/schemas/billing";
 import { number, creditsLabel, creditsSumLabel } from "@/lib/billing-display";
-import { metricTotals } from "@/lib/billing-usage";
+import { metricTotals, serviceKey } from "@/lib/billing-usage";
 
 export function BillingUsageSummary({ rows, compact = false }: { rows: BillingUsageRow[]; compact?: boolean }) {
   const { t } = useUiTranslation();
@@ -53,10 +53,7 @@ export function BillingUsageSummary({ rows, compact = false }: { rows: BillingUs
           <div>
             <dt>{t("Services used")}</dt>
             <dd>
-              {
-                new Set(rows.map((row) => row.service_id ?? row.service_slug))
-                  .size
-              }
+              {new Set(rows.map(serviceKey)).size}
             </dd>
           </div>
           <div>

@@ -2,7 +2,7 @@ import { appI18n } from "@/i18n";
 import { afterEach, describe, expect, it } from "vitest";
 import { billingRow } from "@/test/billing-fixture";
 import { billingUsageRowSchema } from "@/schemas/billing";
-import { groupRows, metricFamily, usageStatus } from "./billing-usage";
+import { groupRows, metricFamily, serviceSlugResolver, usageStatus } from "./billing-usage";
 
 it("groups usage by service operation and labels base-priced requests", () => {
   const catalog = [{ slug: "api-twitter", name: "X", inference: null }];
@@ -109,5 +109,27 @@ describe.each([
     expect(groupRows([], rows, "operation").map(group => group.name)).toEqual(
       expect.arrayContaining([`example llm · ${basePrice}`, "example llm · Active"]),
     );
+  });
+});
+
+describe("service identity across slugs", () => {
+  const catalog = [{ slug: "llm-one", name: "LLM One", inference: null }];
+  const catalogRow = billingUsageRowSchema.parse(billingRow({ service_id: "svc-1", service_slug: "llm-one" }));
+  const connectionRow = billingUsageRowSchema.parse(billingRow({ service_id: "svc-1", service_slug: "a-connection" }));
+
+  it("names a service after the slug the catalog knows, whichever row comes first", () => {
+    for (const rows of [[connectionRow, catalogRow], [catalogRow, connectionRow]]) {
+      const groups = groupRows(catalog, rows, "service");
+      expect(groups.map((group) => [group.key, group.name, group.slug, group.rows.length])).toEqual([
+        ["svc-1", "LLM One", "llm-one", 2],
+      ]);
+    }
+  });
+
+  it("chooses the same slug for every row of a service the catalog does not list", () => {
+    const other = billingUsageRowSchema.parse(billingRow({ service_id: "svc-2", service_slug: "zeta" }));
+    const alias = billingUsageRowSchema.parse(billingRow({ service_id: "svc-2", service_slug: "alpha" }));
+    const slugOf = serviceSlugResolver([], [other, alias]);
+    expect([slugOf(other), slugOf(alias)]).toEqual(["alpha", "alpha"]);
   });
 });
