@@ -14,6 +14,7 @@ export function BillingUsageSummary({ rows, compact = false }: { rows: BillingUs
     "allowance_credits_micros",
   ]);
   const tokenTotal = metrics.get("tokens");
+  const requests = metrics.get("requests");
   const images = metrics.get("images");
   const bytes = metrics.get("bytes");
   if (compact) return <Card data-usage-summary="compact" className="flex flex-wrap gap-6 p-4">
@@ -44,7 +45,8 @@ export function BillingUsageSummary({ rows, compact = false }: { rows: BillingUs
       <div className="summary-family">
         <h3>{t(BILLING_FIELD_LABELS.activity)}</h3>
         <strong>
-          {number(metrics.get("requests") ?? 0)} <small>{t("requests")}</small>
+          {requests === undefined ? "—" : number(requests)}{" "}
+          <small>{requests === undefined ? t("Not metered") : t("requests")}</small>
         </strong>
         <p>{t("Metered requests")}</p>
         <dl>
