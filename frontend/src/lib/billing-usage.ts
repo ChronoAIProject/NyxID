@@ -17,6 +17,38 @@ export const dimensions: Record<Dimension, string> = {
   get layer() { return translateUi("Billing layer"); },
   get metric() { return translateUi("Metric"); },
 };
+/** One service's identity across usage rows: its id, else its slug. */
+export function serviceKey(row: BillingUsageRow) {
+  return row.service_id ?? row.service_slug ?? "unknown";
+}
+
+/**
+ * Rows of one service can carry different slugs: the catalog slug, or the
+ * slug of the connection the call came in on. Resolve one slug per service so
+ * its name and category agree on every row: a slug the catalog knows wins,
+ * then the alphabetically first.
+ */
+export function serviceSlugResolver(
+  catalog: BillingCatalog,
+  rows: readonly BillingUsageRow[],
+) {
+  const known = new Set(catalog.map((entry) => entry.slug));
+  const chosen = new Map<string, string>();
+  for (const row of rows) {
+    const slug = row.service_slug;
+    if (!slug) continue;
+    const key = serviceKey(row);
+    const current = chosen.get(key);
+    if (
+      current === undefined ||
+      (known.has(slug) && !known.has(current)) ||
+      (known.has(slug) === known.has(current) && slug < current)
+    )
+      chosen.set(key, slug);
+  }
+  return (row: BillingUsageRow) => chosen.get(serviceKey(row)) ?? null;
+}
+
 export function groupRows(
   catalog: BillingCatalog,
   rows: BillingUsageRow[],
@@ -24,15 +56,16 @@ export function groupRows(
 ) {
   const groups = new Map<
     string,
-    { key: string; name: string; rows: BillingUsageRow[] }
+    { key: string; name: string; slug: string | null; rows: BillingUsageRow[] }
   >();
+  const slugOf = serviceSlugResolver(catalog, rows);
   for (const row of rows) {
     const detailSuffix = row.detail_retained === false ? ":older-than-30-days" : "";
     const key =
       dimension === "service"
-        ? `${row.service_id ?? row.service_slug ?? "unknown"}${detailSuffix}`
+        ? `${serviceKey(row)}${detailSuffix}`
         : dimension === "operation"
-          ? `${row.service_id ?? row.service_slug ?? "unknown"}:${row.operation ?? ""}${detailSuffix}`
+          ? `${serviceKey(row)}:${row.operation ?? ""}${detailSuffix}`
           : dimension === "agent"
             ? row.org_channel_guest
               ? `org-channel:${row.org_channel_guest.channel_id}`
@@ -45,12 +78,12 @@ export function groupRows(
     const olderLabel = row.detail_retained === false ? ` · ${translateUi("Older than 30 days")}` : "";
     const name =
       dimension === "service"
-        ? `${serviceName(catalog, row.service_slug)}${olderLabel}`
+        ? `${serviceName(catalog, slugOf(row))}${olderLabel}`
         : dimension === "operation"
           ? row.detail_retained === false
-            ? `${serviceName(catalog, row.service_slug)}${olderLabel}`
+            ? `${serviceName(catalog, slugOf(row))}${olderLabel}`
             : translateUi("{{service}} · {{operation}}", {
-                service: serviceName(catalog, row.service_slug),
+                service: serviceName(catalog, slugOf(row)),
                 operation: row.operation ?? translateUi("Base price"),
               })
           : dimension === "agent"
@@ -67,7 +100,7 @@ export function groupRows(
               : dimension === "layer"
                 ? `${layerName(row.layer)}${olderLabel}`
                 : `${billingMetricLabel(row.metric)}${olderLabel}`;
-    const group = groups.get(key) ?? { key, name, rows: [] };
+    const group = groups.get(key) ?? { key, name, slug: slugOf(row), rows: [] };
     group.rows.push(row);
     groups.set(key, group);
   }

@@ -18,6 +18,8 @@ import {
   metricFamily,
   usageStatus,
   quantitySummary,
+  serviceKey,
+  serviceSlugResolver,
   type Dimension,
 } from "@/lib/billing-usage";
 
@@ -285,21 +287,17 @@ export function ServiceUsage({
   rows: BillingUsageRow[];
 }) {
   const { t } = useUiTranslation();
-  const categories = [
-    ...new Set(
-      rows.map((row) => serviceCategory(catalog, row.service_slug ?? "")),
-    ),
-  ].sort();
+  const slugOf = serviceSlugResolver(catalog, rows);
+  const categoryOf = (row: BillingUsageRow) =>
+    serviceCategory(catalog, slugOf(row) ?? "");
+  const categories = [...new Set(rows.map(categoryOf))].sort();
   if (!rows.length)
     return <p className="empty-inline">{t("No usage in this period.")}</p>;
   return (
     <div className="service-categories">
       {categories.map((category) => {
-        const categoryRows = rows.filter(
-          (row) =>
-            serviceCategory(catalog, row.service_slug ?? "") === category,
-        );
-        const serviceCount = new Set(categoryRows.map((row) => row.service_id ?? row.service_slug ?? "unknown")).size;
+        const categoryRows = rows.filter((row) => categoryOf(row) === category);
+        const serviceCount = new Set(categoryRows.map(serviceKey)).size;
         return (
           <section className="service-category" key={category}>
             <h4>
