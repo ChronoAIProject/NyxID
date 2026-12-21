@@ -97,6 +97,12 @@ export function creditsSumLabel(
   rows: readonly BillingUsageRow[],
   fields: readonly CreditField[],
 ): CreditsLabel {
+  if (
+    fields.some((field) => field !== "estimated_credits_micros") &&
+    rows.some((row) => row.funding_pending)
+  ) {
+    return { text: translateUi("Pending"), partial: false, unknown: 0 };
+  }
   let sum = 0n;
   let unknown = 0;
   for (const field of fields) {
