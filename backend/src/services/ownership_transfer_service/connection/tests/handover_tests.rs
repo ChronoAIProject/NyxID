@@ -1,5 +1,6 @@
 use super::*;
 use crate::{
+    handlers::{assistant_team, keys},
     models::{
         trigger::{Trigger, TriggerDelivery, TriggerStatus, TriggerVerification},
         trigger_schedule::{DeliverTo, ThreadPolicy, TriggerSource},
@@ -24,13 +25,17 @@ struct Bundle {
 use crate::services::{connect_link_service as links, ownership_transfer_service::reconnect as rc};
 
 impl Bundle {
-    async fn dropped(&self) -> (String, String) {
+    async fn restrict_grant(&self) {
         let f = &self.f;
         f.state.db.collection::<Document>(AGENTS).update_one(doc!{"_id":&self.agent},doc!{"$set":{
             format!("guest_access.{}",f.svc.id):"read",
             format!("operation_scopes.{}",f.svc.id):{"revision":3_i64,"catalog_service_id":&f.svc.catalog_service_id,"operations":[]},
             format!("guest_operation_scopes.{}",f.svc.id):{"revision":2_i64,"catalog_service_id":&f.svc.catalog_service_id,"operations":[]}
         }}).await.unwrap();
+    }
+
+    async fn dropped(&self) -> (String, String) {
+        self.restrict_grant().await;
         self.accept_without_connection().await
     }
 
@@ -285,6 +290,163 @@ async fn reconnect_hosted_oauth_and_device_retry_denial_grace_and_recovery() {
 }
 
 #[tokio::test]
+async fn deleting_granted_connection_clears_specialist_access() {
+    let b = Box::pin(Bundle::new(1)).await;
+    b.restrict_grant().await;
+    let f = &b.f;
+    let id = &f.svc.id;
+    assert_grant_views(f, &f.owner, &b.agent, Some(id)).await;
+    delete_connection(f, &f.owner, id).await;
+    assert_grant_removed(f, &b.agent).await;
+}
+
+#[tokio::test]
+async fn connection_transfer_removes_grant_from_retained_specialist() {
+    let b = Box::pin(Bundle::new(1)).await;
+    b.restrict_grant().await;
+    let f = &b.f;
+    assert_grant_views(f, &f.owner, &b.agent, Some(&f.svc.id)).await;
+    let (_, _, invitation) = f.invite().await;
+    f.accept(&invitation).await.unwrap();
+    assert_grant_removed(f, &b.agent).await;
+}
+
+#[tokio::test]
+async fn physical_connection_delete_removes_specialist_grant() {
+    let b = Box::pin(Bundle::new(1)).await;
+    b.restrict_grant().await;
+    let f = &b.f;
+    let result = crate::services::service_history::collection::<UserService>(&f.state.db, SERVICES)
+        .delete_many(doc! {"user_id":&f.owner, "_id":&f.svc.id})
+        .await
+        .unwrap();
+    assert_eq!(result.deleted_count, 1);
+    assert_grant_removed(f, &b.agent).await;
+}
+
+async fn assert_grant_removed(f: &Fixture, specialist: &str) {
+    let id = &f.svc.id;
+    assert_grant_views(f, &f.owner, specialist, None).await;
+    let agent = team::live_specialist(&f.state.db, &f.owner, specialist)
+        .await
+        .unwrap();
+    assert!(agent.grants.service_ids.is_empty());
+    assert!(!agent.guest_access.contains_key(id));
+    assert!(!agent.operation_scopes.contains_key(id));
+    assert!(!agent.guest_operation_scopes.contains_key(id));
+    assert_eq!(agent.operation_scope_revisions[id], 4);
+    assert_eq!(agent.guest_operation_scope_revisions[id], 3);
+}
+
+async fn delete_connection(f: &Fixture, owner: &str, id: &str) {
+    let Json(result) = Box::pin(keys::delete_key(
+        State(f.state.clone()),
+        test_utils::test_auth_user(owner),
+        Default::default(),
+        Path(id.to_owned()),
+        Query(Default::default()),
+    ))
+    .await
+    .unwrap();
+    assert!(result.deleted);
+}
+
+async fn assert_grant_views(f: &Fixture, owner: &str, agent: &str, expected: Option<&str>) {
+    flags::set_platform_override(
+        &f.state.db,
+        flags::NYXAGENT_ENGINE_FLAG_KEY,
+        &flags::FlagTarget::Global,
+        true,
+        owner,
+    )
+    .await
+    .unwrap();
+    let state = State(f.state.clone());
+    let auth = test_utils::test_auth_user(owner);
+    let Json(details) = Box::pin(assistant_team::get_agent(
+        state.clone(),
+        auth.clone(),
+        Path(agent.to_owned()),
+    ))
+    .await
+    .unwrap();
+    let slugs: Vec<_> = expected.iter().map(|_| &f.svc.slug).collect();
+    assert_eq!(details["agent"]["services"], serde_json::json!(slugs));
+    let Json(ordinary) = Box::pin(assistant_team::agent_operations(
+        state.clone(),
+        auth.clone(),
+        Path(agent.to_owned()),
+    ))
+    .await
+    .unwrap();
+    let Json(guest) = Box::pin(assistant_team::guest_operations(
+        state,
+        auth,
+        Path(agent.to_owned()),
+    ))
+    .await
+    .unwrap();
+    for options in [ordinary, guest] {
+        assert_eq!(options.len(), usize::from(expected.is_some()));
+        if let Some(id) = expected {
+            assert_eq!(options[0].service_id, id);
+            assert!(!options[0].all_operations);
+        }
+    }
+}
+
+#[tokio::test]
+async fn reconnect_existing_then_delete_then_hosted_replaces_specialist_grant() {
+    let b = Box::pin(Bundle::new(1)).await;
+    let (i, s) = b.dropped().await;
+    let f = &b.f;
+    let db = &f.state.db;
+    let mine = destination_connection(f).await;
+    let review = b.review_slot(&i, &s).await.unwrap();
+    let agent = review["grants"][0]["specialist"].as_str().unwrap();
+    let trigger = review["automations"][0].as_str().unwrap();
+    let version = review["choices"][0]["version"].as_str().unwrap();
+    b.confirm_slot(&i, &s, version, Some(mine.id.clone()))
+        .await
+        .unwrap();
+    assert_grant_views(f, &f.recipient, agent, Some(&mine.id)).await;
+    delete_connection(f, &f.recipient, &mine.id).await;
+    let reopened = b.review_slot(&i, &s).await.unwrap();
+    assert_ne!(review["version"], reopened["version"]);
+    assert!(reopened["choices"].as_array().unwrap().is_empty());
+    let link = b.mint(&i, &s).await;
+    let links::CompleteResult::Completed(view) = b.complete_slot(&link).await.unwrap() else {
+        panic!("expected hosted completion")
+    };
+    let replacement = view.link.completed_user_service_id.unwrap();
+    assert_ne!(replacement, mine.id);
+    assert_grant_views(f, &f.recipient, agent, Some(&replacement)).await;
+    let moved = team::live_specialist(db, &f.recipient, agent)
+        .await
+        .unwrap();
+    assert_eq!(moved.grants.service_ids, std::slice::from_ref(&replacement));
+    assert_eq!(moved.guest_access[&replacement].as_str(), "read");
+    assert!(moved.operation_scopes[&replacement].operations.is_empty());
+    assert!(
+        moved.guest_operation_scopes[&replacement]
+            .operations
+            .is_empty()
+    );
+    assert!(!moved.guest_access.contains_key(&mine.id));
+    assert!(!moved.operation_scopes.contains_key(&mine.id));
+    assert!(!moved.guest_operation_scopes.contains_key(&mine.id));
+    assert_eq!(moved.operation_scope_revisions[&mine.id], 2);
+    assert_eq!(moved.guest_operation_scope_revisions[&mine.id], 2);
+    assert_eq!(
+        db.collection::<Document>(TRIGGERS)
+            .count_documents(doc! {"_id":trigger,"user_service_id":&replacement})
+            .await
+            .unwrap(),
+        1
+    );
+}
+
+#[tokio::test]
 async fn reconnect_deletion_reopens_and_drops_missing_automation() {
     let b = Box::pin(Bundle::new(1)).await;
     let (i, s) = b.dropped().await;
@@ -303,20 +465,38 @@ async fn reconnect_deletion_reopens_and_drops_missing_automation() {
     let links::CompleteResult::Completed(view) = b.complete_slot(&first).await.unwrap() else {
         panic!("completion")
     };
+    let agent = before["grants"][0]["specialist"].as_str().unwrap();
+    let previous = view.link.completed_user_service_id.unwrap();
+    db.collection::<Document>(SERVICES)
+        .update_one(doc! {"_id":&previous}, doc! {"$set":{"is_active":false}})
+        .await
+        .unwrap();
+    assert_grant_views(f, &f.recipient, agent, Some(&previous)).await;
+    // Simulate a deletion from before grant cleanup was introduced.
     db.collection::<Document>(SERVICES)
         .update_one(
-            doc! {"_id":&view.link.completed_user_service_id},
-            doc! {"$set":{"is_active":false,"deleted_at":bson::DateTime::now()}},
+            doc! {"_id":&previous},
+            doc! {"$set":{"deleted_at":bson::DateTime::now()}},
         )
         .await
         .unwrap();
+    assert_grant_views(f, &f.recipient, agent, None).await;
     let reopened = b.review_slot(&i, &s).await.unwrap();
     assert_ne!(after["version"], reopened["version"]);
     let second = b.mint(&i, &s).await;
-    assert!(matches!(
-        b.complete_slot(&second).await,
-        Ok(links::CompleteResult::Completed(_))
-    ));
+    let links::CompleteResult::Completed(view) = b.complete_slot(&second).await.unwrap() else {
+        panic!("expected hosted completion")
+    };
+    let moved = team::live_specialist(db, &f.recipient, agent)
+        .await
+        .unwrap();
+    assert_eq!(
+        moved.grants.service_ids,
+        [view.link.completed_user_service_id.unwrap()]
+    );
+    assert!(!moved.operation_scopes.contains_key(&previous));
+    assert!(!moved.guest_operation_scopes.contains_key(&previous));
+    assert!(!moved.guest_access.contains_key(&previous));
 }
 
 #[tokio::test]
@@ -995,7 +1175,20 @@ impl Bundle {
 #[tokio::test]
 async fn combined_maps_grants_bot_and_paused_automation_and_replays() {
     let b = Box::pin(Bundle::new(1)).await;
+    b.restrict_grant().await;
     let f = &b.f;
+    let mut retained = team::live_specialist(&f.state.db, &f.owner, &b.agent)
+        .await
+        .unwrap();
+    retained.id = id();
+    retained.name = "retained".into();
+    retained.home_conversation_id = None;
+    f.state
+        .db
+        .collection::<crate::models::assistant_agent::AssistantAgent>(AGENTS)
+        .insert_one(&retained)
+        .await
+        .unwrap();
     let invitation = b.offer().await;
     let response = b.accept(&invitation).await.unwrap();
     let receipt = response.handover.unwrap();
@@ -1018,6 +1211,20 @@ async fn combined_maps_grants_bot_and_paused_automation_and_replays() {
         .unwrap()
         .unwrap();
     assert_eq!(agent.grants.service_ids, vec![moved.id.clone()]);
+    assert_eq!(agent.guest_access[&moved.id].as_str(), "read");
+    assert!(agent.operation_scopes[&moved.id].operations.is_empty());
+    assert!(
+        agent.guest_operation_scopes[&moved.id]
+            .operations
+            .is_empty()
+    );
+    assert_grant_removed(f, &retained.id).await;
+    let archived = team::specialist(&f.state.db, &f.owner, &b.agent)
+        .await
+        .unwrap();
+    assert!(archived.destroyed_at.is_some());
+    assert_eq!(archived.operation_scopes[&f.svc.id].revision, 3);
+    assert_eq!(archived.guest_operation_scopes[&f.svc.id].revision, 2);
     assert_ne!(agent.id, b.agent);
     let t = f
         .state

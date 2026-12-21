@@ -395,6 +395,11 @@ pub async fn delete_service_endpoint(
         crate::services::service_history::collection::<bson::Document>(&db, USER_SERVICES)
             .update_many(doc! { "_id": { "$in": &service_ids }, "user_id": &owner, "endpoint_id": &endpoint_id, "deleted_at": null },
                 doc! { "$set": { "deleted_at": bson::DateTime::from_chrono(Utc::now()), "is_active": false } }).session(&mut *session).await?;
+        super::api_key_mutation_service::transaction_result(
+            Box::pin(super::assistant_team_service::remove_deleted_connections(
+                &db, session, &service_ids, None,
+            )).await,
+        )?;
         Ok(())
     }).await.map_err(crate::services::api_key_mutation_service::map_transaction_error)?;
     Ok(())
