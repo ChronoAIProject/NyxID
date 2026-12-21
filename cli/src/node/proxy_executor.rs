@@ -1,5 +1,6 @@
 use base64::Engine;
 use futures::StreamExt;
+#[path = "proxy_executor/protocol.rs"]
 mod protocol;
 #[cfg(test)]
 use nyxid_cloud_auth::aws_sigv4::{self, AwsCredentials};

@@ -1,8 +1,8 @@
+use super::super::credential_store::ServiceCredential;
 use super::{
     NodeMetrics, NodeWsMessage, extract_response_headers, proxy_error_response, send_ws_message,
     with_sensitive_header,
 };
-use crate::node::credential_store::ServiceCredential;
 use base64::Engine;
 use nyxid_cloud_auth::aws_sigv4::{self, AwsCredentials};
 use nyxid_service_adapters::ifttt;
