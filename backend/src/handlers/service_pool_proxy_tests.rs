@@ -193,6 +193,7 @@ async fn try_call(fixture: &Fixture, body: &'static str) -> crate::errors::AppRe
         .uri("/api/v1/proxy/s/review-route/perform")
         .header("content-type", "application/json")
         .header("x-trace-id", "review-request")
+        .header("Idempotency-Key", "review-attempt")
         .body(Body::from(body))
         .unwrap();
     request
@@ -230,6 +231,9 @@ async fn pool_proxy_retries_429_replays_body_and_respects_cooldown() {
         assert_eq!(requests.len(), 1);
         assert_eq!(requests[0].method, Method::POST);
         assert_eq!(requests[0].body, "{\"value\":7}");
+        let mut keys = requests[0].headers.get_all("idempotency-key").iter();
+        assert!(keys.next().is_some_and(|value| value == "review-attempt"));
+        assert!(keys.next().is_none());
         assert_eq!(requests[0].headers["x-trace-id"], "review-request");
         assert_eq!(requests[0].headers["content-type"], "application/json");
     }

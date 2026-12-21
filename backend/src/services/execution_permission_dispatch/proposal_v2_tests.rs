@@ -1082,6 +1082,11 @@ async fn external_async_requires_nyxid_header_with_optional_dedupe_and_never_for
                 request
                     .headers_mut()
                     .insert("idempotency-key", "explicit-occurrence".parse().unwrap());
+                if kind == "slug" {
+                    request
+                        .headers_mut()
+                        .append("idempotency-key", "explicit-occurrence".parse().unwrap());
+                }
             }
             request
                 .headers_mut()
@@ -1100,6 +1105,15 @@ async fn external_async_requires_nyxid_header_with_optional_dedupe_and_never_for
             let pending = row(&f).await;
             assert!((pending.expires_at - pending.created_at).num_seconds() > 10);
             assert!(v2::proposal(&pending).unwrap().background_allowed);
+            if kind == "slug" {
+                assert!(
+                    !v2::proposal(&pending)
+                        .unwrap()
+                        .review
+                        .inputs
+                        .contains("explicit-occurrence")
+                );
+            }
             assert!(v2::proposal(&pending).unwrap().waiter_until.is_none());
             assert!(f.server.received_requests().await.unwrap().is_empty());
             let approved = proposals::decide(
@@ -1117,6 +1131,11 @@ async fn external_async_requires_nyxid_header_with_optional_dedupe_and_never_for
             assert!(result.result_available);
             let calls = f.server.received_requests().await.unwrap();
             assert_eq!(calls.len(), 1);
+            if kind == "slug" {
+                let keys = calls[0].headers.get_all("idempotency-key");
+                assert_eq!(keys.iter().count(), usize::from(idempotency));
+                assert!(keys.iter().all(|value| value == "explicit-occurrence"));
+            }
             assert!(!calls[0].headers.contains_key("x-nyxid-approval-mode"));
             assert!(
                 !calls[0]

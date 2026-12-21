@@ -878,6 +878,62 @@ fn is_allowed_forward_header(name_lower: &str) -> bool {
     ALLOWED_FORWARD_HEADERS.contains(&name_lower) || is_allowed_forward_header_prefix(name_lower)
 }
 
+pub(crate) fn normalize_idempotency_key(headers: &mut http::HeaderMap) -> AppResult<()> {
+    let mut values = headers.get_all("idempotency-key").iter();
+    let Some(first) = values.next() else {
+        return Ok(());
+    };
+    if values.any(|value| value.as_bytes() != first.as_bytes()) {
+        return Err(AppError::ValidationError(
+            "Conflicting Idempotency-Key headers".into(),
+        ));
+    }
+    // Both the node frame and the encrypted approval payload use strings.
+    // Refuse unrepresentable bytes instead of dispatching an unkeyed request.
+    std::str::from_utf8(first.as_bytes())
+        .map_err(|_| AppError::ValidationError("Invalid Idempotency-Key header".into()))?;
+    let mut key = first.clone();
+    key.set_sensitive(true);
+    headers.insert("idempotency-key", key);
+    Ok(())
+}
+
+pub(crate) fn prepare_idempotency_defaults(
+    target: &mut ProxyTarget,
+    headers: &http::HeaderMap,
+) -> AppResult<()> {
+    if credential_header_name(target)
+        .is_some_and(|name| name.eq_ignore_ascii_case("idempotency-key"))
+    {
+        return Err(AppError::ValidationError(
+            "Idempotency-Key cannot be used for credential injection".into(),
+        ));
+    }
+    let Some(key) = headers.get("idempotency-key") else {
+        // A static default would give unrelated requests the same identity.
+        let keep =
+            |header: &DefaultRequestHeader| !header.name.eq_ignore_ascii_case("idempotency-key");
+        target.catalog_default_headers.retain(keep);
+        target.user_service_default_headers.retain(keep);
+        return Ok(());
+    };
+    if target
+        .catalog_headers()
+        .iter()
+        .chain(&target.user_service_default_headers)
+        .any(|header| {
+            !header.overridable
+                && header.name.eq_ignore_ascii_case("idempotency-key")
+                && header.value.as_bytes() != key.as_bytes()
+        })
+    {
+        return Err(AppError::ValidationError(
+            "Idempotency-Key conflicts with a configured default".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// Collect caller headers admitted by the shared downstream HTTP policy.
 ///
 /// Header names are normalized by `HeaderMap`, matching remains
@@ -921,10 +977,12 @@ pub(crate) fn collect_forward_headers_with_defaults(
             if name_lower == "tracestate" && !tracestate_valid {
                 return None;
             }
-            value
-                .to_str()
-                .ok()
-                .map(|value| (name.to_string(), value.to_string()))
+            let text = if name_lower == "idempotency-key" {
+                std::str::from_utf8(value.as_bytes()).ok()?
+            } else {
+                value.to_str().ok()?
+            };
+            Some((name_lower, text.to_owned()))
         })
         .collect()
 }
@@ -12194,6 +12252,79 @@ mod tests {
             .collect();
         assert_eq!(operation_headers.len(), 1);
         assert_eq!(operation_headers[0].1, "Catalog.Write");
+    }
+
+    #[test]
+    fn proxy_idempotency_key_default_conflicts_and_missing_caller() {
+        let mut caller = http::HeaderMap::new();
+        caller.insert("idempotency-key", "original".parse().unwrap());
+        for catalog in [false, true] {
+            for (value, overridable, conflict) in [
+                ("original", false, false),
+                ("different", true, false),
+                ("different", false, true),
+            ] {
+                let mut target = make_proxy_target_with_auth("none", "");
+                let defaults = vec![DefaultRequestHeader {
+                    name: "IDEMPOTENCY-Key".into(),
+                    value: value.to_owned().into(),
+                    overridable,
+                    sensitive: false,
+                }];
+                if catalog {
+                    target.catalog_default_headers =
+                        CatalogHeaders::for_base(&target.base_url, defaults);
+                } else {
+                    target.user_service_default_headers = defaults;
+                }
+                let validation = prepare_idempotency_defaults(&mut target, &caller);
+                if conflict {
+                    assert!(matches!(validation, Err(AppError::ValidationError(_))));
+                } else {
+                    validation.unwrap();
+                    let effective = build_effective_outbound_headers(
+                        &target,
+                        collect_forward_headers(&caller),
+                        &[],
+                        &[],
+                        &[],
+                    );
+                    let mut keys = effective
+                        .iter()
+                        .filter(|(k, _)| k.eq_ignore_ascii_case("idempotency-key"));
+                    assert!(keys.next().is_some_and(|(_, v)| v == "original"));
+                    assert!(keys.next().is_none());
+                }
+                prepare_idempotency_defaults(&mut target, &http::HeaderMap::new()).unwrap();
+                let empty = build_effective_outbound_headers(&target, vec![], &[], &[], &[]);
+                assert!(
+                    !empty
+                        .iter()
+                        .any(|(k, _)| k.eq_ignore_ascii_case("idempotency-key"))
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn proxy_idempotency_key_preserves_utf8_and_rejects_unrepresentable_bytes() {
+        let mut headers = http::HeaderMap::new();
+        let raw = b"opaque-\xc3\xa9";
+        headers.insert(
+            "idempotency-key",
+            http::HeaderValue::from_bytes(raw).unwrap(),
+        );
+        normalize_idempotency_key(&mut headers).unwrap();
+        assert!(headers["idempotency-key"].is_sensitive());
+        assert!(collect_forward_headers(&headers)[0].1.as_bytes() == raw);
+        headers.insert(
+            "idempotency-key",
+            http::HeaderValue::from_bytes(b"\xff").unwrap(),
+        );
+        assert!(matches!(
+            normalize_idempotency_key(&mut headers),
+            Err(AppError::ValidationError(_))
+        ));
     }
 
     #[test]
