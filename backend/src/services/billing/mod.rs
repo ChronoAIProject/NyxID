@@ -998,6 +998,7 @@ impl BillingService {
                 ));
             }
         }
+        let mut charging_wallet = None;
         let ctx = if self.config.billing_enabled {
             // Staged rollout: charging applies only to owners covered by the
             // billing feature flag. Everyone else is metered for
@@ -1031,13 +1032,10 @@ impl BillingService {
             // without billing.platform_billable stay free (metered only),
             // so BYOK and unconfigured services never draw from wallets.
             let platform_billable = if rollout_enabled && ctx.service_platform_billable {
-                if !org_guest {
-                    self.ensure_wallet_for_charging(&ctx.billing_owner_id)
-                        .await?;
-                }
-                let chargeable = self
-                    .owner_has_chargeable_wallet(&ctx.billing_owner_id)
+                charging_wallet = self
+                    .wallet_for_charging(&ctx.billing_owner_id, org_guest)
                     .await?;
+                let chargeable = charging_wallet.is_some();
                 if (required || org_guest) && !chargeable {
                     return Err(crate::errors::AppError::BillingNotConfigured(
                         if managed { "Managed execution requires a provisioned billing wallet and subscription" } else {
@@ -1076,13 +1074,14 @@ impl BillingService {
         }
 
         let reservation = if self.config.billing_enabled {
-            let result = reservation::gate_and_reserve_with_country(
+            let result = reservation::gate_and_reserve_with_wallet(
                 &self.db,
                 self.lago.as_deref(),
                 &ctx,
                 self.config.billing_fail_closed,
                 self.config.billing_rate_cache_ttl_secs,
                 self.config.billing_country_tax.enabled,
+                charging_wallet,
             )
             .await;
             if result.is_err()
@@ -1118,33 +1117,45 @@ impl BillingService {
         meter::open(&self.db, &ctx, None).await
     }
 
-    async fn ensure_wallet_for_charging(&self, owner_id: &str) -> AppResult<()> {
-        if self.lago.is_none() {
-            if self.config.billing_fail_closed {
-                return Err(crate::errors::AppError::BillingNotConfigured(
-                    "Lago client is not configured".to_string(),
-                ));
+    async fn wallet_for_charging(
+        &self,
+        owner_id: &str,
+        org_guest: bool,
+    ) -> AppResult<Option<BillingWallet>> {
+        if !org_guest {
+            if self.lago.is_some() {
+                let provisioned = self.ensure_wallet(owner_id).await?;
+                if !provisioned.created {
+                    return Ok(Some(provisioned.wallet).filter(|wallet| {
+                        wallet
+                            .lago_subscription_id
+                            .as_deref()
+                            .is_some_and(|id| !id.is_empty())
+                    }));
+                }
+            } else {
+                if self.config.billing_fail_closed {
+                    return Err(crate::errors::AppError::BillingNotConfigured(
+                        "Lago client is not configured".to_string(),
+                    ));
+                }
+                tracing::warn!(
+                    owner_id,
+                    "Billing is enabled but Lago is not configured; continuing without wallet provisioning"
+                );
             }
-            tracing::warn!(
-                owner_id,
-                "Billing is enabled but Lago is not configured; continuing without wallet provisioning"
-            );
-            return Ok(());
         }
 
-        self.ensure_wallet(owner_id).await.map(|_| ())
-    }
-
-    async fn owner_has_chargeable_wallet(&self, owner_id: &str) -> AppResult<bool> {
-        let wallet = self
+        // Guests never provision. A newly created wallet may have changed
+        // during provider reconciliation, so read it back in that case too.
+        Ok(self
             .db
             .collection::<BillingWallet>(BILLING_WALLET)
             .find_one(doc! {
                 "owner_id": owner_id,
                 "lago_subscription_id": { "$type": "string", "$ne": "" },
             })
-            .await?;
-        Ok(wallet.is_some())
+            .await?)
     }
 
     pub(crate) fn stream_checkpoints(

@@ -40,7 +40,6 @@ fn connection_projection<'a>(
                 },
             )
         };
-        let (endpoint, credential) = tokio::try_join!(endpoint, credential)?;
         // Catalog updates, including destination/policy/publication/credential changes,
         // invalidate pending consent. Lazy OAuth refresh is intentionally absent.
         let catalog = async {
@@ -65,7 +64,27 @@ fn connection_projection<'a>(
                 .await
                 .map_err(AppError::from)
         };
-        let (catalog, agent_binding) = tokio::try_join!(catalog, agent_binding)?;
+        // For a linked service the active row above already proves the first
+        // (same owner) branch of find_effective_service_owner.
+        let configured_nodes = async {
+            use crate::services::node_routing_service;
+            if let Some(catalog_id) = &service.catalog_service_id {
+                node_routing_service::configured_nodes_for_owner(db, &service.user_id, catalog_id)
+                    .await
+            } else {
+                node_routing_service::list_configured_binding_node_ids(db, &service.user_id, id)
+                    .await
+            }
+        };
+        // Rebuild every binding from live rows. Only the override depends on
+        // another read here. Check the chat key and expiry after these reads.
+        let (endpoint, credential, catalog, agent_binding, configured_nodes) = tokio::try_join!(
+            endpoint,
+            credential,
+            catalog,
+            agent_binding,
+            configured_nodes
+        )?;
         let override_key = if let Some(key) = agent_binding
             .as_ref()
             .and_then(|row| row.get_str("user_api_key_id").ok())
@@ -75,23 +94,6 @@ fn connection_projection<'a>(
         }).await?
         } else {
             None
-        };
-        // For a linked service the active row above already proves the first
-        // (same owner) branch of find_effective_service_owner.
-        let configured_nodes = if let Some(catalog_id) = &service.catalog_service_id {
-            crate::services::node_routing_service::configured_nodes_for_owner(
-                db,
-                &service.user_id,
-                catalog_id,
-            )
-            .await?
-        } else {
-            crate::services::node_routing_service::list_configured_binding_node_ids(
-                db,
-                &service.user_id,
-                id,
-            )
-            .await?
         };
         let key = db
             .collection::<ApiKey>("api_keys")
