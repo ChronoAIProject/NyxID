@@ -115,6 +115,7 @@ fn append_deadline_error() -> mongodb::error::Error {
 }
 pub const DEFAULT_VERIFY_LIMIT: i64 = 10_000;
 pub const MAX_VERIFY_LIMIT: i64 = 10_000;
+const VERIFY_CURSOR_BATCH: u32 = 256;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -377,12 +378,12 @@ pub async fn verify_chain(
         filter.insert("seq", doc! { "$gte": from_seq, "$lte": to_seq });
     }
 
-    let entries: Vec<AuditLog> = collection
+    // Bound driver replies independently of the caller's verification range.
+    let mut cursor = collection
         .find(filter)
         .sort(doc! { "seq": 1 })
         .limit(limit)
-        .await?
-        .try_collect()
+        .batch_size(VERIFY_CURSOR_BATCH)
         .await?;
 
     let mut checked_count = 0_u64;
@@ -409,7 +410,7 @@ pub async fn verify_chain(
         }
     };
 
-    for entry in &entries {
+    while let Some(entry) = cursor.try_next().await? {
         let actual_seq = entry.seq.unwrap_or_default();
         if actual_seq != expected_seq {
             return Ok(broken_report(
@@ -426,7 +427,7 @@ pub async fn verify_chain(
             ));
         }
 
-        let actual_prev_hash = entry.prev_hash.clone().unwrap_or_default();
+        let actual_prev_hash = entry.prev_hash.as_deref().unwrap_or_default();
         if actual_prev_hash != expected_prev_hash {
             return Ok(broken_report(
                 checked_count,
@@ -437,13 +438,13 @@ pub async fn verify_chain(
                     break_seq: expected_seq,
                     break_kind: AuditChainBreakKind::LinkMismatch,
                     expected: expected_prev_hash,
-                    actual: actual_prev_hash,
+                    actual: actual_prev_hash.to_owned(),
                 },
             ));
         }
 
-        let expected_entry_hash = compute_entry_hash(entry, key)?;
-        let actual_entry_hash = entry.entry_hash.clone().unwrap_or_default();
+        let expected_entry_hash = compute_entry_hash(&entry, key)?;
+        let actual_entry_hash = entry.entry_hash.unwrap_or_default();
         if actual_entry_hash != expected_entry_hash {
             return Ok(broken_report(
                 checked_count,
@@ -462,9 +463,13 @@ pub async fn verify_chain(
         checked_count += 1;
         expected_seq += 1;
         expected_prev_hash = actual_entry_hash;
+        // Buffered cursor reads can stay ready for a whole batch. Let requests run between hashes.
+        if checked_count.is_multiple_of(8) {
+            tokio::task::yield_now().await;
+        }
     }
 
-    let next_from_seq = if entries.len() as i64 == limit
+    let next_from_seq = if checked_count == limit as u64
         && to_seq.is_none_or(|to_seq| expected_seq <= to_seq)
         && head_seq.is_some_and(|head_seq| expected_seq <= head_seq)
     {
@@ -830,6 +835,51 @@ mod tests {
         assert_eq!(report.status, AuditChainStatus::Ok);
         assert_eq!(report.checked_count, 3);
         assert_eq!(report.head_seq, Some(3));
+    }
+
+    #[tokio::test]
+    async fn verify_resumes_and_detects_tampering_across_batches() {
+        let db = crate::test_utils::connect_test_database("audit_batches")
+            .await
+            .expect("MongoDB required");
+        let collection = db.collection::<AuditLog>(AUDIT_LOG);
+        let key = [0x77_u8; 32];
+        let limit = i64::from(VERIFY_CURSOR_BATCH) + 1;
+        let mut previous = GENESIS_PREV_HASH.to_string();
+        let entries = (1..=limit + 1).map(|seq| {
+            let mut entry = test_entry(Some(serde_json::json!({ "seq": seq })));
+            entry.id = uuid::Uuid::new_v4().to_string();
+            prepare_chained_entry(&mut entry, seq, previous.clone(), &key).unwrap();
+            previous = entry.entry_hash.clone().unwrap();
+            entry
+        });
+        collection.insert_many(entries).await.unwrap();
+
+        let first = verify_chain(&db, &key, None, None, Some(limit))
+            .await
+            .expect("first chunk");
+        assert_eq!(first.checked_count, limit as u64);
+        assert_eq!(first.next_from_seq, Some(limit + 1));
+        let second = verify_chain(&db, &key, first.next_from_seq, None, None)
+            .await
+            .expect("second chunk");
+        assert_eq!(second.checked_count, 1);
+        assert_eq!(second.next_from_seq, None);
+
+        collection
+            .update_one(
+                doc! { "seq": limit },
+                doc! { "$set": { "event_data": null } },
+            )
+            .await
+            .unwrap();
+        let broken = verify_chain(&db, &key, None, None, None).await.unwrap();
+        assert_eq!(broken.checked_count, u64::from(VERIFY_CURSOR_BATCH));
+        assert_eq!(broken.next_from_seq, None);
+        let info = broken.break_info.unwrap();
+        assert_eq!(info.break_seq, limit);
+        assert_eq!(info.break_kind, AuditChainBreakKind::HashMismatch);
+        db.drop().await.expect("drop test database");
     }
 
     #[tokio::test]
