@@ -4642,7 +4642,9 @@ Forward any HTTP request to a registered downstream service. NyxID resolves the 
 
 **Supported Methods:** GET, POST, PUT, DELETE, PATCH, HEAD, OPTIONS
 
-**Request:** The request body, query parameters, and allowed headers are forwarded to the downstream service. Only safe headers are forwarded (content-type, accept, accept-language, accept-encoding, content-length, user-agent, x-request-id, x-correlation-id).
+**Request:** NyxID forwards the body, query parameters and [allowed request headers](SECURITY.md#header-allowlists). The transport calculates Content-Length.
+
+For ordinary HTTP requests by UUID, slug or selected pool, NyxID matches `Idempotency-Key` case-insensitively and forwards one unchanged value on every direct or node attempt, including failover. Identical values collapse to one. Different values, invalid UTF-8 or a conflict with any non-overridable catalog or user default return HTTP 400 (`validation_error`) before dispatch. Overridable defaults yield to the caller. Defaults cannot supply a missing key. The proxy rejects credential injection under this name. Scheduled operations retain their separate server-owned replay policy. The resource-request proof still refuses requests carrying a key.
 
 **Identity Propagation:** If the service has `identity_propagation_mode` set to `headers` or `both`, NyxID injects identity headers (`X-NyxID-User-Id`, `X-NyxID-User-Email`, `X-NyxID-User-Name`) based on the service configuration. If set to `jwt` or `both`, a short-lived RS256-signed identity assertion JWT is added as `X-NyxID-Identity-Token` (60-second lifetime).
 
