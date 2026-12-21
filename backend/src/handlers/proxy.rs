@@ -4278,9 +4278,7 @@ fn execute_resolved_proxy<'a>(
         let result = crate::services::assistant_model_observer::CURRENT_MODEL
             .scope(model_request.clone(), async {
                 *resolved_slug = resolved.target.service.slug.clone();
-                let managed =
-                    crate::services::telnyx_platform_service::contract(&resolved.target.service)
-                        .is_some();
+                let managed = proxy_service::protocol::managed_executor(&resolved.target).is_some();
                 let lease = crate::services::service_concurrency_service::acquire(
                     &state.db,
                     &resolved.target.service,
@@ -5261,7 +5259,7 @@ async fn execute_resolved_proxy_inner<'a>(
     if operation_guest {
         crate::services::agent_operation_scope_service::validate_target(&target, method.as_str())?;
     }
-    proxy_service::validate_ifttt_request(
+    proxy_service::validate_protocol_request(
         &target,
         &method,
         path,
@@ -6227,7 +6225,7 @@ async fn execute_resolved_proxy_inner<'a>(
             "Attachment transfers require the exact selected connection credentials".into(),
         ));
     }
-    proxy_service::validate_ifttt_delegation(&target, &delegated)?;
+    proxy_service::validate_protocol_delegation(&target, &delegated)?;
 
     // Build identity headers before the node/direct split so both proxy paths
     // preserve the same downstream identity and delegation context.
@@ -6458,7 +6456,7 @@ async fn execute_resolved_proxy_inner<'a>(
         // exact lease before reserving funds or handing the ZIP to a transport.
         dispatch.begin().await?;
     }
-    if crate::services::telnyx_platform_service::contract(&target.service).is_some() {
+    if let Some(execute_managed) = proxy_service::protocol::managed_executor(&target) {
         // Scheduled writes require a separate durable-grant lifecycle. Reject
         // unsupported execution surfaces before either billing or dispatch.
         if scheduled_api_key_id.is_some()
@@ -6491,7 +6489,7 @@ async fn execute_resolved_proxy_inner<'a>(
         if let Some(dispatch) = &publication_dispatch {
             dispatch.transport_attempt(true);
         }
-        let managed = crate::services::telnyx_platform_service::execute(
+        let managed = execute_managed(
             &state.db,
             state.billing.clone(),
             billing_ctx,
@@ -6701,16 +6699,7 @@ async fn execute_resolved_proxy_inner<'a>(
                         "APEX does not support WebSocket transport".into(),
                     ));
                 }
-                if target.auth_method == nyxid_service_adapters::ifttt_mcp::AUTH_METHOD {
-                    return Err(AppError::BadRequest(
-                        "IFTTT OAuth does not support WebSocket upgrades".into(),
-                    ));
-                }
-                if target.auth_method == nyxid_service_adapters::ifttt::AUTH_METHOD {
-                    return Err(AppError::BadRequest(
-                        nyxid_service_adapters::ifttt::Error::Method.to_string(),
-                    ));
-                }
+                proxy_service::protocol::validate_upgrade(&target)?;
                 // WS connections are not compatible with per-request approval.
                 if enforce_approval {
                     return Err(AppError::BadRequest(

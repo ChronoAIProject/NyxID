@@ -6618,7 +6618,7 @@ pub fn execute_tool_resolved<'a>(
                 catalog_service_slug,
                 Some("api-google-drive" | "api-google-workspace")
             ) && target.target_id.as_deref() == Some("sheets"));
-        let managed = super::telnyx_platform_service::contract(&target.service).is_some();
+        let managed = proxy_service::protocol::managed_executor(&target).is_some();
         // A connected human decision can outlive a service's capacity budget.
         // Acquire its slot only once the owner has decided.
         let lease = if prepared.service_approval.is_some() {
@@ -7252,7 +7252,7 @@ async fn execute_tool_resolved_inner(
     } else {
         None
     };
-    let managed = super::telnyx_platform_service::contract(&target.service).is_some();
+    let managed = proxy_service::protocol::managed_executor(&target).is_some();
     let service_lease = service_lease.or_else(|| deferred_lease.clone());
     let capacity = deferred_lease.filter(|_| !managed);
     forward_with_capacity(capacity, move || async move {
@@ -7303,7 +7303,7 @@ async fn execute_tool_resolved_inner(
 
         published::prepare_send(db,service,endpoint,&mut body,&mut body_content_type).await?;
 
-        proxy_service::validate_ifttt_request(
+        proxy_service::validate_protocol_request(
             &target,
             &method,
             &path,
@@ -7485,7 +7485,7 @@ async fn execute_tool_resolved_inner(
             }
         }};
 
-        proxy_service::validate_ifttt_delegation(&target, &delegated)?;
+        proxy_service::validate_protocol_delegation(&target, &delegated)?;
 
         // Content-Type header
         let mut req_headers = if is_generic_proxy_endpoint {
@@ -7591,7 +7591,7 @@ async fn execute_tool_resolved_inner(
         }
         request_audit.assistant(assistant_chat.as_ref());
         request_audit.business_service(assistant_chat.as_ref(), &target.service, auto_connected);
-        if super::telnyx_platform_service::contract(&target.service).is_some() {
+        if let Some(execute_managed) = proxy_service::protocol::managed_executor(&target) {
             if node_route.is_some() || !delegated.is_empty() || has_server_owned_headers {
                 return Err(AppError::BadRequest(
                     "This Telnyx platform operation requires direct managed execution".into(),
@@ -7607,7 +7607,7 @@ async fn execute_tool_resolved_inner(
                 (&billing_ctx, &resource_owner_id, assistant_chat.as_ref()),
             )?;
             destination_audit.dispatch();
-            let managed = match box_mcp_forwarding(|| super::telnyx_platform_service::execute(
+            let managed = match box_mcp_forwarding(|| execute_managed(
                 db,
                 billing.clone(),
                 billing_ctx,
@@ -14660,7 +14660,7 @@ mod tests {
             let endpoint = tools.iter().find(|tool| tool.name == name).unwrap();
             let (method, path, query, _, body) = build_proxy_args(endpoint, &args).unwrap();
             assert_eq!(path, expected_path.trim_start_matches('/'));
-            proxy_service::validate_ifttt_request(
+            proxy_service::validate_protocol_request(
                 &resolved.target,
                 &method,
                 &path,
@@ -14678,7 +14678,7 @@ mod tests {
             }
         }
         assert!(
-            proxy_service::validate_ifttt_request(
+            proxy_service::validate_protocol_request(
                 &resolved.target,
                 &reqwest::Method::GET,
                 "tools",

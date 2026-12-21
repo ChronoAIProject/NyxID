@@ -1,5 +1,7 @@
 use base64::Engine;
 use futures::StreamExt;
+mod protocol;
+#[cfg(test)]
 use nyxid_cloud_auth::aws_sigv4::{self, AwsCredentials};
 use reqwest::Client;
 use tokio::sync::mpsc;
@@ -98,14 +100,8 @@ pub async fn execute_proxy_request(
     use_binary_proxy_chunks: bool,
     http_client: &Client,
 ) {
-    static IFTTT: std::sync::LazyLock<
-        std::result::Result<nyxid_service_adapters::ifttt::Client, String>,
-    > = std::sync::LazyLock::new(|| {
-        let builder = crate::tls::client_builder().map_err(|e| e.to_string())?;
-        nyxid_service_adapters::ifttt::Client::new(builder).map_err(|e| e.to_string())
-    });
-    let ifttt_client = match IFTTT.as_ref() {
-        Ok(client) => client,
+    let clients = match protocol::Clients::configured() {
+        Ok(clients) => clients,
         Err(error) => {
             metrics.record_error();
             let request_id = request["request_id"].as_str().unwrap_or("");
@@ -122,7 +118,7 @@ pub async fn execute_proxy_request(
             return;
         }
     };
-    execute_proxy_request_with_ifttt_client(
+    execute_proxy_request_inner(
         request,
         credentials,
         signing_secret,
@@ -131,11 +127,12 @@ pub async fn execute_proxy_request(
         tx,
         use_binary_proxy_chunks,
         http_client,
-        ifttt_client,
+        clients,
+        None,
     )
     .await;
 }
-
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub async fn execute_proxy_request_with_ifttt_client(
     request: &serde_json::Value,
@@ -157,7 +154,7 @@ pub async fn execute_proxy_request_with_ifttt_client(
         tx,
         use_binary_proxy_chunks,
         http_client,
-        ifttt_client,
+        protocol::Clients(ifttt_client),
         None,
     )
     .await;
@@ -182,7 +179,7 @@ pub(crate) async fn execute_proxy_upload(
         tx,
         true,
         http_client,
-        nyxid_service_adapters::ifttt::client(),
+        protocol::Clients::upload(),
         Some(upload),
     )
     .await;
@@ -198,7 +195,7 @@ async fn execute_proxy_request_inner(
     tx: &mpsc::Sender<NodeWsMessage>,
     use_binary_proxy_chunks: bool,
     http_client: &Client,
-    ifttt_client: &nyxid_service_adapters::ifttt::Client,
+    clients: protocol::Clients<'_>,
     upload: Option<super::proxy_upload::VerifiedUpload>,
 ) {
     let request_id = request["request_id"].as_str().unwrap_or("");
@@ -286,7 +283,8 @@ async fn execute_proxy_request_inner(
         }
     };
 
-    if upload.is_some() && (cred.aws_sigv4_credential().is_some() || cred.ifttt_key().is_some()) {
+    let protocol = protocol::Protocol::select(cred);
+    if upload.is_some() && protocol.requires_buffer() {
         let _ = send_ws_message(
             tx,
             proxy_error_response(
@@ -367,94 +365,9 @@ async fn execute_proxy_request_inner(
         nyxid_service_adapters::SecretText::concat(&["/", path])
     };
 
-    if let Some(key) = cred.ifttt_key() {
-        let method = match reqwest::Method::from_bytes(method_str.as_bytes()) {
-            Ok(method) => method,
-            Err(_) => {
-                metrics.record_error();
-                let _ = send_ws_message(
-                    tx,
-                    proxy_error_response(request_id, "Invalid HTTP method", 400, false),
-                )
-                .await;
-                return;
-            }
-        };
-        let body = match request.get("body").and_then(serde_json::Value::as_str) {
-            Some(encoded) => match base64::engine::general_purpose::STANDARD.decode(encoded) {
-                Ok(bytes) => Some(bytes),
-                Err(_) => {
-                    metrics.record_error();
-                    let _ = send_ws_message(
-                        tx,
-                        proxy_error_response(request_id, "Invalid base64 request body", 400, false),
-                    )
-                    .await;
-                    return;
-                }
-            },
-            None => None,
-        };
-        let ifttt_headers = zeroize::Zeroizing::new(
-            request["headers"]
-                .as_object()
-                .map(|headers| {
-                    headers
-                        .iter()
-                        .filter_map(|(name, value)| {
-                            value
-                                .as_str()
-                                .map(|value| (name.clone(), value.to_string()))
-                        })
-                        .collect::<Vec<_>>()
-                })
-                .unwrap_or_default(),
-        );
-        match ifttt_client
-            .forward(
-                effective_base_url,
-                &method,
-                path,
-                query,
-                key,
-                body.as_deref(),
-                &ifttt_headers,
-            )
-            .await
-        {
-            Ok(response) => {
-                let status = response.status().as_u16();
-                // The adapter returns a locally constructed, credential-free receipt.
-                let headers = extract_response_headers(&response);
-                let bytes = response.bytes().await.expect("buffered IFTTT receipt");
-                metrics.record_success();
-                let _ = send_ws_message(
-                    tx,
-                    serde_json::json!({
-                        "type": "proxy_response", "request_id": request_id,
-                        "status": status, "headers": headers,
-                        "body": base64::engine::general_purpose::STANDARD.encode(bytes),
-                    })
-                    .to_string(),
-                )
-                .await;
-            }
-            Err(error) => {
-                metrics.record_error();
-                let status = if matches!(error, nyxid_service_adapters::ifttt::Error::Transport(_))
-                {
-                    502
-                } else {
-                    400
-                };
-                let _ = send_ws_message(
-                    tx,
-                    proxy_error_response(request_id, &error.to_string(), status, false),
-                )
-                .await;
-            }
-        }
-        return;
+    if let protocol::Protocol::Webhook(key) = protocol {
+        return protocol::send_webhook(clients, key, request, effective_base_url, metrics, tx)
+            .await;
     }
 
     let url = credential_url(
@@ -496,45 +409,8 @@ async fn execute_proxy_request_inner(
     } else {
         http_client
     };
-    let mut req_builder = http_client.request(method.clone(), url.as_str());
-
-    // 4. Collect forwarded headers. We accumulate them in `forwarded_headers`
-    //    as well as applying them to the builder so SigV4 can sign over the
-    //    exact set that will be sent.
-    //
-    //    For aws_sigv4 we strip caller-supplied managed headers
-    //    (Authorization, X-Amz-Date, X-Amz-Content-Sha256, X-Amz-Security-Token)
-    //    before attaching — the signer step below adds canonical values
-    //    and reqwest's `.header()` appends rather than replaces, so
-    //    keeping caller values would produce duplicate headers on the
-    //    wire (Codex review BLOCKER 8).
-    let is_aws_sigv4 = cred.aws_sigv4_credential().is_some();
-    let mut forwarded_headers = zeroize::Zeroizing::new(Vec::new());
-    if let Some(headers) = request["headers"].as_object() {
-        for (name, value) in headers {
-            if name.eq_ignore_ascii_case("host") {
-                continue;
-            }
-            if let Some(v) = value.as_str() {
-                if is_aws_sigv4 {
-                    let lower = name.to_ascii_lowercase();
-                    if matches!(
-                        lower.as_str(),
-                        "authorization"
-                            | "x-amz-date"
-                            | "x-amz-content-sha256"
-                            | "x-amz-security-token"
-                    ) {
-                        continue;
-                    }
-                }
-                req_builder = with_sensitive_header(req_builder, name, v);
-                if is_aws_sigv4 {
-                    forwarded_headers.push((name.clone(), v.to_string()));
-                }
-            }
-        }
-    }
+    let builder = http_client.request(method.clone(), url.as_str());
+    let (mut req_builder, forwarded_headers) = protocol.forward_headers(builder, request);
 
     // 5. Inject header credentials (legacy header/bearer path).
     if upload.as_ref().is_some_and(|upload| upload.git()) {
@@ -566,55 +442,20 @@ async fn execute_proxy_request_inner(
         .as_str()
         .and_then(|b| base64::engine::general_purpose::STANDARD.decode(b).ok());
 
-    // 6a. AWS SigV4: compute the signature over the final URL + forwarded
-    //     headers + body, then append the SigV4 headers (Authorization,
-    //     X-Amz-Date, X-Amz-Content-Sha256, optional X-Amz-Security-Token).
-    if let Some(creds_json) = cred.aws_sigv4_credential() {
-        let creds = match AwsCredentials::from_json(creds_json) {
-            Ok(c) => c,
-            Err(e) => {
-                metrics.record_error();
-                let _ = send_ws_message(
-                    tx,
-                    proxy_error_response(
-                        request_id,
-                        &format!("aws_sigv4 credential is malformed: {e}"),
-                        500,
-                        false,
-                    ),
-                )
-                .await;
-                return;
-            }
-        };
-        let body_for_sig: &[u8] = body_bytes.as_deref().unwrap_or(&[]);
-        let signed = match aws_sigv4::sign_request(
-            method.as_str(),
-            &url,
-            &forwarded_headers,
-            body_for_sig,
-            &creds,
-        ) {
-            Ok(s) => s,
-            Err(e) => {
-                metrics.record_error();
-                let _ = send_ws_message(
-                    tx,
-                    proxy_error_response(
-                        request_id,
-                        &format!("aws_sigv4 signing failed: {e}"),
-                        500,
-                        false,
-                    ),
-                )
-                .await;
-                return;
-            }
-        };
-        for header in signed {
-            req_builder = with_sensitive_header(req_builder, &header.name, header.value.as_str());
+    req_builder = match protocol.sign(
+        req_builder,
+        &method,
+        url.as_str(),
+        &forwarded_headers,
+        body_bytes.as_deref().unwrap_or_default(),
+    ) {
+        Ok(builder) => builder,
+        Err(error) => {
+            metrics.record_error();
+            let _ = send_ws_message(tx, proxy_error_response(request_id, &error, 500, false)).await;
+            return;
         }
-    }
+    };
 
     let streamed_request = upload.is_some();
     // 6b. Attach the body now that any signing pass that needed to read
@@ -1171,6 +1012,75 @@ mod tests {
             assert!(!debug.contains(secret));
             assert!(!ws_debug.contains(secret));
         }
+    }
+
+    #[tokio::test]
+    async fn node_sigv4_signs_wire_body_and_replaces_caller_headers_once() {
+        use super::super::{config::NodeConfig, secret_backend::SecretBackend};
+        use super::*;
+        use sha2::{Digest, Sha256};
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+        let backend = SecretBackend::new("file", "node", dir.path()).unwrap();
+        let mut config = NodeConfig::new("ws://localhost".into(), "node".into(), "file".into());
+        config.add_aws_sigv4_credential_via("cost", r#"{"access_key_id":"fixture","secret_access_key":"test-secret","region":"us-east-1","service":"ce","session_token":"local-token"}"#, Some(&server.uri()), &backend).unwrap();
+        let credentials = CredentialStore::from_config_with_backend(&config, &backend).unwrap();
+        let body = b"{ \"value\": 1 }\n";
+        let frame = serde_json::json!({
+            "request_id":"aws", "service_slug":"cost","method":"POST","base_url":server.uri(),
+            "path":"/cost%20report", "query":"b=2&a=%2F",
+            "headers":{"Authorization":"caller","X-Amz-Date":"caller","X-Amz-Security-Token":"caller","X-Amz-Content-Sha256":"caller","X-Custom":"sent"},
+            "body":base64::engine::general_purpose::STANDARD.encode(body)
+        });
+        let (tx, mut rx) = mpsc::channel(4);
+        execute_proxy_request(
+            &signed_test_request(&frame),
+            &credentials,
+            Some(TEST_SIGNING_SECRET),
+            &tokio::sync::Mutex::new(ReplayGuard::new()),
+            &NodeMetrics::new(),
+            &tx,
+            false,
+            &reqwest::Client::new(),
+        )
+        .await;
+        let NodeWsMessage::Text(response) = rx.recv().await.unwrap() else {
+            panic!()
+        };
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&response).unwrap()["status"],
+            200,
+            "{response}"
+        );
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 1);
+        let req = &requests[0];
+        assert_eq!(req.url.path(), "/cost%20report");
+        assert_eq!(req.url.query(), Some("b=2&a=%2F"));
+        assert_eq!(req.body, body);
+        for name in [
+            "authorization",
+            "x-amz-date",
+            "x-amz-security-token",
+            "x-amz-content-sha256",
+        ] {
+            assert_eq!(req.headers.get_all(name).iter().count(), 1);
+            assert_ne!(req.headers[name], "caller");
+        }
+        assert_eq!(req.headers["x-amz-security-token"], "local-token");
+        assert_eq!(
+            req.headers["x-amz-content-sha256"],
+            format!("{:x}", Sha256::digest(body))
+        );
+        let auth = req.headers["authorization"].to_str().unwrap();
+        assert!(auth.starts_with("AWS4-HMAC-SHA256 Credential=fixture/"));
+        assert!(auth.contains("x-custom"));
     }
 
     #[tokio::test]
