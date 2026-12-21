@@ -2022,6 +2022,13 @@ pub(crate) async fn ensure_authority_indexes(db: &Database) -> mongodb::error::R
             doc! {"user_id": 1, "destroyed_at": -1, "_id": -1},
             false,
         ),
+        // Connection deletion finds every specialist holding the deleted IDs,
+        // including inherited organization connections, so it has no owner.
+        (
+            crate::models::assistant_agent::COLLECTION_NAME,
+            doc! {"grants.service_ids": 1},
+            false,
+        ),
     ] {
         db.collection::<bson::Document>(collection)
             .create_index(

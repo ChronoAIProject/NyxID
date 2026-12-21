@@ -116,6 +116,11 @@ notice).
   Validation messages of account and team tools reach the agent as written
   (bounded), instead of one generic message. Every thread key converges to its agent's authority at each turn
   start, rotation and replacement; grant changes update all thread keys at once.
+- Deleting a connection removes its ID from live specialist grants, along
+  with its operation limits, guest settings and sharing policy. Scope revision
+  counters survive deletion. Agent details and both operation lists omit
+  deleted connections, including stale grants from earlier deletions.
+  Disabling a connection preserves its grant and restrictions.
 - Specialists cannot create agents, grant, decide, or link channels. Memory tools
   belong to every agent. Assistant keys stay unmodifiable by native tools.
 - Unchanged: secret exclusions, per-service proxy approval policies, node

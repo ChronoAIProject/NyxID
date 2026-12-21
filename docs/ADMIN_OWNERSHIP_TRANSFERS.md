@@ -249,6 +249,9 @@ install and require renewed consent. A change of ownership blocks it.
 
 Only an active destination-owned service at the installed ID resolves a
 slot. Losing that service reopens the slot with a different review version.
+If the previous connection was deleted, installation discards any remaining
+grant for that ID. A new grant uses only the slot's recorded operation and
+guest restrictions. Other connections keep their own grants.
 A dependent automation stays paused until its exact mapping is installed.
 A bot requires verification completed after acceptance. Receipt history
 checks the gate once per page and batches lookups by resource type.
@@ -392,8 +395,11 @@ The version binds identities and decision or revocation state, so time passing
 alone does not invalidate review. The list is illustrative. Key policies,
 durable operation grants, external machine grants, OAuth consents and refresh
 tokens, and service approval configurations can also reference the old ID.
-All these references stay on the source. Fresh IDs prevent them from granting
-access to the destination. Broad access rules at the destination can already
+Acceptance removes the source connection from live specialist grants in
+the transfer transaction. A combined handover first remaps the grants of
+moving specialists and retires their source copies. Other references stay
+on the source. Fresh IDs prevent them from granting access to the destination.
+Broad access rules at the destination can already
 allow use of the new connection by slug.
 
 Preview and proposal check the sender's active channel bots only. After

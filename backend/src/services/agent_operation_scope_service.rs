@@ -939,7 +939,7 @@ async fn options_for(
     // execution catalog here would fetch remote specs and hide offline grants.
     let mut instances: Vec<UserService> = db
         .collection::<UserService>(SERVICES)
-        .find(doc! {"_id":{"$in":&agent.grants.service_ids}})
+        .find(doc! {"_id":{"$in":&agent.grants.service_ids},"deleted_at":null})
         .await?
         .try_collect()
         .await?;
@@ -947,11 +947,11 @@ async fn options_for(
         let acl = super::org_agent_service::access(db, owner, &agent.user_id).await?;
         instances
             .retain(|row| row.user_id == agent.user_id && (!row.admin_only || acl.can_write()));
-        agent
-            .grants
-            .service_ids
-            .retain(|id| instances.iter().any(|row| &row.id == id));
     }
+    agent
+        .grants
+        .service_ids
+        .retain(|id| instances.iter().any(|row| &row.id == id));
     let service_ids = agent.grants.service_ids.clone();
     let platform_ids = agent.grants.platform_service_ids.clone();
     let mut options = Box::pin(build_options(

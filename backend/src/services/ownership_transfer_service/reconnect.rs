@@ -777,6 +777,21 @@ async fn install(
     fence(db,tx,USER_API_KEYS,doc!{"_id":&key.key,"user_id":owner,"credential_epoch":key.epoch,"status":"active","provider_config_id":&slot.provider}).await?;
     for grant in &slot.grants {
         let agent = &plan.agents[&grant.specialist];
+        // Older deletions could leave the last installation on the agent.
+        if let Some(previous) = &slot.installed
+            && previous != id
+            && agent.grants.service_ids.contains(previous)
+        {
+            Box::pin(
+                crate::services::assistant_team_service::remove_deleted_connections(
+                    db,
+                    tx,
+                    std::slice::from_ref(previous),
+                    Some(&agent.id),
+                ),
+            )
+            .await?;
+        }
         if grant_state(agent, id, grant).is_some() {
             // Even a no-op must serialize with revocation or ownership loss.
             crate::services::org_agent_service::fence_maintenance(db, tx, &plan.actor, agent)
