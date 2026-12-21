@@ -1362,6 +1362,63 @@ async fn telnyx_post(
         .unwrap()
 }
 #[tokio::test]
+async fn relay_recovery_uses_persisted_bootstrap_and_limit_flags() {
+    use profiles::{Admission, RelayAdapter, RelayStart};
+    let f = fixture(Profile::TwilioRelay, false).await;
+    let (s, fresh) = session::prepare(
+        &f.state,
+        &f.b,
+        "CA11111111111111111111111111111111",
+        "+14155550199",
+        &f.b.phone_number,
+    )
+    .await
+    .unwrap();
+    assert!(fresh);
+    let relay = RelayAdapter(f.b.profile);
+    assert_eq!(
+        relay.start(&s, true, false).unwrap(),
+        RelayStart::Dispatch(Admission::Bootstrap)
+    );
+    assert!(
+        session::command(&f.state, &s, "bootstrap_dispatched")
+            .await
+            .unwrap()
+    );
+    let resumed = session::load(&f.state, &s.id).await.unwrap();
+    assert!(matches!(
+        relay.start(&resumed, false, false),
+        Err(AppError::Conflict(_))
+    ));
+    assert_eq!(
+        relay.start(&resumed, false, true).unwrap(),
+        RelayStart::Dispatch(Admission::ConfirmLimit)
+    );
+    assert!(
+        session::command(&f.state, &resumed, "cap_dispatched")
+            .await
+            .unwrap()
+    );
+    let uncertain = session::load(&f.state, &s.id).await.unwrap();
+    assert!(matches!(
+        relay.start(&uncertain, false, true),
+        Err(AppError::Conflict(_))
+    ));
+    f.state
+        .db
+        .collection::<CallSession>(SESSIONS)
+        .update_one(doc! {"_id":&s.id}, doc! {"$set":{"cap_confirmed":true}})
+        .await
+        .unwrap();
+    let confirmed = session::load(&f.state, &s.id).await.unwrap();
+    assert_eq!(
+        relay.start(&confirmed, false, true).unwrap(),
+        RelayStart::Reconnect
+    );
+    f.state.db.drop().await.unwrap();
+}
+
+#[tokio::test]
 async fn signed_carrier_ingress_websocket_finals_and_fifo_reach_real_faq_tools() {
     use base64::Engine;
     use futures::{SinkExt, StreamExt};
@@ -1399,7 +1456,21 @@ async fn signed_carrier_ingress_websocket_finals_and_fifo_reach_real_faq_tools()
                 commands.lock().await[0].0,
                 "/v2/calls/v2%3Afixture%3D%3D/actions/answer"
             );
+            // A second delivery for this call must not dispatch another answer.
+            assert!(
+                telnyx_post(&f, &signer, "call.initiated", call)
+                    .await
+                    .status()
+                    .is_success()
+            );
+            assert_eq!(commands.lock().await.len(), 1);
             // Answer command acceptance cannot start relay; only signed answered can.
+            assert!(
+                telnyx_post(&f, &signer, "call.answered", call)
+                    .await
+                    .status()
+                    .is_success()
+            );
             assert!(
                 telnyx_post(&f, &signer, "call.answered", call)
                     .await
