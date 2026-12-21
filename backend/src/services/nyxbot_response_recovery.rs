@@ -364,7 +364,24 @@ fn relay_failure_reply(
     use super::channel_notices::Notice;
 
     let code = message.error_code.as_deref();
-    if code == Some("guest_model_route_required")
+    let rejected_at_start = message.status == "failed"
+        && code == Some("assistant_unavailable")
+        && message.upstream_error_code.as_deref() == Some("invalid_request")
+        && message
+            .turn_metadata
+            .as_ref()
+            .and_then(|metadata| metadata.failure_reason.as_ref())
+            .is_none_or(|reason| reason.source == "nyxagent")
+        && message.error_detail.as_ref().is_some_and(|detail| {
+            detail.turn_id == message.turn_id
+                && detail.stage == "upstream_response"
+                && detail.http_status == Some(400)
+                && detail.attempts == Some(1)
+                && detail.continuations == 0
+                && detail.upstream_request_id.is_none()
+                && detail.response_id.is_none()
+        });
+    if (rejected_at_start || code == Some("guest_model_route_required"))
         && message.activity_count == Some(0)
         && message.activities.is_empty()
         && message.activity_total == 0
@@ -375,6 +392,9 @@ fn relay_failure_reply(
             .and_then(|m| m.work.as_ref())
             .is_some_and(|work| work.business_system_success)
     {
+        if rejected_at_start {
+            return Notice::NoTools.text(language).into();
+        }
         let reason = message
             .turn_metadata
             .as_ref()
@@ -576,6 +596,71 @@ pub fn suppress_output(body: &mut Payload) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn relay_invalid_request_requires_a_proven_start_refusal() {
+        use crate::models::nyxbot_channel::NoticeLanguage;
+        use crate::services::channel_notices::Notice;
+        let message: AssistantMessage = bson::from_document(doc! {
+            "_id":"reply","user_id":"owner","conversation_id":"chat","seq":2_i64,
+            "turn_id":"turn","role":"assistant","status":"failed","text":"",
+            "created_at":bson::DateTime::now(),"activity_count":0_i64,
+            "error_code":"assistant_unavailable","upstream_error_code":"invalid_request",
+            "error_detail":{"turn_id":"turn","occurred_at":bson::DateTime::now(),
+                "stage":"upstream_response","http_status":400,"attempts":1,"continuations":0}
+        })
+        .unwrap();
+        for language in [None, Some(NoticeLanguage::Simplified)] {
+            assert_eq!(
+                relay_failure_reply(&message, false, language),
+                Notice::NoTools.text(language)
+            );
+        }
+        for case in [
+            "legacy",
+            "activity",
+            "partial",
+            "stream",
+            "response",
+            "request",
+            "source",
+            "retry",
+            "continuation",
+            "unknown",
+        ] {
+            let mut uncertain = message.clone();
+            let detail = uncertain.error_detail.as_mut().unwrap();
+            match case {
+                "legacy" => uncertain.activity_count = None,
+                "activity" => uncertain.activity_total = 1,
+                "partial" => uncertain.text = "partial".into(),
+                "stream" => detail.stage = "stream".into(),
+                "response" => detail.response_id = Some("resp_1".into()),
+                "request" => detail.upstream_request_id = Some("req_1".into()),
+                "source" => {
+                    use crate::models::assistant_message::TurnFailureReason;
+                    uncertain
+                        .turn_metadata
+                        .get_or_insert_default()
+                        .failure_reason = Some(Box::new(TurnFailureReason::new(
+                        "nyxid",
+                        "model_proxy",
+                        "invalid_request",
+                        Some(400),
+                    )));
+                }
+                "retry" => detail.attempts = Some(2),
+                "continuation" => detail.continuations = 1,
+                "unknown" => uncertain.error_code = Some("outcome_unknown".into()),
+                _ => unreachable!(),
+            }
+            assert!(
+                relay_failure_reply(&uncertain, false, None)
+                    .ends_with(Notice::OutcomeUnknown.text(None)),
+                "{case}"
+            );
+        }
+    }
+
     #[test]
     fn replay_frames_are_contiguous_and_bind_exact_command_identity() {
         for text in [None, Some("Refused"), Some("Completed answer")] {
