@@ -42,7 +42,7 @@ impl Adapter {
         self,
         clients: &Clients,
         target: &ProxyTarget,
-        method: reqwest::Method,
+        method: &reqwest::Method,
         path: &str,
         query: Option<&str>,
         body: ProxyBody,
@@ -60,7 +60,7 @@ impl Adapter {
                 .ifttt()?
                 .forward(
                     &target.base_url,
-                    &method,
+                    method,
                     path,
                     query,
                     &target.credential,
@@ -86,7 +86,7 @@ impl Adapter {
                     .ifttt_mcp()?
                     .forward_with_guard(
                         &target.base_url,
-                        &method,
+                        method,
                         path,
                         query,
                         &target.credential,

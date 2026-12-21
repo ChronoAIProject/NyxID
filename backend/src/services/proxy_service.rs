@@ -5233,7 +5233,7 @@ async fn forward_request_with_egress_guard_inner(
 
     if let Some(adapter) = adapter {
         return adapter.forward(
-            &clients, target, method, path, query, body, &outbound_headers, egress_guard,
+            &clients, target, &method, path, query, body, &outbound_headers, egress_guard,
         ).await;
     }
     request = apply_outbound_headers(request, &outbound_headers)?;
