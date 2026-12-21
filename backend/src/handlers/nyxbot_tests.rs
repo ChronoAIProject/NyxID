@@ -1027,6 +1027,9 @@ async fn listen_only_private_relay_and_gateway_record_once_without_reply_or_post
             .unwrap()
             .unwrap();
         assert_eq!(transcript.message_count, 1);
+        assert_eq!(transcript.model, engine::DEFAULT_MODEL);
+        assert!(!transcript.is_subagent());
+        assert!(transcript.credential_api_key_id.is_empty());
         assert!(transcript.active_turn.is_none());
         assert_eq!(transcript.channel.unwrap().nyxbot_channel_id, row.id);
         assert_eq!(lines.len(), 1);
@@ -3095,6 +3098,126 @@ async fn settle(state: &AppState, conversation_id: &str) {
         )
         .await
         .unwrap();
+}
+
+#[tokio::test]
+async fn telegram_specialist_mention_after_listening_uses_its_profile() {
+    Box::pin(specialist_mention("nyxagent/research", false)).await;
+}
+
+#[tokio::test]
+async fn telegram_specialist_mention_recovers_blank_transcript() {
+    Box::pin(specialist_mention("nyxagent/research", true)).await;
+}
+
+#[tokio::test]
+async fn telegram_specialist_mention_defaults_when_both_models_are_blank() {
+    Box::pin(specialist_mention("", true)).await;
+}
+
+async fn specialist_mention(profile: &str, legacy: bool) {
+    use crate::services::assistant_team_service as team;
+    let (state, calls, server) = setup("telegram_specialist_mention").await;
+    let (channel, key) = channel(&state, "gateway").await;
+    let (agent, _) = team::create_specialist(
+        &state.db,
+        &state.encryption_keys,
+        OWNER,
+        team::CreateRequest {
+            machines: None,
+            logins: None,
+            name: "support".into(),
+            description: "Answer questions from the group".into(),
+            display_name: None,
+            persona: None,
+            voice_instructions: None,
+            targets: Default::default(),
+            account_read: false,
+            specialty: None,
+            created_by: "user",
+        },
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    state
+        .db
+        .collection::<bson::Document>("assistant_agents")
+        .update_one(doc! {"_id": &agent.id}, doc! {"$set":{"model":profile}})
+        .await
+        .unwrap();
+    link(&state, OWNER, &channel.id, &agent).await.unwrap();
+    state
+        .db
+        .collection::<NyxbotChannel>(CHANNELS)
+        .update_one(
+            doc! {"_id": &channel.id},
+            doc! {"$set":{"owner_sender_ids":["7"],"listen_only":true}},
+        )
+        .await
+        .unwrap();
+    let bound = put_binding(
+        State(state.clone()),
+        Path("bnd_chats".into()),
+        bearer(&key),
+        Json(binding_body(&key, OWNER)),
+    )
+    .await;
+    assert_eq!(bound.status(), StatusCode::OK);
+    ensure_partition(&state, &key, PARTITION).await;
+    let passive = group_event("listening", "7", "Alice", "evt-listen", PARTITION, true);
+    let reply = body_text(respond(&state, &key, &passive, "evt_listen").await).await;
+    assert!(reply.contains("response.completed"), "{reply}");
+    assert!(calls.lock().await.is_empty());
+    let threads = channel_conversations(&state, &channel.id).await;
+    assert_eq!(threads.len(), 1);
+    let thread = &threads[0];
+    let expected = if profile.is_empty() {
+        engine::DEFAULT_MODEL
+    } else {
+        profile
+    };
+    assert!(thread.credential_api_key_id.is_empty());
+    assert_eq!(thread.agent_id.as_deref(), Some(agent.id.as_str()));
+    assert!(thread.is_subagent());
+    assert_eq!(thread.model, expected);
+    if legacy {
+        state
+            .db
+            .collection::<bson::Document>(CONVERSATIONS)
+            .update_one(
+                doc! {"_id":&thread.id},
+                doc! {"$set":{"model":"","role":"orchestrator"}},
+            )
+            .await
+            .unwrap();
+    }
+    state
+        .db
+        .collection::<NyxbotThread>(THREADS)
+        .update_one(
+            doc! {"conversation_id":&thread.id},
+            doc! {"$set":{"listen_only":false,"reply_mode":"mention"}},
+        )
+        .await
+        .unwrap();
+    let mention = group_event(
+        "@helper_bot 你好",
+        "7",
+        "Alice",
+        "evt-mention",
+        PARTITION,
+        true,
+    );
+    let reply = body_text(respond(&state, &key, &mention, "evt_mention").await).await;
+    assert!(reply.contains("Here is your answer"), "{reply}");
+    let saved = engine::get(&state.db, OWNER, &thread.id).await.unwrap();
+    assert!(saved.is_subagent());
+    assert_eq!(saved.model, expected);
+    let sent = calls.lock().await;
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0]["model"], expected);
+    server.abort();
 }
 
 /// A group is one thread its members share: the owner and other members

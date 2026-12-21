@@ -3347,7 +3347,18 @@ async fn execute_turn_inner(
                 &request_input,
                 continuations.count == 0 || binding.is_none(),
             );
-            let mut body = engine::upstream_body(&row.model, &input, binding.as_deref(), &prompt);
+            // A legacy turn may already have been claimed with a blank model.
+            let model = engine::thread_model(
+                Some(&row.model),
+                agent
+                    .as_ref()
+                    .map_or(engine::DEFAULT_MODEL, |a| a.model.as_str()),
+            );
+            // Platform models require a matching, admitted manifest.
+            if row.model.trim().is_empty() && !engine::valid_legacy_model(model) {
+                return Err(TurnError::internal("model_unavailable", "prepare"));
+            }
+            let mut body = engine::upstream_body(model, &input, binding.as_deref(), &prompt);
             if let Some(effort) = effort {
                 body["reasoning"] = json!({"effort":effort});
             }

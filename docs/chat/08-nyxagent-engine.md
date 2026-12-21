@@ -577,9 +577,13 @@ behavior; the increasing delay is enforced once setup workers are upgraded.
 Hidden setup never appears as an ordinary user/assistant exchange or wakes
 another agent.
 
-New channel threads inherit their linked agent's configured profile. Existing
-threads retain their model, including legacy channels created with the global
-`nyxagent/chat` default. Owner replies on those threads establish a thread-local
+New channel threads, including passive transcripts, inherit their linked
+agent's configured profile. A blank stored profile is unset. Visitor setup
+and turn admission use the thread's agent profile, falling back to
+`nyxagent/chat` if that too is blank. Normal model policy and entitlement
+checks still apply. Existing threads retain nonblank models, including legacy
+channels created with the global `nyxagent/chat` default. Owner replies on
+those threads establish a thread-local
 route even when the agent's current default differs; they do not overwrite its
 agent-wide default. This fixes successful owner replies that previously skipped
 recording at the `agent.model == conversation.model` gate. Both direct native

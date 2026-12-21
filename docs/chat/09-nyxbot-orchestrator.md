@@ -1276,6 +1276,18 @@ decisions, starts or queues work, or sends anything, including notices,
 cards, reactions, typing and proactive posts even with `allow_posts`.
 Followed discussions use the settings chat. See [fleet readiness](../SECURITY_ROLLOUT_READINESS.md#channel-listening-and-forwarding).
 
+Passive transcripts use the [agent's thread role](#51-agents-and-threads) and
+[model defaults](08-nyxagent-engine.md#authority-nyxbot-access-modes-and-granted-specialists).
+For legacy channel transcripts with a blank model, the next admitted turn
+saves the resolved model and the linked agent's role with the usual turn claim.
+
+Relay recovery uses the configured notice language for a NyxAgent HTTP 400
+`invalid_request` at start. A single failed attempt at `upstream_response`
+with no continuation, upstream request or response ID, partial answer or
+recorded business success and a complete zero activity count gets the
+“No tool ran” notice. Incomplete or conflicting evidence keeps the warning
+about possible effects.
+
 In an owner turn, NyxBot alone can call `nyxid__read_channel_chat` with a
 `chat_id` from `nyxid__list_channel_chats`. The optional integer `hours`
 sets a rolling window of 1 through 168 hours (default 24). The tool returns
