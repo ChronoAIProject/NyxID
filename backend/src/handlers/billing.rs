@@ -109,6 +109,8 @@ pub struct BillingUsageRow {
     /// False for observability-only usage without a chargeable wallet,
     /// including owners outside rollout: no cost, never pushed to Lago.
     pub billable: bool,
+    /// The funding split is provisional until all contributing meters settle.
+    pub funding_pending: bool,
     pub estimated_credits_micros: Option<i64>,
     pub estimated_credits: Option<Credits>,
     pub wallet_credits_micros: Option<i64>,
@@ -129,6 +131,8 @@ pub struct BillingUsageRow {
 
 #[derive(Debug, Serialize, ToSchema)]
 pub struct BillingUsageTotals {
+    /// Any included row still has provisional funding.
+    pub funding_pending: bool,
     pub quantity: i64,
     pub requests: i64,
     pub bytes: i64,
@@ -473,6 +477,7 @@ async fn owner_usage(
 
     resolve_api_key_names(&state.db, &owner_id, &mut rows).await?;
     let totals = BillingUsageTotals {
+        funding_pending: rows.iter().any(|row| row.funding_pending),
         quantity: rows.iter().map(|row| row.quantity).sum(),
         requests: rows.iter().map(|row| row.requests).sum(),
         bytes: rows.iter().map(|row| row.bytes).sum(),
@@ -718,6 +723,15 @@ async fn read_usage_rows(
                     },
                 },
                 "quantity": { "$sum": "$quantity" },
+                // Final quantity can precede the funding commit. Released legacy
+                // meters with no funding snapshot have no further settlement.
+                "funding_complete": { "$min": { "$or": [
+                    { "$eq": ["$funding.settled", true] },
+                    { "$and": [
+                        { "$eq": [{ "$ifNull": ["$funding", null] }, null] },
+                        { "$eq": ["$released", true] },
+                    ] },
+                ] } },
                 // Keep exact settlements separate from historical estimates.
                 // Reductions happen in MongoDB, never by loading individual meters.
                 "exact_rows": { "$sum": { "$cond": ["$exact_cost", 1, 0] } },
@@ -874,6 +888,7 @@ async fn read_usage_rows(
             lago_acked: id_doc.get_bool("lago_acked").unwrap_or(false),
             detail_retained: true,
             billable,
+            funding_pending: billable && !doc.get_bool("funding_complete").unwrap_or(false),
             estimated_credits_micros: costs.total.map(Credits::display_micros),
             estimated_credits: costs.total,
             wallet_credits_micros: costs.wallet.map(Credits::display_micros),
@@ -2112,6 +2127,8 @@ async fn aggregate_rollup_usage(
             lago_acked: false,
             detail_retained: false,
             billable,
+            // The fold excludes wallet-backed meters still awaiting settlement.
+            funding_pending: false,
             estimated_credits_micros: costs.total.map(Credits::display_micros),
             estimated_credits: costs.total,
             wallet_credits_micros: costs.wallet.map(Credits::display_micros),

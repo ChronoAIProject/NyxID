@@ -4,6 +4,14 @@ import { creditsLabel, creditsSumLabel, knownTotal } from "./billing-display";
 
 const estimated = "estimated_credits_micros";
 
+it("keeps estimated usage visible while the funding labels are pending", () => {
+  const rows = [row({ funding_pending: true, estimated_credits: "1", wallet_credits: "1" })];
+  expect(creditsLabel(rows, estimated).text).toBe("1");
+  expect(creditsLabel(rows, "wallet_credits_micros").text).toBe("Pending");
+  expect(creditsSumLabel(rows, ["grant_credits_micros", "allowance_credits_micros"]).text)
+    .toBe("Pending");
+});
+
 describe("knownTotal", () => {
   it("is zero with nothing unknown for no rows", () => {
     expect(knownTotal([], estimated)).toEqual({ sum: 0n, unknown: 0 });

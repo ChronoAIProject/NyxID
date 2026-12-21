@@ -262,7 +262,9 @@ export function AllowanceFunding({ rows }: { rows: BillingUsageRow[] }) {
             <div key={metric}>
               <dt className="capitalize">{billingMetricLabel(metric)}</dt>
               <dd>
-                {records.some((row) => row.detail_retained === false || row.allowance_quantity == null)
+                {records.some((row) => row.funding_pending)
+                  ? t("Pending")
+                  : records.some((row) => row.detail_retained === false || row.allowance_quantity == null)
                   ? t("Unavailable")
                   : number(
                       records.reduce(

@@ -36,6 +36,14 @@ function percentage(value: bigint, total: bigint) {
 
 export function BillingFundingChart({ rows }: { rows: BillingUsageRow[] }) {
   const { t } = useUiTranslation();
+  if (rows.some((row) => row.funding_pending)) {
+    return (
+      <section className="funding-visual" aria-label={t("Funding composition")}>
+        <h4>{t("Funding composition")}</h4>
+        <p className="fine-print" role="status">{t("Pending")}</p>
+      </section>
+    );
+  }
   const estimated = creditsLabel(rows, "estimated_credits_micros");
   const values = lanes.map((lane) => ({
     ...lane,
