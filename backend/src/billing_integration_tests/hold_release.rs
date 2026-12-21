@@ -244,7 +244,7 @@ async fn hold_release_command_counts() {
     f.commands.lock().unwrap().clear();
     let metered = f.service.open(&f.request()).await.unwrap();
     let admission = std::mem::take(&mut *f.commands.lock().unwrap());
-    assert_eq!(admission.len(), 18, "{admission:?}");
+    assert_eq!(admission.len(), 15, "{admission:?}");
     f.service.fail(&metered, "release").await.unwrap();
     let release = std::mem::take(&mut *f.commands.lock().unwrap());
     f.service.fail(&metered, "replay").await.unwrap();
@@ -302,7 +302,7 @@ async fn usage_capture_hot_path_command_counts() {
             settlement.len(),
             release.len()
         ),
-        (18, 1, 29, 5)
+        (15, 1, 29, 5)
     );
     println!(
         "USAGE_CAPTURE_HOT_PATH admission={} forwarding={} settlement={} release={}",

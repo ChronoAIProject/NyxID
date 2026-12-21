@@ -3359,13 +3359,23 @@ pub(crate) async fn verify_auto_provision_eligibility(
     user_service: &crate::models::user_service::UserService,
     effective_owner_id: &str,
 ) -> AppResult<()> {
+    eligible_auto_catalog(db, user_service, effective_owner_id)
+        .await
+        .map(|_| ())
+}
+
+async fn eligible_auto_catalog(
+    db: &mongodb::Database,
+    user_service: &crate::models::user_service::UserService,
+    effective_owner_id: &str,
+) -> AppResult<Option<DownstreamService>> {
     use crate::models::service_provider_requirement::{
         COLLECTION_NAME as SERVICE_PROVIDER_REQUIREMENTS, ServiceProviderRequirement,
     };
 
     // Only check auto-provisioned services
     if user_service.source.as_deref() != Some(AUTO_PROVISION_SOURCE) {
-        return Ok(());
+        return Ok(None);
     }
 
     let catalog_id = match user_service.catalog_service_id.as_deref() {
@@ -3397,7 +3407,8 @@ pub(crate) async fn verify_auto_provision_eligibility(
 
     if ds.platform_key.is_some() && super::platform_key_service::binding(user_service) == "platform"
     {
-        return super::platform_key_service::require(db, &ds, effective_owner_id).await;
+        super::platform_key_service::require(db, &ds, effective_owner_id).await?;
+        return Ok(Some(ds));
     }
 
     // Deserialize all rows before checking required flags. Missing or malformed
@@ -3450,7 +3461,7 @@ pub(crate) async fn verify_auto_provision_eligibility(
         }
     }
 
-    Ok(())
+    Ok(Some(ds))
 }
 
 // Construct each large future outside its caller's poll frame. Catalog and
@@ -3482,13 +3493,14 @@ async fn finish_resolution(
     } else {
         false
     };
-    box_resolution_future(|| {
-        verify_auto_provision_eligibility(db, &user_service, effective_owner_id)
-    })
-    .await?;
-
-    // One live catalog row per resolution. Keep the encrypted header sources
-    // until the credential and verification gates below have succeeded.
+    // Use the exact catalog revision that passed auto-provision checks.
+    // Each revalidation loads it anew, before any credential materialization.
+    let catalog = async {
+        match eligible_auto_catalog(db, &user_service, effective_owner_id).await? {
+            Some(catalog) => Ok(Some(catalog)),
+            None => load_linked_catalog(db, &user_service).await,
+        }
+    };
     let endpoint = async {
         crate::services::service_history::collection::<UserEndpoint>(db, USER_ENDPOINTS)
             .find_one(doc! { "_id": &user_service.endpoint_id })
@@ -3501,8 +3513,10 @@ async fn finish_resolution(
                 AppError::Internal("Data integrity error: endpoint not found".to_string())
             })
     };
-    let (mut endpoint, catalog) =
-        tokio::try_join!(endpoint, load_linked_catalog(db, &user_service))?;
+    // Keep eligibility refusals ahead of endpoint errors.
+    let (catalog, endpoint) = tokio::join!(Box::pin(catalog), endpoint);
+    let catalog = catalog?;
+    let mut endpoint = endpoint?;
     let apex_catalog = catalog.as_ref();
     let mut resolution = box_resolution_future(|| async move {
     let materialize_credentials = credential_resolution.materialize_credentials && !defer_org;
