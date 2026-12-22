@@ -841,8 +841,6 @@ initiating link. The connector overlay displays `ConnectLinkContent` directly
 with a close button; its standalone page renders the same content. Channel
 setup reuses `ChannelBotSetup` with an opt-in `stayInPlace` presentation, while
 existing callers retain their navigation defaults. Completion stays in chat.
-These are frontend presentation choices; no backend or message protocol is
-changed.
 
 External OAuth authorization still uses the provider's window. It is reserved
 during the submit gesture, and receives its recovery token in its own session
@@ -850,6 +848,22 @@ storage before navigating away. The return page can therefore complete even
 when provider isolation removes `window.opener`; the chat also polls link
 status. Dismissing setup while its request is pending cannot open a later
 orphan window. Device-code and token entry keep their existing setup behavior.
+
+When `turn_metadata.connect_links` arrives, web chat renders one labelled
+Connect button per service from the reply's last eight issuances, using the
+latest UUID for each service slug. Failed and stopped replies retain the
+buttons. The targets work even if the model corrupts or omits the URLs.
+Only replies with these buttons suppress model-written hosted service links.
+Until metadata arrives, including while streaming, correct Markdown links
+stay clickable. The OAuth popup stores only the public reference for chat
+requests. See [assistant hosted connections](../API.md#assistant-hosted-connection-intent-and-discovery).
+
+For a missing or expired request, the dialog and standalone page offer
+**Open connections**. Chat references suggest asking NyxBot for a new link.
+Other requests direct the user back to the original source. An expired
+request with an automatic callback keeps the return notice instead. A manual
+return button remains available alongside recovery. Preview errors replace
+loading placeholders. Transient failures retain **Try again**.
 
 ## Sidebar and history
 

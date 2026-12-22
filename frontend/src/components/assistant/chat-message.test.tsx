@@ -55,6 +55,28 @@ describe("handoff presentation authority", () => {
   });
 });
 
+describe("hosted connections in a reply", () => {
+  const github = { id: "11111111-1111-4111-8111-111111111111", service_name: "GitHub", service_slug: "api-github" };
+  const notion = { id: "22222222-2222-4222-8222-222222222222", service_name: "Notion", service_slug: "notion" };
+  const newer = { ...github, id: "33333333-3333-4333-8333-333333333333" };
+  const href = (id: string) => `${window.location.origin}/connect/nyx_clk_ref_${id}`;
+  it.each(["complete", "error", "stopped", "streaming"] as const)(
+    "shows one server-authored action per service for a %s reply", (status) => {
+      const content = `[Connect GitHub](${href("corrupted")}) [Docs](https://example.test/)`;
+      render(<ChatMessageBubble message={{ ...BASE, status, content, connectLinks: [github, notion, newer] }} feedbackEnabled={false} />);
+      expect(screen.getByRole("link", { name: "Connect GitHub" })).toHaveAttribute("href", `/connect/nyx_clk_ref_${newer.id}`);
+      expect(screen.getByRole("link", { name: "Connect Notion" })).toHaveAttribute("href", `/connect/nyx_clk_ref_${notion.id}`);
+      expect(screen.getByRole("link", { name: "Docs" })).toHaveAttribute("href", "https://example.test/");
+      expect(screen.getAllByRole("link")).toHaveLength(3);
+    },
+  );
+  it("keeps a correct reference clickable before metadata arrives", () => {
+    const content = `[Connect GitHub](${href(github.id)})`;
+    render(<ChatMessageBubble message={{ ...BASE, content, status: "streaming" }} feedbackEnabled={false} />);
+    expect(screen.getByRole("link", { name: "Connect GitHub" })).toHaveAttribute("href", href(github.id));
+  });
+});
+
 describe("canonical chat presentation", () => {
   it.each([
     ["insufficient_credits", "Not enough credits", "Add credits in Billing & Usage"],

@@ -592,6 +592,9 @@ impl std::fmt::Debug for MachineHandoff {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ActiveTurn {
+    /// Hosted links issued during this turn, retained independently of activity eviction.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub connect_links: Vec<HostedConnectReference>,
     /// Personal supervisor source captured transactionally at delegation admission.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub supervisor_source: Option<Box<super::approval_request::SupervisorSource>>,
@@ -805,6 +808,13 @@ pub struct ActiveTurn {
     /// answer is delivered to them too. Bounded.
     #[serde(default)]
     pub also_deliver: Vec<ChannelOrigin>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct HostedConnectReference {
+    pub id: String,
+    pub service_slug: String,
+    pub service_name: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

@@ -90,6 +90,7 @@ interface LiveTurn {
   baseMessageIds: ReadonlySet<string>;
   resetBeforeMessageId?: string;
   machineHandoff?: NonNullable<NyxAgentMessage["turn_metadata"]>["machine_handoff"];
+  connectLinks?: ChatMessage["connectLinks"];
   retrying?: boolean;
   settled?: NyxAgentMessage;
   replyCursor?: number;
@@ -991,6 +992,7 @@ export class NyxAgentTransport {
         status: failed ? "error" : message.error_code === "cancelled" ? "stopped" : message.status === "completed" ? "complete" : "unknown",
         error: failed ? storedError(message.error_code, message.error_detail?.capacity_wait_ms, message.turn_metadata?.failure_reason?.model_route?.reason) : undefined,
         channelBotNotices: message.turn_metadata?.channel_bot_notices,
+        connectLinks: message.turn_metadata?.connect_links,
         channelDelivery: message.turn_metadata?.channel_delivery,
         turnMetadata: message.turn_metadata ? { attempts: message.turn_metadata.attempts, capacityWaitMs: message.turn_metadata.capacity_wait_ms } : undefined,
         errorDetail: message.error_detail ? { failureReason: message.turn_metadata?.failure_reason, attempts: message.error_detail.attempts, capacityWaitMs: message.error_detail.capacity_wait_ms, upstreamCode: message.upstream_error_code, stage: message.error_detail.stage, httpStatus: message.error_detail.http_status, upstreamRequestId: message.error_detail.upstream_request_id, responseId: message.error_detail.response_id, continuations: message.error_detail.continuations, turnId: message.error_detail.turn_id, occurredAt: message.error_detail.occurred_at } : undefined,
@@ -1093,6 +1095,7 @@ export class NyxAgentTransport {
             errorCode: settled?.error_code ?? (activeReply ? live.state.activeTurn?.error?.code : undefined),
             error: activeReply && live.state.activeTurn?.error ? storedError(live.state.activeTurn.error.code, live.state.activeTurn.error.capacity_wait_ms) : undefined,
             channelDelivery: settled?.turn_metadata?.channel_delivery,
+            connectLinks: settled?.turn_metadata?.connect_links ?? (activeReply ? live.connectLinks : undefined),
             turnMetadata: activeReply ? live.state.activeTurn?.turnMetadata : settled?.turn_metadata
               ? { attempts: settled.turn_metadata.attempts, capacityWaitMs: settled.turn_metadata.capacity_wait_ms } : undefined,
             errorDetail: activeReply && live.state.activeTurn?.error?.stage ? {
@@ -1575,6 +1578,7 @@ export class NyxAgentTransport {
               if (event.event === "turn.completed") {
                 terminal = true;
                 turn.terminal = event.status;
+                turn.connectLinks = event.turn_metadata?.connect_links;
                 if (event.status === "completed") turn.machineHandoff = event.turn_metadata?.machine_handoff;
                 this.rememberEndedTurn(key, event.turn_id);
                 const history = this.histories.get(key);

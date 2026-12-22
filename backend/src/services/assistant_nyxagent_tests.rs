@@ -1770,6 +1770,7 @@ fn stale_test_row(now: DateTime<Utc>) -> AssistantConversation {
         credential_api_key_id: "key".into(),
         message_count: 0,
         active_turn: Some(ActiveTurn {
+            connect_links: Vec::new(),
             supervisor_source: None,
             supervisor_sends: Vec::new(),
             execution_permission_resume: false,

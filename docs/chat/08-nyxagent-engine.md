@@ -2317,8 +2317,9 @@ and 135-second idle deadline; losing that subscription triggers history refresh 
 cancelling the server turn. Identity changes clear client presentation caches and
 fence late responses. No browser reconnect resends the message.
 
-Markdown same-origin hosted `/connect/nyx_clk_*` links render explicit Connect
-buttons in a new tab with `noopener noreferrer`; other safe links remain links.
+Same-origin hosted `/connect/nyx_clk_*` links follow [setup links in chat](05-frontend-ui.md#setup-links-in-chat).
+Ordinary clicks open a dialog. Modified clicks retain native navigation
+with `noopener noreferrer`. Other safe links remain links.
 Footnote fragments stay local. Links never auto-open. Active rows disable Rename
 and Delete; Stop remains available in the existing composer.
 
@@ -3155,6 +3156,21 @@ Personal credential catalogs, including OAuth/device-code/API-key providers with
 Specialists never mint links, even in routed mode. Their refusal includes only same-catalog connection facts already within the key's effective grants (including active auto/platform rows only when authentication grants them) and asks the owner to have NyxBot perform setup, followed by a separate specialist grant; direct specialist work never transfers automatically to NyxBot. An org-owned specialist thread keeps the acting member as its key owner, while the owner-bound grant resolver limits its connection IDs to the agent organization's own rows; personal or other-organization rows are excluded. Guests receive no inventory. Organization cards retain exact operation approval and current connection facts; their `connect_own` is setup guidance, not a minted link or approval. When the owner requests personal setup, use the connect tool immediately with its existing-connection narration. Unsupported hosted card offers share the connect tool's reason codes; `no_separate_account` instead explains the one-step setup contract. Plugins Connect/Connect your own uses the existing hosted modal. Manage remains; Advanced setup handles SSH/custom/node routing. Hosted preview carries the declared credential fields so a failed catalog/pricing lookup cannot hide them (clients retain catalog fallback for older servers). Web and mobile hosted credential forms render declared token-exchange fields separately (for example, App ID and App Secret), then submit one JSON credential. Lark/Feishu startup corrects only exact prior system-seed instructions, preserving admin text and explicit clears.
 
 `assistant:hosted-connect-intent-v1` activates stored intent locks for assistant personal-credential links (MCP and Plugins Connect your own; plain Plugins Connect is an ordinary link). Platform-key and credential-free assistant connects stay one-step. Preview shows the lock, and completion/resume reject overrides. Legacy and non-assistant links retain their contract. Use compatible readers/UI; observed support from every live writer/completer gates automatic activation without roster/drain declarations. Old readers that ignore the stored lock remain incompatible. See [service execution](../NYXBOT_SERVICE_EXECUTION.md) and [rollout readiness](../SECURITY_ROLLOUT_READINESS.md).
+
+For personal setup, chat MCP returns a public `nyx_clk_ref_<link UUID>` in
+`connect_url`. Before publishing it, the issuer appends the UUID, catalog
+name and slug to the owner's exact live, unstopped conversation turn. If this
+write fails or loses its turn, the issuer cancels the new link. The last eight
+entries survive activity eviction and transfer to completed, failed and
+stopped replies. They control web presentation only. Each issued reference
+works independently, including during the issuing turn and after transcript
+deletion, until the link's ordinary lifecycle ends. For a first-party human,
+the server checks the link's exact owner and verifies the stored token hash
+against a domain-separated HMAC of owner and link UUID.
+Replicas must share the same stable key used for custom link idempotency.
+Chat text, checkpoints and audit data never need the secret. Text-only
+delivery, groups and automations still depend on copying the public URL.
+External MCP responses retain their original contract.
 
 ### Shared-agent transport continuations
 

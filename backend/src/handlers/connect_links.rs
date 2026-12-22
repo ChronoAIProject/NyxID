@@ -478,6 +478,23 @@ pub async fn cancel_connect_link(
     Ok(Json(status_response(view)?))
 }
 
+async fn resolve_chat_token(
+    state: &AppState,
+    auth: &AuthUser,
+    reference: &str,
+) -> AppResult<String> {
+    if crate::mw::auth::require_first_party_human(auth).is_err() {
+        return Err(AppError::ConnectLinkNotFound);
+    }
+    connect_link_service::resolve_chat_reference(
+        &state.db,
+        &auth.user_id.to_string(),
+        reference,
+        state.cli_pairing_hmac_key.as_slice(),
+    )
+    .await
+}
+
 #[utoipa::path(
     post,
     path = "/api/v1/connect-links/preview",
@@ -487,6 +504,7 @@ pub async fn cancel_connect_link(
 )]
 pub async fn preview_connect_link(
     State(state): State<AppState>,
+    auth: Result<crate::mw::auth::OptionalAuthUser, AppError>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     Json(body): Json<PreviewConnectLinkRequest>,
@@ -499,7 +517,16 @@ pub async fn preview_connect_link(
     {
         return Err(AppError::ConnectLinkRateLimited);
     }
-    let view = connect_link_service::preview(&state.db, &body.token).await?;
+    let token = if body.token.starts_with(connect_link_service::CHAT_PREFIX) {
+        let user = auth
+            .ok()
+            .and_then(|optional| optional.0)
+            .ok_or(AppError::ConnectLinkNotFound)?;
+        resolve_chat_token(&state, &user, &body.token).await?
+    } else {
+        body.token
+    };
+    let view = connect_link_service::preview(&state.db, &token).await?;
     connect_link_service::dispatch_terminal_webhook_if_needed(
         &state.db,
         &state.developer_webhook_dispatcher,
@@ -569,6 +596,10 @@ pub async fn cancel_hosted_connect_link(
     {
         return Err(AppError::ConnectLinkRateLimited);
     }
+    let mut body = body;
+    if body.token.starts_with(connect_link_service::CHAT_PREFIX) {
+        body.token = resolve_chat_token(&state, &auth_user, &body.token).await?;
+    }
     let (view, cancelled_here) = match connect_link_service::cancel_by_token(
         &state.db,
         &auth_user.user_id.to_string(),
@@ -636,6 +667,10 @@ pub async fn complete_connect_link(
         return Err(AppError::ConnectLinkRateLimited);
     }
     let actor_id = auth_user.user_id.to_string();
+    let mut body = body;
+    if body.token.starts_with(connect_link_service::CHAT_PREFIX) {
+        body.token = resolve_chat_token(&state, &auth_user, &body.token).await?;
+    }
     if crate::mw::auth::require_first_party_human(&auth_user).is_err()
         || auth_user.session_id.is_none()
     {
@@ -1130,6 +1165,7 @@ mod tests {
 
         let Json(preview) = preview_connect_link(
             State(state),
+            Ok(crate::mw::auth::OptionalAuthUser(None)),
             ConnectInfo("127.0.0.1:43123".parse().unwrap()),
             HeaderMap::new(),
             Json(PreviewConnectLinkRequest { token }),
