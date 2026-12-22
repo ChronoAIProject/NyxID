@@ -1826,11 +1826,6 @@ async fn load_user_tools_with_grants(
                     match try_user_spec_endpoints(spec_url, &r.effective_owner_id, &us.id).await {
                         Some(instance_endpoints) => (instance_endpoints, false, false),
                         None if !template_rows.endpoints.is_empty() => {
-                            tracing::debug!(
-                                user_service_id = %us.id,
-                                spec_url = %crate::services::url_validation::url_host_for_logs(spec_url),
-                                "User-mounted spec unusable; falling back to catalog template endpoints"
-                            );
                             (template_rows, false, false)
                         }
                         None => (generic_proxy_endpoints(endpoint_label), true, true),
@@ -2316,14 +2311,6 @@ async fn try_user_spec_endpoints(
 ) -> Option<ParsedMcpEndpoints> {
     let fetched = api_docs_service::fetch_mcp_spec(spec_url, owner_id)
         .await
-        .inspect_err(|error| {
-            tracing::debug!(
-                user_service_id,
-                spec_url = %crate::services::url_validation::url_host_for_logs(spec_url),
-                code = error.error_code(),
-                "Failed to fetch user OpenAPI spec"
-            );
-        })
         .ok()?;
     fetched
         .mcp_endpoints
