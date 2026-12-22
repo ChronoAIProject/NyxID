@@ -244,7 +244,7 @@ PODS:
     - React-Core
     - React-runtimescheduler
     - ReactCommon
-  - ExpoNotifications (55.0.17):
+  - ExpoNotifications (55.0.27):
     - ExpoModulesCore
   - ExpoScreenCapture (55.0.18):
     - ExpoModulesCore
@@ -271,7 +271,7 @@ PODS:
     - ReactCommon/turbomodule/core
     - ReactNativeDependencies
     - Yoga
-  - ExpoSecureStore (55.0.12):
+  - ExpoSecureStore (55.0.18):
     - ExpoModulesCore
   - ExpoSharing (55.0.24):
     - ExpoModulesCore
@@ -2924,10 +2924,10 @@ SPEC CHECKSUMS:
   ExpoLogBox: 87ffef2b3ae204b602748ab4020eb1cc5454a6d6
   ExpoModulesCore: 17d1f77ac72021b046885bed4ee26d2b3bdbe69b
   ExpoModulesJSI: 7cb45efa8cb4769647b45bcdddec73c2fd5c4df8
-  ExpoNotifications: c7398d89b5eea4b9bfa84f4d1281e1420b2b6615
+  ExpoNotifications: 793cb016faf9ee414ed9ae94e8951c95ca31d619
   ExpoScreenCapture: 77cbeb6d559e1ab83edd30c020893fd6451a6c24
   ExpoScreenOrientation: aaaba2df20ba84e856b826ee199283a1fc34a789
-  ExpoSecureStore: 577db655b37b01dd6a10338f18ea888f24bdcd35
+  ExpoSecureStore: 93300a260cf19518f78afc7a114fbf2c287eef70
   ExpoSharing: 62a25371d4c8b8b0df236fb93e286f17920ade27
   ExpoSpeech: aefc6002cf60648f6856578d48f450225820e71e
   ExpoSpeechRecognition: fd574043a94289bc4d3505b7135bdf0acb385c8f
