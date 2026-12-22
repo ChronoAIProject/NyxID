@@ -33,7 +33,7 @@ import {
   type AccountPanelParams,
 } from "@/lib/assistant/account-panel-search";
 import { useEffect, useEffectEvent, useRef, useState } from "react";
-import { useNavigate, useSearch } from "@tanstack/react-router";
+import { useNavigate, useRouter, useRouterState, useSearch } from "@tanstack/react-router";
 import { toast } from "sonner";
 import { ApiError } from "@/lib/api-client";
 import { openExternal } from "@/lib/navigation";
@@ -173,6 +173,8 @@ function BillingContent({
 }) {
   useUiTranslation();
   const account = useAccountPanel();
+  const router = useRouter();
+  const href = useRouterState({ select: (state) => state.location.href });
   const locationSearch: Record<string, unknown> = useSearch({ strict: false });
   const rawSearch =
     presentation === "panel"
@@ -197,7 +199,7 @@ function BillingContent({
     return () => { alive.current = false; };
   }, []);
   const currentActor = () => alive.current && useAuthStore.getState().user?.id === user?.id && getAssistantIdentityRevision() === revision;
-  const usageQuery = useBillingUsage(period, undefined, ownerId);
+  const usageQuery = useBillingUsage(period, undefined, ownerId, { revalidate: true });
   const catalogQuery = useCatalog({ includeAll: true });
   const provisionWallet = useProvisionBillingWallet();
   const topUpBilling = useTopUpBilling();
@@ -269,13 +271,6 @@ function BillingContent({
       replace,
     });
   }
-  const hasLegacyService = rawSearch.service !== undefined;
-  const migrateLegacyService = useEffectEvent(() =>
-    updateSearch({ services: selected }, true),
-  );
-  useEffect(() => {
-    if (hasLegacyService) migrateLegacyService();
-  }, [hasLegacyService]);
   const topUpReady = Boolean(wallet) && walletReady && !needsSubscription && (!wallet?.stripe_funded || !!wallet.stripe_purchase_offer);
   const topUpSettled =
     !walletQuery.isLoading && !(!ownerId && walletQuery.readiness?.retryable) && (topUpReady || !usageQuery.isLoading || !wallet);
@@ -296,6 +291,35 @@ function BillingContent({
   useEffect(() => {
     if (wantsTopUp) consumeTopUp();
   }, [wantsTopUp]);
+
+  useEffect(() => {
+    if (wantsTopUp || !currentActor() || router.state.location.href !== href) return;
+    const { data } = usageQuery;
+    // Cached rows may render while the current report is being refreshed.
+    // Only a fresh, settled report can authorize a change to the URL.
+    const canReconcile = usageQuery.isSuccess && usageQuery.isFetchedAfterMount &&
+      usageQuery.fetchStatus === "idle" && !usageQuery.isPlaceholderData &&
+      data?.owner_id === (ownerId ?? user?.id) && data?.period === period && services.length > 0;
+    const matching = canReconcile
+      ? selected.filter(key => services.some(group => group.key === key))
+      : selected;
+    if (matching.length === selected.length && rawSearch.service === undefined) return;
+    const next = matching.length ? matching : undefined;
+    if (presentation === "panel") {
+      void account.update(
+        { panelServices: next, panelService: undefined },
+        "replace",
+        { force: true, ifUnchanged: true },
+      );
+    } else {
+      void navigate({
+        to: "/billing",
+        search: previous => ({ ...previous, services: next, service: undefined }),
+        replace: true,
+        resetScroll: false,
+      });
+    }
+  });
   async function handleProvisionWallet() {
     if (!ownerId) return;
     try {

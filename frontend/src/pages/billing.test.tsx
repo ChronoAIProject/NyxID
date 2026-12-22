@@ -92,6 +92,8 @@ const query = (data: unknown, error: unknown = null) => ({
   isLoading: false,
   isSuccess: !error,
   isFetching: false,
+  isFetchedAfterMount: true,
+  fetchStatus: "idle",
   isError: Boolean(error),
   refetch: vi.fn(),
   readiness: (data && typeof data === "object" && "plan_kind" in data ? { status: "ready", reason: null, retryable: false, retry_after_seconds: null, wallet: data } : undefined) as BillingWalletReadiness | undefined,
@@ -190,6 +192,9 @@ function twoServiceRows() {
       billable: false,
     }),
   ];
+}
+function usageReport(rows = twoServiceRows(), period = "30d", owner_id = ACTOR) {
+  return { ...usage(rows), period, owner_id };
 }
 // A first visit has no data until the query resolves. Revisits read the cached report.
 function mockUsagePeriods(initialPeriod: string, rows: ReturnType<typeof row>[]) {
@@ -349,7 +354,7 @@ describe.each(PAGE_ROUTES)("BillingPage at %s", (route) => {
       screen.getByRole("option", { name: "Merchant organization" }),
     );
     await waitFor(() => expect(mocks.wallet).toHaveBeenLastCalledWith(ORG));
-    expect(mocks.usage).toHaveBeenLastCalledWith("30d", undefined, ORG);
+    expect(mocks.usage).toHaveBeenLastCalledWith("30d", undefined, ORG, { revalidate: true });
     await visitBilling("billing/topup");
     expect(mocks.history).toHaveBeenLastCalledWith(1, 10, "30d", ORG);
     expect(mocks.benefits).toHaveBeenLastCalledWith(1, ORG);
@@ -769,44 +774,71 @@ describe.each(PAGE_ROUTES)("BillingPage at %s", (route) => {
   it.each([
     ["/billing?tab=usage&service=all", undefined],
     ["/billing?tab=usage&service=free-service", ["free-service"]],
+    ["/billing?tab=usage&service=missing-service", undefined],
     [
       `/billing?tab=usage&service=free-service&services=${encodeURIComponent('["example-llm"]')}`,
       ["example-llm"],
     ],
   ])("migrates the legacy service param from %s", async (url, expected) => {
-    mocks.usage.mockReturnValue(query(usage(twoServiceRows())));
+    mocks.usage.mockReturnValue(query(usageReport()));
     const { history } = await renderPage(url);
     await waitFor(() =>
       expect(history.location.search).not.toMatch(/(?:service|panelService)=/),
     );
     expect(servicesParam(history)).toEqual(expected);
   });
-  it("retains explicit service keys while loading and after a partial match", async () => {
-    let state: ReturnType<typeof query> = {
-      ...query(undefined),
-      isLoading: true,
-      isSuccess: false,
-    };
-    mocks.usage.mockImplementation(() => state);
-    const url = `/billing?tab=usage&services=${encodeURIComponent('["example-llm","gone"]')}`;
-    const { history } = await renderPage(url);
-    const rerender = async () => {
-      await user.click(screen.getByRole("tab", { name: "Billing" }));
-      await user.click(screen.getByRole("tab", { name: "Usage" }));
-    };
-    expect(servicesParam(history)).toEqual(["example-llm", "gone"]);
-    state = { ...query(usage([row()])), isFetching: true };
-    await rerender();
-    expect(servicesParam(history)).toEqual(["example-llm", "gone"]);
-    state = query(usage([row()]));
-    await rerender();
-    await waitFor(() =>
-      expect(servicesParam(history)).toEqual(["example-llm", "gone"]),
-    );
+  it.each([
+    { requested: ["example-llm", "gone"], matching: ["example-llm"] },
+    { requested: ["gone"], matching: undefined },
+  ])("reconciles $requested only after the current unfiltered report settles", async ({ requested, matching }) => {
+    const active = usageReport();
+    let state = { ...query(undefined), isLoading: true, isSuccess: false, fetchStatus: "fetching" };
+    const listeners = new Set<() => void>();
+    mocks.usage.mockImplementation(() => useSyncExternalStore(
+      (listener) => {
+        listeners.add(listener);
+        return () => { listeners.delete(listener); };
+      },
+      () => state,
+    ));
+    const setReport = (report: typeof state) => act(() => {
+      state = report;
+      listeners.forEach(listener => listener());
+    });
+    const url = `/billing?tab=usage&period=30d&usageGroup=layer&section=usage/charts&services=${encodeURIComponent(JSON.stringify(requested))}`;
+    const { history, router } = await renderPage(url, false, "/dashboard");
+    expect(servicesParam(history)).toEqual(requested);
+    const protectedStates = [
+      { ...query(active), fetchStatus: "fetching" },
+      { ...query(active), fetchStatus: "paused" },
+      { ...query(active), isFetchedAfterMount: false },
+      query(active, new Error("Usage fixture unavailable")),
+      query(usageReport([], "30d")),
+      query(usageReport([row()], "7d")),
+      query(usageReport([row()], "30d", ORG)),
+    ];
+    for (const report of protectedStates) {
+      setReport(report);
+      expect(servicesParam(history)).toEqual(requested);
+    }
+    setReport(query(active));
+    await waitFor(() => expect(servicesParam(history)).toEqual(matching));
+    expect(servicesChip("gone")).not.toBeInTheDocument();
+    expect(serviceFilter()).toHaveTextContent(matching ? "1 selected" : "All");
+    expect(screen.getByRole("img", { name: /Example LLM/ })).toBeVisible();
+    expect(history.length).toBe(2);
+    expect(router.state.location.search).toMatchObject(pageRoute === "/billing"
+      ? { usageGroup: "layer", section: "usage/charts", period: "30d" }
+      : { panelUsageGroup: "layer", panelSection: "usage/charts", panelPeriod: "30d", c: "chat", mock: 1 });
+    await act(() => history.back());
+    expect(await screen.findByText("Before billing")).toBeVisible();
+    await act(() => history.forward());
+    expect(await screen.findByText("Billing owner")).toBeVisible();
+    expect(servicesParam(history)).toEqual(matching);
   });
   it("keeps a service and Requests through an empty period while keeping history independent", async () => {
     mocks.usage.mockImplementation((period) =>
-      query(usage(period === "24h" ? [] : period === "7d" ? [row()] : twoServiceRows())),
+      query(usageReport(period === "24h" ? [] : twoServiceRows(), period)),
     );
     const { history } = await renderPage("/billing?tab=usage&period=90d&section=usage/charts", false);
     await user.click(serviceFilter());
@@ -817,6 +849,7 @@ describe.each(PAGE_ROUTES)("BillingPage at %s", (route) => {
     await user.click(picker().getByRole("button", { name: "Done" }));
     await select("Time range", "Last 24 hours");
     expect(screen.getByText("No usage in this period.")).toBeVisible();
+    expect(servicesParam(history)).toEqual(["free-service"]);
     await select("Time range", "Last 90 days");
     expect(servicesParam(history)).toEqual(["free-service"]);
     expect(servicesChip("Free service")).toBeVisible();
@@ -825,15 +858,31 @@ describe.each(PAGE_ROUTES)("BillingPage at %s", (route) => {
     expect(option("Example LLM")).not.toBeChecked();
     await user.click(picker().getByRole("button", { name: "Done" }));
     expect(screen.getByRole("img", { name: /by service.*Free service: requests 10/i })).toBeVisible();
-    await select("Time range", "Last 7 days");
-    expect(screen.getByText("No usage in this period.")).toBeVisible();
-    await select("Time range", "Last 90 days");
-    expect(servicesParam(history)).toEqual(["free-service"]);
     await user.click(screen.getByRole("tab", { name: "Billing" }));
     await visitBilling("billing/topup");
     expect(
       screen.getByRole("combobox", { name: "Top-up history period" }),
     ).toHaveTextContent("Last 30 days");
+  });
+  it("clears the service filter when switching billing owners", async () => {
+    mocks.usage.mockImplementation((period, _bucket, ownerId) =>
+      query(usageReport(ownerId ? [row()] : twoServiceRows(), period, ownerId)),
+    );
+    const { history, router } = await renderPage(
+      `/billing?tab=usage&usageGroup=model&services=${encodeURIComponent('["free-service"]')}`,
+      false,
+    );
+    expect(servicesParam(history)).toEqual(["free-service"]);
+    await select("Billing owner", "Merchant organization");
+    await waitFor(() => expect(servicesParam(history)).toBeUndefined());
+    expect(router.state.location.search).toMatchObject(pageRoute === "/assistant"
+      ? { panelOwnerId: ORG, c: "chat", mock: 1 }
+      : { ownerId: ORG });
+    expect(new URLSearchParams(history.location.search).has(
+      pageRoute === "/assistant" ? "panelUsageGroup" : "usageGroup",
+    )).toBe(false);
+    await act(() => history.back());
+    await waitFor(() => expect(servicesParam(history)).toEqual(["free-service"]));
   });
   it("does not replay a consumed checkout after leaving and returning to the shell", async () => {
     const { history, router } = await renderPage("/billing?tab=billing&action=topup", false, "/dashboard");

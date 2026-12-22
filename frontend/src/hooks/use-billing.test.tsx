@@ -1,6 +1,6 @@
 import { useAuthStore } from "@/stores/auth-store";
 import type { User } from "@/types/api";
-import { billingReadiness } from "@/test/billing-fixture";
+import { billingReadiness, billingUsage } from "@/test/billing-fixture";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, renderHook, waitFor } from "@testing-library/react";
 import type { PropsWithChildren } from "react";
@@ -28,12 +28,11 @@ vi.mock("@/lib/api-client", async importOriginal => ({
   apiFetch: mockFetch,
 }));
 
-function wrapperFactory() {
-  const queryClient = new QueryClient({
-    defaultOptions: {
-      queries: { retry: false },
-    },
-  });
+function wrapperFactory(queryClient = new QueryClient({
+  defaultOptions: {
+    queries: { retry: false },
+  },
+})) {
   return ({ children }: PropsWithChildren) => (
     <QueryClientProvider client={queryClient}>{children}</QueryClientProvider>
   );
@@ -54,6 +53,44 @@ describe("billingUsagePath", () => {
 });
 
 describe("useBillingUsage", () => {
+  it("revalidates cached periods and ignores a late response from the previous period", async () => {
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false, staleTime: 60_000 } },
+    });
+    const wrapper = wrapperFactory(client);
+    const report = (period: string) => ({ ...billingUsage(), owner_id: "owner-1", period });
+    mockGet.mockResolvedValueOnce(report("7d")).mockResolvedValueOnce(report("30d"));
+    const cached = renderHook(() => useBillingUsage("7d"), { wrapper });
+    await waitFor(() => expect(cached.result.current.isSuccess).toBe(true));
+    cached.unmount();
+    const other = renderHook(() => useBillingUsage("30d"), { wrapper });
+    await waitFor(() => expect(other.result.current.isSuccess).toBe(true));
+    other.unmount();
+
+    let resolveWeek!: (data: ReturnType<typeof report>) => void;
+    let resolveMonth!: (data: ReturnType<typeof report>) => void;
+    mockGet
+      .mockImplementationOnce(() => new Promise(resolve => { resolveWeek = resolve; }))
+      .mockImplementationOnce(() => new Promise(resolve => { resolveMonth = resolve; }));
+    const { result, rerender } = renderHook(
+      ({ period }: { period: "7d" | "30d" }) => useBillingUsage(period, undefined, undefined, { revalidate: true }),
+      { wrapper, initialProps: { period: "7d" } },
+    );
+    expect(result.current.data?.period).toBe("7d");
+    expect(result.current.fetchStatus).toBe("fetching");
+    expect(result.current.isFetchedAfterMount).toBe(false);
+    rerender({ period: "30d" });
+    expect(result.current.data?.period).toBe("30d");
+    expect(result.current.fetchStatus).toBe("fetching");
+    expect(result.current.isFetchedAfterMount).toBe(false);
+    await act(async () => resolveWeek(report("7d")));
+    expect(result.current.data?.period).toBe("30d");
+    expect(result.current.fetchStatus).toBe("fetching");
+    await act(async () => resolveMonth(report("30d")));
+    await waitFor(() => expect(result.current.fetchStatus).toBe("idle"));
+    expect(result.current.isFetchedAfterMount).toBe(true);
+  });
+
   it("fetches and validates read-only billing usage", async () => {
     mockGet.mockResolvedValue({
       owner_id: "owner-1",

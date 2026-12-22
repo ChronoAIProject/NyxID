@@ -168,7 +168,12 @@ export function useTopUpBilling() {
   });
 }
 
-export function useBillingUsage(period?: BillingUsagePeriod, bucket?: "day", ownerId?: string) {
+export function useBillingUsage(
+  period?: BillingUsagePeriod,
+  bucket?: "day",
+  ownerId?: string,
+  { revalidate = false } = {},
+) {
   const userId = useAuthStore((state) => state.user?.id);
   const revision = useBillingIdentityRevision();
   return useQuery({
@@ -179,6 +184,8 @@ export function useBillingUsage(period?: BillingUsagePeriod, bucket?: "day", own
       const response = await api.get<unknown>(billingUsagePath(period, bucket, ownerId), { authorityGuard: billingActorGuard(userId) });
       return checkedOwner(billingUsageResponseSchema.parse(response), ownerId);
     },
+    // The Billing filter can rewrite the URL once this report settles.
+    ...(revalidate ? { staleTime: 0, refetchOnMount: "always" as const } : {}),
     refetchInterval: (query) => query.state.data?.totals.funding_pending ? 10_000 : false,
     enabled: Boolean(userId),
   });
