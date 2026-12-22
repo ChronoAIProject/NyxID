@@ -1067,6 +1067,9 @@ pub async fn require_flag_enable(db: &Database, key: &str) -> AppResult<()> {
         &model_capabilities[..]
     } else if key == super::feature_flag_service::TURN_HANDOFF_FLAG_KEY {
         &[TURN_HANDOFF][..]
+    } else if key == super::feature_flag_service::ASSISTANT_GUILD_FLAG_KEY {
+        // Reader-only generations deliberately omit this from CAPABILITIES.
+        &[super::guild::READINESS][..]
     } else if known_capability(key) {
         &individual[..]
     } else {

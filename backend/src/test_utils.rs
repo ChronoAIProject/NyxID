@@ -2479,6 +2479,7 @@ pub(crate) fn test_app_state_with_config(db: mongodb::Database, config: AppConfi
         refusal_throttle: Arc::new(crate::mw::refusal_throttle::RefusalThrottle::default()),
         shutdown: crate::services::shutdown::Runtime::default(),
         crash_reports: Arc::new(Default::default()),
+        guild: None,
         db: db.clone(),
         config: config.clone(),
         jwt_keys,

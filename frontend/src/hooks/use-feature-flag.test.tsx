@@ -151,6 +151,7 @@ describe("feature flag catalog", () => {
       ORG_CREDIT_FUNDING: "experimental:org-credit-funding",
       SHARED_AGENTS: "assistant:shared-agents",
       ASSISTANT_NOTIFICATIONS: "assistant:notifications",
+      ASSISTANT_GUILD: "assistant:guild",
       ASSISTANT_AVATARS: "assistant:avatars",
       OWN_MODEL_KEYS: "assistant:own-model-keys",
       INFERENCE_PLATFORM_MODELS: "inference:platform-models",

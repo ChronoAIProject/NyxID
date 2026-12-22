@@ -755,6 +755,7 @@ pub async fn enqueue(db: &Database, w: &AsyncServiceOperation) -> AppResult<bool
                 channel_bot: None,
                 channel_message: None,
                 wake: None,
+                guild_input: None,
                 automation_work: w.delivery.automation_work.clone(),
                 execution_task: w.execution_task.clone(),
                 channel_contexts: w.meta_contexts.clone(),
@@ -995,6 +996,16 @@ fn individual_event_turn(event: &AgentEvent) -> bool {
 /// Async results wait for their own event turn. Never redirect a web turn or
 /// coalesce results from different delivery places into a single reply.
 pub fn select_events(row: &mut AssistantConversation, origin: TurnOrigin) -> Vec<AgentEvent> {
+    // Only an admission with the exact Guild receipt can consume this input.
+    if row.pending_events.iter().any(|e| e.guild_input.is_some()) {
+        let (deferred, ordinary): (Vec<_>, _) = std::mem::take(&mut row.pending_events)
+            .into_iter()
+            .partition(|e| e.guild_input.is_some());
+        row.pending_events = ordinary;
+        let selected = select_events(row, origin);
+        row.pending_events.extend(deferred);
+        return selected;
+    }
     if row
         .pending_events
         .iter()

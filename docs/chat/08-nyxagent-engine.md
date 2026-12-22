@@ -2428,6 +2428,10 @@ bandwidth measurements are in [validation and measurements](../MACHINE_NODES.md#
 
 ## Trigger turns
 
+[Guild work](14-guild.md#stored-markers) reserves a separate execution
+marker. Ordinary admission and key authority reject marked executions even
+when the personal flag is off. A Guild marker never supplies a schedule claim.
+
 Scheduled and assistant-webhook work enters the same engine with
 `TurnOrigin::Trigger`, `guest = false` and an internal fenced `TurnClaim`.
 `begin_turn` admits that claim inside the conversation/credential transaction;

@@ -520,6 +520,9 @@ deferred wake-ups and waiting group members.
 
 ### Durable wake admission and rollout
 
+[Guild receipts](14-guild.md#stored-markers) have their own readiness gate.
+Ordinary wake selection leaves them queued for authorized delivery.
+
 An ordinary rolling upgrade needs no additional operator action: no flag,
 migration, roster declaration or manual activation. The existing replica
 heartbeats automatically activate `assistant:durable-wakes-v1` after every

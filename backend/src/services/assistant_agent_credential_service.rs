@@ -196,6 +196,9 @@ pub(crate) async fn authority_with_access(
     snapshot: Option<&std::sync::Arc<super::org_agent_service::RequestAccess>>,
     turn_admission: bool,
 ) -> AppResult<KeyAuthority> {
+    if super::guild::requires_authority(conversation) {
+        return Err(AppError::AssistantTurnRequired);
+    }
     if !conversation.credential_api_key_id.is_empty() {
         require_ordinary_key(
             db,
@@ -1337,6 +1340,8 @@ async fn ordinary_private_thread(
             "collaboration": null, "group_id": null, "group_request_id": null,
             "shared_agent_thread": {"$ne": true}, "guest_turn": {"$ne": true},
             "guest_model_setup": {"$ne": true}, "automation_thread": {"$ne": true},
+            "guild_run_id": null, "active_turn.guild": null,
+            "active_turn.events.guild_input": {"$exists": false},
             "voice_parent_conversation_id": null,
             "channel": null, "platform_thread": null,
             "platform_cleanup_pending": {"$ne": true},

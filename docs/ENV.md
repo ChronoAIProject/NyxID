@@ -211,6 +211,27 @@ startup removes the old attachment TTL index. See [retention](chat/10-uploads.md
 for bounds and lifecycle details, and [Assistant uploads: ingress and operator limits](chat/10-uploads.md#ingress-and-operator-limits)
 for the complete limits, failure behavior and deployment contract.
 
+### Guild
+
+`GUILD_CONFIG_PATH` is the only setting for [Guild work](chat/14-guild.md).
+It points to a mounted JSON secret file read once at startup, at most 16 KiB.
+Use one object with unique field names and string values.
+
+| Field | Value |
+| --- | --- |
+| `url` | Absolute HTTPS base URL without credentials, query or fragment |
+| `runtime_id` | Guild runtime identifier (`rtm_` and a lowercase ULID) |
+| `service_account_id` | NyxID service account OAuth client ID (`sa_` and 24 lowercase hex digits) |
+| `service_account_secret` | Corresponding client secret (`sas_` and 64 lowercase hex digits) |
+| `signing_secret` | Push signing secret (`whsec_` and standard base64 for 24–64 bytes) |
+| `previous_signing_secret` | Optional previous push signing secret in the same format during rotation |
+
+Unset leaves Guild unavailable without an error. An unreadable, missing,
+oversized, incomplete or malformed file disables Guild for this process.
+Startup and sign-in continue. The error identifies only the invalid field,
+or `GUILD_CONFIG_PATH` for file and structural errors. Never log paths,
+values or parser diagnostics. Configuration alone grants no access.
+
 ### Engine and diagnostics
 
 The default NyxAgent assistant introduces **no environment variable**. Its catalog

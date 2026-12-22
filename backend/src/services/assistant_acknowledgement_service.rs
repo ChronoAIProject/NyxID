@@ -1991,6 +1991,9 @@ pub(crate) async fn bound_thread_for_key(
             super::assistant_team_service::agent_for_conversation(db, &conversation).await?;
         (conversation, agent)
     };
+    if super::guild::requires_authority(&conversation) {
+        return Err(AppError::AssistantTurnRequired);
+    }
     if agent.destroyed_at.is_some() {
         return Err(not_found());
     }
