@@ -1,3 +1,4 @@
+use bson::{Document, doc};
 use chrono::Utc;
 use jsonwebtoken::{Algorithm, Header, encode};
 use serde::{Deserialize, Serialize};
@@ -9,9 +10,15 @@ use crate::models::default_request_header::SecretHeaders;
 use crate::config::AppConfig;
 use crate::crypto::jwt::JwtKeys;
 use crate::errors::{AppError, AppResult};
-use crate::models::downstream_service::DownstreamService;
+use crate::models::downstream_service::{
+    COLLECTION_NAME as DOWNSTREAM_SERVICES, DownstreamService,
+};
+use crate::models::oauth_client::COLLECTION_NAME as OAUTH_CLIENTS;
 use crate::models::service_account::ServiceAccount;
 use crate::models::user::User;
+use crate::models::user_service::{COLLECTION_NAME as USER_SERVICES, UserService};
+use crate::services::node_routing_service::NodeRoute;
+use crate::services::proxy_service::{self, ProxyTarget};
 
 /// Sign the delegation token with the downstream's canonical catalog identity.
 ///
@@ -198,12 +205,175 @@ pub async fn generate_identity_assertion(
     service: &DownstreamService,
     db: &mongodb::Database,
 ) -> AppResult<Zeroizing<String>> {
-    let now = Utc::now().timestamp();
+    sign_identity_assertion(
+        jwt_keys,
+        config,
+        principal,
+        service,
+        &service.id,
+        effective_audience(service),
+        db,
+    )
+    .await
+}
 
-    let audience = service
+fn effective_audience(service: &DownstreamService) -> &str {
+    service
         .identity_jwt_audience
         .as_deref()
-        .unwrap_or(&service.base_url);
+        .unwrap_or(&service.base_url)
+}
+
+/// Sign an identity assertion for the resolved destination of a proxied request.
+///
+/// The assertion names a catalog service only when the request goes to that
+/// service. See `docs/SECURITY.md` ("Identity assertion destination").
+#[allow(clippy::too_many_arguments)]
+pub async fn generate_destination_identity_assertion(
+    jwt_keys: &JwtKeys,
+    config: &AppConfig,
+    principal: &Principal,
+    target: &ProxyTarget,
+    connection_id: Option<&str>,
+    route: Option<&NodeRoute>,
+    db: &mongodb::Database,
+) -> AppResult<Zeroizing<String>> {
+    let (service_id, audience) =
+        destination_binding(db, config, &principal.id, target, connection_id, route).await?;
+    sign_identity_assertion(
+        jwt_keys,
+        config,
+        principal,
+        &target.service,
+        &service_id,
+        &audience,
+        db,
+    )
+    .await
+}
+
+/// The `(nyx_service_id, aud)` pair that this destination may receive.
+async fn destination_binding(
+    db: &mongodb::Database,
+    config: &AppConfig,
+    subject: &str,
+    target: &ProxyTarget,
+    connection_id: Option<&str>,
+    route: Option<&NodeRoute>,
+) -> AppResult<(String, String)> {
+    let service = &target.service;
+    let configured = effective_audience(service);
+    let unavailable =
+        || AppError::Forbidden("This destination cannot receive an identity assertion".into());
+    let own_route = proxy_service::route_owned_by(db, subject, route).await?;
+    let Some(connection_id) = connection_id else {
+        // No connection: the target was resolved from the catalog row itself.
+        return if own_route {
+            Ok((service.id.clone(), configured.to_owned()))
+        } else {
+            Err(unavailable())
+        };
+    };
+    let connection = super::service_history::collection::<UserService>(db, USER_SERVICES)
+        .find_one(doc! {"_id": connection_id, "is_active": true, "deleted_at": null})
+        .await?
+        .ok_or_else(unavailable)?;
+    if connection.user_id == subject && own_route {
+        return Ok((service.id.clone(), configured.to_owned()));
+    }
+
+    if route.is_none()
+        && let Some(catalog_id) = connection.catalog_service_id.as_deref()
+        && let Some(catalog) = db
+            .collection::<DownstreamService>(DOWNSTREAM_SERVICES)
+            .find_one(doc! {"_id": catalog_id})
+            .await?
+        && std::iter::once(&catalog.base_url)
+            .chain(catalog.destination_targets.values())
+            .any(|base| url_is_within(base, &target.base_url))
+    {
+        let audience = if configured == effective_audience(&catalog)
+            || !audience_is_reserved(db, config, configured).await?
+        {
+            configured.to_owned()
+        } else {
+            effective_audience(&catalog).to_owned()
+        };
+        return Ok((catalog.id, audience));
+    }
+
+    // Any other destination is known by its own connection.
+    let own_audience = connection
+        .identity_jwt_audience
+        .as_deref()
+        .filter(|audience| !audience.is_empty())
+        .unwrap_or(&target.base_url);
+    let direct_destination = route.is_none() && own_audience == target.base_url;
+    let audience = if direct_destination || !audience_is_reserved(db, config, own_audience).await? {
+        own_audience.to_owned()
+    } else {
+        connection.id.clone()
+    };
+    Ok((connection.id, audience))
+}
+
+/// Same origin, and the same path or one below it.
+fn url_is_within(base: &str, url: &str) -> bool {
+    let (Ok(base), Ok(url)) = (url::Url::parse(base), url::Url::parse(url)) else {
+        return false;
+    };
+    let base_path = base.path().trim_end_matches('/');
+    base.origin().is_tuple()
+        && base.origin() == url.origin()
+        && url
+            .path()
+            .strip_prefix(base_path)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+
+/// Whether an audience already identifies NyxID, a catalog service or an OAuth client.
+async fn audience_is_reserved(
+    db: &mongodb::Database,
+    config: &AppConfig,
+    audience: &str,
+) -> AppResult<bool> {
+    if config.accepted_jwt_audiences().contains(&audience)
+        || config
+            .accepted_base_urls()
+            .any(|own| own.trim_end_matches('/') == audience.trim_end_matches('/'))
+    {
+        return Ok(true);
+    }
+    let catalog = db
+        .collection::<Document>(DOWNSTREAM_SERVICES)
+        .find_one(doc! {"$or": [
+            {"_id": audience},
+            {"identity_jwt_audience": audience},
+            {"identity_jwt_audience": null, "base_url": audience},
+        ]})
+        .projection(doc! {"_id": 1})
+        .await?;
+    if catalog.is_some() {
+        return Ok(true);
+    }
+    Ok(db
+        .collection::<Document>(OAUTH_CLIENTS)
+        .find_one(doc! {"_id": audience})
+        .projection(doc! {"_id": 1})
+        .await?
+        .is_some())
+}
+
+async fn sign_identity_assertion(
+    jwt_keys: &JwtKeys,
+    config: &AppConfig,
+    principal: &Principal,
+    service: &DownstreamService,
+    service_id: &str,
+    audience: &str,
+    db: &mongodb::Database,
+) -> AppResult<Zeroizing<String>> {
+    let now = Utc::now().timestamp();
 
     // Resolve RBAC from the principal's own role/group ids — works for both a
     // human user and a service account (single source of truth).
@@ -228,7 +398,7 @@ pub async fn generate_identity_assertion(
         } else {
             None
         },
-        nyx_service_id: service.id.clone(),
+        nyx_service_id: service_id.to_owned(),
         roles: Some(rbac.role_slugs),
         groups: Some(rbac.group_slugs),
         permissions: Some(rbac.permissions),
@@ -500,5 +670,255 @@ mod tests {
         assert_eq!(user_id_header.1, "user-123");
         assert_eq!(email_header.1, "alice@example.com");
         assert_eq!(name_header.1, "Alice");
+    }
+
+    struct Destination {
+        db: mongodb::Database,
+        config: AppConfig,
+        catalog: DownstreamService,
+        org: String,
+        member: String,
+    }
+
+    impl Destination {
+        async fn new(name: &str) -> Self {
+            let db = crate::test_utils::connect_transaction_test_database(name).await;
+            let mut catalog = dummy_service();
+            catalog.base_url = "https://service.example.test/v1".into();
+            catalog.auth_method = "none".into();
+            catalog.requires_user_credential = false;
+            catalog.identity_propagation_mode = "jwt".into();
+            catalog.identity_jwt_audience = Some("urn:example:service".into());
+            db.collection::<DownstreamService>(DOWNSTREAM_SERVICES)
+                .insert_one(&catalog)
+                .await
+                .unwrap();
+            let (org, member) = (Uuid::new_v4().to_string(), Uuid::new_v4().to_string());
+            db.collection::<User>(crate::models::user::COLLECTION_NAME)
+                .insert_many([
+                    crate::test_utils::test_user(&org, crate::models::user::UserType::Org),
+                    crate::test_utils::test_user(&member, crate::models::user::UserType::Person),
+                ])
+                .await
+                .unwrap();
+            db.collection(crate::models::org_membership::COLLECTION_NAME)
+                .insert_one(crate::test_utils::test_membership(
+                    &org,
+                    &member,
+                    crate::models::org_membership::OrgRole::Member,
+                    None,
+                ))
+                .await
+                .unwrap();
+            Self {
+                db,
+                config: crate::test_utils::test_app_config(),
+                catalog,
+                org,
+                member,
+            }
+        }
+
+        async fn connection(
+            &self,
+            owner: &str,
+            url: &str,
+            catalog: bool,
+            audience: Option<&str>,
+        ) -> UserService {
+            let catalog_id = catalog.then_some(self.catalog.id.as_str());
+            let endpoint = crate::test_utils::test_user_endpoint(
+                &Uuid::new_v4().to_string(),
+                owner,
+                "Service",
+                url,
+                None,
+                catalog_id,
+            );
+            let id = Uuid::new_v4().to_string();
+            let mut row = crate::test_utils::test_user_service(
+                &id,
+                owner,
+                &format!("svc-{}", &id[..8]),
+                &endpoint.id,
+                catalog_id,
+                None,
+            );
+            row.identity_propagation_mode = "jwt".into();
+            row.identity_jwt_audience = audience.map(Into::into);
+            self.db
+                .collection(crate::models::user_endpoint::COLLECTION_NAME)
+                .insert_one(endpoint)
+                .await
+                .unwrap();
+            self.db
+                .collection::<UserService>(USER_SERVICES)
+                .insert_one(&row)
+                .await
+                .unwrap();
+            row
+        }
+
+        async fn names(
+            &self,
+            subject: &str,
+            row: &UserService,
+            route: Option<&NodeRoute>,
+        ) -> (String, String) {
+            let target = proxy_service::read_connection_authority(&self.db, subject, &row.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .target;
+            destination_binding(
+                &self.db,
+                &self.config,
+                subject,
+                &target,
+                Some(&row.id),
+                route,
+            )
+            .await
+            .unwrap()
+        }
+    }
+
+    #[tokio::test]
+    async fn assertion_names_the_catalog_service_only_at_its_own_destination() {
+        let f = Destination::new("identity_destination_catalog").await;
+        let audience = "urn:example:service";
+        for (url, at_catalog) in [
+            ("https://service.example.test/v1", true),
+            ("https://service.example.test/v1/", true),
+            ("https://SERVICE.example.test:443/v1/tenant", true),
+            ("https://service.example.test/v10", false),
+            ("https://service.example.test/v1/../other", false),
+            ("https://service.example.test.other.test/v1", false),
+            ("https://service.example.test@other.test/v1", false),
+            ("http://service.example.test/v1", false),
+            ("https://other.example.test/v1", false),
+        ] {
+            let row = f.connection(&f.org, url, true, Some(audience)).await;
+            let names = f.names(&f.member, &row, None).await;
+            if at_catalog {
+                assert_eq!(names, (f.catalog.id.clone(), audience.into()), "{url}");
+            } else {
+                assert_eq!(names, (row.id.clone(), row.id.clone()), "{url}");
+            }
+        }
+        // Without an audience of its own, the destination is the audience.
+        let other = "https://other.example.test";
+        let row = f.connection(&f.org, other, true, None).await;
+        assert_eq!(
+            f.names(&f.member, &row, None).await,
+            (row.id.clone(), other.into())
+        );
+    }
+
+    #[tokio::test]
+    async fn assertion_covers_catalog_destination_targets() {
+        let f = Destination::new("identity_destination_targets").await;
+        f.db.collection::<Document>(DOWNSTREAM_SERVICES)
+            .update_one(
+                doc! {"_id": &f.catalog.id},
+                doc! {"$set": {"destination_targets.editor": "https://editor.example.test"}},
+            )
+            .await
+            .unwrap();
+        let row = f
+            .connection(
+                &f.org,
+                &f.catalog.base_url,
+                true,
+                Some("urn:example:service"),
+            )
+            .await;
+        let mut target = proxy_service::read_connection_authority(&f.db, &f.member, &row.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .target;
+        target.target_id = Some("editor".into());
+        target.base_url = "https://editor.example.test".into();
+        assert_eq!(
+            destination_binding(&f.db, &f.config, &f.member, &target, Some(&row.id), None)
+                .await
+                .unwrap(),
+            (f.catalog.id.clone(), "urn:example:service".into())
+        );
+    }
+
+    #[tokio::test]
+    async fn owner_receives_its_own_assertion_unchanged() {
+        let f = Destination::new("identity_destination_owner").await;
+        let row = f
+            .connection(
+                &f.member,
+                "https://own.example.test",
+                true,
+                Some("urn:example:service"),
+            )
+            .await;
+        assert_eq!(
+            f.names(&f.member, &row, None).await,
+            (f.catalog.id.clone(), "urn:example:service".into())
+        );
+    }
+
+    #[tokio::test]
+    async fn custom_connection_cannot_sign_with_a_reserved_audience() {
+        let f = Destination::new("identity_destination_reserved").await;
+        f.db.collection::<Document>(OAUTH_CLIENTS)
+            .insert_one(doc! {"_id": "example-client"})
+            .await
+            .unwrap();
+        let nyxid = f.config.base_url.clone();
+        for (audience, kept) in [
+            ("urn:example:service", false),
+            (f.catalog.id.as_str(), false),
+            ("example-client", false),
+            (nyxid.as_str(), false),
+            ("https://custom.example.test/audience", true),
+        ] {
+            let row = f
+                .connection(&f.org, "https://custom.example.test", false, Some(audience))
+                .await;
+            let expected = if kept { audience } else { &row.id };
+            assert_eq!(
+                f.names(&f.member, &row, None).await,
+                (row.id.clone(), expected.to_owned()),
+                "{audience}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn node_route_is_a_destination_of_its_owner() {
+        let f = Destination::new("identity_destination_node").await;
+        let row = f
+            .connection(
+                &f.org,
+                &f.catalog.base_url,
+                true,
+                Some("urn:example:service"),
+            )
+            .await;
+        let route = NodeRoute {
+            node_id: "node".into(),
+            fallback_node_ids: vec![],
+        };
+        f.db.collection::<Document>(crate::models::node::COLLECTION_NAME)
+            .insert_one(doc! {"_id": "node", "user_id": &f.org, "is_active": true})
+            .await
+            .unwrap();
+        assert_eq!(
+            f.names(&f.member, &row, Some(&route)).await,
+            (row.id.clone(), row.id.clone())
+        );
+        // The organization acting for itself through its own node is unchanged.
+        assert_eq!(
+            f.names(&f.org, &row, Some(&route)).await,
+            (f.catalog.id.clone(), "urn:example:service".into())
+        );
     }
 }

@@ -666,6 +666,26 @@ pub(crate) fn caller_bearer_token_for_downstream(
         .map(CallerToken::from_verified)
 }
 
+/// Whether every node that can receive the request belongs to `actor`.
+/// A direct request has no such node.
+pub(crate) async fn route_owned_by(
+    db: &mongodb::Database,
+    actor: &str,
+    route: Option<&super::node_routing_service::NodeRoute>,
+) -> AppResult<bool> {
+    let Some(route) = route else {
+        return Ok(true);
+    };
+    let ids: Vec<_> = std::iter::once(route.node_id.as_str())
+        .chain(route.fallback_node_ids.iter().map(String::as_str))
+        .collect();
+    let owned = db
+        .collection::<mongodb::bson::Document>(crate::models::node::COLLECTION_NAME)
+        .count_documents(doc! {"_id": {"$in": &ids}, "user_id": actor, "is_active": true})
+        .await?;
+    Ok(owned == ids.len() as u64)
+}
+
 /// Release a supplied credential only to the authorized concrete destination
 /// and, for node HTTP, to a route whose possible recipients the caller owns.
 pub(crate) async fn admit_caller_bearer<'a>(
@@ -682,17 +702,8 @@ pub(crate) async fn admit_caller_bearer<'a>(
     };
     let denied =
         || AppError::Forbidden("This destination cannot receive the caller's access token".into());
-    if let Some(route) = route {
-        let ids: Vec<_> = std::iter::once(route.node_id.as_str())
-            .chain(route.fallback_node_ids.iter().map(String::as_str))
-            .collect();
-        let owned = db
-            .collection::<mongodb::bson::Document>(crate::models::node::COLLECTION_NAME)
-            .count_documents(doc! {"_id": {"$in": &ids}, "user_id": actor, "is_active": true})
-            .await?;
-        if owned != ids.len() as u64 {
-            return Err(denied());
-        }
+    if !route_owned_by(db, actor, route).await? {
+        return Err(denied());
     }
     let mut personal_endpoint = false;
     if let Some(id) = connection {
