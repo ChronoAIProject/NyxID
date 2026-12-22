@@ -1,4 +1,4 @@
-import { cleanup, render, screen } from "@testing-library/react";
+import { cleanup, render, screen, within } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import {
   notificationSchema,
@@ -65,6 +65,10 @@ it.each([
     expect(row).toHaveTextContent(sentence);
     expect(row).toHaveTextContent("The release checklist is ready.");
     expect(row).toHaveTextContent("3 new");
+    const unread = within(row).getByText("Unread");
+    expect(unread).toHaveAttribute("aria-hidden", "true");
+    expect(unread.nextElementSibling?.tagName).toBe("TIME");
+    expect(row).toHaveAccessibleDescription("3 new");
     expect(
       container.querySelector(`[data-notification-avatar="${avatar}"]`),
     ).toBeTruthy();

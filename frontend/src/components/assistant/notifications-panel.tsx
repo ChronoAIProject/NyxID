@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { useNavigate } from "@tanstack/react-router";
 import { translateUi, useUiTranslation } from "@/i18n/use-ui-translation";
 import { CalendarClock, Loader2, UserRound, Bell } from "lucide-react";
@@ -66,6 +66,7 @@ export function NotificationRow({
   readonly onOpen: (item: AssistantNotification) => void;
 }) {
   useUiTranslation();
+  const countId = useId();
   const kind = NOTIFICATION_KIND_PRESENTATION[item.kind];
   const Icon = kind.icon;
   const sentence = notificationSentence(item);
@@ -86,6 +87,7 @@ export function NotificationRow({
         ? UserRound
         : Bell;
   const unread = !item.read;
+  const hasCount = item.count > 1;
   const pending = item.kind === "needs_decision" && !item.resolved;
   return (
     <li>
@@ -93,6 +95,7 @@ export function NotificationRow({
         type="button"
         onClick={() => onOpen(item)}
         aria-label={notificationRowLabel(item)}
+        aria-describedby={hasCount ? countId : undefined}
         data-unread={unread ? "" : undefined}
         className={cn(
           "flex w-full items-start gap-3 rounded-lg px-2 py-2 text-left transition-colors hover:bg-overlay focus-visible:outline-2 focus-visible:outline-ring",
@@ -145,7 +148,7 @@ export function NotificationRow({
           <span className="flex items-center gap-2">
             <span
               className={cn(
-                "min-w-0 flex-1",
+                "min-w-0 flex-1 wrap-anywhere",
                 unread
                   ? "type-secondary-emphasis text-foreground"
                   : "type-secondary text-muted-foreground",
@@ -165,8 +168,11 @@ export function NotificationRow({
               ) : null}
               {sentence.platform ? <> {sentence.platform}</> : null}
             </span>
-            {item.count > 1 ? (
-              <span className="shrink-0 rounded-md border border-hairline bg-overlay px-1 type-group-label tabular-nums text-text-tertiary">
+            {hasCount ? (
+              <span
+                id={countId}
+                className="shrink-0 rounded-md border border-hairline bg-overlay px-1 type-group-label tabular-nums text-text-tertiary"
+              >
                 {unread
                   ? translateUi("{{count}} new", { count: item.count })
                   : translateUi("{{count}} updates", { count: item.count })}
@@ -188,21 +194,29 @@ export function NotificationRow({
               {item.preview}
             </span>
           ) : null}
-          <span className="mt-0.5 flex min-w-0 items-center gap-1 type-secondary text-text-tertiary">
-            {contextLabel ? (
-              <>
-                <span
-                  data-notification-context
-                  className="max-w-[70%] truncate rounded-md border border-hairline bg-overlay px-1.5 py-0.5 type-group-label"
-                >
-                  {contextLabel}
-                </span>
-                <span aria-hidden="true">·</span>
-              </>
+          <span className="mt-0.5 flex min-w-0 flex-wrap items-center gap-x-1 gap-y-0.5 type-secondary text-text-tertiary">
+            {unread ? (
+              <span
+                aria-hidden="true"
+                className={cn(
+                  badgeVariants({ variant: "secondary" }),
+                  "shrink-0 border-muted-foreground px-1.5 py-0 text-foreground light:border-muted-foreground",
+                )}
+              >
+                {translateUi("Unread")}
+              </span>
             ) : null}
             <time dateTime={item.updated_at} className="shrink-0">
               {formatRelativeTime(item.updated_at)}
             </time>
+            {contextLabel ? (
+              <span
+                data-notification-context
+                className="max-w-[70%] truncate rounded-md border border-hairline bg-overlay px-1.5 py-0.5 type-group-label"
+              >
+                {contextLabel}
+              </span>
+            ) : null}
           </span>
         </span>
       </button>
