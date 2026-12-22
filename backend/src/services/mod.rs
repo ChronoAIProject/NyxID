@@ -173,6 +173,7 @@ pub mod feature_flag_service;
 pub mod gcp_sa_service;
 pub mod google_workspace;
 pub mod group_service;
+pub mod guild;
 pub(crate) mod hmac_lifecycle_service;
 pub mod identity_service;
 pub mod ifttt_oauth_service;

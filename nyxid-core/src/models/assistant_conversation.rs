@@ -82,6 +82,9 @@ pub struct AgentEvent {
     /// Metadata-only continuation; rendered inside the consuming admission.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wake: Option<super::assistant_wake::WakeReference>,
+    /// A return or live message. Its authorized source holds the content.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guild_input: Option<Box<super::guild_turn::Input>>,
     /// Server-verified channel provenance, bound individually to accepted sources.
     /// Reply-recipient joins do not contribute provenance to an existing turn.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -756,6 +759,9 @@ pub struct ActiveTurn {
     pub heartbeat_at: Option<DateTime<Utc>>,
     #[serde(default)]
     pub trigger_run_id: Option<String>,
+    /// Guild execution uses the existing trigger origin without a scheduler run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guild: Option<Box<super::guild_turn::Execution>>,
     /// Specialist threads: the NyxBot thread this turn reports to, decided
     /// once at admission; ambiguity resolves to `None`.
     #[serde(default)]
@@ -1149,6 +1155,11 @@ pub struct AssistantConversation {
     /// including when its previous home was deleted. Explicit home runs leave this false.
     #[serde(default)]
     pub automation_thread: bool,
+    /// Dedicated execution remains isolated between turns.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guild_run_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guild_continuation: Option<Box<super::guild_turn::Continuation>>,
     /// Voice task threads are private execution contexts for a visible call.
     /// Trigger automation threads intentionally leave this absent.
     #[serde(default)]

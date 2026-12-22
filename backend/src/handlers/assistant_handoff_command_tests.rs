@@ -170,6 +170,26 @@ async fn check_cost(enabled: bool, fleet_ready: bool) {
     .iter()
     .map(|command| stream_by_command.get(*command).copied().unwrap_or_default())
     .sum();
+    // Marker-free turns reuse the personal snapshot. Pin the existing flag
+    // commands so a separate Guild lookup cannot hide in the timing margin.
+    assert_eq!(
+        stream_by_command.get("find:feature_flag_definitions"),
+        Some(&3)
+    );
+    assert_eq!(
+        stream_by_command.get("find:feature_flag_overrides"),
+        Some(&5)
+    );
+    assert_eq!(
+        stream_by_command.get("aggregate:feature_flag_overrides"),
+        Some(&1)
+    );
+    assert!(
+        !stream_by_command
+            .keys()
+            .any(|command| command.contains(":guild_"))
+    );
+    eprintln!("ordinary stream {stream_commands}, identity {identity_reads}, stop {stop_commands}");
     assert!(
         stream_commands - identity_reads <= 121,
         "foreground commands: {stream_commands}; identity reads: {identity_reads}; by command: {stream_by_command:?}; periodic Stop reads: {}",

@@ -447,6 +447,13 @@ const AGENT_LEARNING_FLAG: FeatureFlagDef = FeatureFlagDef {
     default_enabled: false,
 };
 
+pub const ASSISTANT_GUILD_FLAG_KEY: &str = "assistant:guild";
+const ASSISTANT_GUILD_FLAG: FeatureFlagDef = FeatureFlagDef {
+    key: ASSISTANT_GUILD_FLAG_KEY,
+    description: "Guild work for personal NyxBot and specialist agents shared by their owner. Requires Guild readiness.",
+    default_enabled: false,
+};
+
 pub const ASSISTANT_NOTIFICATIONS_FLAG_KEY: &str = "assistant:notifications";
 const ASSISTANT_NOTIFICATIONS_FLAG: FeatureFlagDef = FeatureFlagDef {
     key: ASSISTANT_NOTIFICATIONS_FLAG_KEY,
@@ -665,6 +672,7 @@ pub const FEATURE_FLAGS: &[FeatureFlagDef] = &[
     HOSTED_CONNECT_INTENT_FLAG,
     AGENT_LEARNING_FLAG,
     ASSISTANT_NOTIFICATIONS_FLAG,
+    ASSISTANT_GUILD_FLAG,
     ORG_AGENTS_FLAG,
     ORG_AGENT_ACCESS_FLAG,
     COMBINED_OFFER_FLAG,
@@ -759,6 +767,7 @@ pub const FEATURE_FLAGS: &[FeatureFlagDef] = &[
     HOSTED_CONNECT_INTENT_FLAG,
     AGENT_LEARNING_FLAG,
     ASSISTANT_NOTIFICATIONS_FLAG,
+    ASSISTANT_GUILD_FLAG,
     ORG_AGENTS_FLAG,
     ORG_AGENT_ACCESS_FLAG,
     COMBINED_OFFER_FLAG,
@@ -3287,6 +3296,24 @@ mod tests {
     }
 
     #[test]
+    fn guild_is_personal_default_off_with_organization_and_personal_overrides() {
+        let key = ASSISTANT_GUILD_FLAG_KEY;
+        let memberships = [member("a", OrgRole::Member), member("b", OrgRole::Member)];
+        let enabled = |personal: &[FeatureFlagOverride], orgs: &[FeatureFlagOverride]| {
+            resolve_personal_from_overrides(personal, orgs, &memberships, "owner")
+                .iter()
+                .any(|k| k == key)
+        };
+        let allow = override_row(Some("a"), key, FlagTargetKind::Org, None, true);
+        let deny = override_row(Some("b"), key, FlagTargetKind::Org, None, false);
+        let personal = override_row(None, key, FlagTargetKind::User, Some("owner"), false);
+        assert!(!enabled(&[], &[]));
+        assert!(enabled(&[], std::slice::from_ref(&allow)));
+        assert!(!enabled(&[personal], std::slice::from_ref(&allow)));
+        assert!(!enabled(&[], &[allow, deny]));
+    }
+
+    #[test]
     fn personal_default_off() {
         assert!(!personal_enabled(&[], &[], &[], "user-1"));
     }
@@ -3986,6 +4013,7 @@ mod tests {
                 "assistant:hosted-connect-intent-v1",
                 "assistant:agent-learning",
                 "assistant:notifications",
+                "assistant:guild",
                 "assistant:org-agents",
                 "assistant:org-agent-access-lists-v1",
                 "handovers:combined-offer",

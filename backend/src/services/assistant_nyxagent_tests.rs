@@ -15,13 +15,16 @@ async fn admission_reads_owner_once_and_distinguishes_cleanup() {
     };
     let reads = Arc::new(AtomicUsize::new(0));
     let counter = reads.clone();
+    let commands = Arc::new(AtomicUsize::new(0));
+    let observed = commands.clone();
     let db = crate::test_utils::connect_transaction_test_database_with_command_handler(
         "admission_reads",
         EventHandler::callback(move |event| {
-            if let CommandEvent::Started(event) = event
-                && event.command.get_str("find") == Ok(CONVERSATIONS)
-            {
-                counter.fetch_add(1, Ordering::SeqCst);
+            if let CommandEvent::Started(event) = event {
+                observed.fetch_add(1, Ordering::SeqCst);
+                if event.command.get_str("find") == Ok(CONVERSATIONS) {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                }
             }
         }),
     )
@@ -37,11 +40,13 @@ async fn admission_reads_owner_once_and_distinguishes_cleanup() {
     let mut session = db.client().start_session().await.unwrap();
     session.start_transaction().await.unwrap();
     reads.store(0, Ordering::SeqCst);
+    commands.store(0, Ordering::SeqCst);
     let row = conversation_for_admission(&db, &mut session, "owner", &id)
         .await
         .unwrap();
     assert_eq!(row.id, id);
     assert_eq!(reads.load(Ordering::SeqCst), 1);
+    assert_eq!(commands.load(Ordering::SeqCst), 1);
     assert!(matches!(
         conversation_for_admission(&db, &mut session, "owner", &cleanup).await,
         Err(AppError::Conflict(_))
@@ -52,6 +57,187 @@ async fn admission_reads_owner_once_and_distinguishes_cleanup() {
     ));
     session.abort_transaction().await.unwrap();
     db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn guild_thread_is_never_an_ordinary_home_or_credential() {
+    use crate::services::{
+        assistant_acknowledgement_service as auth, assistant_team_service as team,
+    };
+    let db = connect_transaction_test_database("guild_home").await;
+    ensure_indexes(&db).await.unwrap();
+    let state = test_app_state(db.clone());
+    let owner = Uuid::new_v4().to_string();
+    db.collection(USERS)
+        .insert_one(test_user(&owner, UserType::Person))
+        .await
+        .unwrap();
+    let agent = team::ensure_nyxbot(&db, &owner).await.unwrap();
+    let keys = &state.encryption_keys;
+    let row = team::home_thread_for(&db, keys, &owner, &agent)
+        .await
+        .unwrap();
+    let pinned = team::agent(&db, &owner, &agent.id).await.unwrap();
+    assert_eq!(
+        pinned.home_conversation_id.as_deref(),
+        Some(row.id.as_str())
+    );
+    assert!(
+        auth::chat_for_conversation(&db, &row)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    let rows = db.collection::<bson::Document>(CONVERSATIONS);
+    rows.update_one(
+        doc! {"_id":&row.id},
+        doc! {"$set":{"guild_run_id":Uuid::new_v4().to_string()}},
+    )
+    .await
+    .unwrap();
+    assert!(auth::chat_for_conversation(&db, &row).await.is_err());
+    assert!(
+        credentials::load_existing(&db, keys, &owner)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(matches!(
+        get_public(&db, &owner, &row.id).await,
+        Err(AppError::NotFound(_))
+    ));
+    assert!(list(&db, &owner, 10, None, None).await.unwrap().is_empty());
+    assert!(team::threads(&db, &agent, 10).await.unwrap().is_empty());
+    assert!(matches!(
+        begin_turn(&db, &owner, &request(Some(&row.id), "hello"), keys).await,
+        Err(AppError::NotFound(_))
+    ));
+    let home = team::home_thread_for(&db, keys, &owner, &pinned)
+        .await
+        .unwrap();
+    assert_ne!(home.id, row.id);
+    db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn guild_active_markers_reject_ordinary_admission_even_without_a_thread_marker() {
+    let db = connect_transaction_test_database("guild_active").await;
+    let row = stale_test_row(Utc::now());
+    let rows = db.collection::<bson::Document>(CONVERSATIONS);
+    let mut raw = bson::to_document(&row).unwrap();
+    let turn = raw.get_document_mut("active_turn").unwrap();
+    turn.insert("origin", "trigger");
+    turn.insert(
+        "guild",
+        doc! {"run_id":"run", "worker_epoch":1_i64,"round":0,"share_generation":2_i64},
+    );
+    rows.insert_one(raw).await.unwrap();
+    let mut session = db.client().start_session().await.unwrap();
+    assert!(matches!(
+        conversation_for_admission(&db, &mut session, &row.user_id, &row.id).await,
+        Err(AppError::NotFound(_))
+    ));
+    db.drop().await.unwrap();
+}
+
+#[test]
+fn guild_markers_are_additive_and_history_does_not_authorize_execution() {
+    use crate::services::{assistant_team_service as team, guild};
+    let mut row = stale_test_row(Utc::now());
+    row.pending_events
+        .push(team::event("message", String::new(), None));
+    let mut raw = bson::to_document(&row).unwrap();
+    assert!(!raw.contains_key("guild_run_id"));
+    assert!(!raw.contains_key("guild_continuation"));
+    assert!(
+        !raw.get_document("active_turn")
+            .unwrap()
+            .contains_key("guild")
+    );
+    assert!(
+        !raw.get_array("pending_events").unwrap()[0]
+            .as_document()
+            .unwrap()
+            .contains_key("guild_input")
+    );
+    let legacy: AssistantConversation = bson::from_document(raw.clone()).unwrap();
+    assert!(!guild::requires_authority(&legacy));
+    raw.insert(
+        "guild_continuation",
+        doc! {"receipt_id":"receipt","work_item_id":"item","starts":4},
+    );
+    let history: AssistantConversation = bson::from_document(raw.clone()).unwrap();
+    assert!(!guild::requires_authority(&history));
+    assert_eq!(history.guild_continuation.unwrap().starts, 4);
+    let mut event = bson::to_document(&row.pending_events[0]).unwrap();
+    event.insert(
+        "guild_input",
+        doc! {"source_id":"source","receipt_id":"receipt","event_id":"event","work_item_id":"item"},
+    );
+    let turn = raw.get_document_mut("active_turn").unwrap();
+    turn.insert("origin", "event");
+    turn.insert("events", vec![event]);
+    let active: AssistantConversation = bson::from_document(raw).unwrap();
+    assert!(guild::requires_authority(&active));
+    assert!(!guild::execution_thread(&active));
+}
+
+#[tokio::test]
+async fn guild_receipts_survive_overflow_and_do_not_schedule_ordinary_wakes() {
+    use crate::services::assistant_team_service as team;
+    let db = connect_transaction_test_database("guild_input").await;
+    let rows = db.collection::<AssistantConversation>(CONVERSATIONS);
+    let mut row = stale_test_row(Utc::now());
+    row.active_turn = None;
+    let mut event = team::event("guild", String::new(), None);
+    event.guild_input = Some(Box::new(crate::models::guild_turn::Input {
+        source_id: "source".into(),
+        receipt_id: "receipt".into(),
+        event_id: "event".into(),
+        work_item_id: "item".into(),
+        creator: None,
+    }));
+    row.pending_events.push(event);
+    rows.insert_one(&row).await.unwrap();
+    assert!(
+        team::queued(&db, Some(&row.user_id))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let notices: Vec<_> = (0..MAX_PENDING_EVENTS)
+        .map(|_| team::event("message", String::new(), None))
+        .collect();
+    let mut session = db.client().start_session().await.unwrap();
+    session.start_transaction().await.unwrap();
+    append_events_in_session(&db, &row.user_id, &row.id, &notices, &mut session)
+        .await
+        .unwrap();
+    session.commit_transaction().await.unwrap();
+    let queued = team::queued(&db, Some(&row.user_id)).await.unwrap();
+    assert_eq!(queued.len(), 1);
+    assert_eq!(queued[0].pending_events.len(), MAX_PENDING_EVENTS);
+    assert_eq!(queued[0].pending_events[0].id, row.pending_events[0].id);
+    db.drop().await.unwrap();
+}
+
+#[test]
+fn guild_input_stays_queued_across_ordinary_turns() {
+    use crate::services::{assistant_team_service as team, async_service_operation::select_events};
+    let mut row = stale_test_row(Utc::now());
+    let ordinary = team::event("message", "notice".into(), None);
+    let mut raw = bson::to_document(&team::event("guild", String::new(), None)).unwrap();
+    let binding = doc! {"source_id":"source","receipt_id":"receipt","event_id":"event","work_item_id":"item",
+    "creator":{"creator_ref":Uuid::new_v4().to_string(),"conversation_id":&row.id,"turn_id":"turn"}};
+    raw.insert("guild_input", binding.clone());
+    row.pending_events = vec![bson::from_document(raw).unwrap(), ordinary.clone()];
+    let selected = select_events(&mut row, TurnOrigin::User);
+    assert_eq!(selected.len(), 1);
+    assert_eq!(selected[0].id, ordinary.id);
+    assert!(select_events(&mut row, TurnOrigin::Event).is_empty());
+    assert_eq!(row.pending_events.len(), 1);
+    let stored = bson::to_document(&row.pending_events[0]).unwrap();
+    assert_eq!(stored.get_document("guild_input").unwrap(), &binding);
 }
 
 fn request(id: Option<&str>, text: &str) -> TurnRequest {
@@ -1754,6 +1940,8 @@ fn stale_test_row(now: DateTime<Utc>) -> AssistantConversation {
         platform_cleanup_id: None,
         title_source: Default::default(),
         automation_thread: false,
+        guild_run_id: None,
+        guild_continuation: None,
         voice_parent_conversation_id: None,
         guest_model_setup: false,
         member_use: Default::default(),
@@ -1838,6 +2026,7 @@ fn stale_test_row(now: DateTime<Utc>) -> AssistantConversation {
             queue_deadline: None,
             heartbeat_at: None,
             trigger_run_id: None,
+            guild: None,
             report_to: None,
             with_nyxbot: false,
             trigger_continuation: false,

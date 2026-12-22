@@ -2189,6 +2189,9 @@ async fn conversation_for_admission(
         .session(&mut *session)
         .await?
     {
+        if super::guild::requires_authority(&row) {
+            return Err(not_found());
+        }
         return Ok(row);
     }
     filter.insert("platform_cleanup_pending", true);
@@ -2275,7 +2278,7 @@ pub(crate) async fn authorize_thread_read(
     db: &Database,
     row: &AssistantConversation,
 ) -> AppResult<Option<std::sync::Arc<super::org_agent_service::RequestAccess>>> {
-    if row.collaboration.is_some() {
+    if row.collaboration.is_some() || super::guild::execution_thread(row) {
         return Err(not_found());
     }
     if row.shared_agent_thread {
@@ -2351,6 +2354,7 @@ pub async fn list(
             super::assistant_team_service::thread_filter_for(user_id, agent)
         }
         None => doc! {"user_id": user_id, "group_id": bson::Bson::Null,
+        "guild_run_id": null, "active_turn.guild": null,
         "voice_parent_conversation_id": bson::Bson::Null},
     };
     filter.insert(
@@ -3136,6 +3140,8 @@ async fn begin_owner_turn_with_handoff(
             platform_cleanup_pending: false,
             platform_cleanup_id: None,
             automation_thread: false,
+            guild_run_id: None,
+            guild_continuation: None,
             voice_parent_conversation_id: None,
             guest_model_setup: false,
             member_use: Default::default(),
@@ -4457,6 +4463,7 @@ async fn begin_owner_turn_with_handoff(
         queue_deadline: None,
         heartbeat_at: Some(now),
         trigger_run_id: start.trigger.as_ref().map(|c| c.run_id.clone()),
+        guild: None,
         trigger_continuation: start.trigger.as_ref().is_some_and(|c| c.continuation),
         notifications_enabled,
         report_to,
@@ -4907,6 +4914,7 @@ async fn begin_owner_turn_with_handoff(
         && row.channel.is_none()
         && row.platform_thread.is_none()
         && !row.automation_thread
+        && !super::guild::execution_thread(&row)
     {
         db.collection::<bson::Document>(crate::models::assistant_agent::COLLECTION_NAME)
             .update_one(
@@ -5510,6 +5518,7 @@ pub async fn append_events_in_session(
                 .any(|e| e.automation_work.is_some());
             if event.invocation_id.is_some()
                 || super::async_service_operation::cma_wake_event(event)
+                || event.guild_input.is_some()
                 || event.automation_work.is_some()
                 || (!protected_automation
                     && row.pending_events.iter().any(|e| {
@@ -5527,6 +5536,7 @@ pub async fn append_events_in_session(
                         && e.automation_work.is_none()
                         && e.invocation_id.is_none()
                         && e.wake.is_none()
+                        && e.guild_input.is_none()
                         && !super::async_service_operation::cma_wake_event(e)
                 })
                 .ok_or_else(|| AppError::Conflict("Assistant event queue is full".into()))?;

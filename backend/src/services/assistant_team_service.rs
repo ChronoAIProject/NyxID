@@ -174,6 +174,7 @@ pub fn event(kind: &str, text: String, agent_id: Option<&str>) -> AgentEvent {
         channel_bot: None,
         channel_message: None,
         wake: None,
+        guild_input: None,
         automation_work: None,
         execution_task: None,
         channel_contexts: Vec::new(),
@@ -767,7 +768,7 @@ pub async fn agent_for_conversation(
 /// An agent's own threads. Hidden group member threads are the group's, not
 /// the agent's, and never listed as threads.
 pub fn thread_filter_for(actor: &str, agent: &AssistantAgent) -> bson::Document {
-    if agent.is_nyxbot() {
+    let mut filter = if agent.is_nyxbot() {
         doc! {"user_id": actor, "collaboration": bson::Bson::Null, "guest_model_setup":{"$ne":true}, "group_id": bson::Bson::Null,
             "channel.org_execution":{"$exists":false},"voice_parent_conversation_id": bson::Bson::Null, "$or": [
             {"agent_id": &agent.id}, {"agent_id": bson::Bson::Null},
@@ -775,7 +776,9 @@ pub fn thread_filter_for(actor: &str, agent: &AssistantAgent) -> bson::Document 
     } else {
         doc! {"user_id": actor, "agent_id": &agent.id, "collaboration": bson::Bson::Null, "guest_model_setup":{"$ne":true}, "group_id": bson::Bson::Null,
         "channel.org_execution":{"$exists":false},"voice_parent_conversation_id": bson::Bson::Null}
-    }
+    };
+    filter.extend(doc! {"guild_run_id":null, "active_turn.guild":null});
+    filter
 }
 
 /// Threads of an agent, newest first. Legacy rows count as NyxBot threads.
@@ -1069,6 +1072,8 @@ async fn create_thread_with_kind(
         },
         agent_id: Some(agent.id.clone()),
         automation_thread,
+        guild_run_id: None,
+        guild_continuation: None,
         voice_parent_conversation_id: None,
         guest_model_setup: false,
         member_use: Default::default(),
@@ -4503,10 +4508,14 @@ pub async fn queued(db: &Database, owner: Option<&str>) -> AppResult<Vec<Assista
     // Provider approvals obey the same autonomous loop guard as other events.
     let mut filter = doc! {
         "collaboration": null,
+        "guild_run_id": null, "active_turn.guild": null,
         "pending_events.created_at": {"$exists": true},
-        "$expr":{"$anyElementTrue":[{"$map":{"input":{"$ifNull":["$pending_events",[]]},"as":"event","in":{"$or":[
-            {"$ne":[{"$ifNull":["$$event.wake.kind",""]},"watch"]},
-            {"$lte":["$$event.wake.ready_at","$$NOW"]}
+        "$expr":{"$anyElementTrue":[{"$map":{"input":{"$ifNull":["$pending_events",[]]},"as":"event","in":{"$and":[
+            {"$eq":[{"$ifNull":["$$event.guild_input",null]},null]},
+            {"$or":[
+                {"$ne":[{"$ifNull":["$$event.wake.kind",""]},"watch"]},
+                {"$lte":["$$event.wake.ready_at","$$NOW"]}
+            ]}
         ]}}}]},
         "$or": [
             {"role": "subagent"},
