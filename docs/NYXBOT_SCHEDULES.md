@@ -191,9 +191,10 @@ separate Telegram-plus-push behavior. The editor and NyxBot tool description mak
 this distinction explicit.
 
 The full result stays in the selected thread, including dedicated threads. Push
-contains a 200-character preview, `conversation_id`, and the canonical
-`AssistantPage::Conversation` URL as `deeplink`, consumed by the mobile tap
-handler to open that thread. A provider acceptance
+contains a 200-character preview, `trigger_id`, `run_id`, `conversation_id`,
+and the canonical `AssistantPage::Conversation` URL as `deeplink`. The mobile
+app opens the identified run and offers a link to its thread. Earlier clients
+can still follow the conversation link. A provider acceptance
 on one registered device satisfies this destination; it is not a device read
 receipt. Configured devices receive the notification; an uncertain response ends
 that attempt. Partial acceptance never authorizes a batch retry.
@@ -448,6 +449,7 @@ next three times; create/patch also return `next_runs`, `next_run_at`, the last
 terminal run and any pause reason. `POST /triggers/{id}/run` admits an immediate
 test occurrence without moving the schedule. `GET /triggers/{id}/runs` returns
 100 metadata rows per page and a `(before, before_id)` cursor, preserving ties.
+`GET /triggers/{id}/runs/{run_id}` reads the selected run directly across pages.
 The web UI exposes older pages and thread links. Human web management and
 NyxBot-only tools share trigger validation and persistence.
 

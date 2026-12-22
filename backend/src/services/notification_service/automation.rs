@@ -89,13 +89,15 @@ pub async fn send(
     fcm: Option<&FcmAuth>,
     apns: Option<&ApnsAuth>,
     channel: &NotificationChannel,
-    label: &str,
+    run: &crate::models::trigger_run::TriggerRun,
     text: &str,
     thread: &str,
 ) -> Outcome {
     let body: String = text.chars().take(200).collect();
     let data = HashMap::from([
         ("type".into(), "automation_result".into()),
+        ("trigger_id".into(), run.trigger_id.clone()),
+        ("run_id".into(), run.id.clone()),
         ("conversation_id".into(), thread.into()),
         (
             "deeplink".into(),
@@ -105,7 +107,10 @@ pub async fn send(
             .url(&config.frontend_url),
         ),
     ]);
-    send_data(db, config, http, fcm, apns, channel, label, &body, data).await
+    send_data(
+        db, config, http, fcm, apns, channel, &run.label, &body, data,
+    )
+    .await
 }
 
 /// Same device fan-out and outcome rules with a caller-built payload

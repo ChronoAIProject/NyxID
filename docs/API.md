@@ -9653,7 +9653,7 @@ Triggers provide a provider-neutral inbound event relay. Every `/api/v1/triggers
 |---|---|
 | Create, `GET`/`PATCH`/`DELETE /triggers/{id}`, `rotate-secret`, `rotate-delivery-secret`, `deliveries` and `redeliver` on a webhook-source trigger with `webhook`, `agent` or `notification` delivery | A normal user token or agent API key |
 | The same routes on an automation: a trigger with `source: "schedule"` or `assistant` delivery, including a create or `PATCH` that sets `assistant` delivery | A first-party human session only. `GET /triggers` omits automations for other credentials. Automations belong to a person, so create refuses `target_org_id` |
-| `POST /triggers/preview`, `GET /triggers/setup/{id}`, `GET /triggers/{id}/runs`, `POST /triggers/{id}/run` and `POST /triggers/{id}/runs/{run_id}/cancel`, for every trigger | A first-party human session only |
+| `POST /triggers/preview`, `GET /triggers/setup/{id}`, `GET /triggers/{id}/runs`, `GET /triggers/{id}/runs/{run_id}`, `POST /triggers/{id}/run` and `POST /triggers/{id}/runs/{run_id}/cancel`, for every trigger | A first-party human session only |
 
 A first-party human session is an account login from the NyxID web app, mobile app or CLI, with no OAuth client ID, API key or delegation. See [Automations](NYXBOT_SCHEDULES.md#implementation-and-operations) for automation behaviour.
 
@@ -9731,6 +9731,11 @@ newly admitted assistant runs track
 specialist assignments and group handoffs through the coordinator's final reply.
 Existing runs retain their admission protocol. See [schedules and rollout](NYXBOT_SCHEDULES.md)
 for the default-off configuration, bounds and downgrade procedure.
+
+`GET /api/v1/triggers/{id}/runs/{run_id}` returns one run in the same
+format as a history entry. The server checks access to the trigger and
+matches the run against both the trigger and its owner. A missing or
+mismatched run returns 404.
 
 Run-history responses from `GET /api/v1/triggers/{id}/runs` add
 `coordinator_deadline` (RFC 3339), `wait_kind` and `can_cancel` for enrolled runs;

@@ -70,10 +70,12 @@ function setup(
     zone = "UTC",
     deviceZone = "UTC",
     params = { id, runId } as Record<string, unknown>,
+    selectedRun = run as Record<string, unknown> | null,
   }: {
     zone?: string;
     deviceZone?: string;
     params?: Record<string, unknown>;
+    selectedRun?: Record<string, unknown> | null;
   } = {},
 ) {
   const routes: any[] = [];
@@ -148,6 +150,7 @@ function setup(
     "./AutomationEditor": { AutomationEditor: "AutomationEditor" },
     "../../components/workspace/WorkspaceUI": { Notice: "Notice" },
     "../../lib/api/agentsApi": { agentsApi: {} },
+    "../../lib/api/ApiError": { ApiError: Error },
     "../../lib/api/automationsApi": {
       automationsApi: {
         runNow: async (target: string, context: any) => {
@@ -194,6 +197,7 @@ function setup(
       }),
       useQuery: (options: any) => {
         queries.push(options);
+        if (options.queryKey[3] === "run") return response(selectedRun);
         const result = response(
           options.queryKey.includes("agents")
             ? {
@@ -656,13 +660,13 @@ test("run history rows preserve cursor paging and open the exact run", () => {
   }
 });
 
-test("run detail shares the history cache and opens its exact thread", () => {
+test("run detail uses a separate exact query and opens its own thread", () => {
   const env = setup("AutomationRunDetailScreen");
   try {
-    const query = env.queries.find((item) => item.getNextPageParam);
+    const query = env.queries.find((item) => item.queryKey.includes("run"));
     assert.deepEqual(
       [...query.queryKey],
-      ["workspace", "automations", id, "runs"],
+      ["workspace", "automations", id, "run", runId],
     );
     assert.equal(env.control("Outcome").props.value, "Completed");
     assert.equal(env.control("Duration").props.value, "0.5 seconds");
@@ -672,13 +676,36 @@ test("run detail shares the history cache and opens its exact thread", () => {
     env.harness.unmount();
   }
   const missing = setup("AutomationRunDetailScreen", {
-    params: { id, runId: "unknown" },
+    selectedRun: null,
   });
   try {
-    assert.match(missing.text(), /no longer in the recent run history/);
+    assert.match(missing.text(), /This run is unavailable/);
     assert.throws(() => missing.control("Open Thread"));
   } finally {
     missing.harness.unmount();
+  }
+});
+
+test("older notification-only failure opens outside the history page", () => {
+  const older = "32345678-1234-4123-8123-123456789abc";
+  const env = setup("AutomationRunDetailScreen", {
+    params: { id, runId: older },
+    selectedRun: {
+      ...run,
+      id: older,
+      thread_id: null,
+      outcome: "failed",
+      failure_reason: { code: "provider_timeout" },
+    },
+  });
+  try {
+    assert.ok(env.queries.some((query) => query.queryKey.includes(older)));
+    assert.equal(env.queries.some((query) => query.getNextPageParam), false);
+    assert.equal(env.control("Outcome").props.value, "Failed");
+    assert.equal(env.control("Reason").props.value, "provider timeout");
+    assert.throws(() => env.control("Open Thread"));
+  } finally {
+    env.harness.unmount();
   }
 });
 

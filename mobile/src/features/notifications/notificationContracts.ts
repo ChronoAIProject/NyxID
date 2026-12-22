@@ -45,6 +45,7 @@ export const notificationSourceSchema = z.object({
   group_id: optionalIdSchema,
   channel_id: optionalIdSchema,
   trigger_id: optionalIdSchema,
+  run_id: z.string().nullish(),
   agent_id: optionalIdSchema,
 });
 export type NotificationSource = z.infer<typeof notificationSourceSchema>;

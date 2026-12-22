@@ -313,6 +313,9 @@ Mobile provides a separate Notifications screen with a `FlatList`, pull to
 refresh, cursor pagination and the same filters. It refreshes on focus, app
 foreground, push receipt and notification live frames. Push taps use the existing
 canonical assistant-link router and mark the supplied `notification_id` seen.
+On mobile, automation result and problem rows with both `source.trigger_id`
+and `source.run_id` open the exact run before following any thread link.
+Older rows and pause notices without a run keep their original destinations.
 Approvals Activity remains separate.
 
 iOS filters show text labels without counts. Android filters show counts as
@@ -424,6 +427,8 @@ No provider prose or preview enters delivery diagnostics.
 The body uses the current source's title and at most 200 preview characters.
 Data includes `type` and `kind` (both the push kind), `notification_id`,
 canonical `deeplink`, and `conversation_id` when the row's source records one.
+Automation result and problem pushes also include `trigger_id` and `run_id`
+when both are known.
 An automation whose own destination is `deliver_to: notification` suppresses the feed's push,
 including its problem result; the run still appears in the feed. Existing pause
 notice push must likewise retain only one external delivery.

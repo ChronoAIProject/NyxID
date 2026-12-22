@@ -151,6 +151,7 @@ export const automationRunSchema = z.object({
     })
     .nullish(),
   reason: z.string().nullable(),
+  failure_reason: z.object({ code: z.string().nullish() }).nullish(),
   // Non-assistant scheduler deliveries persist an empty thread sentinel.
   // Normalize it so consumers offer thread navigation only for real threads.
   thread_id: z

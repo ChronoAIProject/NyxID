@@ -80,7 +80,11 @@ exceed the available width. Thread, crew,
 channel-bot and Recents rows
 carry the unread counts the one notification summary attributes to them.
 Opening a thread or crew marks its notifications read once it has stayed in
-front for 1.5 seconds. A notification row follows the server's canonical
+front for 1.5 seconds. Automation result and failure taps in the feed and
+pushes open `automations/:id/runs/:runId` when both IDs are available.
+The app fetches that run independently of paginated history and shows an
+unavailable state if the run is missing or inaccessible. It offers a thread
+link only when the run has one. Otherwise a notification follows the server's canonical
 link first (`/assistant?c=<thread|crew>`, `?card=` focuses a decision,
 `?agent=<id>&details=<section>` opens the agent's details, where an
 organization bot's public transcript lives, `/assistant/automations` the
