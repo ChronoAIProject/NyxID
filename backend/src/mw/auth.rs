@@ -1383,6 +1383,8 @@ impl FromRequestParts<AppState> for AuthUser {
         parts: &mut Parts,
         state: &AppState,
     ) -> Result<Self, Self::Rejection> {
+        use super::request_trace::{Phase, PhaseTimer};
+        let _timer = PhaseTimer::start(Phase::Authentication);
         Self::authenticate(parts, state, None).await
     }
 }

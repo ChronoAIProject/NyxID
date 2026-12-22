@@ -3605,6 +3605,8 @@ async fn finish_resolution(
             Some(box_resolution_future(|| authorize_master_credential(db, catalog_service, &actor)).await?)
         };
         let credential = if let Some(authorized) = authorized.filter(|_| materialize_credentials) {
+            use crate::mw::request_trace::{Phase, PhaseTimer};
+            let _timer = PhaseTimer::start(Phase::CredentialLoad);
             crate::mw::rate_limit::enforce_platform_user_limit(
                 db,
                 platform_user_rate_limit,

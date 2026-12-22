@@ -35,6 +35,7 @@ use crate::models::service_billing::{BillingMetric, PlatformUsage, ResaleUsage};
 use crate::models::usage_meter::CredentialClass;
 use crate::models::user::{COLLECTION_NAME as USERS, User};
 use crate::mw::auth::{AuthMethod, AuthUser};
+use crate::mw::request_trace::{Phase, PhaseTimer, ProxyTimings};
 use crate::services::assistant_service_execution::HttpEgressGuard;
 use crate::services::node_ws_manager::{
     NodeProxyFailure, NodeProxyRequest, ProxyResponseType, StreamChunk,
@@ -2595,6 +2596,7 @@ async fn proxy_request_by_selected_member(
     resolved_slug: &mut String,
     us_id: &str,
 ) -> AppResult<Response> {
+    let resolution = PhaseTimer::start(Phase::ConnectionResolution);
     let user_id_str = auth_user.proxy_resolution_user_id();
     box_proxy_future(|| {
         preflight_proxy_deny_before_resolution(
@@ -2640,6 +2642,7 @@ async fn proxy_request_by_selected_member(
         })
         .await?
     };
+    resolution.finish();
     if let Some(mut resolved) = resolved {
         let mut request = request;
         if let Some(transfer) = request
@@ -2829,6 +2832,7 @@ pub(crate) async fn proxy_request_by_slug_inner(
     let user_id_str = auth_user.proxy_resolution_user_id();
     let via_service = extract_via_service(&request);
     let route = if via_service.is_none() {
+        let _timer = PhaseTimer::start(Phase::ConnectionResolution);
         box_proxy_future(|| select_slug_metadata(state, auth_user, &user_id_str, slug)).await?
     } else {
         SlugMetadataRoute::Legacy
@@ -3646,6 +3650,7 @@ async fn execute_proxy_inner(
         }
         // Poll resolution and forwarding sequentially so their debug frames never
         // stack, including when a machine request is nested in pool dispatch.
+        let resolution = PhaseTimer::start(Phase::ConnectionResolution);
         let (resolved, extra_outbound_headers) = resolve_proxy_execution(
             state,
             auth_user,
@@ -3657,6 +3662,7 @@ async fn execute_proxy_inner(
             extra_outbound_headers,
         )
         .await?;
+        resolution.finish();
         crate::services::shutdown::diagnostics::resolved_proxy(&resolved.target);
         if let Some(destination) = request
             .extensions()
@@ -5421,6 +5427,7 @@ async fn execute_resolved_proxy_inner<'a>(
         {
             execution_permission.enable_authoring();
         }
+        let _timer = PhaseTimer::start(Phase::ExecutionPermission);
         let mut permission_body = force_stream_usage_for_service(
             &target.service.slug,
             path,
@@ -5477,6 +5484,7 @@ async fn execute_resolved_proxy_inner<'a>(
     let assistant_ack = all_headers
         .remove(crate::services::assistant_service_execution::ACK_HEADER)
         .and_then(|value| value.to_str().ok().map(str::to_owned));
+    let assistant_timer = PhaseTimer::start(Phase::AssistantAdmission);
     *assistant_decision_slot = Some(
         if let Some(job) = machine_ingress
             .as_ref()
@@ -5521,6 +5529,7 @@ async fn execute_resolved_proxy_inner<'a>(
             })?
         },
     );
+    assistant_timer.finish();
     let assistant_decision = assistant_decision_slot
         .as_mut()
         .expect("service decision was just installed");
@@ -6547,6 +6556,7 @@ async fn execute_resolved_proxy_inner<'a>(
     }
     // Billing and durable-grant admission carry their own database state.
     // Do not reserve it in every proxy poll, including early scope refusals.
+    let billing_timer = PhaseTimer::start(Phase::BillingAdmission);
     let metered = match box_proxy_future(|| state.billing.open(&billing_ctx)).await {
         Ok(metered) => metered,
         Err(error) => {
@@ -6560,6 +6570,7 @@ async fn execute_resolved_proxy_inner<'a>(
         }
     };
 
+    billing_timer.finish();
     let metered = if !is_ws {
         metered.with_hold_lease(&state.db)
     } else {
@@ -6910,7 +6921,7 @@ async fn execute_resolved_proxy_inner<'a>(
                     .collect();
 
                 let mut last_error: Option<AppError> = None;
-                let mut first_dispatch_admission_ms = None;
+                let mut first_dispatch_admission = None;
                 let mut node_failure_evidence =
                     crate::services::assistant_service_execution::NodeFailureEvidence::default();
                 let mut nodes = all_node_ids.iter().peekable();
@@ -7138,8 +7149,9 @@ async fn execute_resolved_proxy_inner<'a>(
                     }
                     mark_pool_attempt_dispatched(pool_dispatch_state.as_ref());
                     destination_audit.dispatch();
-                    let target_admission_ms = *first_dispatch_admission_ms
-                        .get_or_insert_with(|| elapsed_ms(exchange_started_at));
+                    let target_admission = *first_dispatch_admission.get_or_insert_with(|| {
+                        ProxyTimings::snapshot(elapsed_ms(exchange_started_at))
+                    });
                     let downstream_started_at = std::time::Instant::now();
                     if let Some(context) = &target.execution_request
                         && let Err(error) = context.check_drain().await
@@ -7427,7 +7439,7 @@ async fn execute_resolved_proxy_inner<'a>(
                                     .unwrap_or(StatusCode::BAD_GATEWAY);
                                 ProxyExchangeDiagnostics::new(
                                     exchange_started_at,
-                                    target_admission_ms,
+                                    target_admission,
                                     None,
                                     &method,
                                     status,
@@ -7488,7 +7500,7 @@ async fn execute_resolved_proxy_inner<'a>(
                                     StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY);
                                 let stream_diagnostics = ProxyExchangeDiagnostics::new(
                                     exchange_started_at,
-                                    target_admission_ms,
+                                    target_admission,
                                     Some(elapsed_ms(downstream_started_at)),
                                     &method,
                                     http_status,
@@ -7628,7 +7640,7 @@ async fn execute_resolved_proxy_inner<'a>(
                                 Err(error) => {
                                     emit_preheader_diagnostics(
                                         exchange_started_at,
-                                        target_admission_ms,
+                                        target_admission,
                                         &method,
                                         &all_headers,
                                         "upstream_error",
@@ -7753,7 +7765,7 @@ async fn execute_resolved_proxy_inner<'a>(
                             {
                                 emit_preheader_diagnostics(
                                     exchange_started_at,
-                                    target_admission_ms,
+                                    target_admission,
                                     &method,
                                     &all_headers,
                                     "upstream_error",
@@ -7818,7 +7830,7 @@ async fn execute_resolved_proxy_inner<'a>(
                             {
                                 emit_preheader_diagnostics(
                                     exchange_started_at,
-                                    target_admission_ms,
+                                    target_admission,
                                     &method,
                                     &all_headers,
                                     "upstream_error",
@@ -7886,7 +7898,7 @@ async fn execute_resolved_proxy_inner<'a>(
                             }
                             emit_preheader_diagnostics(
                                 exchange_started_at,
-                                target_admission_ms,
+                                target_admission,
                                 &method,
                                 &all_headers,
                                 if dispatched {
@@ -7924,8 +7936,9 @@ async fn execute_resolved_proxy_inner<'a>(
                     }
                     emit_preheader_diagnostics(
                         exchange_started_at,
-                        first_dispatch_admission_ms
-                            .unwrap_or_else(|| elapsed_ms(exchange_started_at)),
+                        first_dispatch_admission.unwrap_or_else(|| {
+                            ProxyTimings::snapshot(elapsed_ms(exchange_started_at))
+                        }),
                         &method,
                         &all_headers,
                         if had_dispatched_failure {
@@ -8345,6 +8358,7 @@ async fn execute_resolved_proxy_inner<'a>(
                 return Err(error);
             }
             if let Some(admission) = assistant_decision.admission.as_ref() {
+                let _timer = PhaseTimer::start(Phase::AssistantRevalidation);
                 let revalidation = admission
                     .http_egress(
                         &state.db,
@@ -8434,7 +8448,7 @@ async fn execute_resolved_proxy_inner<'a>(
             }
             mark_pool_attempt_dispatched(pool_dispatch_state.as_ref());
             destination_audit.dispatch();
-            let target_admission_ms = elapsed_ms(exchange_started_at);
+            let target_admission = ProxyTimings::snapshot(elapsed_ms(exchange_started_at));
             let downstream_started_at = std::time::Instant::now();
             let egress_guard = HttpEgressGuard::with_skill_read(
                 HttpEgressGuard::for_proxy(
@@ -8632,7 +8646,7 @@ async fn execute_resolved_proxy_inner<'a>(
                     request_audit.model_send_failed("model_transport_error");
                     emit_preheader_diagnostics(
                         exchange_started_at,
-                        target_admission_ms,
+                        target_admission,
                         &method,
                         &all_headers,
                         "upstream_error",
@@ -8669,7 +8683,7 @@ async fn execute_resolved_proxy_inner<'a>(
                     request_audit.model_send_failed("model_transport_aborted");
                     emit_preheader_diagnostics(
                         exchange_started_at,
-                        target_admission_ms,
+                        target_admission,
                         &method,
                         &all_headers,
                         "client_disconnect",
@@ -8756,7 +8770,7 @@ async fn execute_resolved_proxy_inner<'a>(
                     || should_stream_response(&downstream_response, status, is_sse));
             let exchange_diagnostics = ProxyExchangeDiagnostics::new(
                 exchange_started_at,
-                target_admission_ms,
+                target_admission,
                 Some(elapsed_ms(downstream_started_at)),
                 &method,
                 status,

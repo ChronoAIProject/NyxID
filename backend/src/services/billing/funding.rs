@@ -24,6 +24,7 @@ use crate::models::usage_meter::{
 
 use super::reservation::LayerReservation;
 use super::route_context::BillingRouteContext;
+use crate::mw::request_trace::{Phase, PhaseTimer};
 
 // Older meter rows used the user connection ID as service_id when no catalog
 // identity was supplied. It is not a canonical catalog ID; retain slug matching
@@ -265,6 +266,7 @@ fn reserve_and_open_durable_once<'a>(
         let failure_db = db.clone();
         let owner_id = ctx.billing_owner_id.clone();
         let mut transaction_attempt = 0;
+        let transaction_timer = PhaseTimer::start(Phase::FundingTransaction);
         let result = session.start_transaction().and_run2(async move |session| {
         super::contention::transaction_retry(&mut transaction_attempt).await;
         let result: AppResult<super::reservation::BillingReservation> = async {
@@ -452,6 +454,7 @@ fn reserve_and_open_durable_once<'a>(
         }.await;
         crate::services::api_key_mutation_service::transaction_result(result)
     }).await.map_err(crate::services::api_key_mutation_service::map_transaction_error);
+        transaction_timer.finish();
         if result.is_err()
             && super::meter::has_complete_funded_meter(&failure_db, &winner_ctx).await?
         {

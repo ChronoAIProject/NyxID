@@ -17,6 +17,20 @@ model image round; legacy tool images preserve automatic inspection.
 
 ## Turn diagnostics and context continuity
 
+For a direct slug proxy callback, `Proxy exchange phase diagnostics` reports
+integer milliseconds. `authentication_ms` measures the extractor before the
+handler starts `target_resolution_admission_ms`. That interval ends at the
+forwarding marker. It includes `connection_resolution_ms`,
+`execution_permission_ms`, `assistant_admission_ms`, `billing_admission_ms`,
+`assistant_revalidation_ms` and the remainder `admission_other_ms`, which
+includes approval, forwarding bookkeeping and rounding.
+
+Two measurements overlap those phases. `credential_load_ms` totals platform
+rate limiting and credential decryption, including reloads during revalidation.
+`funding_transaction_ms` measures the transaction within billing admission.
+Skipped phases report zero. The final send guards run in the downstream interval.
+Streaming responses retain the timing snapshot through termination.
+
 A browser or mobile **live reply interrupted** notice describes a lost client
 subscription, not a failed server turn. It is transient and keyed to the exact
 turn. History refresh (polling, live invalidation or foreground recovery) clears

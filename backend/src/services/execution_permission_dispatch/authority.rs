@@ -122,29 +122,28 @@ impl Snapshot {
         key: &str,
         credential: Option<&str>,
     ) -> AppResult<Self> {
-        let services = db
-            .collection::<Document>("user_services")
-            .find(doc! {"_id":connection})
-            .projection(projection("user_services"))
-            .await?
-            .try_collect::<Vec<_>>()
-            .await?;
-        let service = services.first().ok_or_else(refused)?;
+        // Both selectors are known at entry. Preserve service error precedence
+        // and the original digest order, irrespective of completion order.
+        let (services, bindings) = tokio::join!(
+            read_rows(db, ("user_services", doc! {"_id":connection})),
+            read_rows(
+                db,
+                (
+                    "agent_service_bindings",
+                    doc! {"api_key_id":key,"user_service_id":connection}
+                )
+            ),
+        );
+        let services = services?;
+        let service = services.2.first().ok_or_else(refused)?;
         let endpoint = service.get_str("endpoint_id").map_err(|_| refused())?;
         let catalog = service.get_str("catalog_service_id").ok();
-        let bindings = db
-            .collection::<Document>("agent_service_bindings")
-            .find(doc! {"api_key_id":key,"user_service_id":connection})
-            .projection(projection("agent_service_bindings"))
-            .sort(doc! {"_id":1})
-            .await?
-            .try_collect::<Vec<_>>()
-            .await?;
+        let bindings = bindings?;
         let mut credentials = Vec::new();
         if let Ok(id) = service.get_str("api_key_id") {
             credentials.push(id.to_owned());
         }
-        for binding in &bindings {
+        for binding in &bindings.2 {
             if let Ok(id) = binding.get_str("user_api_key_id") {
                 credentials.push(id.to_owned());
             }
@@ -208,12 +207,8 @@ impl Snapshot {
             ),
         ];
         rows.extend(futures::future::try_join_all(policies.map(|spec| read_rows(db, spec))).await?);
-        rows.push(("user_services", doc! {"_id":connection}, services));
-        rows.push((
-            "agent_service_bindings",
-            doc! {"api_key_id":key,"user_service_id":connection},
-            bindings,
-        ));
+        rows.push(services);
+        rows.push(bindings);
         Ok(Self(rows))
     }
 

@@ -54,6 +54,14 @@ struct Phases {
     per_ip: Cell<Option<Duration>>,
     global: Cell<Option<Duration>>,
     flag_read: Cell<Option<Duration>>,
+    authentication: Cell<Option<Duration>>,
+    connection_resolution: Cell<Option<Duration>>,
+    credential_load: Cell<Option<Duration>>,
+    execution_permission: Cell<Option<Duration>>,
+    assistant_admission: Cell<Option<Duration>>,
+    billing_admission: Cell<Option<Duration>>,
+    funding_transaction: Cell<Option<Duration>>,
+    assistant_revalidation: Cell<Option<Duration>>,
 }
 
 tokio::task_local! {
@@ -65,6 +73,14 @@ pub(crate) enum Phase {
     PerIp,
     Global,
     FlagRead,
+    Authentication,
+    ConnectionResolution,
+    CredentialLoad,
+    ExecutionPermission,
+    AssistantAdmission,
+    BillingAdmission,
+    FundingTransaction,
+    AssistantRevalidation,
 }
 
 impl Phase {
@@ -73,6 +89,14 @@ impl Phase {
             Self::PerIp => "per_ip",
             Self::Global => "global",
             Self::FlagRead => "flag_read",
+            Self::Authentication => "authentication",
+            Self::ConnectionResolution => "connection_resolution",
+            Self::CredentialLoad => "credential_load",
+            Self::ExecutionPermission => "execution_permission",
+            Self::AssistantAdmission => "assistant_admission",
+            Self::BillingAdmission => "billing_admission",
+            Self::FundingTransaction => "funding_transaction",
+            Self::AssistantRevalidation => "assistant_revalidation",
         }
     }
 }
@@ -105,6 +129,14 @@ impl PhaseTimer {
                 Phase::PerIp => &phases.per_ip,
                 Phase::Global => &phases.global,
                 Phase::FlagRead => &phases.flag_read,
+                Phase::Authentication => &phases.authentication,
+                Phase::ConnectionResolution => &phases.connection_resolution,
+                Phase::CredentialLoad => &phases.credential_load,
+                Phase::ExecutionPermission => &phases.execution_permission,
+                Phase::AssistantAdmission => &phases.assistant_admission,
+                Phase::BillingAdmission => &phases.billing_admission,
+                Phase::FundingTransaction => &phases.funding_transaction,
+                Phase::AssistantRevalidation => &phases.assistant_revalidation,
             };
             total.set(Some(total.get().unwrap_or_default() + elapsed));
         });
@@ -117,6 +149,68 @@ impl Drop for PhaseTimer {
         if self.phase.is_some() {
             self.record(self.start.elapsed());
         }
+    }
+}
+
+pub(crate) async fn proxy_phases<F: Future>(request: F) -> F::Output {
+    PHASES.scope(Phases::default(), request).await
+}
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct ProxyTimings {
+    pub total_ms: u64,
+    pub authentication_ms: u64,
+    pub connection_resolution_ms: u64,
+    pub credential_load_ms: u64,
+    pub execution_permission_ms: u64,
+    pub assistant_admission_ms: u64,
+    pub billing_admission_ms: u64,
+    pub funding_transaction_ms: u64,
+    pub assistant_revalidation_ms: u64,
+    pub admission_other_ms: u64,
+}
+
+// Internal users of the shared relay may only have a total admission time.
+impl From<u64> for ProxyTimings {
+    fn from(total_ms: u64) -> Self {
+        Self {
+            total_ms,
+            admission_other_ms: total_ms,
+            ..Self::default()
+        }
+    }
+}
+
+impl ProxyTimings {
+    pub(crate) fn snapshot(total_ms: u64) -> Self {
+        let mut timings = PHASES
+            .try_with(|p| {
+                let ms = |time: &Cell<Option<Duration>>| {
+                    time.get().unwrap_or_default().as_millis() as u64
+                };
+                Self {
+                    authentication_ms: ms(&p.authentication),
+                    connection_resolution_ms: ms(&p.connection_resolution),
+                    credential_load_ms: ms(&p.credential_load),
+                    execution_permission_ms: ms(&p.execution_permission),
+                    assistant_admission_ms: ms(&p.assistant_admission),
+                    billing_admission_ms: ms(&p.billing_admission),
+                    funding_transaction_ms: ms(&p.funding_transaction),
+                    assistant_revalidation_ms: ms(&p.assistant_revalidation),
+                    ..Self::from(total_ms)
+                }
+            })
+            .unwrap_or_else(|_| Self::from(total_ms));
+        // Authentication precedes the interval. Credential loads and funding
+        // transactions are nested in other phases.
+        timings.admission_other_ms = total_ms.saturating_sub(
+            timings.connection_resolution_ms
+                + timings.execution_permission_ms
+                + timings.assistant_admission_ms
+                + timings.billing_admission_ms
+                + timings.assistant_revalidation_ms,
+        );
+        timings
     }
 }
 
@@ -446,6 +540,34 @@ mod tests {
         );
         assert_eq!(logs.matches("cf_ray=").count(), 1, "{logs}");
         assert!(!logs.contains("private"), "{logs}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn proxy_admission_excludes_auth_and_counts_nested_phases_once() {
+        let measured = super::proxy_phases(async {
+            for (phase, ms) in [
+                (Phase::Authentication, 14),
+                (Phase::ConnectionResolution, 3),
+                (Phase::ConnectionResolution, 4),
+                (Phase::CredentialLoad, 2),
+                (Phase::ExecutionPermission, 6),
+                (Phase::AssistantAdmission, 5),
+                (Phase::BillingAdmission, 8),
+                (Phase::FundingTransaction, 3),
+                (Phase::AssistantRevalidation, 9),
+            ] {
+                let _timer = PhaseTimer::start(phase);
+                tokio::time::advance(Duration::from_millis(ms)).await;
+            }
+            super::ProxyTimings::snapshot(36)
+        })
+        .await;
+        assert_eq!(measured.authentication_ms, 14);
+        assert_eq!(measured.connection_resolution_ms, 7);
+        assert_eq!(measured.credential_load_ms, 2);
+        assert_eq!(measured.funding_transaction_ms, 3);
+        assert_eq!(measured.admission_other_ms, 1);
+        assert_eq!(super::ProxyTimings::snapshot(36).admission_other_ms, 36);
     }
 
     #[tokio::test(start_paused = true)]
