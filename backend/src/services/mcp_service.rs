@@ -5129,6 +5129,23 @@ fn build_request_body(
             } else {
                 serde_json::Value::Object(body_fields)
             };
+            // A caller can skip inputSchema validation. GitHub would commit to
+            // the default branch if a partial body omitted this required field.
+            if endpoint.method == "PUT"
+                && endpoint.path == super::catalog_spec_registry::GITHUB_CONTENTS
+                && endpoint.request_body_schema.as_ref().is_some_and(|schema| {
+                    schema["required"]
+                        .as_array()
+                        .is_some_and(|fields| fields.iter().any(|f| f == "branch"))
+                })
+                && body_value["branch"]
+                    .as_str()
+                    .is_none_or(|s| s.trim().is_empty())
+            {
+                return Err(AppError::BadRequest(
+                    "Specify a non-empty branch name for the GitHub file commit.".into(),
+                ));
+            }
             let bytes = serde_json::to_vec(&body_value).map_err(|e| {
                 AppError::BadRequest(format!("Failed to serialize request body as JSON: {e}"))
             })?;
@@ -6651,6 +6668,15 @@ pub fn execute_tool_resolved<'a>(
             return execution.await;
         }
         let mut outcome = hold_tool_capacity(lease, execution).await?;
+        if exec_ctx.assistant_chat.is_some_and(|chat| !chat.guest)
+            && let McpToolExecutionOutcome::Response(response) = &mut outcome
+            && matches!(response.wire_downstream_status(), Some(403 | 404))
+            && response.body_error.is_none()
+            && !response.has_html_error_page()
+            && let Some(hint) = github_access_hint(catalog_service_slug, &endpoint.path)
+        {
+            response.text.insert_str(0, hint);
+        }
         if sheets
             && let McpToolExecutionOutcome::Response(response) = &mut outcome
             && response.status == 400
@@ -6691,6 +6717,29 @@ pub fn execute_tool_resolved<'a>(
         }
         Ok(outcome)
     })
+}
+
+// A 404 can hide a private repository or simply mean the file or ref is absent.
+// Preserve the provider detail and never infer which permissions were granted.
+fn github_access_hint(slug: Option<&str>, path: &str) -> Option<&'static str> {
+    if !matches!(
+        path,
+        "/repos/{owner}/{repo}/git/ref/{ref}"
+            | "/repos/{owner}/{repo}/git/refs"
+            | super::catalog_spec_registry::GITHUB_CONTENTS
+            | "/repos/{owner}/{repo}/pulls"
+    ) {
+        return None;
+    }
+    match slug {
+        Some("api-github") => Some(
+            "Check the repository, resource and selected account. If access is missing, manage scopes on this GitHub connection. Public writes need public_repo and private repositories need repo.\n",
+        ),
+        Some("api-github-pat") => Some(
+            "Check the repository and resource. For a fine-grained PAT, check repository selection and Contents access (write for branches and commits) or Pull requests access (write to open a PR). For a classic PAT, check public_repo or repo.\n",
+        ),
+        _ => None,
+    }
 }
 
 async fn hold_tool_capacity(
@@ -12358,6 +12407,66 @@ mod tests {
         let metadata = parsed.durable_metadata[&search.endpoint_id];
         assert!(metadata.catalog_contract);
         assert_eq!(metadata.risk, Some(EndpointRisk::Read));
+    }
+
+    #[tokio::test]
+    async fn github_branch_and_file_operations_follow_owner_and_guest_modes() {
+        use crate::models::{
+            assistant_agent::GuestAccess::{All, Read, Use},
+            assistant_settings::AccessMode::{AskEveryTime, Autopilot, Nyxmode},
+        };
+        use crate::services::{
+            agent_operation_scope_service::guest_level_allows,
+            assistant_acknowledgement_service::{
+                owner_confirmation_required, service_action_class,
+            },
+            catalog_spec_registry,
+        };
+
+        for slug in ["api-github", "api-github-pat"] {
+            let spec = catalog_spec_registry::spec_for_slug(slug).unwrap();
+            let url = format!("https://nyx.example/api/v1/catalog-specs/{slug}/openapi.json");
+            let parsed = try_user_spec_endpoints(&url, "owner", "service")
+                .await
+                .unwrap();
+            for (name, read, destructive, changes_existing) in [
+                ("get_ref", true, false, None),
+                ("create_ref", false, false, Some(false)),
+                ("create_or_update_file", false, true, Some(true)),
+                ("create_pull_request", false, false, None),
+            ] {
+                let endpoint = parsed
+                    .endpoints
+                    .iter()
+                    .find(|e| e.name == name)
+                    .expect(name);
+                let operation = &spec["paths"][&endpoint.path][endpoint.method.to_lowercase()];
+                assert_eq!(operation["x-aevatar-tool"]["requiresApproval"], !read);
+                let metadata = parsed.durable_metadata[&endpoint.endpoint_id];
+                assert_eq!(metadata.changes_existing, changes_existing);
+                assert_eq!(
+                    metadata.risk,
+                    Some(if read {
+                        EndpointRisk::Read
+                    } else {
+                        EndpointRisk::Write
+                    })
+                );
+                let effects = operation_effects(&endpoint.method.parse().unwrap(), metadata);
+                let class = service_action_class(effects.reads, effects.destructive);
+                assert_eq!(
+                    [Nyxmode, AskEveryTime, Autopilot]
+                        .map(|mode| owner_confirmation_required(mode, class)),
+                    [destructive, !read, false],
+                    "{slug} {name}"
+                );
+                assert_eq!(
+                    [Read, Use, All].map(|level| guest_level_allows(level, effects)),
+                    [read, !destructive, true],
+                    "{slug} {name}"
+                );
+            }
+        }
     }
 
     #[tokio::test]

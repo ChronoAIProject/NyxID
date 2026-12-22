@@ -19,6 +19,7 @@ use std::sync::{Arc, LazyLock};
 
 const SPEC_PATH_PREFIX: &str = "/api/v1/catalog-specs/";
 const SPEC_PATH_SUFFIX: &str = "/openapi.json";
+pub(super) const GITHUB_CONTENTS: &str = "/repos/{owner}/{repo}/contents/{path}";
 
 /// Embedded overlay documents, keyed by the spec key used in the hosted
 /// URL path.

@@ -29,13 +29,51 @@ use crate::services::service_endpoint_service::{
 };
 use crate::services::{catalog_spec_registry, openapi_parser};
 
+pub(crate) const GITHUB_FILE_WRITE: &str = "catalog:github-file-write-v1";
+
 /// Materialize `ServiceEndpoint` rows for every seeded catalog service
 /// that has a hosted overlay spec. Idempotent; called at startup after
 /// `seed_default_services`.
 pub async fn sync_seeded_service_endpoints(db: &mongodb::Database) -> AppResult<()> {
+    let pending = sync_seeded_slugs(db, catalog_spec_registry::hydrated_slugs(), false).await?;
+    if !pending.is_empty() {
+        // Startup sync precedes the first fleet heartbeat. Retry only the
+        // deferred catalogs once the old readers have drained.
+        let db = db.clone();
+        super::shutdown::process().spawn_worker(async move {
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+                let Some(_work) = super::shutdown::process().background() else {
+                    return;
+                };
+                if super::security_readiness_service::require_serving(&db, GITHUB_FILE_WRITE)
+                    .await
+                    .is_err()
+                {
+                    continue;
+                }
+                match sync_seeded_slugs(&db, pending.iter().copied(), true).await {
+                    Ok(_) => return,
+                    Err(error) => tracing::warn!(
+                        code = error.error_code(),
+                        "Deferred GitHub catalog sync failed"
+                    ),
+                }
+            }
+        });
+    }
+    Ok(())
+}
+
+async fn sync_seeded_slugs(
+    db: &mongodb::Database,
+    slugs: impl Iterator<Item = &'static str>,
+    deferred_only: bool,
+) -> AppResult<Vec<&'static str>> {
+    let mut pending = Vec::new();
     let service_col = db.collection::<DownstreamService>(DOWNSTREAM_SERVICES);
 
-    for slug in catalog_spec_registry::hydrated_slugs() {
+    for slug in slugs {
         // A hosted async overlay is also explicitly registered for administrator-
         // created catalog rows. Remote specs never supply these contracts.
         let owns_async_contract = catalog_spec_registry::spec_for_slug(slug).is_some_and(|spec| {
@@ -61,7 +99,7 @@ pub async fn sync_seeded_service_endpoints(db: &mongodb::Database) -> AppResult<
             continue;
         }
 
-        let inputs = match hosted_endpoint_inputs(&service) {
+        let mut inputs = match hosted_endpoint_inputs(&service) {
             Ok(inputs) => inputs,
             Err(error) => {
                 // Embedded specs are validated by unit tests; reaching this
@@ -71,6 +109,22 @@ pub async fn sync_seeded_service_endpoints(db: &mongodb::Database) -> AppResult<
                 continue;
             }
         };
+
+        // Old binaries treat the PUT as an ordinary change and forward a
+        // missing branch. The destructive mark comes from the compiled overlay.
+        let file_write = |op: &EndpointInput| {
+            op.method == "PUT" && op.path == catalog_spec_registry::GITHUB_CONTENTS
+        };
+        if deferred_only {
+            inputs.retain(file_write);
+        } else if catalog_spec_registry::spec_key_for_slug(slug) == Some("github")
+            && super::security_readiness_service::require_serving(db, GITHUB_FILE_WRITE)
+                .await
+                .is_err()
+        {
+            inputs.retain(|op| !file_write(op));
+            pending.push(slug);
+        }
 
         #[cfg(test)]
         if let Ok((arrived, resume)) = tests::OVERLAY_GATE.try_with(Clone::clone) {
@@ -89,7 +143,9 @@ pub async fn sync_seeded_service_endpoints(db: &mongodb::Database) -> AppResult<
             require_audit_key(super::audit_service::audit_chain_hmac_key())?,
         )
         .await?;
-        super::credential_verification::seed_declaration(db, &service).await?;
+        if !deferred_only {
+            super::credential_verification::seed_declaration(db, &service).await?;
+        }
         tracing::debug!(
             slug,
             service_id = %service.id,
@@ -98,7 +154,7 @@ pub async fn sync_seeded_service_endpoints(db: &mongodb::Database) -> AppResult<
         );
     }
 
-    Ok(())
+    Ok(pending)
 }
 
 /// Auto-run endpoint discovery for catalog services that have an

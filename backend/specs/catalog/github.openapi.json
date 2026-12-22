@@ -633,6 +633,132 @@
         }
       }
     },
+    "/repos/{owner}/{repo}/git/ref/{ref}": {
+      "get": {
+        "operationId": "get_ref",
+        "summary": "Get a Git reference for a branch or tag",
+        "description": "Read one exact ref. Use object.sha from the base branch to create a new branch.",
+        "x-aevatar-tool": {
+          "name": "get_ref",
+          "description": "Get a Git reference for a branch or tag.",
+          "readOnly": true,
+          "destructive": false,
+          "requiresApproval": false
+        },
+        "parameters": [
+          {
+            "name": "owner",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "repo",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "ref",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Reference without the refs/ prefix, for example heads/feature/x or tags/v1.",
+            "x-nyxid-path-segments": true
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Git reference with the target object SHA",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/repos/{owner}/{repo}/git/refs": {
+      "post": {
+        "operationId": "create_ref",
+        "summary": "Create a Git branch or tag from a SHA",
+        "description": "Create a new reference without changing existing refs. For a branch use refs/heads/feature/x and the base branch commit SHA from get_ref. If the ref already exists, check it before continuing.",
+        "x-aevatar-tool": {
+          "name": "create_ref",
+          "description": "Create a Git branch or tag from a SHA.",
+          "readOnly": false,
+          "destructive": false,
+          "requiresApproval": true
+        },
+        "x-nyxid-changes-existing": false,
+        "parameters": [
+          {
+            "name": "owner",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "repo",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "ref",
+                  "sha"
+                ],
+                "properties": {
+                  "ref": {
+                    "type": "string",
+                    "description": "Fully qualified reference, for example refs/heads/feature/x."
+                  },
+                  "sha": {
+                    "type": "string",
+                    "description": "SHA of the object the new reference should point to."
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Created Git reference",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/repos/{owner}/{repo}/contents/{path}": {
       "get": {
         "operationId": "get_file_contents",
@@ -684,6 +810,105 @@
         "responses": {
           "200": {
             "description": "ok",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true
+                }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "operationId": "create_or_update_file",
+        "summary": "Commit a file to a named branch",
+        "description": "Create or replace one file in a GitHub repository. Only write to the default branch if the owner explicitly names it. To replace a file, first call get_file_contents with ref set to the target branch for its blob SHA.",
+        "x-aevatar-tool": {
+          "name": "create_or_update_file",
+          "description": "Commit a file to a named branch.",
+          "readOnly": false,
+          "destructive": true,
+          "requiresApproval": true
+        },
+        "x-nyxid-changes-existing": true,
+        "parameters": [
+          {
+            "name": "owner",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "repo",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "path",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Repository-relative file path, for example src/a b/file.ts.",
+            "x-nyxid-path-segments": true
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "message",
+                  "content",
+                  "branch"
+                ],
+                "properties": {
+                  "message": {
+                    "type": "string",
+                    "description": "Commit message."
+                  },
+                  "content": {
+                    "type": "string",
+                    "description": "Complete new file contents encoded as base64."
+                  },
+                  "branch": {
+                    "type": "string",
+                    "description": "Explicit target branch name, for example feature/x, without refs/heads/."
+                  },
+                  "sha": {
+                    "type": "string",
+                    "description": "Current blob SHA, required when replacing an existing file. Omit for a new file."
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Updated file and commit",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true
+                }
+              }
+            }
+          },
+          "201": {
+            "description": "Created file and commit",
             "content": {
               "application/json": {
                 "schema": {
