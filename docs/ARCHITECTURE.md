@@ -1631,7 +1631,7 @@ When `identity_propagation_mode` is `jwt` or `both`, NyxID generates a short-liv
 | `jti`            | string  | Unique token ID                                |
 | `email`          | string  | User email (if `identity_include_email`)       |
 | `name`           | string  | Display name (if `identity_include_name`)      |
-| `nyx_service_id` | string  | Target service ID                              |
+| `nyx_service_id` | string  | Catalog service ID at its own destination, else the connection ID ([rule](SECURITY.md#identity-assertion-destination)) |
 
 Downstream services verify the JWT using NyxID's JWKS endpoint (`/.well-known/jwks.json`).
 

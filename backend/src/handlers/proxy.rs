@@ -6249,11 +6249,13 @@ async fn execute_resolved_proxy_inner<'a>(
                 target.service.identity_propagation_mode.as_str(),
                 "jwt" | "both"
             ) {
-                match identity_service::generate_identity_assertion(
+                match identity_service::generate_destination_identity_assertion(
                     &state.jwt_keys,
                     &state.config,
                     principal,
-                    &target.service,
+                    &target,
+                    resolved_user_service_id.as_deref(),
+                    node_route.as_ref(),
                     &state.db,
                 )
                 .await
@@ -16488,6 +16490,92 @@ pub(crate) mod proxy_resolution_integration_tests {
         org_server.abort();
         personal_server.abort();
         f.state.db.drop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn org_connection_assertion_follows_the_request_destination() {
+        let db = crate::test_utils::connect_transaction_test_database("proxy_identity_destination")
+            .await;
+        let own = wiremock::MockServer::start().await;
+        let other = wiremock::MockServer::start().await;
+        for server in [&own, &other] {
+            wiremock::Mock::given(wiremock::matchers::any())
+                .respond_with(wiremock::ResponseTemplate::new(200))
+                .mount(server)
+                .await;
+        }
+        let org_id = Uuid::new_v4().to_string();
+        let member_id = Uuid::new_v4().to_string();
+        crate::test_utils::set_test_approval_preference(&db, &member_id, false).await;
+        seed_org_actor(&db, &org_id, &member_id, OrgRole::Member).await;
+        let mut catalog = crate::models::downstream_service::test_helpers::dummy_service();
+        catalog.base_url = own.uri();
+        catalog.auth_method = "none".into();
+        catalog.requires_user_credential = false;
+        db.collection::<crate::models::downstream_service::DownstreamService>(
+            crate::models::downstream_service::COLLECTION_NAME,
+        )
+        .insert_one(&catalog)
+        .await
+        .unwrap();
+        db.collection::<bson::Document>(crate::models::downstream_service::COLLECTION_NAME)
+            .update_one(
+                doc! {"_id": &catalog.id},
+                doc! {"$set": {"identity_jwt_audience": "urn:example:service"}},
+            )
+            .await
+            .unwrap();
+        let state = test_app_state(db.clone());
+        for (slug, server, at_catalog) in [("own", &own, true), ("other", &other, false)] {
+            let service =
+                insert_user_service(&db, &org_id, slug, &server.uri(), Some(&catalog.id)).await;
+            db.collection::<UserService>(USER_SERVICES)
+                .update_one(
+                    doc! {"_id": &service.id},
+                    doc! {"$set": {
+                        "identity_propagation_mode": "jwt",
+                        "identity_jwt_audience": "urn:example:service",
+                    }},
+                )
+                .await
+                .unwrap();
+            let mut request = proxy_request(&format!("/proxy/s/{slug}/status"));
+            request
+                .headers_mut()
+                .insert("x-nyxid-identity-token", "from-client".parse().unwrap());
+            let response = proxy_request_by_slug_inner(
+                &state,
+                &access_token_auth(&member_id),
+                slug,
+                "status",
+                request,
+                &mut String::new(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let received = server.received_requests().await.unwrap();
+            let tokens: Vec<_> = received[0]
+                .headers
+                .get_all("x-nyxid-identity-token")
+                .iter()
+                .collect();
+            assert_eq!(tokens.len(), 1);
+            let claims = jsonwebtoken::dangerous::insecure_decode::<
+                crate::services::identity_service::IdentityAssertionClaims,
+            >(tokens[0].as_bytes())
+            .unwrap()
+            .claims;
+            assert_eq!(claims.sub, member_id);
+            if at_catalog {
+                assert_eq!(claims.nyx_service_id, catalog.id);
+                assert_eq!(claims.aud, "urn:example:service");
+            } else {
+                assert_eq!(claims.nyx_service_id, service.id);
+                assert_eq!(claims.aud, service.id);
+            }
+        }
+        db.drop().await.unwrap();
     }
 
     #[tokio::test]

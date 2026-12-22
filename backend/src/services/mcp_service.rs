@@ -7570,11 +7570,13 @@ async fn execute_tool_resolved_inner(
                     target.service.identity_propagation_mode.as_str(),
                     "jwt" | "both"
                 ) {
-                    match identity_service::generate_identity_assertion(
+                    match identity_service::generate_destination_identity_assertion(
                         jwt_keys,
                         config,
                         principal,
-                        &target.service,
+                        &target,
+                        billing_context_builder.user_service_id.as_deref(),
+                        node_route.as_ref(),
                         db,
                     )
                     .await
