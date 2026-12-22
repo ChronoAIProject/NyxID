@@ -37,7 +37,8 @@ use crate::services::{
     agent_binding_service, gcp_sa_service, service_pool_service, user_api_key_service,
     user_service_service, user_token_service,
 };
-use nyxid_cloud_auth::aws_sigv4::{self, AwsCredentials};
+pub(crate) mod protocol;
+pub(crate) use protocol::{validate_protocol_delegation, validate_protocol_request};
 
 /// Default User-Agent injected at the proxy boundary when neither the
 /// caller nor the resolved service supplies one. Resolved at compile
@@ -1272,69 +1273,6 @@ pub(crate) fn validate_requested_proxy_path(path: &str) -> AppResult<()> {
         return Err(AppError::BadRequest("Invalid proxy path".to_string()));
     }
 
-    Ok(())
-}
-
-/// Enforce the IFTTT contract before either direct or node dispatch. A node may
-/// resolve an empty destination from its local credential configuration.
-pub(crate) fn validate_ifttt_request(
-    target: &ProxyTarget,
-    method: &reqwest::Method,
-    path: &str,
-    query: Option<&str>,
-    body: Option<&[u8]>,
-    node_routed: bool,
-) -> AppResult<()> {
-    use nyxid_service_adapters::{ifttt, ifttt_mcp};
-    if target.auth_method == ifttt_mcp::AUTH_METHOD {
-        validate_ifttt_configuration(target)?;
-        if node_routed {
-            return Err(AppError::BadRequest(
-                "IFTTT OAuth connections use server routing".into(),
-            ));
-        }
-        ifttt_mcp::validate_request(&target.base_url, method, path, query, body)
-            .map_err(|error| AppError::BadRequest(error.to_string()))?;
-    }
-    if target.auth_method == ifttt::AUTH_METHOD {
-        validate_ifttt_configuration(target)?;
-        let base_url = if node_routed && target.base_url.is_empty() {
-            ifttt::BASE_URL
-        } else {
-            &target.base_url
-        };
-        ifttt::validate_request(base_url, method, path, query, body)
-            .map_err(|error| AppError::BadRequest(error.to_string()))?;
-    }
-    Ok(())
-}
-
-fn validate_ifttt_configuration(target: &ProxyTarget) -> AppResult<()> {
-    if target.service.identity_propagation_mode != "none"
-        || target.service.forward_access_token
-        || target.service.inject_delegation_token
-        || !target.ws_frame_injections.is_empty()
-    {
-        return Err(AppError::BadRequest(
-            "IFTTT does not support identity, access-token, delegation-token, or WebSocket frame injection".into(),
-        ));
-    }
-    Ok(())
-}
-
-pub(crate) fn validate_ifttt_delegation(
-    target: &ProxyTarget,
-    delegated: &[DelegatedCredential],
-) -> AppResult<()> {
-    if matches!(
-        target.auth_method.as_str(),
-        nyxid_service_adapters::ifttt::AUTH_METHOD | nyxid_service_adapters::ifttt_mcp::AUTH_METHOD
-    ) && !delegated.is_empty()
-    {
-        return Err(AppError::BadRequest(
-            "IFTTT does not support delegated provider credentials".into(),
-        ));
-    }
     Ok(())
 }
 
@@ -5277,7 +5215,7 @@ async fn forward_request_with_egress_guard_inner(
             .map_err(ForwardRequestError::PreDispatchRejected)?;
     }
     super::lark_attachment_tool::refuse_reserved_path(path)?;
-    if super::telnyx_platform_service::contract(&target.service).is_some() {
+    if protocol::managed_executor(target).is_some() {
         let proof = billing_egress_permit.managed_proof().ok_or_else(|| {
             AppError::BillingProviderUnavailable(
                 "Managed services require funded execution admission".into(),
@@ -5291,13 +5229,11 @@ async fn forward_request_with_egress_guard_inner(
         path,
         &delegated_credentials,
     )?;
-    if matches!(
-        target.auth_method.as_str(),
-        nyxid_service_adapters::ifttt::AUTH_METHOD | nyxid_service_adapters::ifttt_mcp::AUTH_METHOD
-    ) {
-        validate_ifttt_configuration(target)?;
+    let adapter = protocol::Adapter::select(target);
+    if let Some(adapter) = adapter {
+        adapter.validate_configuration(target)?;
     }
-    validate_ifttt_delegation(target, &delegated_credentials)?;
+    validate_protocol_delegation(target, &delegated_credentials)?;
     let mut all_delegated = delegated_credentials;
     extend_with_path_credential(&mut all_delegated, target);
     let prepared = prepare_delegated_request(path, query, &all_delegated)?;
@@ -5367,77 +5303,10 @@ async fn forward_request_with_egress_guard_inner(
 
     crate::turn_trace::inject_secret_egress(&mut outbound_headers);
 
-    if target.auth_method == nyxid_service_adapters::ifttt::AUTH_METHOD {
-        let body = body.buffered()?;
-        if let Some(guard) = egress_guard {
-            Box::pin(guard.revalidate())
-                .await
-                .map_err(ForwardRequestError::PreDispatchRejected)?;
-        }
-        return clients.ifttt()?
-            .forward(
-                &target.base_url,
-                &method,
-                path,
-                query,
-                &target.credential,
-                body.as_deref(),
-                &outbound_headers,
-            )
-            .await
-            .map_err(|error| match error {
-                nyxid_service_adapters::ifttt::Error::Transport(error) => {
-                    ForwardRequestError::from(error)
-                }
-                _ => ForwardRequestError::Application(AppError::BadRequest(error.to_string())),
-            });
-    }
-    if target.auth_method == nyxid_service_adapters::ifttt_mcp::AUTH_METHOD {
-        let body = body.buffered()?;
-        if let Some(guard) = egress_guard {
-            Box::pin(guard.revalidate())
-                .await
-                .map_err(ForwardRequestError::PreDispatchRejected)?;
-        }
-        let validate =
-            || -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + '_>> {
-                Box::pin(async {
-                    match egress_guard {
-                        Some(guard) => guard.revalidate().await.is_ok(),
-                        None => true,
-                    }
-                })
-            };
-        return clients.ifttt_mcp()?
-            .forward_with_guard(
-                &target.base_url,
-                &method,
-                path,
-                query,
-                &target.credential,
-                body.as_deref(),
-                egress_guard
-                    .map(|_| &validate as &nyxid_service_adapters::ifttt_mcp::DispatchGuard<'_>),
-            )
-            .await
-            .map_err(|error| match error {
-                nyxid_service_adapters::ifttt_mcp::Error::PreDispatchRejected => {
-                    ForwardRequestError::PreDispatchRejected(AppError::Conflict(
-                        "Assistant authority changed before operation dispatch".into(),
-                    ))
-                }
-                nyxid_service_adapters::ifttt_mcp::Error::Transport(error) => {
-                    ForwardRequestError::from(error)
-                }
-                nyxid_service_adapters::ifttt_mcp::Error::OutcomeUnknown => {
-                    ForwardRequestError::OutcomeUnknown
-                }
-                nyxid_service_adapters::ifttt_mcp::Error::Request
-                | nyxid_service_adapters::ifttt_mcp::Error::Destination => {
-                    ForwardRequestError::Application(AppError::BadRequest(error.to_string()))
-                }
-                _ => ForwardRequestError::Application(AppError::Internal(error.to_string())),
-            });
+    if let Some(adapter) = adapter {
+        return adapter.forward(
+            &clients, target, &method, path, query, body, &outbound_headers, egress_guard,
+        ).await;
     }
     request = apply_outbound_headers(request, &outbound_headers)?;
 
@@ -5624,40 +5493,7 @@ async fn forward_request_with_egress_guard_inner(
             )?;
         }
         "aws_sigv4" => {
-            // AWS Signature V4. Used by Cost Explorer (and any other AWS
-            // service NyxID later proxies). The signature covers method +
-            // URL + signed headers + body hash, so we hand `sign_request`
-            // exactly the bytes that will be sent. `prepared.delegated_headers`
-            // are typically empty for cloud-billing services but signed if
-            // present for consistency with the direct-header path.
-            let signed_input = &outbound_headers;
-            let body_bytes: &[u8] = match &body {
-                ProxyBody::Buffered(Some(b)) => b.as_ref(),
-                ProxyBody::Buffered(None) => &[][..],
-                ProxyBody::Streaming(_) => {
-                    return Err(AppError::BadRequest(
-                        "Signed body authentication requires a bounded structured body".into(),
-                    )
-                    .into());
-                }
-            };
-            let creds = AwsCredentials::from_json(&target.credential).map_err(|e| {
-                tracing::error!(error = %e, "aws_sigv4 credential malformed");
-                AppError::BadRequest(
-                    "The aws_sigv4 credential is malformed. Expected JSON with fields: access_key_id, secret_access_key, region, service.".to_string()
-                )
-            })?;
-            let signed_headers =
-                aws_sigv4::sign_request(method.as_str(), url.as_str(), signed_input, body_bytes, &creds)
-                    .map_err(|e| {
-                        tracing::error!(error = %e, "aws_sigv4 request signing failed");
-                        AppError::BadRequest(
-                            "Failed to sign the request for aws_sigv4. Verify the credential's region and service are correct.".to_string()
-                        )
-                    })?;
-            for header in signed_headers {
-                request = request.header(&header.name, sensitive_header_value(&header.value)?);
-            }
+            request = protocol::sign_request(request, target, &method, &url, &outbound_headers, &body)?;
         }
         _ => {
             return Err(
@@ -6077,6 +5913,29 @@ mod tests {
         );
         assert!(upstream.received_requests().await.unwrap().is_empty());
         db.drop().await.unwrap();
+    }
+
+    #[test]
+    fn ifttt_protocol_selection_restricts_upgrades_only_for_structured_routes() {
+        let mut target = make_proxy_target("https://example.test".into());
+        target.auth_method = "bearer".into();
+        assert!(protocol::validate_upgrade(&target).is_ok());
+        assert!(protocol::managed_executor(&target).is_none());
+        for (auth, expected) in [
+            (
+                nyxid_service_adapters::ifttt::AUTH_METHOD,
+                nyxid_service_adapters::ifttt::Error::Method.to_string(),
+            ),
+            (
+                nyxid_service_adapters::ifttt_mcp::AUTH_METHOD,
+                "IFTTT OAuth does not support WebSocket upgrades".into(),
+            ),
+        ] {
+            target.auth_method = auth.into();
+            assert!(
+                matches!(protocol::validate_upgrade(&target), Err(AppError::BadRequest(message)) if message == expected)
+            );
+        }
     }
 
     #[test]
@@ -8735,38 +8594,38 @@ mod tests {
         let mut target = make_proxy_target(ifttt_mcp::BASE_URL.into());
         target.auth_method = ifttt_mcp::AUTH_METHOD.into();
         assert!(
-            validate_ifttt_request(&target, &reqwest::Method::GET, "tools", None, None, false)
+            validate_protocol_request(&target, &reqwest::Method::GET, "tools", None, None, false)
                 .is_ok()
         );
         assert!(
-            validate_ifttt_request(&target, &reqwest::Method::GET, "tools", None, None, true)
+            validate_protocol_request(&target, &reqwest::Method::GET, "tools", None, None, true)
                 .is_err()
         );
         target.service.forward_access_token = true;
         assert!(
-            validate_ifttt_request(&target, &reqwest::Method::GET, "tools", None, None, false)
+            validate_protocol_request(&target, &reqwest::Method::GET, "tools", None, None, false)
                 .is_err()
         );
         target.service.forward_access_token = false;
         target.service.inject_delegation_token = true;
         assert!(
-            validate_ifttt_request(&target, &reqwest::Method::GET, "tools", None, None, false)
+            validate_protocol_request(&target, &reqwest::Method::GET, "tools", None, None, false)
                 .is_err()
         );
         target.service.inject_delegation_token = false;
         target.service.identity_propagation_mode = "headers".into();
         assert!(
-            validate_ifttt_request(&target, &reqwest::Method::GET, "tools", None, None, false)
+            validate_protocol_request(&target, &reqwest::Method::GET, "tools", None, None, false)
                 .is_err()
         );
         target.service.identity_propagation_mode = "none".into();
         target.base_url = "https://other.invalid".into();
         assert!(
-            validate_ifttt_request(&target, &reqwest::Method::GET, "tools", None, None, false)
+            validate_protocol_request(&target, &reqwest::Method::GET, "tools", None, None, false)
                 .is_err()
         );
         assert!(
-            validate_ifttt_delegation(
+            validate_protocol_delegation(
                 &target,
                 &[DelegatedCredential {
                     provider_slug: "another".into(),
@@ -8786,7 +8645,7 @@ mod tests {
         target.auth_method = ifttt::AUTH_METHOD.into();
         for node_routed in [false, true] {
             assert!(
-                validate_ifttt_request(
+                validate_protocol_request(
                     &target,
                     &reqwest::Method::POST,
                     "trigger/valid_1",
@@ -8802,7 +8661,7 @@ mod tests {
                 reqwest::Method::CONNECT,
             ] {
                 assert!(
-                    validate_ifttt_request(
+                    validate_protocol_request(
                         &target,
                         &method,
                         "trigger/valid_1",
@@ -8820,7 +8679,7 @@ mod tests {
                 "other",
             ] {
                 assert!(
-                    validate_ifttt_request(
+                    validate_protocol_request(
                         &target,
                         &reqwest::Method::POST,
                         path,
@@ -8838,12 +8697,12 @@ mod tests {
             injection_key: "X-Other-Provider-Key".into(),
             credential: "private-provider-key".to_owned().into(),
         }];
-        let error = validate_ifttt_delegation(&target, &delegated).unwrap_err();
+        let error = validate_protocol_delegation(&target, &delegated).unwrap_err();
         assert!(!error.to_string().contains("private-provider-key"));
-        assert!(validate_ifttt_delegation(&target, &[]).is_ok());
+        assert!(validate_protocol_delegation(&target, &[]).is_ok());
         target.base_url.clear();
         assert!(
-            validate_ifttt_request(
+            validate_protocol_request(
                 &target,
                 &reqwest::Method::POST,
                 "trigger/e",
@@ -8854,7 +8713,7 @@ mod tests {
             .is_ok()
         );
         assert!(
-            validate_ifttt_request(
+            validate_protocol_request(
                 &target,
                 &reqwest::Method::POST,
                 "trigger/e",
@@ -8866,7 +8725,7 @@ mod tests {
         );
         target.base_url = "https://other.invalid".into();
         assert!(
-            validate_ifttt_request(
+            validate_protocol_request(
                 &target,
                 &reqwest::Method::POST,
                 "trigger/e",
@@ -8879,7 +8738,7 @@ mod tests {
         target.base_url = ifttt::BASE_URL.into();
         target.service.forward_access_token = true;
         assert!(
-            validate_ifttt_request(
+            validate_protocol_request(
                 &target,
                 &reqwest::Method::POST,
                 "trigger/e",
@@ -8892,7 +8751,7 @@ mod tests {
         target.service.forward_access_token = false;
         target.service.inject_delegation_token = true;
         assert!(
-            validate_ifttt_request(
+            validate_protocol_request(
                 &target,
                 &reqwest::Method::POST,
                 "trigger/e",
@@ -8905,7 +8764,7 @@ mod tests {
         target.service.inject_delegation_token = false;
         target.service.identity_propagation_mode = "headers".into();
         assert!(
-            validate_ifttt_request(
+            validate_protocol_request(
                 &target,
                 &reqwest::Method::POST,
                 "trigger/e",
@@ -8923,7 +8782,7 @@ mod tests {
             .unwrap(),
         );
         assert!(
-            validate_ifttt_request(
+            validate_protocol_request(
                 &target,
                 &reqwest::Method::POST,
                 "trigger/e",
@@ -8934,9 +8793,9 @@ mod tests {
             .is_err()
         );
         target.auth_method = "header".into();
-        assert!(validate_ifttt_delegation(&target, &delegated).is_ok());
+        assert!(validate_protocol_delegation(&target, &delegated).is_ok());
         assert!(
-            validate_ifttt_request(
+            validate_protocol_request(
                 &target,
                 &reqwest::Method::GET,
                 "ordinary",
