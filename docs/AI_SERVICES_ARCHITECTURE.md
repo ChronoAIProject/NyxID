@@ -604,6 +604,27 @@ new admin-configured catalog destination under the existing optional SPR policy.
 A held target for the old host remains refused, including after repair. Manual,
 custom, gateway-URL and node-routed destinations retain their existing rules.
 
+### Legacy provider credentials
+
+REST proxy and MCP requests can trigger lazy OAuth refresh when a legacy
+key has no access token or expires within five minutes. Refresh updates each
+eligible key for the effective owner and provider in its own transaction.
+Refresh, reauthorization and provider API key replacement preserve each key's
+original `source` and `source_id`, including missing IDs. They skip revoked,
+failed, node-managed and independent multi-connection keys.
+
+An explicit provider-token copy reuses only the destination owner's
+`user_created` key under the live source and owner fences. The unique
+`(source, source_id)` index covers all owners and statuses for string IDs.
+The token owner's copy normally uses the token ID. Copies for other owners
+use `{token_id}:{destination_owner_id}`. Both forms qualify for reuse by the
+destination owner, regardless of status. Reuse never reactivates a revoked
+key. Hard deletion frees the identity for a new copy of a still-authorized token.
+
+A collision on this index triggers one fresh transaction. It repeats the
+fences and the lookup, then uses the destination-specific ID if an older
+copy elsewhere holds the token ID. A second collision returns a conflict.
+
 ### Known gaps
 
 1. Creating a service on a disabled row's slug is accepted, then re-enabling the
