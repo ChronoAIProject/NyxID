@@ -12,6 +12,8 @@ use crate::cli::{ChannelBotCommands, ChannelRouteCommands, OutputFormat};
 use crate::commands::lark_permission::print_permission_block;
 use crate::org_resolver::resolve_org_id;
 
+mod fields;
+
 #[derive(Deserialize)]
 struct CreatedConnectLink {
     id: String,
@@ -400,95 +402,23 @@ pub async fn run(command: ChannelBotCommands) -> Result<()> {
                 }
                 return Ok(());
             }
-            if platform == "telegram-new" {
-                bail!(
-                    "Telegram requires browser approval for new bot creation. Use --managed to get its creation link."
-                );
+            let mut body = fields::Credentials {
+                label,
+                bot_token,
+                token_env,
+                app_id,
+                app_secret,
+                app_secret_env,
+                verification_token,
+                encrypt_key,
             }
-            let label = label.ok_or_else(|| anyhow::anyhow!("--label is required"))?;
-            let token = if matches!(platform.as_str(), "lark" | "feishu") {
-                resolve_optional_secret(bot_token.as_deref(), token_env.as_deref())?
-            } else {
-                Some(resolve_secret(
-                    bot_token.as_deref(),
-                    token_env.as_deref(),
-                    "bot token",
-                )?)
-            };
-            let resolved_app_secret =
-                resolve_optional_secret(app_secret.as_deref(), app_secret_env.as_deref())?;
-            validate_platform_fields(
-                &platform,
-                phone_number_id.as_deref(),
-                waba_id.as_deref(),
-                resolved_app_secret.as_deref(),
-            )?;
-            let resolved_verification_token = verification_token.or_else(|| {
-                matches!(platform.as_str(), "lark" | "feishu")
-                    .then(|| env_secret("NYXID_LARK_VERIFICATION_TOKEN"))
-                    .flatten()
-            });
-            let resolved_encrypt_key = encrypt_key.or_else(|| {
-                matches!(platform.as_str(), "lark" | "feishu")
-                    .then(|| env_secret("NYXID_LARK_ENCRYPT_KEY"))
-                    .flatten()
-            });
-
-            if matches!(platform.as_str(), "lark" | "feishu")
-                && resolved_verification_token
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|value| !value.is_empty())
-                    .is_none()
-            {
-                bail!(
-                    "--verification-token is required for Lark/Feishu (or set NYXID_LARK_VERIFICATION_TOKEN)"
-                );
-            }
-
+            .registration(&platform, public_key, phone_number_id, waba_id)?;
             let mut api = ApiClient::from_auth_checked(&auth).await?;
             let org = match org {
                 Some(raw) => Some(resolve_org_id(&mut api, &raw).await?),
                 None => None,
             };
 
-            let mut body = serde_json::json!({
-                "platform": platform,
-                "label": label,
-            });
-
-            if let Some(token) = token {
-                body["bot_token"] = Value::String(token);
-            }
-            if let Some(id) = app_id {
-                body["app_id"] = Value::String(id);
-            }
-            if let Some(secret) = resolved_app_secret {
-                body["app_secret"] = Value::String(secret);
-            }
-            if let Some(token) = resolved_verification_token
-                .as_deref()
-                .map(str::trim)
-                .filter(|value| !value.is_empty())
-            {
-                body["verification_token"] = Value::String(token.to_string());
-            }
-            if let Some(key) = resolved_encrypt_key
-                .as_deref()
-                .map(str::trim)
-                .filter(|value| !value.is_empty())
-            {
-                body["encrypt_key"] = Value::String(key.to_string());
-            }
-            if let Some(key) = public_key {
-                body["public_key"] = Value::String(key);
-            }
-            if let Some(id) = phone_number_id {
-                body["phone_number_id"] = Value::String(id);
-            }
-            if let Some(id) = waba_id {
-                body["waba_id"] = Value::String(id);
-            }
             if let Some(ref org_id) = org {
                 body["target_org_id"] = Value::String(org_id.clone());
             }
@@ -521,102 +451,24 @@ pub async fn run(command: ChannelBotCommands) -> Result<()> {
             app_secret,
             auth,
         } => {
-            let app_secret =
-                resolve_optional_secret(app_secret.as_deref(), app_secret_env.as_deref())?;
-            let bot_token = resolve_optional_secret(bot_token.as_deref(), token_env.as_deref())?;
-            let explicit_verification_token = verification_token.is_some();
-            let explicit_encrypt_key = encrypt_key.is_some();
-            let resolved_verification_token =
-                verification_token.or_else(|| env_secret("NYXID_LARK_VERIFICATION_TOKEN"));
-            let resolved_encrypt_key = match encrypt_key {
-                Some(value) => Some(value),
-                None => env_secret("NYXID_LARK_ENCRYPT_KEY"),
-            };
-
-            if resolved_verification_token
-                .as_deref()
-                .is_some_and(|value| value.trim().is_empty())
-            {
-                bail!("--verification-token cannot be blank");
+            let update = fields::Credentials {
+                label,
+                bot_token,
+                token_env,
+                app_id,
+                app_secret,
+                app_secret_env,
+                verification_token,
+                encrypt_key,
             }
-
-            let mut body = serde_json::json!({});
-            let mut changed = false;
-            if !x_events.is_empty() {
-                body["x_events"] = serde_json::json!(x_events);
-                changed = true;
-            }
-            if let Some(value) = bot_token {
-                if value.trim().is_empty() {
-                    bail!("Bot access token cannot be blank");
-                }
-                body["bot_token"] = Value::String(value.trim().to_string());
-                changed = true;
-            }
-
-            if let Some(value) = label
-                .as_deref()
-                .map(str::trim)
-                .filter(|value| !value.is_empty())
-            {
-                body["label"] = Value::String(value.to_string());
-                changed = true;
-            }
-            if let Some(value) = resolved_verification_token
-                .as_deref()
-                .map(str::trim)
-                .filter(|value| !value.is_empty())
-            {
-                body["verification_token"] = Value::String(value.to_string());
-                changed = true;
-            }
-            // encrypt_key uses three-state semantics: omitted = no change;
-            // explicit empty string = clear; non-empty = set.
-            // Other fields (label, verification_token, app_id, app_secret)
-            // only accept non-empty values.
-            if let Some(value) = resolved_encrypt_key {
-                body["encrypt_key"] = Value::String(value);
-                changed = true;
-            }
-            if let Some(value) = app_id
-                .as_deref()
-                .map(str::trim)
-                .filter(|value| !value.is_empty())
-            {
-                body["app_id"] = Value::String(value.to_string());
-                changed = true;
-            }
-            if let Some(value) = app_secret
-                .as_deref()
-                .map(str::trim)
-                .filter(|value| !value.is_empty())
-            {
-                body["app_secret"] = Value::String(value.to_string());
-                changed = true;
-            }
-
-            if !changed {
-                bail!("No update fields provided");
-            }
-
+            .update(x_events)?;
             let mut api = ApiClient::from_auth_checked(&auth).await?;
-            if (!explicit_verification_token && body.get("verification_token").is_some())
-                || (!explicit_encrypt_key && body.get("encrypt_key").is_some())
-            {
-                let bot: Value = api.get(&format!("/channel-bots/{id}")).await?;
-                if !matches!(bot["platform"].as_str(), Some("lark" | "feishu")) {
-                    let fields = body.as_object_mut().expect("update body is an object");
-                    if !explicit_verification_token {
-                        fields.remove("verification_token");
-                    }
-                    if !explicit_encrypt_key {
-                        fields.remove("encrypt_key");
-                    }
-                    if fields.is_empty() {
-                        bail!("No update fields provided");
-                    }
-                }
-            }
+            let bot: Option<Value> = if update.needs_platform() {
+                Some(api.get(&format!("/channel-bots/{id}")).await?)
+            } else {
+                None
+            };
+            let body = update.finish(bot.as_ref().and_then(|bot| bot["platform"].as_str()))?;
             let result: Value = api.patch(&format!("/channel-bots/{id}"), &body).await?;
 
             match auth.output {

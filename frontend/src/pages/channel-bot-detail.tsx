@@ -37,7 +37,7 @@ import {
   type UpdateChannelBotFormData,
 } from "@/schemas/channels";
 import { ApiError } from "@/lib/api-client";
-import { channelDeletionNote, editableChannelFields, isMetaInbox } from "@/lib/channel-platforms";
+import { channelCredentialPayload, channelDeletionNote, editableChannelFields, isMetaInbox } from "@/lib/channel-platforms";
 import { cn, formatDate, formatRelativeTime } from "@/lib/utils";
 import { useRuntimeConfig } from "@/hooks/use-runtime-config";
 import { MANAGED_FLOW_COMPONENTS } from "@/components/channels/managed-flows";
@@ -959,10 +959,7 @@ function EditVerificationSection({
   }, [botId, reset]);
 
   function onSubmit(data: UpdateChannelBotFormData) {
-    const payload = Object.fromEntries(fields.flatMap(({ name }) => {
-      const value = data[name]?.trim();
-      return value ? [[name, value]] : [];
-    }));
+    const payload = channelCredentialPayload(data, fields);
     if (Object.keys(payload).length === 0) {
       toast.error(translateErrorMessage("Enter at least one value to update"));
       return;

@@ -1,3 +1,4 @@
+import { adapterSetupProfile, initialAdapterValues } from "@/lib/channel-adapter-setup";
 import { useUiTranslation } from "@/i18n/use-ui-translation";
 import { translateUi } from "@/i18n/use-ui-translation";
 import { Label } from "@/components/ui/label";
@@ -372,19 +373,16 @@ function SetupForm({
       label: "",
       agent_id: "",
       credential: { kind: "connection", user_service_id: "" },
-      account_id: "",
+      ...initialAdapterValues,
       resource_id: "",
       phone_number: "",
-      application_id: "",
       webhook_public_key: null,
-      voice: "Telnyx.Ultra.Callie",
       language: "en-US",
     },
   });
   const selected = form.watch("adapter_id");
   const descriptor = descriptors.find((d) => d.adapter_id === selected);
-  const provider = selected.split(".")[0];
-  const custom = provider === "elevenlabs";
+  const { provider, custom, fields, needsWebhookKey } = adapterSetupProfile(selected);
   const specialists =
     agents.data?.agents.filter(
       (a) =>
@@ -419,13 +417,11 @@ function SetupForm({
     form.setValue("adapter_id", id);
     setMode("connection");
     form.setValue("credential", { kind: "connection", user_service_id: "" });
-    form.setValue(
-      "voice",
-      id.startsWith("twilio.") ? "en-US-Standard-A" : "Telnyx.Ultra.Callie",
-    );
-    if (id.startsWith("elevenlabs.")) {
-      form.setValue("account_id", "elevenlabs");
-      form.setValue("application_id", "external-speech");
+    const next = adapterSetupProfile(id);
+    form.setValue("voice", next.voice);
+    if (next.account) {
+      form.setValue("account_id", next.account.account_id);
+      form.setValue("application_id", next.account.application_id);
     }
   }
   async function save(v: AdapterSetup) {
@@ -590,24 +586,11 @@ function SetupForm({
               </GroupedFooter>
             )}
           </GroupedRow>
-          {(
-            [
-              ...(custom
-                ? []
-                : ["account_id", "phone_number", "application_id"]),
-              "resource_id",
-            ] as const
-          ).map((name) => (
+          {fields.map((name) => (
             <FormField
               key={name}
               control={form.control}
-              name={
-                name as
-                  | "account_id"
-                  | "phone_number"
-                  | "application_id"
-                  | "resource_id"
-              }
+              name={name}
               render={({ field }) => (
                 <FormItem>
                   <FormLabel>
@@ -631,7 +614,7 @@ function SetupForm({
               )}
             />
           ))}
-          {provider === "telnyx" && mode === "connection" && (
+          {needsWebhookKey && mode === "connection" && (
             <FormField
               control={form.control}
               name="webhook_public_key"
