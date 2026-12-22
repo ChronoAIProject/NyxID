@@ -442,7 +442,10 @@ MCP logs a warning and serves the last usable copy for up to 24 hours from
 its successful load. It waits up to ten minutes before retrying, without
 extending that deadline. Other unsuccessful HTTP statuses invalidate the
 copy, including 404 when a public rule is disabled. Without a usable copy,
-the usual [mounted-spec fallback](#hosted-catalog-overlay-specs) applies.
+MCP uses the [mounted-spec fallback](#hosted-catalog-overlay-specs). It waits
+60 seconds to retry an invalid or oversized document, a document with no
+operations, or an HTTP status that invalidates the copy. After HTTP 429,
+5xx, transport errors or local failures, the next request may retry immediately.
 
 ### Connector image publication
 
@@ -588,10 +591,14 @@ MCP keeps parsed operations with the fetched document. Replacing or evicting
 the document also discards its parsed operations. Each request still applies
 live service grants, publication, operation scopes and catalog bindings.
 Outside the [shared public cache](#catalog-endpoint-discovery), concurrent
-MCP loads for the same owner and mounted URL share a fetch.
-After a fetch failure, that replica uses the usual fallback for 60 seconds
-before retrying. Each replica tracks up to 128 owner and URL pairs. Manual
-discovery and documentation reads do not use this retry delay.
+MCP loads for the same owner and mounted URL share a fetch. A non-2xx
+response, oversized body or invalid JSON/YAML sets a 60-second retry
+deadline. An empty or invalid OpenAPI operation list also uses the 60-second
+deadline. MCP logs a cached failure once and uses the usual fallback until
+expiry. Timeouts, cancellation, transport errors,
+local parser resource limits and address refusals set no retry deadline.
+Each replica tracks up to 128 owner and URL pairs. Manual discovery and
+documentation reads can retry immediately.
 
 Admin-created catalog services get the same treatment: any active HTTP service with an `openapi_spec_url` and **zero** endpoint rows has discovery run automatically -- once at startup (background sweep) and whenever an admin creates or updates the service with a spec URL. The fetch uses the hardened SSRF-checked path, so spec URLs on private/internal hosts still require the manual `POST /services/{id}/discover-endpoints` route. Services with any existing endpoint rows are never touched automatically; re-run manual discovery to refresh them.
 

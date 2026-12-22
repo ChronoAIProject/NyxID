@@ -1,5 +1,5 @@
 use super::*;
-use crate::services::api_docs_service::{SpecCacheTestGuard, fetch_remote_spec};
+use crate::services::api_docs_service::{SpecCacheTestGuard, SpecUse, fetch_remote_spec};
 use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
 
 const PATH: &str = "/public/s/llm-nyx-spec/openapi.json";
@@ -63,7 +63,7 @@ async fn load(cache: &PublicSpecCache, url: &str, owner: &str) -> AppResult<Fetc
         Url::parse(url).unwrap(),
         reqwest::Client::new(),
         Some(owner),
-        Some(cache),
+        SpecUse::Mcp(Some(cache)),
     )
     .await
 }
@@ -92,13 +92,151 @@ async fn public_mount_coalesces_owners_and_keeps_queries_distinct() {
 }
 
 #[tokio::test]
+async fn cold_public_failure_shares_one_fetch_and_retries_after_expiry() {
+    let _guard = SpecCacheTestGuard::acquire();
+    let server = MockServer::start().await;
+    let cache = cache_for(&server.uri());
+    let url = format!("{}{PATH}", server.uri());
+    respond(&server, ResponseTemplate::new(404)).await;
+    let results = futures::future::join_all((0..16).map(|_| load(&cache, &url, "a"))).await;
+    assert!(results.iter().all(Result::is_err));
+    assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    advance(59).await;
+    assert!(load(&cache, &url, "b").await.is_err());
+    assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    advance(2).await;
+    respond(&server, spec(2)).await;
+    assert!(load(&cache, &url, "a").await.is_ok());
+    assert_eq!(server.received_requests().await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn cold_mounted_failure_shares_one_fetch() {
+    let _guard = SpecCacheTestGuard::acquire();
+    let server = MockServer::start().await;
+    let url = Url::parse(&format!("{}/openapi.json", server.uri())).unwrap();
+    respond(&server, ResponseTemplate::new(404)).await;
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let results = futures::future::join_all((0..16).map(|_| {
+        fetch_remote_spec(
+            url.clone(),
+            client.clone(),
+            Some("owner"),
+            SpecUse::Mcp(None),
+        )
+    }))
+    .await;
+    assert!(results.iter().all(Result::is_err));
+    assert_eq!(server.received_requests().await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn cold_mounted_timeout_retries_immediately() {
+    let _guard = SpecCacheTestGuard::acquire();
+    let server = MockServer::start().await;
+    let cache = cache_for(&server.uri());
+    let url = format!("{}/openapi.json", server.uri());
+    respond(&server, spec(1).set_delay(Duration::from_secs(10))).await;
+    let results = futures::future::join_all((0..4).map(|_| load(&cache, &url, "a"))).await;
+    assert!(results.iter().all(Result::is_err));
+    assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    respond(&server, spec(2)).await;
+    let retry = load(&cache, &url, "a").await;
+    assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    assert!(retry.is_ok());
+}
+
+#[tokio::test]
+async fn mounted_bad_bodies_are_reused_until_expiry() {
+    let _guard = SpecCacheTestGuard::acquire();
+    let server = MockServer::start().await;
+    let cache = cache_for(&server.uri());
+    let url = format!("{}/openapi.json", server.uri());
+    for response in [
+        ResponseTemplate::new(200).set_body_string("not an API description"),
+        ResponseTemplate::new(200)
+            .set_body_bytes(vec![0; super::super::MAX_SPEC_RESPONSE_BYTES + 1]),
+    ] {
+        respond(&server, response).await;
+        assert!(load(&cache, &url, "a").await.is_err());
+        advance(59).await;
+        assert!(load(&cache, &url, "a").await.is_err());
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
+        advance(2).await;
+    }
+    respond(&server, spec(2)).await;
+    let recovered = load(&cache, &url, "a").await.unwrap();
+    let again = load(&cache, &url, "a").await.unwrap();
+    assert!(Arc::ptr_eq(&recovered.value, &again.value));
+    assert_eq!(server.received_requests().await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn mounted_dns_refusal_is_rechecked() {
+    use reqwest::dns::{Addrs, Name, Resolve, Resolving};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[derive(Default)]
+    struct PrivateDns(AtomicUsize);
+    impl Resolve for PrivateDns {
+        fn resolve(&self, _: Name) -> Resolving {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            Box::pin(async {
+                let address = "10.0.0.1:80".parse::<std::net::SocketAddr>().unwrap();
+                Ok(Box::new(std::iter::once(address)) as Addrs)
+            })
+        }
+    }
+
+    let _guard = SpecCacheTestGuard::acquire();
+    let dns = Arc::new(PrivateDns::default());
+    crate::services::proxy_destination::http::with_test_pools(
+        dns.clone(),
+        Arc::new(|| reqwest::Client::builder().no_proxy()),
+        async {
+            for _ in 0..2 {
+                let result = super::super::fetch_mcp_spec("http://private.test/spec", "a").await;
+                assert!(matches!(result, Err(AppError::BadRequest(message))
+                    if message.contains("public addresses")));
+            }
+        },
+    )
+    .await;
+    assert_eq!(dns.0.load(Ordering::Relaxed), 2);
+}
+
+#[tokio::test]
+async fn cancelled_mounted_fetch_releases_waiters() {
+    let _guard = SpecCacheTestGuard::acquire();
+    let server = MockServer::start().await;
+    let cache = cache_for(&server.uri());
+    let url = format!("{}/openapi.json", server.uri());
+    respond(&server, spec(1).set_delay(Duration::from_secs(10))).await;
+    let mut pending = Box::pin(load(&cache, &url, "a"));
+    tokio::select! {
+        _ = &mut pending => panic!("request completed before cancellation"),
+        _ = async {
+            while server.received_requests().await.unwrap().is_empty() {
+                tokio::task::yield_now().await;
+            }
+        } => {}
+    }
+    drop(pending);
+    respond(&server, spec(2)).await;
+    assert!(load(&cache, &url, "a").await.is_ok());
+    assert_eq!(server.received_requests().await.unwrap().len(), 1);
+}
+
+#[tokio::test]
 async fn public_mount_failure_never_hides_another_owners_refresh() {
     let _guard = SpecCacheTestGuard::acquire();
     let server = MockServer::start().await;
     let cache = cache_for(&server.uri());
     let url = format!("{}{PATH}", server.uri());
     respond(&server, ResponseTemplate::new(503)).await;
-    assert!(load(&cache, &url, "a").await.is_err());
+    let results = futures::future::join_all((0..16).map(|_| load(&cache, &url, "a"))).await;
+    assert!(results.iter().all(Result::is_err));
+    assert_eq!(server.received_requests().await.unwrap().len(), 1);
     respond(&server, spec(2)).await;
     let refreshed = load(&cache, &url, "b").await.unwrap();
     let recovered = load(&cache, &url, "a").await.unwrap();
@@ -195,6 +333,7 @@ async fn public_rule_removal_invalidates_the_copy() {
             load(&cache, &url, "b").await,
             Err(AppError::BadRequest(message)) if message.contains(&format!("HTTP {status}"))
         ));
+        advance(60).await;
     }
 }
 
