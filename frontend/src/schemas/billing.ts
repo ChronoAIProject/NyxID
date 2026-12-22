@@ -65,6 +65,7 @@ export type BillingSearch = ReturnType<typeof normalizeBillingSearch>;
 
 // Optional for compatibility with servers predating exact settlement display.
 const fundingBreakdownShape = {
+  funding_pending: z.boolean().optional(),
   estimated_credits: creditsSchema.nullable().optional(),
   wallet_credits: creditsSchema.nullable().optional(),
   grant_credits: creditsSchema.nullable().optional(),

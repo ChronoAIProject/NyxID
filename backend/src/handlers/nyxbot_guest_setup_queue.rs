@@ -49,10 +49,13 @@ pub(super) async fn wait(
     {
         return Ok(None);
     }
-    let profile = existing
-        .as_ref()
-        .map(|r| r.model.as_str())
-        .unwrap_or_else(|| start.model.as_deref().unwrap_or(&agent.model));
+    let profile = engine::thread_model(
+        existing
+            .as_ref()
+            .map(|r| r.model.as_str())
+            .or(start.model.as_deref()),
+        &agent.model,
+    );
     let ready = if let Some(origin) = org_origin {
         setup::kick_org_channel(state, origin, profile).await?
     } else {
@@ -257,7 +260,7 @@ async fn resume_inner(state: &AppState, event: &bson::Document) -> AppResult<Opt
     let owner = event.get_str("user_id").map_err(|_| invalid())?;
     let addon = event.contains_key(event_record::CHANNEL_GUEST);
     let bytes = event_record::guest_setup(&state.encryption_keys, event).await?;
-    let payload: WaitingGuest = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
+    let mut payload: WaitingGuest = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
     let guest = payload
         .channel_context
         .as_ref()
@@ -385,6 +388,14 @@ async fn resume_inner(state: &AppState, event: &bson::Document) -> AppResult<Opt
             )
             .await?;
         }
+    }
+    // An older writer could seal the empty passive transcript profile.
+    if payload.profile.trim().is_empty() {
+        let agent =
+            crate::services::assistant_team_service::agent(&state.db, &actor, &payload.agent)
+                .await?;
+        let saved = engine::get(&state.db, &actor, &payload.conversation).await?;
+        payload.profile = engine::thread_model(Some(&saved.model), &agent.model).into();
     }
     let expired = event
         .get_datetime("guest_setup_deadline")

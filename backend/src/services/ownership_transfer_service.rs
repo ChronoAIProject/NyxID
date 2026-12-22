@@ -1194,6 +1194,9 @@ pub(crate) async fn transfer_with_platform(
                 (0,None,None)
             } else if kind == ResourceKind::Connection {
                 let id=Box::pin(connection::stage(&db, transaction, keys, &reviewed, refresh_key_id.as_deref(), now)).await?;
+                Box::pin(super::assistant_team_service::remove_deleted_connections(
+                    &db, transaction, std::slice::from_ref(&reviewed.resource_id), None,
+                )).await?;
                 (0,None,Some(id))
             } else if let Some(plan) = prepared.as_deref() {
                 let current = reviewed.specialist.as_ref().ok_or_else(|| AppError::Conflict("Specialist changed".into()))?;

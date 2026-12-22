@@ -1332,6 +1332,51 @@ pub(super) fn prefixed_hex(id: &str, prefix: &str) -> bool {
                 .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
     })
 }
+
+#[derive(Deserialize)]
+pub(super) struct ThreadDefaults {
+    pub kind: crate::models::assistant_agent::AgentKind,
+    pub model: String,
+    pub model_choice: Option<String>,
+    pub reasoning_effort: Option<String>,
+}
+
+impl ThreadDefaults {
+    pub(super) async fn load(
+        db: &Database,
+        session: &mut mongodb::ClientSession,
+        owner: &str,
+        agent: Option<&str>,
+    ) -> AppResult<Option<Self>> {
+        let filter = match agent {
+            Some(id) => doc! {"_id":id, "user_id":owner},
+            None => doc! {"user_id":owner, "kind":"nyxbot"},
+        };
+        Ok(db
+            .collection::<Self>(crate::models::assistant_agent::COLLECTION_NAME)
+            .find_one(filter)
+            .projection(doc! {"kind":1, "model":1, "model_choice":1, "reasoning_effort":1})
+            .session(session)
+            .await?)
+    }
+
+    pub(super) fn role(&self) -> AgentRole {
+        match self.kind {
+            crate::models::assistant_agent::AgentKind::Nyxbot => AgentRole::Orchestrator,
+            crate::models::assistant_agent::AgentKind::Specialist => AgentRole::Subagent,
+        }
+    }
+}
+
+/// Passive channel transcripts from older writers can have a blank profile.
+/// Keep real selections (including platform models) subject to normal admission.
+pub(crate) fn thread_model<'a>(stored: Option<&'a str>, agent_model: &'a str) -> &'a str {
+    stored
+        .filter(|model| !model.trim().is_empty())
+        .or_else(|| (!agent_model.trim().is_empty()).then_some(agent_model))
+        .unwrap_or(DEFAULT_MODEL)
+}
+
 pub fn valid_model(model: &str) -> bool {
     valid_legacy_model(model) || super::assistant_platform_model::valid_id(model)
 }
@@ -2020,6 +2065,13 @@ pub(crate) async fn ensure_authority_indexes(db: &Database) -> mongodb::error::R
         (
             crate::models::assistant_agent::COLLECTION_NAME,
             doc! {"user_id": 1, "destroyed_at": -1, "_id": -1},
+            false,
+        ),
+        // Connection deletion finds every specialist holding the deleted IDs,
+        // including inherited organization connections, so it has no owner.
+        (
+            crate::models::assistant_agent::COLLECTION_NAME,
+            doc! {"grants.service_ids": 1},
             false,
         ),
     ] {
@@ -3107,12 +3159,14 @@ async fn begin_owner_turn_with_handoff(
             } else {
                 crate::models::assistant_conversation::TitleSource::Provisional
             },
-            model: start
-                .model
-                .as_deref()
-                .map(super::assistant_model_policy::legacy_default)
-                .unwrap_or(&agent.model)
-                .into(),
+            model: thread_model(
+                start
+                    .model
+                    .as_deref()
+                    .map(super::assistant_model_policy::legacy_default),
+                &agent.model,
+            )
+            .into(),
             access_mode: AccessMode::Full,
             nyxagent_session_id: None,
             nyxagent_instruction_binding: None,
@@ -3277,6 +3331,35 @@ async fn begin_owner_turn_with_handoff(
         true,
     )
     .await?;
+    // For existing threads the caller's default agent can be the owner's
+    // NyxBot. Inherit from the agent just authorized for this row instead.
+    if row
+        .model_choice
+        .as_deref()
+        .is_some_and(|choice| choice.trim().is_empty())
+    {
+        row.model_choice = None;
+    }
+    if row.model.trim().is_empty() {
+        let linked = ThreadDefaults::load(
+            db,
+            session,
+            row.agent_owner_id.as_deref().unwrap_or(user_id),
+            row.agent_id.as_deref(),
+        )
+        .await?
+        .ok_or_else(not_found)?;
+        if row.channel.is_some() {
+            row.role = linked.role();
+        }
+        row.model = thread_model(None, &linked.model).into();
+        if row.model_choice.is_none() {
+            row.model_choice = linked
+                .model_choice
+                .filter(|choice| !choice.trim().is_empty());
+            row.reasoning_effort = linked.reasoning_effort;
+        }
+    }
     row.shared_agent_thread = authority.is_shared();
 
     use super::assistant_skill_templates as gallery;

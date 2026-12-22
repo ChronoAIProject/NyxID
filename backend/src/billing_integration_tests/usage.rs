@@ -130,6 +130,8 @@ async fn free_usage_is_visible_with_zero_cost_and_status_filters() {
     assert_eq!(result.rows.len(), 1);
     let row = &result.rows[0];
     assert!(!row.billable);
+    assert!(!row.funding_pending);
+    assert!(!result.totals.funding_pending);
     assert_eq!(row.quantity, 10);
     assert_eq!(row.events, 2);
     assert_eq!(row.estimated_credits_micros, Some(0));
@@ -497,6 +499,38 @@ fn costs(row: &BillingUsageRow) -> [Option<Credits>; 4] {
         exact.map(|value| value.map(Credits::display_micros)),
     );
     exact
+}
+
+#[tokio::test]
+async fn funding_pending_survives_grouping_with_settled_and_released_legacy_usage() {
+    let db = crate::test_utils::connect_transaction_test_database("usage_pending_group").await;
+    let owner = insert_owner(&db).await;
+    let state = billing_route_state(db.clone(), Arc::new(FakeLago::default()), 0);
+    rate(&db, None, 1).await;
+    let mut legacy = meter(&owner, 1);
+    legacy.released = true;
+    let mut settled = meter(&owner, 1);
+    settled.funding = Some(UsageFunding {
+        settled: true,
+        total_charge: Some(Credits::from_micros(1)),
+        wallet_funded: Some(Credits::from_micros(1)),
+        ..Default::default()
+    });
+    let meters = db.collection::<UsageMeterRow>(USAGE_METER);
+    meters.insert_many([legacy, settled]).await.unwrap();
+    let usage = read_usage(&state, &owner).await;
+    assert!(!usage.totals.funding_pending);
+    assert!(!usage.rows[0].lago_acked);
+
+    let mut pending = reservation_priced(1, None, 1, &owner);
+    pending.status = UsageStatus::DeadLetter;
+    meters.insert_one(pending).await.unwrap();
+    let usage = read_usage(&state, &owner).await;
+    assert_eq!(usage.rows.len(), 1);
+    assert_eq!(usage.rows[0].events, 3);
+    assert!(usage.rows[0].funding_pending);
+    assert!(usage.totals.funding_pending);
+    db.drop().await.unwrap();
 }
 
 #[tokio::test]

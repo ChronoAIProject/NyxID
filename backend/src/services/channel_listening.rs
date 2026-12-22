@@ -98,21 +98,47 @@ pub(crate) async fn append(
     "listen_event":event,"activities":[],"attachments":[],"activity_total":0_i64};
     let filter = doc! {"_id":conversation,"user_id":&row.user_id,"channel.nyxbot_channel_id":&row.id,
     "channel.partition":&chat.partition};
-    let initial = doc! {"title":chat.title.as_deref().unwrap_or(&row.bot_label),"model":"",
-    "agent_id":chat.agent_id.as_ref().or(row.agent_id.as_ref()),"credential_api_key_id":"",
-    "channel.platform":&row.platform,"created_at":now,"access_mode":"full","role":"orchestrator",
+    let agent = chat.agent_id.as_deref().or(row.agent_id.as_deref());
+    let owner = row
+        .org_specialist
+        .as_ref()
+        .map_or(row.user_id.as_str(), |binding| &binding.org_id);
+    let initial = doc! {"title":chat.title.as_deref().unwrap_or(&row.bot_label),
+    "agent_id":agent,"credential_api_key_id":"",
+    "channel.platform":&row.platform,"created_at":now,"access_mode":"full",
     "pending_events":[],"event_streak":0_i64,"learning_epoch":0_i64};
     entry.insert("seq", 0_i64);
     bson::from_document::<AssistantMessage>(entry.clone())
         .map_err(|_| AppError::Internal("Invalid listen entry".into()))?;
-    super::transaction_service::run_db_only(db,&(db,filter,initial,entry),move |tx,(db,filter,initial,entry)|Box::pin(async move {
+    super::transaction_service::run_db_only(db,&(db,filter,initial,entry,owner,agent),move |tx,(db,filter,initial,entry,owner,agent)|Box::pin(async move {
         let messages=db.collection::<Document>(MESSAGES);
         if messages.find_one(doc!{"conversation_id":entry.get("conversation_id"),"listen_event":entry.get("listen_event")})
             .session(&mut *tx).await?.is_some(){return Ok(())}
-        let thread=db.collection::<Document>(CONVERSATIONS).find_one_and_update(filter.clone(),
-            doc!{"$setOnInsert":initial,"$inc":{"message_count":1_i64},"$set":{"updated_at":now}})
-            .upsert(true).return_document(mongodb::options::ReturnDocument::After).session(&mut *tx).await?
-            .ok_or_else(||AppError::Conflict("Missing transcript".into()))?;
+        let conversations = db.collection::<Document>(CONVERSATIONS);
+        let mut update = doc!{"$inc":{"message_count":1_i64},"$set":{"updated_at":now}};
+        let existing = conversations.find_one_and_update(filter.clone(), update.clone())
+            .return_document(mongodb::options::ReturnDocument::After).session(&mut *tx).await?;
+        let thread = if let Some(thread) = existing {
+            thread
+        } else {
+            use super::assistant_nyxagent::{ThreadDefaults, thread_model};
+            let mut initial = initial.clone();
+            if let Some(defaults) = ThreadDefaults::load(db, tx, owner, *agent).await? {
+                initial.insert("role", bson::to_bson(&defaults.role()).expect("agent role"));
+                initial.insert("model", thread_model(None, &defaults.model));
+                initial.insert("model_choice", defaults.model_choice);
+                initial.insert("reasoning_effort", defaults.reasoning_effort);
+            } else if agent.is_none() {
+                initial.insert("role", "orchestrator");
+                initial.insert("model", super::assistant_nyxagent::DEFAULT_MODEL);
+            } else {
+                return Err(AppError::NotFound("Agent not found".into()));
+            }
+            update.insert("$setOnInsert", initial);
+            conversations.find_one_and_update(filter.clone(), update)
+                .upsert(true).return_document(mongodb::options::ReturnDocument::After).session(&mut *tx).await?
+                .ok_or_else(||AppError::Conflict("Missing transcript".into()))?
+        };
         let mut line=entry.clone();
         line.insert("seq",thread.get("message_count").cloned().ok_or_else(||AppError::Conflict("Missing transcript sequence".into()))?);
         messages.insert_one(line).session(tx).await?;

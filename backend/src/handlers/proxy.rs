@@ -1128,7 +1128,7 @@ pub(crate) async fn proxy_request_inner(
     auth_user: &AuthUser,
     service_id: &str,
     path: &str,
-    request: Request<Body>,
+    mut request: Request<Body>,
     resolved_slug: &mut String,
 ) -> AppResult<Response> {
     shared_stream_preflight(
@@ -1139,6 +1139,7 @@ pub(crate) async fn proxy_request_inner(
     .await?;
     validate_original_proxy_request_path(&request)?;
     auth_user.ensure_rest_proxy_access()?;
+    normalize_proxy_idempotency(auth_user, &mut request)?;
     auth_user
         .ensure_live_assistant_turn(&state.db, "proxy.uuid")
         .await?;
@@ -2769,7 +2770,7 @@ pub(crate) async fn proxy_request_by_slug_inner(
     auth_user: &AuthUser,
     slug: &str,
     path: &str,
-    request: Request<Body>,
+    mut request: Request<Body>,
     resolved_slug: &mut String,
 ) -> AppResult<Response> {
     shared_stream_preflight(
@@ -2784,6 +2785,7 @@ pub(crate) async fn proxy_request_by_slug_inner(
     } else {
         auth_user.ensure_rest_proxy_access()?;
     }
+    normalize_proxy_idempotency(auth_user, &mut request)?;
     if request
         .extensions()
         .get::<crate::services::machine_gateway_service::Ingress>()
@@ -3089,6 +3091,18 @@ pub(crate) async fn proxy_request_by_slug_inner(
         .await?;
     let service = proxy_service::resolve_service_by_slug(&state.db, slug).await?;
     execute_proxy(state, auth_user, &service.id, path, request, resolved_slug).await
+}
+
+/// Pool pinning and exact approval both inspect headers before dispatch. Give
+/// them the same single value that every attempt will send to the provider.
+fn normalize_proxy_idempotency(auth: &AuthUser, request: &mut Request<Body>) -> AppResult<()> {
+    if auth.api_key_purpose == ApiKeyPurpose::ScheduledInvocation
+        || is_ws_upgrade_request(request)
+        || request.method() == Method::CONNECT
+    {
+        return Ok(());
+    }
+    proxy_service::normalize_idempotency_key(request.headers_mut())
 }
 
 /// Axum decodes wildcard captures before handlers receive them. Validate the
@@ -5015,6 +5029,8 @@ async fn execute_resolved_proxy_inner<'a>(
         target
             .user_service_default_headers
             .retain(retain_durable_default);
+    } else if !is_ws_candidate && !shared_connect {
+        proxy_service::prepare_idempotency_defaults(&mut target, &all_headers)?;
     }
     if scheduled_api_key_id.is_none()
         && (durable_grant_id.is_some() || durable_operation_id.is_some())
@@ -6226,6 +6242,20 @@ async fn execute_resolved_proxy_inner<'a>(
         ));
     }
     proxy_service::validate_protocol_delegation(&target, &delegated)?;
+    if scheduled_api_key_id.is_none()
+        && !is_ws
+        && !shared_connect
+        && delegated.iter().any(|credential| {
+            matches!(credential.injection_method.as_str(), "header" | "bearer")
+                && credential
+                    .injection_key
+                    .eq_ignore_ascii_case("idempotency-key")
+        })
+    {
+        return Err(AppError::ValidationError(
+            "Idempotency-Key cannot be used for credential injection".into(),
+        ));
+    }
 
     // Build identity headers before the node/direct split so both proxy paths
     // preserve the same downstream identity and delegation context.
@@ -13794,6 +13824,7 @@ pub(crate) mod proxy_resolution_integration_tests {
     }
     include!("proxy_shutdown_tests.rs");
     include!("proxy_concurrency_tests.rs");
+    include!("proxy_idempotency_tests.rs");
     include!("proxy_precondition_tests.rs");
     mod cache_tests {
         include!("proxy_cache_tests.rs");

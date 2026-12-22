@@ -85,6 +85,7 @@ pub async fn gate_and_reserve(
     )
     .await
 }
+#[cfg(test)]
 pub async fn gate_and_reserve_with_country(
     db: &mongodb::Database,
     lago: Option<&dyn LagoApi>,
@@ -92,6 +93,27 @@ pub async fn gate_and_reserve_with_country(
     billing_fail_closed: bool,
     rate_cache_ttl_secs: u64,
     country_tax_required: bool,
+) -> AppResult<Option<BillingReservation>> {
+    gate_and_reserve_with_wallet(
+        db,
+        lago,
+        ctx,
+        billing_fail_closed,
+        rate_cache_ttl_secs,
+        country_tax_required,
+        None,
+    )
+    .await
+}
+
+pub(super) async fn gate_and_reserve_with_wallet(
+    db: &mongodb::Database,
+    lago: Option<&dyn LagoApi>,
+    ctx: &BillingRouteContext,
+    billing_fail_closed: bool,
+    rate_cache_ttl_secs: u64,
+    country_tax_required: bool,
+    charging_wallet: Option<BillingWallet>,
 ) -> AppResult<Option<BillingReservation>> {
     if !ctx.has_billable_layers() {
         return Ok(None);
@@ -102,10 +124,17 @@ pub async fn gate_and_reserve_with_country(
         ));
     }
 
-    let wallet = super::provisioning::get_wallet(db, &ctx.billing_owner_id).await?;
-
-    let Some(wallet) = wallet else {
-        return Ok(None);
+    // Resale-only requests may not have loaded a platform wallet. Funding
+    // always rechecks the wallet and expected subscription in its transaction.
+    let wallet = match charging_wallet {
+        Some(wallet) => wallet,
+        None => {
+            let Some(wallet) = super::provisioning::get_wallet(db, &ctx.billing_owner_id).await?
+            else {
+                return Ok(None);
+            };
+            wallet
+        }
     };
 
     if wallet.is_suspended() {

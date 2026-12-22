@@ -253,7 +253,7 @@ async fn holdless_ordinary_command_baseline() {
         let ack = f.count();
         assert_eq!(
             (open_and_forward, settle_and_release, ack),
-            if funded { (19, 29, 3) } else { (6, 3, 2) }
+            if funded { (16, 29, 3) } else { (6, 3, 2) }
         );
         println!(
             "ordinary funded={funded} open+forward={open_and_forward} settle+release={settle_and_release} ack={ack}"

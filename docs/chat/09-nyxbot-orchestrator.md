@@ -116,6 +116,11 @@ notice).
   Validation messages of account and team tools reach the agent as written
   (bounded), instead of one generic message. Every thread key converges to its agent's authority at each turn
   start, rotation and replacement; grant changes update all thread keys at once.
+- Deleting a connection removes its ID from live specialist grants, along
+  with its operation limits, guest settings and sharing policy. Scope revision
+  counters survive deletion. Agent details and both operation lists omit
+  deleted connections, including stale grants from earlier deletions.
+  Disabling a connection preserves its grant and restrictions.
 - Specialists cannot create agents, grant, decide, or link channels. Memory tools
   belong to every agent. Assistant keys stay unmodifiable by native tools.
 - Unchanged: secret exclusions, per-service proxy approval policies, node
@@ -1270,6 +1275,18 @@ available) in its own transcript. It never downloads attachments, processes
 decisions, starts or queues work, or sends anything, including notices,
 cards, reactions, typing and proactive posts even with `allow_posts`.
 Followed discussions use the settings chat. See [fleet readiness](../SECURITY_ROLLOUT_READINESS.md#channel-listening-and-forwarding).
+
+Passive transcripts use the [agent's thread role](#51-agents-and-threads) and
+[model defaults](08-nyxagent-engine.md#authority-nyxbot-access-modes-and-granted-specialists).
+For legacy channel transcripts with a blank model, the next admitted turn
+saves the resolved model and the linked agent's role with the usual turn claim.
+
+Relay recovery uses the configured notice language for a NyxAgent HTTP 400
+`invalid_request` at start. A single failed attempt at `upstream_response`
+with no continuation, upstream request or response ID, partial answer or
+recorded business success and a complete zero activity count gets the
+“No tool ran” notice. Incomplete or conflicting evidence keeps the warning
+about possible effects.
 
 In an owner turn, NyxBot alone can call `nyxid__read_channel_chat` with a
 `chat_id` from `nyxid__list_channel_chats`. The optional integer `hours`

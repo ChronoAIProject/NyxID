@@ -61,9 +61,11 @@ async fn snapshot_order_wallet_command_counts() {
             *counts.entry(value).or_default() += 1;
         }
         if label == "admission_warm" {
+            // Provisioning and the live transaction each read the wallet once.
+            assert_eq!(counts.get("find:billing_wallet"), Some(&2));
             assert_eq!(
                 counts.values().sum::<usize>(),
-                18,
+                15,
                 "warm admission command budget changed: {counts:?}"
             );
         }
@@ -197,9 +199,9 @@ async fn tax_ordering_inline_command_counts() {
             usize::from(state != "warm")
         );
         let expected = match state {
-            "warm" => 18,
-            "stale" => 20,
-            "cold" => 23,
+            "warm" => 15,
+            "stale" => 17,
+            "cold" => 20,
             _ => unreachable!(),
         };
         assert_eq!(captured.len(), expected, "{state}: {captured:?}");
@@ -233,7 +235,7 @@ async fn tax_ordering_retry_admission_command_counts() {
         .await
         .unwrap();
     initial_service.fail(&warm, "cleanup").await.unwrap();
-    for (state, expected) in [("stale", 25), ("cold", 30)] {
+    for (state, expected) in [("stale", 22), ("cold", 27)] {
         let profiles = db.collection::<bson::Document>("billing_tax_profiles");
         let plan = profiles
             .find_one(doc! {"owner_id":&owner})

@@ -198,6 +198,19 @@ with its committed Lago quantity, never its stale computed share.
 
 ### Owner usage windows and exact group totals
 
+At `GET /api/v1/billing/usage` and its `/turns` view, a finalized quantity
+can appear before funding settles. Each row, group and the response totals
+set `funding_pending` to true if any included wallet-backed meter still awaits
+`funding.settled=true`. Released legacy meters without a funding object,
+metering-only rows and permanent rollups have no pending funding.
+While pending, the split is provisional. Pricing the quantity and subtracting
+consumption recorded so far can show a wallet remainder even when allowance
+ultimately covers the full amount. This remainder is not evidence of a debit.
+For a completed turn, request `group_by=turn` and re-read pending groups.
+False means the included meters have finished funding, independent of Lago
+acknowledgement. It does not guarantee all turn activity has arrived or
+make historical rate estimates exact. An absent flag gives no settlement signal.
+
 Owner usage groups sum the same exact credit values as the billing rows.
 `credits` is the known subtotal and `unpriced_rows` counts detail rows with an
 unknown price. Model requests, input, cached input, output and tool calls use
@@ -671,7 +684,10 @@ and overdraft cap. Usage exposes estimated, wallet, grant and allowance credits.
 Grants/schedules expose exact amounts; expiry exposes exact expired credits.
 Admin usage exposes exact costs, and analytics exposes `exact_value`/`exact_total`.
 Legacy integer response fields truncate once after aggregation and clamp only for
-display range. Whole-credit authoring inputs remain compatible.
+display range. Each usage share and the total truncate independently, so the
+sum of displayed microcredits can fall short when fractional parts combine.
+Use the exact credit strings for reconciliation. Whole-credit authoring inputs
+remain compatible.
 
 Frontend calculation/sorting uses BigInt picocredits. Missing exact fields fall
 back to safe legacy integers; null stays unknown. Normal display rounds half away

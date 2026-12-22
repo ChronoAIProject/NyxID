@@ -41,6 +41,7 @@ const APPEND_BATCH_MAX: usize = 256;
 const APPEND_BATCH_WAIT: std::time::Duration = std::time::Duration::from_millis(10);
 pub const DEFAULT_VERIFY_LIMIT: i64 = 10_000;
 pub const MAX_VERIFY_LIMIT: i64 = 10_000;
+const VERIFY_CURSOR_BATCH: u32 = 256;
 
 static BILLING_LEDGER_HMAC_KEY: OnceLock<Zeroizing<[u8; 32]>> = OnceLock::new();
 static APPEND_BATCHERS: OnceLock<DashMap<String, std::sync::Arc<AppendBatcher>>> = OnceLock::new();
@@ -1046,12 +1047,12 @@ pub async fn verify_chain(
         filter.insert("seq", doc! { "$gte": from_seq, "$lte": to_seq });
     }
 
-    let entries: Vec<BillingLedgerEntry> = collection
+    // Bound driver replies independently of the caller's verification range.
+    let mut cursor = collection
         .find(filter)
         .sort(doc! { "seq": 1 })
         .limit(limit)
-        .await?
-        .try_collect()
+        .batch_size(VERIFY_CURSOR_BATCH)
         .await?;
 
     let mut checked_count = 0_u64;
@@ -1077,7 +1078,7 @@ pub async fn verify_chain(
         }
     };
 
-    for entry in &entries {
+    while let Some(entry) = cursor.try_next().await? {
         if entry.seq != expected_seq {
             return Ok(broken_report(
                 checked_count,
@@ -1101,12 +1102,12 @@ pub async fn verify_chain(
                     break_seq: expected_seq,
                     break_kind: BillingLedgerBreakKind::LinkMismatch,
                     expected: expected_prev_hash,
-                    actual: entry.prev_hash.clone(),
+                    actual: entry.prev_hash,
                 },
             ));
         }
 
-        if validate_postings(entry).is_err() {
+        if validate_postings(&entry).is_err() {
             return Ok(broken_report(
                 checked_count,
                 head_seq,
@@ -1119,7 +1120,7 @@ pub async fn verify_chain(
                 },
             ));
         }
-        let expected_entry_hash = compute_entry_hash(entry, key);
+        let expected_entry_hash = compute_entry_hash(&entry, key);
         if entry.entry_hash != expected_entry_hash {
             return Ok(broken_report(
                 checked_count,
@@ -1129,17 +1130,21 @@ pub async fn verify_chain(
                     break_seq: expected_seq,
                     break_kind: BillingLedgerBreakKind::HashMismatch,
                     expected: expected_entry_hash,
-                    actual: entry.entry_hash.clone(),
+                    actual: entry.entry_hash,
                 },
             ));
         }
 
         checked_count += 1;
         expected_seq += 1;
-        expected_prev_hash = entry.entry_hash.clone();
+        expected_prev_hash = entry.entry_hash;
+        // Buffered cursor reads can stay ready for a whole batch. Let requests run between hashes.
+        if checked_count.is_multiple_of(8) {
+            tokio::task::yield_now().await;
+        }
     }
 
-    let next_from_seq = if entries.len() as i64 == limit
+    let next_from_seq = if checked_count == limit as u64
         && to_seq.is_none_or(|to_seq| expected_seq <= to_seq)
         && head_seq.is_some_and(|head_seq| expected_seq <= head_seq)
     {
@@ -1586,6 +1591,48 @@ mod tests {
         assert_eq!(report.status, BillingLedgerStatus::Ok);
         assert_eq!(report.checked_count, 2);
         assert_eq!(report.head_seq, Some(2));
+    }
+
+    #[tokio::test]
+    async fn verify_resumes_and_detects_unbalanced_postings_across_batches() {
+        let db = connect_test_database("ledger_batches")
+            .await
+            .expect("MongoDB required");
+        let collection = db.collection::<BillingLedgerEntry>(BILLING_LEDGER);
+        let limit = i64::from(VERIFY_CURSOR_BATCH) + 1;
+        let mut previous = GENESIS_PREV_HASH.to_string();
+        let entries = (1..=limit + 1).map(|seq| {
+            let mut entry = v2_entry(&format!("batch-{seq}"), "wallet:owner-1");
+            entry.seq = seq;
+            entry.prev_hash = previous.clone();
+            entry.entry_hash = compute_entry_hash(&entry, TEST_KEY);
+            previous = entry.entry_hash.clone();
+            entry
+        });
+        collection.insert_many(entries).await.unwrap();
+
+        let first = verify_chain(&db, TEST_KEY, None, None, Some(limit))
+            .await
+            .expect("first chunk");
+        assert_eq!(first.checked_count, limit as u64);
+        assert_eq!(first.next_from_seq, Some(limit + 1));
+        let second = verify_chain(&db, TEST_KEY, first.next_from_seq, None, None)
+            .await
+            .expect("second chunk");
+        assert_eq!(second.checked_count, 1);
+        assert_eq!(second.next_from_seq, None);
+
+        collection
+            .update_one(doc! { "seq": limit }, doc! { "$pop": { "postings": 1 } })
+            .await
+            .unwrap();
+        let broken = verify_chain(&db, TEST_KEY, None, None, None).await.unwrap();
+        assert_eq!(broken.checked_count, u64::from(VERIFY_CURSOR_BATCH));
+        assert_eq!(broken.next_from_seq, None);
+        let info = broken.break_info.unwrap();
+        assert_eq!(info.break_seq, limit);
+        assert_eq!(info.break_kind, BillingLedgerBreakKind::Unbalanced);
+        db.drop().await.expect("drop test database");
     }
 
     #[tokio::test]

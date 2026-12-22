@@ -2672,7 +2672,7 @@ async fn apply_grants(
     let filter = doc! {"_id": agent_id, "user_id": &current.user_id, "kind": "specialist",
     "destroyed_at": bson::Bson::Null};
     let mut agent = collection
-        .find_one(filter.clone())
+        .find_one(filter)
         .session(&mut *session)
         .await?
         .ok_or_else(not_found)?;
@@ -2737,7 +2737,6 @@ async fn apply_grants(
         .cloned()
         .collect();
     let lost_account = agent.grants.account_read && !grants.account_read;
-    super::shared_agent_service::remove_grants_in_session(db, &agent.id, &removed, session).await?;
     agent.grants = grants;
     agent.guest_access = guest_access;
     if let Some((id, grant)) = restore {
@@ -2778,9 +2777,103 @@ async fn apply_grants(
             .await?;
         }
     }
+    Box::pin(super::org_agent_service::validate_grants(db, owner, &agent)).await?;
+    let machines = matches!(change, GrantChange::Machine { .. })
+        .then_some((previous_machines.as_slice(), previous_logins.as_slice()));
+    save_grants(
+        db,
+        agent,
+        removed,
+        restore.is_some(),
+        machines,
+        lost_account,
+        session,
+    )
+    .await
+}
+
+/// Only permanent deletion retires ordinary scopes. A manual revoke keeps
+/// them for a possible regrant of the same connection.
+pub(super) async fn remove_deleted_connections(
+    db: &Database,
+    session: &mut ClientSession,
+    ids: &[String],
+    specialist: Option<&str>,
+) -> AppResult<()> {
+    // A disabled connection can be re-enabled. Only a missing row or a
+    // deletion marker permits discarding the restrictions on this UUID.
+    let mut retained = db
+        .collection::<bson::Document>(crate::models::user_service::COLLECTION_NAME)
+        .find(doc! {"_id":{"$in":ids},"deleted_at":null})
+        .projection(doc! {"_id":1})
+        .session(&mut *session)
+        .await?;
+    let mut deleted = ids.to_vec();
+    while let Some(row) = retained.next(&mut *session).await.transpose()? {
+        deleted.retain(|id| row.get_str("_id").ok() != Some(id.as_str()));
+    }
+    if deleted.is_empty() {
+        return Ok(());
+    }
+    let mut filter =
+        doc! {"kind":"specialist","destroyed_at":null,"grants.service_ids":{"$in":&deleted}};
+    if let Some(id) = specialist {
+        filter.insert("_id", id);
+    }
+    let mut cursor = db
+        .collection::<AssistantAgent>(AGENTS)
+        .find(filter)
+        .session(&mut *session)
+        .await?;
+    while let Some(mut agent) = cursor.next(&mut *session).await.transpose()? {
+        let removed: Vec<_> = agent
+            .grants
+            .service_ids
+            .iter()
+            .filter(|id| deleted.contains(id))
+            .cloned()
+            .collect();
+        agent.grants.service_ids.retain(|id| !deleted.contains(id));
+        for id in &removed {
+            agent.guest_access.remove(id);
+            let scope = agent.operation_scopes.remove(id);
+            let revisions = &mut agent.operation_scope_revisions;
+            if let Some(previous) = revisions
+                .get(id)
+                .copied()
+                .or_else(|| scope.map(|s| s.revision))
+            {
+                revisions.insert(
+                    id.clone(),
+                    previous
+                        .checked_add(1)
+                        .ok_or_else(|| AppError::Conflict("Scope revision exhausted".into()))?,
+                );
+            }
+        }
+        Box::pin(save_grants(db, agent, removed, true, None, false, session)).await?;
+    }
+    Ok(())
+}
+
+async fn save_grants(
+    db: &Database,
+    mut agent: AssistantAgent,
+    removed: Vec<String>,
+    scopes_changed: bool,
+    machines: Option<(&[String], &[String])>,
+    lost_account: bool,
+    session: &mut ClientSession,
+) -> AppResult<AssistantAgent> {
+    super::shared_agent_service::remove_grants_in_session(db, &agent.id, &removed, session).await?;
     for id in &removed {
         agent.guest_approval_refusals.remove(id);
-        agent.guest_operation_scopes.remove(id);
+        if let Some(scope) = agent.guest_operation_scopes.remove(id) {
+            agent
+                .guest_operation_scope_revisions
+                .entry(id.clone())
+                .or_insert(scope.revision);
+        }
         // Retain the revision tombstone to reject stale requests after regrant.
         if let Some(revision) = agent.guest_operation_scope_revisions.get_mut(id) {
             *revision = revision
@@ -2788,13 +2881,12 @@ async fn apply_grants(
                 .ok_or_else(|| AppError::Conflict("Guest scope revision exhausted".into()))?;
         }
     }
-    Box::pin(super::org_agent_service::validate_grants(db, owner, &agent)).await?;
     let encode = |value: bson::ser::Result<bson::Bson>| {
         value.map_err(|_| AppError::Internal("Grant encoding failed".into()))
     };
     let mut set = doc! {"grants": encode(bson::to_bson(&agent.grants))?,
     "guest_access": encode(bson::to_bson(&agent.guest_access))?, "updated_at": bson::DateTime::now()};
-    if restore.is_some() {
+    if scopes_changed {
         set.insert(
             "operation_scopes",
             encode(bson::to_bson(&agent.operation_scopes))?,
@@ -2818,7 +2910,7 @@ async fn apply_grants(
         "guest_operation_scope_revisions",
         encode(bson::to_bson(&agent.guest_operation_scope_revisions))?,
     );
-    if matches!(change, GrantChange::Machine { .. }) {
+    if machines.is_some() {
         set.insert(
             "machine_access",
             encode(bson::to_bson(&agent.machine_access))?,
@@ -2834,7 +2926,9 @@ async fn apply_grants(
                 .map_err(|_| AppError::Internal("Login grant encoding failed".into()))?,
         );
     }
-    collection
+    let mut filter = live_specialists_filter(&agent.user_id);
+    filter.insert("_id", &agent.id);
+    db.collection::<AssistantAgent>(AGENTS)
         .update_one(filter, doc! {"$set": set})
         .session(&mut *session)
         .await?;
@@ -2845,6 +2939,8 @@ async fn apply_grants(
         .await?;
     let rows: Vec<AssistantConversation> = cursor.stream(&mut *session).try_collect().await?;
     sync_thread_authority(db, &agent, &rows, session).await?;
+    let (previous_machines, previous_logins) =
+        machines.unwrap_or((&agent.machine_node_ids, &agent.saved_login_ids));
     if previous_machines != agent.machine_node_ids || previous_logins != agent.saved_login_ids {
         let ids: Vec<&str> = rows.iter().map(|row| row.id.as_str()).collect();
         db.collection::<bson::Document>(ACKS).update_many(doc! {"conversation_id":{"$in":ids},"status":{"$in":["pending","allowed"]},"tool_name":{"$regex":"^(nyx__machine_|nyxid__machine_)"}},doc! {"$set":{"status":"expired"}}).session(&mut *session).await?;
@@ -2854,8 +2950,8 @@ async fn apply_grants(
         expire.push(doc! {"kind": "service", "service_id": {"$in": &removed}});
     }
     for (kind, before, after) in [
-        ("machine", &previous_machines, &agent.machine_node_ids),
-        ("saved_login", &previous_logins, &agent.saved_login_ids),
+        ("machine", previous_machines, &agent.machine_node_ids),
+        ("saved_login", previous_logins, &agent.saved_login_ids),
     ] {
         let removed: Vec<_> = before.iter().filter(|id| !after.contains(id)).collect();
         if !removed.is_empty() {
@@ -3620,9 +3716,13 @@ async fn slug_names(
         if ids.is_empty() {
             continue;
         }
+        let mut filter = doc! {"_id": {"$in": &ids}};
+        if collection == crate::models::user_service::COLLECTION_NAME {
+            filter.insert("deleted_at", bson::Bson::Null);
+        }
         let mut cursor = db
             .collection::<bson::Document>(collection)
-            .find(doc! {"_id": {"$in": &ids}})
+            .find(filter)
             .projection(doc! {"slug": 1, "platform_key.purpose":1})
             .await?;
         while let Some(row) = cursor.try_next().await? {
@@ -4044,6 +4144,7 @@ pub(crate) async fn summaries_for_agents(
     }
     let mut out = Vec::with_capacity(rows.len());
     for mut agent in rows {
+        agent.grants.service_ids.retain(|id| names.contains_key(id));
         let org_owned = owner != agent.user_id;
         let (acl, owner_name, owner_slug) = if org_owned {
             let Some((acl, user)) = owners.get(&agent.user_id) else {

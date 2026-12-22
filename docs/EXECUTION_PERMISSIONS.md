@@ -1202,8 +1202,9 @@ keys retain their existing personal adapters, resource-policy verification and
 
 Only for callers explicitly opting into NyxID async approval, a bounded
 `Idempotency-Key` is a keyed-hash deduplication locator under the full
-actor/key/child/source/effect/authority binding. Its downstream meaning is
-preserved. Reusing it for different inputs conflicts. Connected callers always
+actor/key/child/source/effect/authority binding. The encrypted HTTP effect retains
+the single caller value and sends it unchanged on approved background execution.
+Reusing it for different inputs conflicts. Connected callers always
 get a per-request occurrence, even when they supply the same idempotency key:
 a retry after timeout or disconnect asks again. Without a dedupe key, an async
 call also allocates one occurrence; a lost initial handle cannot be matched to

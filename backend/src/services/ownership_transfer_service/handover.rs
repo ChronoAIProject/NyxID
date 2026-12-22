@@ -1658,6 +1658,17 @@ impl Acceptance<'_> {
                     .destination_id = Some(new);
             }
         }
+        // Moving specialists have already been remapped and retired. Only
+        // live specialists left behind can still hold the old IDs.
+        if !map.connections.is_empty() {
+            let retired: Vec<_> = map.connections.keys().cloned().collect();
+            Box::pin(
+                crate::services::assistant_team_service::remove_deleted_connections(
+                    db, tx, &retired, None,
+                ),
+            )
+            .await?;
+        }
         for i in &mut items {
             if i.kind == "connection_setup" {
                 i.slot = opaque_connection(&row.resource_id, &i.source_id);
