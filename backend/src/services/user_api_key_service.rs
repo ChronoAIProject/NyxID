@@ -340,7 +340,7 @@ pub async fn insert_api_key_in_session(
     Ok(())
 }
 
-/// Create a new API key by copying encrypted fields from an existing provider token.
+/// Reuse or create the destination owner's copy of a live provider token.
 pub async fn create_api_key_from_provider_token(
     db: &mongodb::Database,
     encryption_keys: &EncryptionKeys,
@@ -390,73 +390,92 @@ pub async fn create_api_key_from_provider_token(
     .await?;
     let filter = records::exact_source_filter(USER_PROVIDER_TOKENS, &raw)?;
     let db = super::transaction_service::durable_database(db);
-    let transaction_db = db.clone();
-    let user_id = user_id.to_owned();
-    let provider_token = provider_token.clone();
-    super::service_history::transaction::run_send(
-        &transaction_db,
-        encryption_keys,
-        move |session, _encryption_keys| {
-            let db = db.clone();
-            let filter = filter.clone();
-            let provider_token = provider_token.clone();
-            let user_id = user_id.clone();
-            let api_key = api_key.clone();
-            Box::pin(async move {
-                let operation: AppResult<UserApiKey> = async {
-                    // Writing the actual source contends with refresh/replacement/
-                    // disconnect; snapshot reads plus an owner fence alone do not.
-                    let source = db
-                        .collection::<bson::Document>(USER_PROVIDER_TOKENS)
-                        .update_one(
-                            filter.clone(),
-                            doc! {"$inc":{"credential_copy_fence":1_i64}},
-                        )
-                        .session(&mut **session)
-                        .await?;
-                    if source.matched_count != 1 {
-                        return Err(AppError::Conflict(
-                            "Provider credential changed while copying".into(),
-                        ));
-                    }
-                    super::erasure_admission::credential_change_in_session(
-                        &db,
-                        &provider_token.user_id,
-                        session,
-                    )
-                    .await?;
-                    if provider_token.user_id != user_id {
+    let scoped_id = format!("{}:{user_id}", provider_token.id);
+    let mut retried = false;
+    loop {
+        let use_scoped_id = retried || provider_token.user_id != user_id;
+        let result =
+            super::service_history::transaction::run_send(&db, &api_key, |session, key| {
+                let db = db.clone();
+                let filter = filter.clone();
+                let source_owner = provider_token.user_id.clone();
+                let token_id = provider_token.id.clone();
+                let scoped_id = scoped_id.clone();
+                Box::pin(async move {
+                    let operation: AppResult<UserApiKey> = async {
+                        // Writing the actual source contends with refresh/replacement/
+                        // disconnect; snapshot reads plus an owner fence alone do not.
+                        let source = db
+                            .collection::<bson::Document>(USER_PROVIDER_TOKENS)
+                            .update_one(filter, doc! {"$inc":{"credential_copy_fence":1_i64}})
+                            .session(&mut **session)
+                            .await?;
+                        if source.matched_count != 1 {
+                            return Err(AppError::Conflict(
+                                "Provider credential changed while copying".into(),
+                            ));
+                        }
                         super::erasure_admission::credential_change_in_session(
-                            &db, &user_id, session,
+                            &db,
+                            &source_owner,
+                            session,
                         )
                         .await?;
+                        if source_owner != key.user_id {
+                            super::erasure_admission::credential_change_in_session(
+                                &db,
+                                &key.user_id,
+                                session,
+                            )
+                            .await?;
+                        }
+                        let collection =
+                            super::service_history::collection::<UserApiKey>(&db, COLLECTION_NAME);
+                        // Both legacy and owner-scoped copies must pass the same live
+                        // source and owner fences, including on retry.
+                        if let Some(existing) = collection
+                            .find_one(doc! {
+                                "user_id": &key.user_id,
+                                "source": "user_created",
+                                "source_id": {"$in": [&token_id, &scoped_id]},
+                            })
+                            .session(&mut *session)
+                            .await?
+                        {
+                            return Ok(existing);
+                        }
+                        let mut copy = key.clone();
+                        if use_scoped_id {
+                            copy.source_id = Some(scoped_id);
+                        }
+                        collection.insert_one(&copy).session(&mut *session).await?;
+                        Ok(copy)
                     }
-                    let collection =
-                        super::service_history::collection::<UserApiKey>(&db, COLLECTION_NAME);
-                    // Reuse is covered by the same live source fence. A caller with a
-                    // stale source cannot bypass it merely because a prior key exists.
-                    if let Some(existing) = collection
-                    .find_one(doc! {
-                        "user_id":&user_id,"source":"user_created","source_id":&provider_token.id,
-                    })
-                    .session(&mut *session)
-                    .await?
-                {
-                    return Ok(existing);
-                }
-                    collection
-                        .insert_one(&api_key)
-                        .session(&mut *session)
-                        .await?;
-                    Ok(api_key.clone())
-                }
-                .await;
-                super::api_key_mutation_service::transaction_result(operation)
+                    .await;
+                    super::api_key_mutation_service::transaction_result(operation)
+                })
             })
-        },
-    )
-    .await
-    .map_err(super::api_key_mutation_service::map_transaction_error)
+            .await;
+        match result {
+            Err(error)
+                if super::node_service::is_duplicate_key_on_index(
+                    &error,
+                    "source_1_source_id_1",
+                ) =>
+            {
+                // E11000 aborts the transaction. Start a fresh snapshot to reuse
+                // the winner or give the token owner a distinct ID if an older
+                // cross-owner copy already holds the bare token ID.
+                if retried {
+                    return Err(AppError::Conflict(
+                        "Provider credential copy already exists".into(),
+                    ));
+                }
+                retried = true;
+            }
+            other => return other.map_err(super::api_key_mutation_service::map_transaction_error),
+        }
+    }
 }
 
 pub(crate) async fn api_key_from_provider_token(
@@ -626,8 +645,8 @@ pub async fn sync_provider_token_to_api_keys_after_authorization(
     .await
 }
 
-/// Apply an explicitly authorized API-key replacement in the transaction that
-/// stores its provider token. The supplied snapshot avoids syncing a later login.
+/// Rebind secrets without changing the target's creation identity. Multiple
+/// legacy keys can share a token, but (source, source_id) is globally unique.
 async fn rebound_provider_fields(
     keys: &EncryptionKeys,
     token: &UserProviderToken,
@@ -674,10 +693,11 @@ async fn rebound_provider_fields(
         bson::to_bson(&versions)
             .map_err(|_| AppError::Internal("Invalid credential version map".into()))?,
     );
-    set.insert("source_id", &token.id);
     Ok(set)
 }
 
+/// Apply an explicitly authorized API-key replacement in the transaction that
+/// stores its provider token. The supplied snapshot avoids syncing a later login.
 pub(crate) async fn replace_provider_api_key_in_transaction(
     db: &Database,
     encryption_keys: &EncryptionKeys,
@@ -2272,7 +2292,8 @@ pub async fn touch_last_used(db: &mongodb::Database, key_id: &str) {
 mod tests {
     use crate::services::credential_record_service::fixtures;
     use chrono::Utc;
-    use mongodb::bson::doc;
+    use mongodb::bson::{self, doc};
+    use mongodb::{IndexModel, options::IndexOptions};
 
     use super::{
         OAUTH_STATES, USER_PROVIDER_TOKENS, fail_connection_placeholder,
@@ -2283,9 +2304,11 @@ mod tests {
     use crate::models::oauth_state::OAuthState;
     use crate::models::user_api_key::UserApiKey;
     use crate::models::user_provider_token::UserProviderToken;
-    use crate::test_utils::connect_test_database;
-    use crate::test_utils::test_encryption_keys;
+    use crate::test_utils::{
+        connect_test_database, connect_transaction_test_database, test_encryption_keys,
+    };
     use chrono::Duration;
+    use uuid::Uuid;
 
     fn sample_key(credential_type: &str) -> UserApiKey {
         UserApiKey {
@@ -2339,6 +2362,48 @@ mod tests {
             .await
             .unwrap()
             .unwrap()
+    }
+
+    async fn provider_copy_fixture() -> (mongodb::Database, UserProviderToken) {
+        let db = connect_transaction_test_database("provider_copy").await;
+        db.collection::<bson::Document>(super::COLLECTION_NAME)
+            .create_index(
+                IndexModel::builder()
+                    .keys(doc! { "source": 1, "source_id": 1 })
+                    .options(
+                        IndexOptions::builder()
+                            .unique(true)
+                            .partial_filter_expression(doc! {
+                                "source_id": { "$type": "string" }
+                            })
+                            .build(),
+                    )
+                    .build(),
+            )
+            .await
+            .unwrap();
+        let token = provider_token(&Uuid::new_v4().to_string(), &Uuid::new_v4().to_string()).await;
+        db.collection::<UserProviderToken>(USER_PROVIDER_TOKENS)
+            .insert_one(&token)
+            .await
+            .unwrap();
+        (db, token)
+    }
+
+    async fn copy_token(
+        db: &mongodb::Database,
+        token: &UserProviderToken,
+        owner: &str,
+    ) -> crate::errors::AppResult<UserApiKey> {
+        super::create_api_key_from_provider_token(
+            db,
+            &test_encryption_keys(),
+            owner,
+            "Provider copy",
+            &token.provider_config_id,
+            token,
+        )
+        .await
     }
 
     #[test]
@@ -5395,6 +5460,220 @@ mod tests {
         // Should return the same key (deduplication by source+source_id).
         assert_eq!(key1.id, key2.id);
         assert_eq!(key2.label, "First Call");
+    }
+
+    #[tokio::test]
+    async fn sync_provider_token_does_not_duplicate_source_identity_across_legacy_keys() {
+        let (db, token) = provider_copy_fixture().await;
+        let keys = test_encryption_keys();
+        let owner = &token.user_id;
+        let provider = &token.provider_config_id;
+        let first = provider_key("first", owner, provider, "active", "oauth2");
+        let second = provider_key("second", owner, provider, "active", "oauth2");
+        db.collection::<UserApiKey>(super::COLLECTION_NAME)
+            .insert_many([first, second])
+            .await
+            .unwrap();
+
+        super::sync_refreshed_provider_token_to_api_keys(&db, &keys, owner, provider)
+            .await
+            .expect("refresh must update both legacy keys");
+        for id in ["first", "second"] {
+            let key = get_key(&db, id).await;
+            assert_eq!(key.status, "active");
+            assert!(key.source_id.is_none());
+            assert_eq!(key.credential_epoch, 1);
+            assert!(key.last_authorized_at.is_none());
+            assert_key_secret(&key, "access_token_encrypted", b"fixture-access").await;
+        }
+
+        sync_provider_token_to_api_keys_after_authorization(&db, &keys, owner, provider)
+            .await
+            .unwrap();
+        for id in ["first", "second"] {
+            let key = get_key(&db, id).await;
+            assert!(key.source_id.is_none());
+            assert_eq!(key.credential_epoch, 2);
+            assert!(key.last_authorized_at.is_some());
+        }
+    }
+
+    #[tokio::test]
+    async fn proxy_and_mcp_refresh_preserve_revoked_provider_copy() {
+        use crate::models::{user, user_endpoint, user_service};
+        use crate::mw::rate_limit::PlatformUserRateLimitPolicy;
+        use crate::services::{node_ws_manager::NodeWsManager, proxy_service};
+        use crate::test_utils::{test_user, test_user_endpoint, test_user_service};
+
+        let (db, token) = provider_copy_fixture().await;
+        let owner = &token.user_id;
+        let provider = &token.provider_config_id;
+        let keys = test_encryption_keys();
+        db.collection::<user::User>(user::COLLECTION_NAME)
+            .insert_one(test_user(owner, user::UserType::Person))
+            .await
+            .unwrap();
+        let mut revoked = provider_key("old", owner, provider, "revoked", "oauth2");
+        revoked.source_id = Some(token.id.clone());
+        let live = provider_key("live", owner, provider, "active", "oauth2");
+        let credentials = db.collection::<UserApiKey>(super::COLLECTION_NAME);
+        credentials.insert_many([revoked, live]).await.unwrap();
+        let endpoint = test_user_endpoint(
+            "endpoint",
+            owner,
+            "Service",
+            "https://service.example.test",
+            None,
+            None,
+        );
+        let mut service = test_user_service("service", owner, "example", &endpoint.id, None, None);
+        service.api_key_id = Some("live".into());
+        service.auth_method = "bearer".into();
+        service.auth_key_name = "Authorization".into();
+        db.collection::<user_endpoint::UserEndpoint>(user_endpoint::COLLECTION_NAME)
+            .insert_one(endpoint)
+            .await
+            .unwrap();
+        db.collection::<user_service::UserService>(user_service::COLLECTION_NAME)
+            .insert_one(&service)
+            .await
+            .unwrap();
+
+        let context = proxy_service::ProxyExecutionContext::new(
+            None,
+            PlatformUserRateLimitPolicy::disabled(),
+        );
+        let nodes = std::sync::Arc::new(NodeWsManager::new(30, 100));
+        let by_slug = proxy_service::resolve_proxy_target_from_user_service(
+            &db,
+            &keys,
+            &nodes,
+            owner,
+            Some(&service.slug),
+            None,
+            context,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        // Force the next request through lazy refresh again.
+        credentials
+            .update_one(
+                doc! {"_id":"live"},
+                doc! {"$set":{"expires_at":bson::DateTime::now()}},
+            )
+            .await
+            .unwrap();
+        let by_id = proxy_service::resolve_proxy_target_by_user_service_id(
+            &db,
+            &keys,
+            owner,
+            &service.id,
+            Some(&service.slug),
+            None,
+            context,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        for resolution in [by_slug, by_id] {
+            assert_eq!(resolution.api_key_id.as_deref(), Some("live"));
+            assert_eq!(resolution.target.credential.as_str(), "fixture-access");
+        }
+        let old = get_key(&db, "old").await;
+        assert_eq!(old.status, "revoked");
+        assert_eq!(old.source_id, Some(token.id));
+        assert!(old.access_token_encrypted.is_none());
+        assert!(get_key(&db, "live").await.expires_at.is_none());
+    }
+
+    #[tokio::test]
+    async fn create_provider_copy_scopes_source_identity_to_destination_owner() {
+        let (db, token) = provider_copy_fixture().await;
+        let destination = Uuid::new_v4().to_string();
+        let original = copy_token(&db, &token, &token.user_id).await.unwrap();
+        let copy = copy_token(&db, &token, &destination).await.unwrap();
+        assert_eq!(original.user_id, token.user_id);
+        assert_eq!(original.source_id.as_ref(), Some(&token.id));
+        assert_eq!(copy.user_id, destination);
+        assert_ne!(original.id, copy.id);
+        assert_ne!(original.source_id, copy.source_id);
+        assert_key_secret(&copy, "access_token_encrypted", b"fixture-access").await;
+        let reused = copy_token(&db, &token, &destination).await.unwrap();
+        assert_eq!(reused.id, copy.id);
+    }
+
+    #[tokio::test]
+    async fn provider_copy_retries_when_another_owner_holds_the_legacy_id() {
+        let (db, token) = provider_copy_fixture().await;
+        let destination = Uuid::new_v4().to_string();
+        let mut legacy = provider_key(
+            "legacy",
+            &destination,
+            &token.provider_config_id,
+            "expired",
+            "oauth2",
+        );
+        legacy.source_id = Some(token.id.clone());
+        db.collection::<UserApiKey>(super::COLLECTION_NAME)
+            .insert_one(&legacy)
+            .await
+            .unwrap();
+
+        let personal = copy_token(&db, &token, &token.user_id).await.unwrap();
+        assert_eq!(personal.user_id, token.user_id);
+        assert_ne!(personal.id, legacy.id);
+        assert_eq!(
+            personal.source_id,
+            Some(format!("{}:{}", token.id, token.user_id))
+        );
+        let reused = copy_token(&db, &token, &token.user_id).await.unwrap();
+        assert_eq!(reused.id, personal.id);
+        let existing = copy_token(&db, &token, &destination).await.unwrap();
+        assert_eq!(existing.id, legacy.id);
+        assert_eq!(existing.status, "expired");
+        assert_eq!(existing.user_id, destination);
+    }
+
+    #[tokio::test]
+    async fn concurrent_provider_copy_first_use_reuses_committed_key() {
+        let (db, token) = provider_copy_fixture().await;
+        let (first, second) = tokio::join!(
+            copy_token(&db, &token, &token.user_id),
+            copy_token(&db, &token, &token.user_id),
+        );
+        assert_eq!(first.unwrap().id, second.unwrap().id);
+        assert_eq!(
+            db.collection::<UserApiKey>(super::COLLECTION_NAME)
+                .count_documents(doc! {})
+                .await
+                .unwrap(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn revoked_copy_is_reused_and_deleted_copy_can_be_recreated() {
+        let (db, token) = provider_copy_fixture().await;
+        let first = copy_token(&db, &token, &token.user_id).await.unwrap();
+        db.collection::<UserApiKey>(super::COLLECTION_NAME)
+            .update_one(
+                doc! { "_id": &first.id },
+                doc! { "$set": { "status": "revoked" } },
+            )
+            .await
+            .unwrap();
+        let revoked = copy_token(&db, &token, &token.user_id).await.unwrap();
+        assert_eq!(revoked.id, first.id);
+        assert_eq!(revoked.status, "revoked");
+
+        db.collection::<UserApiKey>(super::COLLECTION_NAME)
+            .delete_one(doc! { "_id": &first.id })
+            .await
+            .unwrap();
+        let recreated = copy_token(&db, &token, &token.user_id).await.unwrap();
+        assert_ne!(recreated.id, first.id);
+        assert_eq!(recreated.source_id.as_deref(), Some(token.id.as_str()));
     }
 
     #[tokio::test]
