@@ -13,6 +13,17 @@ fn connection_projection<'a>(
                 .find_one(doc! {"_id": id, "is_active": true})
                 .await?
                 .ok_or_else(|| AppError::NotFound("Service connection unavailable".into()))?;
+        projection_for_service(db, service, api_key_id).await
+    })
+}
+
+fn projection_for_service<'a>(
+    db: &'a Database,
+    service: UserService,
+    api_key_id: &'a str,
+) -> futures::future::BoxFuture<'a, AppResult<Value>> {
+    Box::pin(async move {
+        let id = service.id.as_str();
         let endpoint = async {
             crate::services::service_history::collection::<UserEndpoint>(db, "user_endpoints")
                 .find_one(doc! {"_id": &service.endpoint_id, "user_id": &service.user_id})
@@ -205,13 +216,27 @@ pub(super) async fn model_bindings_match(
     key: &str,
     bindings: &[&str],
 ) -> AppResult<bool> {
-    let mut projection = connection_projection(db, id, key).await?;
+    let projection = connection_projection(db, id, key).await?;
+    Ok(model_projection_matches(projection, bindings))
+}
+
+pub(super) async fn personal_model_binding_matches(
+    db: &Database,
+    service: UserService,
+    key: &str,
+    binding: &str,
+) -> AppResult<bool> {
+    let projection = projection_for_service(db, service, key).await?;
+    Ok(model_projection_matches(projection, &[binding]))
+}
+
+fn model_projection_matches(mut projection: Value, bindings: &[&str]) -> bool {
     let mut accepted = Vec::new();
     for mode in ["nyxmode", "autopilot", "ask_every_time"] {
         projection["authority"]["mode"] = json!(mode);
         accepted.push(digest(projection.clone()));
     }
-    Ok(bindings
+    bindings
         .iter()
-        .all(|binding| accepted.iter().any(|candidate| candidate == binding)))
+        .all(|binding| accepted.iter().any(|candidate| candidate == binding))
 }

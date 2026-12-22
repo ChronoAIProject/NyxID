@@ -600,3 +600,143 @@ async fn admission_commands_chat() {
 async fn admission_commands_mcp() {
     Box::pin(admission_case(Route::Mcp, 28)).await;
 }
+
+#[tokio::test]
+async fn admission_commands_live_platform_model() {
+    use crate::billing_integration_tests::{FakeLago, billing_service, create_usage_index, rate};
+    use crate::services::{audit_service, feature_flag_admin_service as flags};
+    use serde_json::json;
+    use tower::ServiceExt;
+
+    let commands = Arc::new(std::sync::Mutex::new(Commands::default()));
+    let observed = commands.clone();
+    let handler = EventHandler::callback(move |event| {
+        if ADMISSION.try_with(|_| ()).is_ok() {
+            observed.lock().unwrap().observe(event);
+        }
+    });
+    let db = test_utils::connect_transaction_test_database_with_command_handler(
+        "model_admission",
+        handler,
+    )
+    .await;
+    let mut f = Fixture::with_db(db.clone()).await;
+    flags::mutate(
+        &db,
+        crate::services::feature_flag_service::EXECUTION_PERMISSIONS_FLAG_KEY,
+        flags::Mutation::Override {
+            kind: crate::models::feature_flag_override::FlagTargetKind::User,
+            target_id: Some(f.admin.clone()),
+            enabled: Some(true),
+        },
+        &audit_service::AuditActor::from_auth_user(&test_utils::test_auth_user(&f.admin)),
+    )
+    .await
+    .unwrap();
+
+    let lago = Arc::new(FakeLago::default());
+    f.state.billing = Arc::new(billing_service(&db, lago.clone(), 1000));
+    create_usage_index(&db).await;
+    db.collection("billing_rate_cache")
+        .insert_one(rate("platform_tokens", chrono::Utc::now()))
+        .await
+        .unwrap();
+    let wallet = f
+        .state
+        .billing
+        .ensure_wallet(&f.admin)
+        .await
+        .unwrap()
+        .wallet;
+    crate::services::billing::taxes::ensure_fresh(&db, lago.as_ref(), &wallet, 900)
+        .await
+        .unwrap();
+
+    let sent = commands.clone();
+    let upstream = Router::new().route(
+        "/responses",
+        axum::routing::post(move |headers: axum::http::HeaderMap| async move {
+            assert!(headers["authorization"] == "Bearer test-platform");
+            sent.lock().unwrap().sent = true;
+            axum::Json(
+                json!({"output":[],"usage":{"input_tokens":7,"output_tokens":3,"total_tokens":10}}),
+            )
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut model = crate::models::downstream_service::test_helpers::dummy_service();
+    model.id = Uuid::new_v4().to_string();
+    model.slug = "chrono-llm-public".into();
+    model.base_url = format!("http://{}", listener.local_addr().unwrap());
+    model.service_category = "internal".into();
+    model.auth_method = "bearer".into();
+    model.platform_key =
+        Some(serde_json::from_value(json!({"enabled":true,"audience":"public"})).unwrap());
+    model.inference =
+        Some(serde_json::from_value(json!({"wire_protocol":"openai_responses"})).unwrap());
+    model.billing = Some(crate::models::service_billing::ServiceBilling {
+        platform_billable: true,
+        platform_metric: Some(crate::models::service_billing::BillingMetric::Tokens),
+        ..Default::default()
+    });
+    crate::handlers::credential_record_fixtures::set_catalog_credential(
+        &f.state.encryption_keys,
+        &mut model,
+        b"test-platform",
+    )
+    .await;
+    db.collection::<crate::models::downstream_service::DownstreamService>("downstream_services")
+        .insert_one(&model)
+        .await
+        .unwrap();
+    Box::pin(crate::services::unified_key_service::auto_provision_personal_services(&db, &f.admin))
+        .await
+        .unwrap();
+    let (conversation, key) = Box::pin(live_key(&f)).await;
+    let row = db
+        .collection("assistant_conversations")
+        .find_one(doc! {"_id":conversation})
+        .await
+        .unwrap()
+        .unwrap();
+    Box::pin(crate::services::assistant_service_execution::begin_model_attempt(&db, &row))
+        .await
+        .unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
+    let router = super::super::curation_tests::router(&f.state);
+    let request = axum::http::Request::post(format!("/api/v1/proxy/s/{}/responses", model.slug))
+        .header("authorization", format!("Bearer {}", key.as_str()))
+        .header("content-type", "application/json")
+        .body(axum::body::Body::from(
+            json!({"model":"gpt-5.6-sol","input":"hello","store":false}).to_string(),
+        ))
+        .unwrap();
+    let result = ADMISSION.scope((), router.oneshot(request)).await.unwrap();
+    let status = result.status();
+    axum::body::to_bytes(result.into_body(), 1_000_000)
+        .await
+        .unwrap();
+    let observed = std::mem::take(&mut *commands.lock().unwrap());
+    server.abort();
+    db.drop().await.unwrap();
+    assert_eq!(status, StatusCode::OK, "{observed:?}");
+    assert!(observed.sent && observed.pending.is_empty());
+    for required in [
+        "find approval_grants",
+        "insert assistant_service_execution",
+        "update billing_wallet",
+        "update usage_meter",
+    ] {
+        assert!(
+            observed
+                .started
+                .iter()
+                .any(|(_, command)| command == required),
+            "{required}"
+        );
+    }
+    // Authentication through the final send guards, including both consent
+    // and owner route persistence. Pool scheduling can vary the depth.
+    assert!(observed.started.len() <= 304, "{observed:?}");
+    eprintln!("{observed:?}");
+}
