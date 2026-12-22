@@ -296,7 +296,12 @@ keep pagination available until that cursor is exhausted, bound automatic traver
 to five empty pages and prevent repeated cursors from causing automatic loops.
 
 On web the panel is URL-driven at `/assistant?panel=notifications`, preserving
-Back behavior. Opening a visible thread marks its matching notification rows
+Back behavior. Each unread row shows a localized **Unread** badge beside its
+age, including single updates and automation results. The badge follows the
+row's `read` field and disappears when the row is marked read. The row button's
+accessible name includes the unread state once. For coalesced rows, the count
+chip remains visible and supplies a separate accessible description.
+Opening a visible thread marks its matching notification rows
 seen after a debounce; hidden tabs do not auto-read. Sidebar dots derive from
 the summary. Collaboration groups keep their existing transcript unread/mention
 badge and skip a duplicate notification dot.
