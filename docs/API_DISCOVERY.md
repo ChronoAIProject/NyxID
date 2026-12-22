@@ -420,11 +420,11 @@ and use the same unchanged validator. Endpoint contract digests bind this
 parameter metadata, so adding or removing the opt-in invalidates an old exact
 approval; argument and execution-authority digest formats are unchanged.
 
-The GitHub contents overlay opts in its repository path. Its current overlay has
-no create/update/delete-file or Git tree/blob operations to annotate; any such
-addition must declare file-path parameters explicitly (tree/blob SHA identifiers
-and JSON-body paths do not need this option). Drive and Lark/Feishu overlays use
-file/document IDs or tokens, not multi-segment path parameters.
+The [GitHub overlay](#hosted-catalog-overlay-specs) opts in the path for both
+contents operations and the ref for `get_ref`. For example, `heads/feature/x`
+retains its slashes and `src/a b/file.ts` becomes `src/a%20b/file.ts`. The
+fully qualified ref in the create request is a JSON string. Drive and Lark/Feishu
+overlays use file/document IDs or tokens.
 
 The spec is fetched through a hardened path with DNS pinning, 5MB response size limit, redirect policy, and 60-second caching. Specs may be JSON or YAML: JSON is parsed first and behaves as before; any other body is read as a single YAML 1.2 document (`yes`/`no` stay strings, integer response codes become string keys, anchors, aliases and `<<` merge keys expand) and must be a mapping with an `openapi`, `swagger`, or `asyncapi` field, so text or HTML pages are never taken for a spec. Expanded YAML is bounded separately from the response size (1,000,000 nodes, 10 MiB of text, 64 levels of nesting), which rejects alias bombs. At most four YAML documents are parsed at once per server; a request that waits more than 10 seconds for a slot is answered with 429, while JSON specs never wait. Failures report `Spec was not valid JSON or YAML: <reason>`. The manual `POST /services/{id}/discover-endpoints` route uses the same parser.
 
@@ -602,7 +602,52 @@ documentation reads can retry immediately.
 
 Admin-created catalog services get the same treatment: any active HTTP service with an `openapi_spec_url` and **zero** endpoint rows has discovery run automatically -- once at startup (background sweep) and whenever an admin creates or updates the service with a spec URL. The fetch uses the hardened SSRF-checked path, so spec URLs on private/internal hosts still require the manual `POST /services/{id}/discover-endpoints` route. Services with any existing endpoint rows are never touched automatically; re-run manual discovery to refresh them.
 
-A weekly `catalog-spec-drift` workflow (`scripts/check-catalog-spec-drift.py`) verifies every overlay operation still exists in the official upstream spec for providers that publish one (OpenAI, X, Discord, ElevenLabs, Telnyx, Twilio). A red run means a provider moved or removed an operation; update the overlay by hand -- overlays are never auto-updated.
+A weekly `catalog-spec-drift` workflow (`scripts/check-catalog-spec-drift.py`) verifies every overlay operation still exists in the official upstream spec for providers that publish one (including GitHub, OpenAI, X, Discord, ElevenLabs, Telnyx and Twilio). A red run means a provider moved or removed an operation. Update the overlay by hand.
+
+The GitHub OAuth and PAT catalogs share 28 operations. For a one-file change,
+use the owner's selected connection and repository throughout.
+
+1. Read the base with `get_ref` (for example, `heads/main`). Pass its
+   `object.sha` to `create_ref` with the new `refs/heads/feature/x`. This is a
+   Change, like `create_pull_request`. It cannot move an existing ref.
+2. Use `create_or_update_file` with a repository-relative path, commit message,
+   base64 content and explicit branch name such as `feature/x`. Replacing a file
+   also requires the current blob `sha` from `get_file_contents` on that branch.
+   GitHub enforces the blob precondition. The tool schema requires `branch`
+   and typed MCP dispatch rejects a missing, blank or non-string branch. Only
+   write to the default branch if the owner explicitly names it. This is
+   guidance because the tool does not look up the repository's default branch
+   or verify owner intent. Raw HTTP proxy requests keep GitHub's own contract.
+3. Stop after the commit unless the owner requests a PR. For a PR use
+   `create_pull_request` with the new branch as `head` and the requested
+   target as `base`. After an interruption or a duplicate-ref 422, check the
+   ref, file and existing PRs before resuming.
+
+The file operation can overwrite data, so it is Destructive even for a new
+file. Auto asks for the file write. Ask every time also asks for branch and
+PR creation. Full access skips ordinary confirmations. Independent service
+and organization rules still apply. Specialist guests need at least `read` for
+the ref, `use` for the creates and `all` for the file write. Saved operation
+selections remain in force and gain no new endpoint IDs.
+
+The seeded OAuth defaults are `read:user` and `user:email`. The optional
+[assistant readiness profile](ASSISTANT_READINESS.md) checks for `repo`.
+Repository writes need repository access and `public_repo` for public-only
+OAuth access or `repo` for private repositories. Fine-grained PATs need
+Contents write access and Pull requests write access to open a PR. GitHub
+403 and 404 responses can reflect restricted access or other causes, including
+a missing resource. Chat keeps the provider error and suggests checking the
+selected connection's permissions.
+
+Startup sync adds both ref operations immediately. Before adding the shared
+file-write row it waits for [fleet readiness](SECURITY_ROLLOUT_READINESS.md)
+for `catalog:github-file-write-v1`. Older readers classify stored rows from
+their own compiled overlay and lack the branch check. Every ten seconds the
+startup worker checks readiness and retries the deferred publication until it
+succeeds. Existing rows and admin deactivations are preserved. The hosted
+document itself is local to each binary. Avoid manual rediscovery during the
+upgrade. After publication, drain the new writers and deactivate the file
+operation on both catalogs before rolling back to an older binary.
 
 ElevenLabs and Twilio both publish JSON specifications that currently fit under the 5MB fetch limit (roughly 2.0MB and 1.9MB respectively), but NyxID deliberately uses hosted overlays for them. The upstream documents expose much broader, frequently changing surfaces than the default MCP catalog needs. The overlays keep discovery focused on ElevenLabs speech/voice/ConvAI operations and Twilio Calls/Messages/Recordings operations, while preserving Aevatar risk annotations. ElevenLabs realtime WebSocket paths are transport capabilities rather than OpenAPI operations; clients use the normal proxy WebSocket route with the vendor frame protocol.
 

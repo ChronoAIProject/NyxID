@@ -248,6 +248,11 @@ without the connection kind.
 
 `triggers:webhook-outbox-v1` automatically enables [interrupted webhook delivery recovery](API.md#public-ingress) when the fleet is serving-ready.
 
+`catalog:github-file-write-v1` gates the initial publication of the
+[GitHub file-write operation](API_DISCOVERY.md#hosted-catalog-overlay-specs)
+in shared endpoint rows. It activates automatically when every live reader
+understands the destructive action and the explicit branch requirement.
+
 ### Saved-login create receipts
 
 `machine:saved-login-create-receipts-v1` covers keyed saved-login creation
