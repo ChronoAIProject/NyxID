@@ -1,7 +1,7 @@
 //! One coordinator admits external guests into the normal specialist turn engine.
 use super::{
     billing, binding, carrier,
-    profiles::{self, Adapter},
+    profiles::{self, Adapter, Admission, RelayAdapter, RelayStart},
     protocol::{self, Ingress, RelayFrame},
     session,
 };
@@ -20,7 +20,7 @@ use axum::{
 use chrono::{Duration, Utc};
 use futures::{SinkExt, future::BoxFuture};
 use mongodb::bson::{self, doc};
-use serde_json::{Value, json};
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 use tokio::sync::{broadcast, mpsc};
 use zeroize::Zeroizing;
@@ -167,84 +167,65 @@ async fn ingress_correlated_inner(
             let active = carrier::prove_call(&state, &b, &r, &call_id, &from, &to).await?;
             let (s, fresh) = session::prepare(&state, &b, &call_id, &from, &to).await?;
             session::receipt(&state, &b, &event_id, "call_started").await?;
-            if !fresh && b.profile == Profile::TwilioRelay && s.cap_confirmed {
-                session::fence(&state, &s).await?;
-                let raw = ticket(&state, &s).await?;
-                return Ok(protocol::twiml(
-                    &websocket_url(&state, &b, &s, &raw)?,
-                    &b.voice,
-                    &b.language,
-                ));
-            }
-            let resume_bootstrap = b.profile == Profile::TwilioRelay
-                && s.bootstrap_dispatched
-                && !s.cap_dispatched
-                && active;
-            if !(fresh || resume_bootstrap) {
-                if b.profile == Profile::TwilioRelay {
-                    return Err(AppError::Conflict(
-                        "Call admission is already in progress; no command was replayed".into(),
-                    ));
+            let Adapter::Conversation(relay) = &adapter else {
+                return Err(AppError::ChannelPlatformSendUnsupported);
+            };
+            let admission = match relay.start(&s, fresh, active)? {
+                RelayStart::Reconnect => {
+                    session::fence(&state, &s).await?;
+                    let raw = ticket(&state, &s).await?;
+                    return Ok(relay.connect(&b, &websocket_url(&state, &b, &s, &raw)?));
                 }
-                return Ok(String::new());
-            }
+                RelayStart::Acknowledge => return Ok(String::new()),
+                RelayStart::Dispatch(action) => action,
+            };
             let meter = if fresh {
                 Some(billing::reserve(&state, &b, &r, &s.billing_request_id).await?)
             } else {
                 None
             };
-            if b.profile == Profile::TwilioRelay && !active {
-                // The bootstrap answers before the active-call TimeLimit update.
-                // Recheck mutable provider fallback routing at that boundary.
-                let live = binding::live(&state, &b).await?;
-                for path in binding::resource_paths(&b) {
-                    binding::authorize(&state, &b, &live, "GET", &path, None).await?;
+            match admission {
+                Admission::Bootstrap => {
+                    // The bootstrap answers before the active-call TimeLimit update.
+                    // Recheck mutable provider fallback routing at that boundary.
+                    let live = binding::live(&state, &b).await?;
+                    for path in binding::resource_paths(&b) {
+                        binding::authorize(&state, &b, &live, "GET", &path, None).await?;
+                    }
+                    binding::verify_resources(
+                        crate::services::proxy_service::no_redirect_http_client(),
+                        &b,
+                        &live.key,
+                        None,
+                    )
+                    .await?;
+                    if !session::command(&state, &s, "bootstrap_dispatched").await? {
+                        return Ok("<Response><Hangup /></Response>".into());
+                    }
+                    session::fence(&state, &s).await?;
+                    if let Some(meter) = &meter {
+                        state.billing.mark_forwarded(meter).await?;
+                    }
+                    return Ok(relay.bootstrap(&webhook_url(&state, &b)));
                 }
-                binding::verify_resources(
-                    crate::services::proxy_service::no_redirect_http_client(),
-                    &b,
-                    &live.key,
-                    None,
-                )
-                .await?;
-                if !session::command(&state, &s, "bootstrap_dispatched").await? {
-                    return Ok("<Response><Hangup /></Response>".into());
-                }
-                session::fence(&state, &s).await?;
-                if let Some(meter) = &meter {
-                    state.billing.mark_forwarded(meter).await?;
-                }
-                // Pause answers the inbound leg. The following bounded, no-retry
-                // Redirect reaches admission only once the call is active.
-                return Ok(format!(
-                    "<Response><Pause length=\"1\"/><Redirect method=\"POST\">{}#rc=0&amp;rt=5000&amp;tt=5000</Redirect><Hangup/></Response>",
-                    protocol::xml(&webhook_url(&state, &b))
-                ));
-            }
-            if let Adapter::Conversation(a) = adapter {
-                if b.profile == Profile::TelnyxRelay {
+                Admission::Answer => {
                     if session::command(&state, &s, "answer_dispatched").await? {
                         if let Some(meter) = &meter {
                             state.billing.mark_forwarded(meter).await?;
                         }
-                        if a.command(&state, &b, &r, &s, "answer", json!({}))
-                            .await
-                            .is_err()
-                        {
+                        if relay.answer(&state, &b, &r, &s).await.is_err() {
                             mark_uncertain(&state, &s).await?;
                         }
                     }
-                } else {
+                }
+                Admission::ConfirmLimit => {
                     if !session::command(&state, &s, "cap_dispatched").await? {
                         return Err(AppError::AssistantTurnRequired);
                     }
                     if let Some(meter) = &meter {
                         state.billing.mark_forwarded(meter).await?;
                     }
-                    if carrier::twilio_update(&state, &b, &r, &s, &[("TimeLimit", "1800")])
-                        .await
-                        .is_err()
-                    {
+                    if relay.confirm_limit(&state, &b, &r, &s).await.is_err() {
                         mark_uncertain(&state, &s).await?;
                         return Err(AppError::VoiceProviderUnavailable);
                     }
@@ -261,11 +242,7 @@ async fn ingress_correlated_inner(
                     if live.identity != s.credential_identity {
                         return Err(AppError::AssistantTurnRequired);
                     }
-                    return Ok(protocol::twiml(
-                        &websocket_url(&state, &b, &s, &raw)?,
-                        &b.voice,
-                        &b.language,
-                    ));
+                    return Ok(relay.connect(&b, &websocket_url(&state, &b, &s, &raw)?));
                 }
             }
         }
@@ -283,11 +260,8 @@ async fn ingress_correlated_inner(
             if session::command(&state, &s, "relay_dispatched").await? {
                 let raw = ticket(&state, &s).await?;
                 if let Adapter::Conversation(a) = adapter {
-                    let payload = json!({"url":websocket_url(&state,&b,&s,&raw)?,"voice":b.voice,"tts_provider":"telnyx","voice_settings":{"type":"telnyx"},"language":b.language,"dtmf_detection":false,"interruptible":"any","transcription_engine":"Deepgram","transcription_engine_config":{"transcription_model":"deepgram/nova-3"}});
-                    if a.command(&state, &b, &r, &s, "conversation_relay_start", payload)
-                        .await
-                        .is_err()
-                    {
+                    let url = websocket_url(&state, &b, &s, &raw)?;
+                    if a.start_relay(&state, &b, &r, &s, url).await.is_err() {
                         mark_uncertain(&state, &s).await?;
                     }
                 }
@@ -306,10 +280,7 @@ async fn ingress_correlated_inner(
         } => {
             let s = session::by_call(&state, &b, &call_id).await?;
             session::receipt(&state, &b, &event_id, "call_ended").await?;
-            // A BYOK Telnyx verification key is owner supplied. It can stop
-            // work but cannot attest charge quantities; query the provider API.
-            let (at, seconds) = if b.profile == Profile::TelnyxRelay
-                && matches!(b.credential, CredentialBinding::Connection { .. })
+            let (at, seconds) = if matches!(&adapter, Adapter::Conversation(relay) if relay.requires_terminal_read(&b.credential))
             {
                 let _ = engine::request_stop(&state.db, &s.user_id, &s.conversation_id).await;
                 let r = binding::resolve(&state, &b.user_id, &b.credential, b.profile).await?;
@@ -1298,12 +1269,7 @@ async fn close_inner(
         return Ok(());
     };
     if session::command(state, &current, "hangup_dispatched").await? {
-        if s.profile == Profile::TelnyxRelay {
-            let _ = carrier::telnyx_command(state, b, &r, &current, "hangup", json!({})).await;
-        } else if s.profile == Profile::TwilioRelay {
-            let _ =
-                carrier::twilio_update(state, b, &r, &current, &[("Status", "completed")]).await;
-        }
+        let _ = RelayAdapter(s.profile).hangup(state, b, &r, &current).await;
     }
     // Command acceptance is not terminal evidence. Only a provider read or signed
     // terminal callback may freeze duration; an ambiguous command is never replayed.

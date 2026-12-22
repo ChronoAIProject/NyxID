@@ -2,8 +2,9 @@
 use super::protocol;
 use crate::services::channel_capability::*;
 use crate::{
+    AppState,
     errors::{AppError, AppResult},
-    models::channel_adapter::Profile,
+    models::channel_adapter::{Binding, CallSession, CredentialBinding, Profile},
 };
 use serde_json::{Value, json};
 
@@ -223,7 +224,71 @@ impl SmsAdapter {
         request.dispatch(http, key, None).await
     }
 }
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum RelayStart {
+    Reconnect,
+    Acknowledge,
+    Dispatch(Admission),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Admission {
+    Bootstrap,
+    Answer,
+    ConfirmLimit,
+}
+
 impl RelayAdapter {
+    pub(super) fn start(
+        &self,
+        session: &CallSession,
+        fresh: bool,
+        active: bool,
+    ) -> AppResult<RelayStart> {
+        match self.0 {
+            Profile::TelnyxRelay => Ok(if fresh {
+                RelayStart::Dispatch(Admission::Answer)
+            } else {
+                RelayStart::Acknowledge
+            }),
+            Profile::TwilioRelay => {
+                if !fresh && session.cap_confirmed {
+                    return Ok(RelayStart::Reconnect);
+                }
+                // Only the active leg of a bootstrap may resume admission.
+                let resume = session.bootstrap_dispatched && !session.cap_dispatched && active;
+                if !fresh && !resume {
+                    return Err(AppError::Conflict(
+                        "Call admission is already in progress; no command was replayed".into(),
+                    ));
+                }
+                Ok(RelayStart::Dispatch(if active {
+                    Admission::ConfirmLimit
+                } else {
+                    Admission::Bootstrap
+                }))
+            }
+            _ => Err(AppError::ChannelPlatformSendUnsupported),
+        }
+    }
+
+    pub(super) fn bootstrap(&self, callback: &str) -> String {
+        // Pause answers the inbound leg. Redirect has no retry budget.
+        format!(
+            "<Response><Pause length=\"1\"/><Redirect method=\"POST\">{}#rc=0&amp;rt=5000&amp;tt=5000</Redirect><Hangup/></Response>",
+            protocol::xml(callback)
+        )
+    }
+
+    pub(super) fn connect(&self, b: &Binding, url: &str) -> String {
+        protocol::twiml(url, &b.voice, &b.language)
+    }
+
+    pub(super) fn requires_terminal_read(&self, credential: &CredentialBinding) -> bool {
+        // A user-supplied verification key cannot attest charge quantities.
+        self.0 == Profile::TelnyxRelay && matches!(credential, CredentialBinding::Connection { .. })
+    }
+
     pub fn receive(
         &self,
         b: &crate::models::channel_adapter::Binding,
@@ -241,16 +306,60 @@ impl RelayAdapter {
     pub fn text(&self, text: &str, last: bool) -> Value {
         protocol::text_frame(text, last)
     }
-    pub async fn command(
+    pub(super) async fn answer(
         &self,
-        state: &crate::AppState,
-        b: &crate::models::channel_adapter::Binding,
+        state: &AppState,
+        b: &Binding,
         r: &super::binding::Resolved,
-        s: &crate::models::channel_adapter::CallSession,
-        operation: &str,
-        payload: Value,
+        s: &CallSession,
     ) -> AppResult<()> {
-        super::carrier::telnyx_command(state, b, r, s, operation, payload).await
+        super::carrier::telnyx_command(state, b, r, s, "answer", json!({})).await
+    }
+
+    pub(super) async fn confirm_limit(
+        &self,
+        state: &AppState,
+        b: &Binding,
+        r: &super::binding::Resolved,
+        s: &CallSession,
+    ) -> AppResult<()> {
+        super::carrier::twilio_update(state, b, r, s, &[("TimeLimit", "1800")]).await
+    }
+
+    pub(super) async fn start_relay(
+        &self,
+        state: &AppState,
+        b: &Binding,
+        r: &super::binding::Resolved,
+        s: &CallSession,
+        url: String,
+    ) -> AppResult<()> {
+        let payload = json!({
+            "url":url, "voice":b.voice, "tts_provider":"telnyx",
+            "voice_settings":{"type":"telnyx"}, "language":b.language,
+            "dtmf_detection":false, "interruptible":"any",
+            "transcription_engine":"Deepgram",
+            "transcription_engine_config":{"transcription_model":"deepgram/nova-3"}
+        });
+        super::carrier::telnyx_command(state, b, r, s, "conversation_relay_start", payload).await
+    }
+
+    pub(super) async fn hangup(
+        &self,
+        state: &AppState,
+        b: &Binding,
+        r: &super::binding::Resolved,
+        s: &CallSession,
+    ) -> AppResult<()> {
+        match self.0 {
+            Profile::TelnyxRelay => {
+                super::carrier::telnyx_command(state, b, r, s, "hangup", json!({})).await
+            }
+            Profile::TwilioRelay => {
+                super::carrier::twilio_update(state, b, r, s, &[("Status", "completed")]).await
+            }
+            _ => Err(AppError::ChannelPlatformSendUnsupported),
+        }
     }
     pub fn end(&self) -> Value {
         protocol::end_frame()
