@@ -4373,6 +4373,7 @@ async fn begin_owner_turn_with_handoff(
         )
     };
     row.active_turn = Some(ActiveTurn {
+        connect_links: Vec::new(),
         supervisor_source: None,
         supervisor_sends: Vec::new(),
         execution_permission_resume: events
@@ -5046,6 +5047,7 @@ async fn begin_owner_turn_with_handoff(
         turn_metadata: row.active_turn.as_ref().map(|turn| {
             crate::models::assistant_message::TurnMetadata {
                 desktop_handoff_turn_id: handoff.map(|handoff| handoff.note.turn_id.to_string()),
+                connect_links: Vec::new(),
                 model_policy_reason: row.policy_reason.clone(),
                 model_policy_notice: row
                     .model_choice
@@ -6449,6 +6451,7 @@ pub(crate) async fn finish_turn_inner(
                             }
                             error.metadata = Some(Box::new(crate::models::assistant_message::TurnMetadata {
                                 desktop_handoff_turn_id: None,
+                                connect_links: Vec::new(),
                                 channel_credit_notice: saved.turn_metadata.as_ref().and_then(|m| m.channel_credit_notice.clone()),
                                 machine_handoff: None,
                                 model_policy_reason: saved.turn_metadata.as_ref().and_then(|m| m.model_policy_reason.clone()),

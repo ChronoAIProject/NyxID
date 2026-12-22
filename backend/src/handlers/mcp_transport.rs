@@ -8150,16 +8150,17 @@ async fn handle_meta_connect(
             return tool_result(request_id, &result.to_string(), true);
         }
     }
-    let connected = if let Some(catalog) = personal_hosted {
+    let connected = if let (Some(catalog), Some(chat)) = (personal_hosted, auth.chat.as_ref()) {
         crate::services::assistant_connection_service::hosted(
             &state.db,
-            &auth.user_id,
+            chat,
             catalog,
             &state.config.frontend_url,
             false,
             credential_label,
             auth.api_key_name.as_deref(),
             &scopes,
+            state.cli_pairing_hmac_key.as_slice(),
         )
         .await
     } else {

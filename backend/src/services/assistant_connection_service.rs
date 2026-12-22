@@ -399,21 +399,27 @@ pub async fn org_refusal(
 #[allow(clippy::too_many_arguments)]
 pub async fn hosted(
     db: &Database,
-    actor: &str,
+    chat: &super::assistant_acknowledgement_service::ChatAuthority,
     catalog: &DownstreamService,
     frontend: &str,
     platform: bool,
     label: Option<&str>,
     requested_by: Option<&str>,
     scopes: &[String],
+    signing_key: &[u8],
 ) -> AppResult<Value> {
+    let actor = chat.user_id.as_str();
+    let turn = chat
+        .turn_id
+        .as_deref()
+        .ok_or(AppError::AssistantTurnRequired)?;
     let locked = super::feature_flag_service::personal_flag_enabled(
         db,
         actor,
         super::feature_flag_service::HOSTED_CONNECT_INTENT_FLAG_KEY,
     )
     .await?;
-    let created = super::connect_link_service::create(
+    let created = super::connect_link_service::create_catalog_link(
         db,
         super::connect_link_service::CreateInput {
             user_id: actor.into(),
@@ -428,10 +434,27 @@ pub async fn hosted(
             ttl_secs: None,
             oauth_client_id: None,
         },
+        Some(signing_key),
     )
     .await?;
+    let reference = super::connect_link_service::chat_reference(&created.link.id);
+    let entry =
+        doc! {"id": &created.link.id, "service_slug": &catalog.slug, "service_name": &catalog.name};
+    let saved = db
+        .collection::<bson::Document>(crate::models::assistant_conversation::COLLECTION_NAME)
+        .update_one(
+            doc! {"_id": &chat.conversation_id, "user_id": actor, "active_turn.turn_id": turn,
+            "active_turn.stop_requested": {"$ne": true}},
+            doc! {"$push": {"active_turn.connect_links": {"$each": [entry], "$slice": -8}}},
+        )
+        .await;
+    if !matches!(&saved, Ok(update) if update.matched_count == 1) {
+        super::connect_link_service::cancel(db, actor, &created.link.id).await?;
+        saved?;
+        return Err(AppError::AssistantTurnRequired);
+    }
     Ok(
-        json!({"status":"pending_connection","connect_url":super::connect_link_service::build_connect_url(frontend,&created.raw_token)?,
+        json!({"status":"pending_connection","connect_url":super::connect_link_service::build_connect_url(frontend,&reference)?,
         "connect_link_id":created.link.id,"expires_at":created.link.expires_at.to_rfc3339(),"service_id":catalog.id,"catalog_service_id":catalog.id,"service_slug":catalog.slug,"scopes":created.link.scopes,
         "instructions":CONNECT_PRESENTATION_INSTRUCTIONS}),
     )

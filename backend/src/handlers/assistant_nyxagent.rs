@@ -654,6 +654,8 @@ pub struct MachineHandoffResponse {
 
 #[derive(Serialize)]
 pub struct TurnMetadataResponse {
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    connect_links: Vec<HostedConnectResponse>,
     #[serde(skip_serializing_if = "Option::is_none")]
     desktop_handoff_turn_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -668,6 +670,13 @@ pub struct TurnMetadataResponse {
     channel_delivery: Option<ChannelDeliveryResponse>,
     attempts: Option<u32>,
     capacity_wait_ms: Option<u64>,
+}
+
+#[derive(Serialize)]
+pub struct HostedConnectResponse {
+    id: String,
+    service_name: String,
+    service_slug: String,
 }
 
 #[derive(Serialize)]
@@ -900,6 +909,15 @@ impl From<AssistantMessage> for MessageResponse {
             upstream_error_code: row.upstream_error_code,
             error_detail: row.error_detail.map(ErrorDetailResponse::from),
             turn_metadata: row.turn_metadata.map(|data| TurnMetadataResponse {
+                connect_links: data
+                    .connect_links
+                    .into_iter()
+                    .map(|link| HostedConnectResponse {
+                        id: link.id,
+                        service_name: link.service_name,
+                        service_slug: link.service_slug,
+                    })
+                    .collect(),
                 desktop_handoff_turn_id: data.desktop_handoff_turn_id,
                 machine_handoff: data.machine_handoff.map(|handoff| MachineHandoffResponse {
                     machine: handoff.machine,

@@ -45,6 +45,7 @@ import {
   connectLinkNeedsSetupForm,
   connectLinkShowsEndpointUrl,
   connectLinkProviderError,
+  connectLinkNeedsRecovery,
 } from "@/lib/connect-link-page";
 import {
   connectCredentialFormSchema,
@@ -64,6 +65,7 @@ import {
 } from "@/lib/token-exchange-credential";
 
 const CLICK_THROTTLE_MS = 750;
+const CHAT_REFERENCE_PREFIX = "nyx_clk_ref_";
 
 function checklistPath(invitation: string | undefined) {
   return invitation ? `/orgs#handover-${encodeURIComponent(invitation)}` : undefined;
@@ -144,8 +146,11 @@ function ConnectLinkSession({
   const complete = useCompleteConnectLink();
   const completeConnect = complete.mutateAsync;
   const cancel = useCancelHostedConnectLink();
+  const chatReference = token.startsWith(CHAT_REFERENCE_PREFIX);
   const actionPending =
     preview.isPending || complete.isPending || cancel.isPending;
+  const recoveryError = connectLinkNeedsRecovery(preview.error) ||
+    connectLinkNeedsRecovery(complete.error) || connectLinkNeedsRecovery(cancel.error);
 
   useEffect(() => {
     if (isLoading || isAuthenticated) return;
@@ -494,6 +499,7 @@ function ConnectLinkSession({
       {status && status !== "pending" ? (
         <TerminalPanel
           status={status}
+          chatReference={chatReference}
           savedCredential={!usePlatformKey && (preview.data?.connect_method === "api_key" ||
             (custom && preview.data?.auth_method !== "none"))}
           credentialVerification={complete.data?.credential_verification}
@@ -505,20 +511,27 @@ function ConnectLinkSession({
       ) : (
         <Card className="connect-link-card border-border/70">
           <CardContent className="space-y-6 p-5 sm:p-8">
-            {!preview.data ? (
+            {recoveryError ? (
+              <LinkRecovery chatReference={chatReference} />
+            ) : !preview.data ? (
               <div className="space-y-5 py-4 text-center">
-                <Skeleton className="mx-auto h-20 w-52" />
-                <Skeleton className="mx-auto h-7 w-4/5" />
-                {submitError ? <ErrorBanner message={submitError} /> : null}
-                {submitError ? (
-                  <Button
-                    type="button"
-                    variant="primary"
-                    disabled={actionPending}
-                    isLoading={preview.isPending}
-                    onClick={() => void handlePreview()}
-                  >{translateUi("Try again")}</Button>
-                ) : null}
+                {submitError || preview.error ? (
+                  <>
+                    <ErrorBanner message={submitError ?? connectLinkErrorMessage(preview.error)} />
+                    <Button
+                      type="button"
+                      variant="primary"
+                      disabled={actionPending}
+                      isLoading={preview.isPending}
+                      onClick={() => void handlePreview()}
+                    >{translateUi("Try again")}</Button>
+                  </>
+                ) : (
+                  <>
+                    <Skeleton className="mx-auto h-20 w-52" />
+                    <Skeleton className="mx-auto h-7 w-4/5" />
+                  </>
+                )}
               </div>
             ) : (
               <>
@@ -668,7 +681,10 @@ function ConnectLinkReturnSession({ linkId }: { readonly linkId: string }) {
   const providerError = connectLinkProviderError(window.location.search);
 
   const storageKey = connectLinkStorageKey(linkId);
-  const [startedHere] = useState(() => sessionStorage.getItem(storageKey) !== null);
+  const [{ startedHere, chatReference }] = useState(() => {
+    const token = sessionStorage.getItem(storageKey);
+    return { startedHere: token !== null, chatReference: token?.startsWith(CHAT_REFERENCE_PREFIX) ?? false };
+  });
   const [storedFlow] = useState(() => sessionStorage.getItem(`${storageKey}:flow`));
   const receipt = new URLSearchParams(window.location.hash.slice(1)).get("flow");
   const sameActor = !!user && !!storedFlow?.startsWith(`${user.id}:`);
@@ -782,7 +798,8 @@ function ConnectLinkReturnSession({ linkId }: { readonly linkId: string }) {
   if (status.error) {
     return (
       <ConnectShell>
-        <ErrorBanner message={connectLinkErrorMessage(status.error)} />
+        {connectLinkNeedsRecovery(status.error) ? <LinkRecovery chatReference={chatReference} /> :
+          <ErrorBanner message={connectLinkErrorMessage(status.error)} />}
       </ConnectShell>
     );
   }
@@ -802,6 +819,7 @@ function ConnectLinkReturnSession({ linkId }: { readonly linkId: string }) {
       <ConnectShell>
         <TerminalPanel
           status={status.data.status}
+          chatReference={chatReference}
           serviceName={status.data.service_name}
           callbackUrl={callback ?? null}
           manualCallbackUrl={handover ?? (startedHere ? status.data.callback_url : null)}
@@ -1241,7 +1259,24 @@ function DeviceCodePanel({
   );
 }
 
+function LinkRecovery({ chatReference }: { readonly chatReference: boolean }) {
+  useUiTranslation();
+  return (
+    <div className="space-y-4 py-4 text-center">
+      <p className="text-14 text-muted-foreground">
+        {chatReference
+          ? translateUi("This link is unavailable. Ask NyxBot for a new link in chat or open Connections.")
+          : translateUi("This link is unavailable. Request a new one where you got it, or open Connections.")}
+      </p>
+      <Button asChild variant="primary">
+        <a href="/keys?tab=services">{translateUi("Open connections")}</a>
+      </Button>
+    </div>
+  );
+}
+
 export function TerminalPanel({
+  chatReference = false,
   savedCredential = false,
   credentialVerification,
   status,
@@ -1249,6 +1284,7 @@ export function TerminalPanel({
   callbackUrl,
   manualCallbackUrl,
 }: {
+  readonly chatReference?: boolean;
   readonly savedCredential?: boolean;
   readonly credentialVerification?: CredentialVerification | null;
   readonly status: "completed" | "cancelled" | "expired";
@@ -1288,13 +1324,13 @@ export function TerminalPanel({
         <p>{translateUi(verification.label)}</p>
         <p>{translateUi(verification.tooltip)}</p>
       </div> : null}
-      <p className="mt-8 text-14 text-muted-foreground sm:mt-12 sm:text-14">
+      {status === "expired" && !callbackUrl ? <LinkRecovery chatReference={chatReference} /> : <p className="mt-8 text-14 text-muted-foreground sm:mt-12 sm:text-14">
         {callbackUrl
           ? translateUi("Returning to the requesting application...")
           : completed
             ? translateUi("You may now close this page.")
             : translateUi("You may now close this page or return to the requesting application.")}
-      </p>
+      </p>}
       {!callbackUrl && manualCallbackUrl ? (
         <Button type="button" variant="secondary" onClick={() => window.location.assign(manualCallbackUrl)}>
           {translateUi("Return to application")}

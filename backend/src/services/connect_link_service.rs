@@ -161,6 +161,14 @@ pub enum CompleteResult {
 }
 
 pub async fn create(db: &mongodb::Database, input: CreateInput) -> AppResult<CreatedLink> {
+    create_catalog_link(db, input, None).await
+}
+
+pub(crate) async fn create_catalog_link(
+    db: &mongodb::Database,
+    input: CreateInput,
+    chat_key: Option<&[u8]>,
+) -> AppResult<CreatedLink> {
     let service = load_catalog_info_by_slug(db, &input.service_slug, &input.user_id).await?;
     if input.use_platform_key == Some(true) {
         if !input.scopes.is_empty() {
@@ -177,16 +185,60 @@ pub async fn create(db: &mongodb::Database, input: CreateInput) -> AppResult<Cre
     }
     let scopes = normalize_scopes(&input.scopes)?;
     validate_scopes(db, &service, &scopes).await?;
+    let id = Uuid::new_v4().to_string();
+    let token = match chat_key {
+        Some(key) => chat_token(&input.user_id, &id, key),
+        None => format!("{CONNECT_LINK_PREFIX}{}", generate_random_token()),
+    };
     insert_link(
         db,
         input,
         Some((service.service_id, service.service_slug)),
         scopes,
         None,
-        format!("{CONNECT_LINK_PREFIX}{}", generate_random_token()),
+        (id, token),
         None,
     )
     .await
+}
+
+pub(crate) const CHAT_PREFIX: &str = "nyx_clk_ref_";
+
+pub(crate) fn chat_reference(id: &str) -> String {
+    format!("{CHAT_PREFIX}{id}")
+}
+
+fn chat_token(owner: &str, id: &str, signing_key: &[u8]) -> String {
+    use hmac::{Hmac, Mac};
+    let mut mac =
+        Hmac::<sha2::Sha256>::new_from_slice(signing_key).expect("HMAC accepts any key length");
+    mac.update(b"nyxid:assistant-chat-connect:v1\0");
+    mac.update(serde_json::json!([owner, id]).to_string().as_bytes());
+    format!(
+        "{CONNECT_LINK_PREFIX}{}",
+        hex::encode(mac.finalize().into_bytes())
+    )
+}
+
+/// A UUID alone is never authority. Match both the exact owner and a hash
+/// issued in the chat domain, even for users who can manage other accounts.
+pub(crate) async fn resolve_chat_reference(
+    db: &mongodb::Database,
+    owner: &str,
+    reference: &str,
+    key: &[u8],
+) -> AppResult<String> {
+    let id = reference
+        .strip_prefix(CHAT_PREFIX)
+        .filter(|s| s.len() == 36 && Uuid::try_parse(s).is_ok())
+        .ok_or(AppError::ConnectLinkNotFound)?;
+    let token = chat_token(owner, id, key);
+    db.collection::<bson::Document>(CONNECT_LINKS)
+        .find_one(doc! {"_id":id,"user_id":owner,"token_hash":hash_token(&token)})
+        .projection(doc! {"_id":1})
+        .await?
+        .ok_or(AppError::ConnectLinkNotFound)?;
+    Ok(token)
 }
 
 pub(crate) async fn create_bound(
@@ -218,7 +270,10 @@ pub(crate) async fn create_bound(
         Some((service.service_id, service.service_slug)),
         scopes,
         None,
-        format!("{CONNECT_LINK_PREFIX}{}", generate_random_token()),
+        (
+            Uuid::new_v4().to_string(),
+            format!("{CONNECT_LINK_PREFIX}{}", generate_random_token()),
+        ),
         Some((tx, binding)),
     )
     .await
@@ -230,10 +285,9 @@ async fn insert_link(
     catalog: Option<(String, String)>,
     scopes: Vec<String>,
     custom: Option<CustomConnection>,
-    raw_token: String,
+    (id, raw_token): (String, String),
     bound: Option<(&mut mongodb::ClientSession, HandoverBinding)>,
 ) -> AppResult<CreatedLink> {
-    let id = Uuid::new_v4().to_string();
     let (service_id, service_slug) = catalog.unwrap_or_else(|| {
         let marker = format!("custom:{id}");
         (marker.clone(), marker)
@@ -419,7 +473,7 @@ pub async fn create_custom(
             auth_key_name: custom.auth_key_name,
             request_digest,
         }),
-        raw_token,
+        (Uuid::new_v4().to_string(), raw_token),
         None,
     )
     .await
@@ -2592,7 +2646,7 @@ pub(crate) mod tests {
             .await
             .unwrap();
         let state = test_app_state(db.clone());
-        for device in [false, true] {
+        for (device, chat) in [(false, false), (true, false), (false, true)] {
             let server = MockServer::start().await;
             let mut provider = test_oauth_provider();
             provider.default_scopes = Some(vec!["read:user".to_string(), "read:org".to_string()]);
@@ -2621,23 +2675,55 @@ pub(crate) mod tests {
             }
             let service = insert_scope_catalog(&db, &provider).await;
             let actor = Uuid::new_v4().to_string();
-            let Json(created) = handlers::create_connect_link(
-                State(state.clone()),
-                test_auth_user(&actor),
-                Json(handlers::CreateConnectLinkRequest {
-                    assistant_personal: false,
-                    service_slug: service.slug.clone(),
-                    use_platform_key: None,
-                    scopes: vec!["read:org, public_repo, read:project".to_string()],
-                    label: None,
-                    endpoint_url: None,
-                    requested_by: None,
-                    callback_url: None,
-                    expires_in: None,
-                }),
-            )
-            .await
-            .unwrap();
+            let created = if chat {
+                let issued = create_catalog_link(
+                    &db,
+                    CreateInput {
+                        user_id: actor.clone(),
+                        service_slug: service.slug.clone(),
+                        scopes: vec!["read:org, public_repo, read:project".into()],
+                        assistant_intent_locked: true,
+                        use_platform_key: Some(false),
+                        label: None,
+                        requested_by: None,
+                        callback_url: None,
+                        endpoint_url: None,
+                        ttl_secs: None,
+                        oauth_client_id: None,
+                    },
+                    Some(state.cli_pairing_hmac_key.as_slice()),
+                )
+                .await
+                .unwrap();
+                handlers::CreateConnectLinkResponse {
+                    connect_url: build_connect_url(
+                        &state.config.frontend_url,
+                        &chat_reference(&issued.link.id),
+                    )
+                    .unwrap(),
+                    id: issued.link.id,
+                    expires_at: issued.link.expires_at.to_rfc3339(),
+                }
+            } else {
+                let Json(created) = handlers::create_connect_link(
+                    State(state.clone()),
+                    test_auth_user(&actor),
+                    Json(handlers::CreateConnectLinkRequest {
+                        assistant_personal: false,
+                        service_slug: service.slug.clone(),
+                        use_platform_key: None,
+                        scopes: vec!["read:org, public_repo, read:project".to_string()],
+                        label: None,
+                        endpoint_url: None,
+                        requested_by: None,
+                        callback_url: None,
+                        expires_in: None,
+                    }),
+                )
+                .await
+                .unwrap();
+                created
+            };
             let app_id = Uuid::new_v4().to_string();
             db.collection::<ConnectLink>(CONNECT_LINKS)
                 .update_one(
@@ -2649,6 +2735,9 @@ pub(crate) mod tests {
             let raw_token = created.connect_url.rsplit('/').next().unwrap().to_string();
             let Json(preview) = handlers::preview_connect_link(
                 State(state.clone()),
+                Ok(crate::mw::auth::OptionalAuthUser(
+                    chat.then(|| test_auth_user(&actor)),
+                )),
                 ConnectInfo("127.0.0.1:43210".parse().unwrap()),
                 HeaderMap::new(),
                 Json(handlers::PreviewConnectLinkRequest {

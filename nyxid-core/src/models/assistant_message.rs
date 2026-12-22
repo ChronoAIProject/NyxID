@@ -171,6 +171,9 @@ pub struct Steering {
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct TurnMetadata {
+    /// Issued by the server, independent of the bounded tool activity tail.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub connect_links: Vec<super::assistant_conversation::HostedConnectReference>,
     /// Exact settled source of this desktop hand-back event.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub desktop_handoff_turn_id: Option<String>,

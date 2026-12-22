@@ -2691,7 +2691,7 @@ it("exposes live upstream diagnostics and capacity status before history refresh
         { ...runningStatus, status: "running", waiting_for_capacity: false, engine_accepted: true },
         { event: "turn.completed", turn_id: "turn", status: "failed", error: {
           attempts: 7, capacity_wait_ms: 80_000, code: "model_interrupted", message: "fixed server copy", upstream_error_code: "turn_failed", stage: "stream", http_status: 200,
-        } },
+        }, turn_metadata: { connect_links: [{ id: "11111111-1111-4111-8111-111111111111", service_name: "GitHub", service_slug: "github" }] } },
       ))
     : json(page);
   await transport.history(id);
@@ -2708,6 +2708,7 @@ it("exposes live upstream diagnostics and capacity status before history refresh
   expect(views.some((view) => view.waitingForCapacity && view.systemNote === "capacity_wait")).toBe(true);
   expect(views.some((view) => view.status === "streaming" && !view.systemNote)).toBe(true);
   expect(views.some((view) => view.errorDetail?.upstreamCode === "turn_failed" && view.errorDetail.attempts === 7 && view.errorDetail.capacityWaitMs === 80_000 && view.status === "error")).toBe(true);
+  expect(views.some((view) => view.connectLinks?.[0]?.service_slug === "github")).toBe(true);
 });
 
 it("restores capacity timestamps and attempt diagnostics from persisted history", async () => {

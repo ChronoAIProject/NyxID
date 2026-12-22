@@ -9,12 +9,14 @@ import {
 import userEvent from "@testing-library/user-event";
 import { beforeEach, afterEach, expect, it, vi } from "vitest";
 import { ConnectLinkPage, ConnectLinkReturnPage } from "./connect-link";
-import { ConnectLinkContent } from "@/components/connect-link/connect-link-content";
+import { ConnectLinkContent, TerminalPanel } from "@/components/connect-link/connect-link-content";
+import { ApiError } from "@/lib/api-client";
 import type { CompleteConnectLinkResponse } from "@/schemas/connect-links";
 
 const mocks = vi.hoisted(() => ({
   complete: vi.fn(),
   preview: vi.fn(),
+  previewError: null as ApiError | null,
   navigate: vi.fn(),
   terminal: null as "completed" | "cancelled" | "expired" | null,
   callback: "desktop-app://return?state=123",
@@ -59,7 +61,8 @@ vi.mock("@/hooks/use-connect-links", () => ({
   usePreviewConnectLink: () => ({
     mutateAsync: mocks.preview,
     isPending: false,
-    data: {
+    error: mocks.previewError,
+    data: mocks.previewError ? undefined : {
       status: mocks.terminal ?? "pending",
       callback_url: mocks.terminal ? mocks.callback : null,
       service_name: "xAI",
@@ -112,6 +115,7 @@ vi.mock("@/hooks/use-connect-links", () => ({
 beforeEach(() => {
   vi.clearAllMocks();
   mocks.terminal = null;
+  mocks.previewError = null;
   mocks.available = true;
   mocks.actor = "person";
   mocks.token = "hosted-token";
@@ -132,6 +136,55 @@ beforeEach(() => {
   let now = 100_000;
   vi.spyOn(Date, "now").mockImplementation(() => (now += 1000));
 });
+it.each(["connect_link_not_found", "connect_link_expired", "expired"])(
+  "offers recovery without retry or skeletons for %s", async (error) => {
+    if (error === "expired") mocks.terminal = "expired";
+    else {
+      mocks.previewError = new ApiError(error === "connect_link_not_found" ? 404 : 410, {
+        error, error_code: error === "connect_link_not_found" ? 11300 : 11301, message: "Unavailable",
+      });
+      mocks.preview.mockRejectedValue(mocks.previewError);
+    }
+    const { container } = render(<ConnectLinkContent token="nyx_clk_ref_missing" embedded />);
+    expect(await screen.findByRole("link", { name: "Open connections" })).toHaveAttribute("href", "/keys?tab=services");
+    expect(screen.getByText(/Ask NyxBot for a new link in chat/)).toBeVisible();
+    expect(screen.queryByRole("button", { name: "Try again" })).toBeNull();
+    expect(container.querySelector(".animate-pulse")).toBeNull();
+  },
+);
+
+it("gives neutral guidance when an ordinary hosted link is missing", async () => {
+  mocks.previewError = new ApiError(404, { error: "connect_link_not_found", error_code: 11300, message: "Unavailable" });
+  mocks.preview.mockRejectedValue(mocks.previewError);
+  render(<ConnectLinkPage />);
+  expect(await screen.findByText(/Request a new one where you got it/)).toBeVisible();
+  expect(screen.queryByText(/NyxBot/)).toBeNull();
+});
+
+it("keeps the automatic return notice for an expired link with a callback", () => {
+  render(<TerminalPanel status="expired" callbackUrl={mocks.callback} />);
+  expect(screen.getByText("Returning to the requesting application...")).toBeVisible();
+  expect(screen.queryByRole("link", { name: "Open connections" })).toBeNull();
+});
+
+it("keeps manual return alongside recovery after an expired OAuth request", () => {
+  mocks.terminal = "expired";
+  sessionStorage.setItem("connect-link-1", mocks.token);
+  render(<ConnectLinkReturnPage />);
+  expect(screen.getByText(/Request a new one where you got it/)).toBeVisible();
+  expect(screen.getByRole("button", { name: "Return to application" })).toBeVisible();
+});
+
+it("keeps retry for a transient preview failure", async () => {
+  mocks.previewError = new ApiError(503, { error: "unavailable", error_code: 0, message: "Temporary failure" });
+  mocks.preview.mockRejectedValue(mocks.previewError);
+  const { container } = render(<ConnectLinkContent token="transient" embedded />);
+  const retry = await screen.findByRole("button", { name: "Try again" });
+  expect(container.querySelector(".animate-pulse")).toBeNull();
+  await userEvent.click(retry);
+  expect(mocks.preview).toHaveBeenCalledTimes(2);
+});
+
 afterEach(() => {
   vi.useRealTimers();
   vi.restoreAllMocks();

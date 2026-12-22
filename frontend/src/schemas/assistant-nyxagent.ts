@@ -231,7 +231,15 @@ const channelBotNoticeSchema = z.object({
 });
 export type ChannelBotNotice = z.infer<typeof channelBotNoticeSchema>;
 
+const hostedConnectSchema = z.object({
+  id: z.string().uuid(),
+  service_slug: z.string(),
+  service_name: z.string(),
+});
+export type HostedConnect = z.infer<typeof hostedConnectSchema>;
+
 const turnMetadataSchema = z.object({
+  connect_links: z.array(hostedConnectSchema).optional(),
   machine_handoff: z.object({ machine: z.string(), requested: z.boolean() }).nullish().catch(null),
   model_policy_notice: z.string().optional(),
   channel_bot_notices: z.array(channelBotNoticeSchema.nullable().catch(null)).optional(),

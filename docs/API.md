@@ -4265,6 +4265,16 @@ Creation returns HTTP 400 (`AppError::ValidationError`) for malformed/oversized 
 
 **Public preview:** `POST /api/v1/connect-links/preview` with `{ "token": "nyx_clk_<opaque-secret>" }` returns service and request details, including `connect_method` (`oauth`, `device_code`, `api_key`, or `none`) and `scopes: ["public_repo"]`. The `scopes` array is always present, possibly empty, including for legacy stored links. The hosted page displays these creator-selected permissions for human review; completion cannot edit them.
 
+For [assistant personal connections](#assistant-hosted-connection-intent-and-discovery),
+the same preview route also accepts `{ "token": "nyx_clk_ref_<link UUID>" }`.
+The response and rate limit are unchanged. A reference requires the link
+owner's first-party human session cookie or access token. Anonymous, delegated,
+API-key, service-account, relay and third-party callers, other owners, unknown
+IDs and references to ordinary links get `connect_link_not_found`. Ordinary
+tokens retain anonymous preview. The existing `/connect-links/complete`
+(including OAuth resume) and `/connect-links/cancel` accept the same reference
+with the same owner check. Expiry and completion checks still apply.
+
 **Polling response:**
 
 ```json
@@ -10619,6 +10629,13 @@ spelling is preserved exactly: tab/CR/LF anywhere and leading/trailing C0/space
 are rejected rather than normalized into a match.
 
 ### Assistant hosted connection intent and discovery
+
+Chat `connect_url` values carry a public reference per link. Resolution is
+independent of turn status and transcript retention. The web transcript
+receives up to eight entries in `turn_metadata.connect_links`, oldest first,
+each with `id`, `service_slug` and `service_name`. See
+[setup links in chat](chat/05-frontend-ui.md#setup-links-in-chat). External MCP
+clients continue to receive the original secret-bearing URL.
 
 `nyx__connect_service` accepts `service_id` (catalog UUID), `service_slug`, or both matching the same authorized active catalog. Mismatch, missing and inaccessible catalogs are not-found-shaped; visibility and caller scope precede actionable results. When an eligible assistant chat key connects the owner's own credential (`use_platform_key` false or omitted on a credential-requiring catalog), it receives `pending_connection` with `connect_url`, `connect_link_id`, `catalog_service_id`, `service_slug` and expiry, and the link carries personal intent. Platform-key (`use_platform_key=true`) and credential-free connects keep their existing one-step behavior. Specialist keys remain denied with safe catalog guidance to NyxBot/Plugins and a separate grant step. Existing non-assistant credential/provisioning behavior is retained.
 
