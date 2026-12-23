@@ -31,6 +31,33 @@ rate limiting and credential decryption, including reloads during revalidation.
 Skipped phases report zero. The final send guards run in the downstream interval.
 Streaming responses retain the timing snapshot through termination.
 
+For an LT-08 timing sample, set `NYXID_LIVE_TOKEN` to a dedicated first-party
+QA access token in the environment. Each invocation posts one arithmetic turn,
+writes history and may incur charges. Supply `--conversation nyxa-…` to reuse a
+dedicated thread. Omit it for a new thread. The probe never retries a POST.
+
+```sh
+python3 scripts/test-nyxagent-timing-live.py --origin http://127.0.0.1:3001
+python3 -m unittest discover -s scripts -p 'test_nyxagent_timing.py'
+```
+
+The JSON sample times response headers, the first SSE event, the first
+`engine_accepted` status when present, the first nonblank `block.delta` and
+`turn.completed` from the start of the POST on one monotonic client clock.
+Keepalives and notices do not count as text. This measures protocol arrival
+before rendering. A separate GET checks the latest saved pair in the idle QA
+thread. Exit 0 indicates a correct sample within `--target-ms` (default 3000),
+1 a correct but slower sample, and 2 an invalid sample. The threshold is
+diagnostic. A single sample cannot establish a percentile.
+
+The `server` fields come from the same terminal event. Missing observations
+remain null. `admission_wait_ms` covers engine request start through acceptance,
+distinct from proxy admission above. `first_output_ms` starts at server turn
+start and can include reasoning or tool output before visible text. Compare
+client intervals within a sample and use its turn ID to find the matching
+[turn trace](../TURN_TRACE.md#admin-reader). Server and client durations have
+different origins and cannot be subtracted to isolate network latency.
+
 A browser or mobile **live reply interrupted** notice describes a lost client
 subscription, not a failed server turn. It is transient and keyed to the exact
 turn. History refresh (polling, live invalidation or foreground recovery) clears
