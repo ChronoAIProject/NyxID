@@ -498,6 +498,7 @@ pub async fn create_client_with_id(
     revocation_webhook_secret: Option<(&EncryptionKeys, &str)>,
     default_service_catalog_slugs: &[String],
 ) -> AppResult<(OauthClient, Option<String>)> {
+    super::assistant_workspaces::ordinary_client(client_id)?;
     let now = Utc::now();
 
     let (secret_hash, raw_secret) = if client_type == "confidential" {

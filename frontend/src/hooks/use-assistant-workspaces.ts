@@ -1,0 +1,185 @@
+import { useEffect, useRef, useState } from "react";
+import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { z } from "zod";
+import { ApiError } from "@/lib/api-error";
+import { assistantHttp, assistantJson } from "@/lib/assistant/assistant-http";
+import { CmaSseDecoder } from "@/lib/assistant/cma-session-events";
+import { getAssistantIdentityRevision } from "@/lib/assistant/identity";
+import { useAuthStore } from "@/stores/auth-store";
+import { FEATURE_FLAG, userHasFeature } from "@/lib/feature-flags";
+import { page, position, itemId, workspaceId, type Action } from "@/schemas/assistant_workspaces";
+
+const path = "/assistant/nyxagent/workspaces";
+type View = "identity" | "mine" | "workspace" | "item" | "work" | "parts" | "runs" | "messages" | "comments" | "questions" | "members" | "agents" | "connections";
+export type Session = { user: string; revision: number };
+export type Board = Session & { workspace: string };
+type Request = Session & { workspace?: string; item?: string; view: View };
+
+export function accountKey({ user, revision }: Session) {
+  return ["assistant-workspaces", user, revision] as const;
+}
+
+function guard(session: Session) {
+  return () => {
+    const user = useAuthStore.getState().user;
+    if (session.revision !== getAssistantIdentityRevision() || session.user !== user?.id ||
+        !userHasFeature(user, FEATURE_FLAG.ASSISTANT_WORKSPACES)) throw new DOMException("Session ended", "AbortError");
+  };
+}
+
+function key(request: Request) {
+  return [...accountKey(request), request.workspace, request.view, request.item];
+}
+
+async function read<T>(request: Request, schema: z.ZodType<T>, signal: AbortSignal, cursor?: string) {
+  const params = new URLSearchParams({ view: request.view });
+  if (request.workspace) params.set("workspace", request.workspace);
+  if (request.item) params.set("item", request.item);
+  if (cursor) params.set("cursor", cursor);
+  const authorityGuard = guard(request);
+  const data = await assistantJson(`${path}?${params}`, { signal, authorityGuard, reportErrors: false });
+  authorityGuard();
+  return schema.parse(data);
+}
+
+const options = { gcTime: 0, retry: false, refetchOnWindowFocus: false, refetchOnReconnect: false } as const;
+export function useWorkspaceRead<T>(request: Request, schema: z.ZodType<T>) {
+  return useQuery({ ...options, queryKey: key(request), queryFn: ({ signal }) => read(request, schema, signal) });
+}
+
+export function useWorkspacePages<T>(request: Request, row: z.ZodType<T>) {
+  const query = useInfiniteQuery({
+    ...options,
+    queryKey: key(request),
+    initialPageParam: undefined as string | undefined,
+    queryFn: ({ signal, pageParam }) => read(request, page(row), signal, pageParam),
+    getNextPageParam: (last) => last.next_cursor ?? undefined,
+  });
+  return { ...query, rows: query.data?.pages.flatMap((p) => p.items) ?? [] };
+}
+
+export function useWorkspaceChange(board: Session & { workspace?: string }) {
+  const client = useQueryClient();
+  const pending = useRef<{ payload: string; key: string } | null>(null);
+  const refresh = () => client.invalidateQueries({ queryKey: accountKey(board) });
+  return useMutation({
+    retry: false, gcTime: 0,
+    mutationFn: async (action: Action) => {
+      const payload = JSON.stringify(action);
+      if (pending.current?.payload !== payload) pending.current = { payload, key: crypto.randomUUID() };
+      const authorityGuard = guard(board);
+      const response = await assistantJson(path, {
+        method: "POST", body: { workspace: board.workspace, key: pending.current.key, action },
+        authorityGuard, reportErrors: false,
+      });
+      authorityGuard();
+      const id = action.kind === "create" ? z.object({ id: itemId }).parse(response).id
+        : action.kind === "new_workspace" ? z.object({ id: workspaceId }).parse(response).id : undefined;
+      pending.current = null;
+      return id;
+    },
+    onSuccess: refresh,
+    onError: (error) => {
+      if (error instanceof ApiError && error.status < 500 && error.status !== 429) void refresh();
+    },
+  });
+}
+
+type LiveState = "connecting" | "live" | "reconnecting" | "refused";
+export function useWorkspaceStream({ user, revision, workspace }: Board, initial?: string | null) {
+  const client = useQueryClient();
+  const [state, setState] = useState<LiveState>("connecting");
+  const [start] = useState(initial);
+  useEffect(() => {
+    const session = { user, revision };
+    const authorityGuard = guard(session);
+    const controller = new AbortController();
+    const { signal } = controller;
+    let retry: number | undefined;
+    let refresh: number | undefined;
+    let after = start;
+    let delay = 1000;
+    // A work event can also signal a membership change. Coalesce those
+    // directory checks separately, since each uses a service credential.
+    const directoryKey = key({ ...session, view: "mine" });
+    let directoryTimer: number | undefined;
+    const refreshDirectory = (immediate: boolean) => {
+      if (immediate) window.clearTimeout(directoryTimer);
+      else if (directoryTimer !== undefined) return;
+      const age = Date.now() - (client.getQueryState(directoryKey)?.dataUpdatedAt ?? 0);
+      directoryTimer = window.setTimeout(() => {
+        directoryTimer = undefined;
+        void client.invalidateQueries({ queryKey: directoryKey, exact: true }, { cancelRefetch: false });
+      }, immediate ? 0 : Math.max(0, 10000 - age));
+    };
+    // Coalesce bursts and finish the in-flight read before invalidating again.
+    let running = false;
+    let dirty = false;
+    const refreshBoard = () => {
+      if (running) { dirty = true; return; }
+      refresh ??= window.setTimeout(() => {
+        refresh = undefined;
+        running = true;
+        void client.invalidateQueries({ queryKey: [...accountKey(session), workspace] }).finally(() => {
+          running = false;
+          if (!signal.aborted && dirty) { dirty = false; refreshBoard(); }
+        });
+      }, 200);
+    };
+    async function connect() {
+      const params = new URLSearchParams({ workspace });
+      if (after) params.set("after", after);
+      try {
+        const response = await assistantHttp(`${path}/events?${params}`, {
+          headers: { Accept: "text/event-stream" }, signal, authorityGuard, reportErrors: false,
+        });
+        const reader = response.body?.getReader();
+        if (!reader) throw new Error();
+        const decoder = new TextDecoder();
+        const frames = new CmaSseDecoder();
+        try {
+          while (!signal.aborted) {
+            const chunk = await reader.read();
+            if (chunk.done || signal.aborted) break;
+            authorityGuard();
+            for (const frame of frames.push(decoder.decode(chunk.value, { stream: true }))) {
+              if (frame.event === "refused") { setState("refused"); return; }
+              if (frame.event === "retry") throw new Error();
+              if (frame.event === "live") {
+                setState("live");
+                delay = 1000;
+                if (!after) { refreshBoard(); refreshDirectory(true); }
+              } else if (frame.event === "changed" || frame.event === "gap") {
+                after = frame.data ? position.parse(frame.data) : undefined;
+                refreshDirectory(frame.event === "gap");
+                refreshBoard();
+              }
+            }
+          }
+        } finally {
+          await reader.cancel().catch(() => undefined);
+        }
+      } catch (error) {
+        if (signal.aborted) return;
+        if (error instanceof ApiError && [401, 403, 404].includes(error.status)) {
+          setState("refused");
+          return;
+        }
+        if (error instanceof ApiError && error.retryAfter) delay = Math.max(delay, error.retryAfter * 1000);
+      }
+      if (!signal.aborted) {
+        setState("reconnecting");
+        retry = window.setTimeout(() => void connect(), delay);
+        delay = Math.min(30000, delay * 2);
+      }
+    }
+    void connect();
+    return () => {
+      controller.abort();
+      window.clearTimeout(retry);
+      window.clearTimeout(refresh);
+      window.clearTimeout(directoryTimer);
+    };
+  }, [client, user, revision, workspace, start]);
+  return state;
+}

@@ -2403,6 +2403,7 @@
   "Workspace and browser": "工作区和浏览器",
   "Workspace roots: ": "工作区根目录： ",
   "Workspace settings must fit within 1 MiB. Remove unused saved views or panels to save.": "工作区设置不得超过 1 MiB。请移除未使用的已保存视图或面板后再保存。",
+  "Workspaces": "工作区",
   "Write something this agent should remember across chats. Saving adds it to the agent’s memory.": "写下此智能体应在不同聊天之间记住的信息。保存后会加入智能体记忆。",
   "Writes and destructive operations require approval by default; reads and stateless model inference can proceed. ": "写入和破坏性操作默认需要批准；读取和无状态模型推理可以直接进行。 ",
   "Written by": "撰写者",

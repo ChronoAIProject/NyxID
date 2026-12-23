@@ -47,8 +47,12 @@ export const MachinesPage = modules.machines.view((m) => m.MachinesPage);
 export const MachineSetupPage = modules.setup.view((m) => m.MachineSetupPage);
 export const MachinePairPage = modules.setup.view((m) => m.MachinePairPage);
 
-export function workspaceLinkEvents(view: keyof typeof modules) {
-  const { prefetch } = modules[view];
+// This page is personal and default-off. Warm its code on navigation intent only.
+const workspaces = workspaceModule(() => import("@/pages/assistant_workspaces"));
+export const WorkspacesPage = workspaces.view((m) => m.WorkspacesPage);
+
+export function workspaceLinkEvents(view: keyof typeof modules | "workspaces") {
+  const { prefetch } = view === "workspaces" ? workspaces : modules[view];
   return { onPointerEnter: prefetch, onFocus: prefetch };
 }
 

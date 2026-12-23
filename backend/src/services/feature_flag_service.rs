@@ -447,6 +447,13 @@ const AGENT_LEARNING_FLAG: FeatureFlagDef = FeatureFlagDef {
     default_enabled: false,
 };
 
+pub const WORKSPACES_FLAG_KEY: &str = "assistant:workspaces";
+const WORKSPACES_FLAG: FeatureFlagDef = FeatureFlagDef {
+    key: WORKSPACES_FLAG_KEY,
+    description: "Show personal and organization workspaces in the assistant.",
+    default_enabled: false,
+};
+
 pub const ASSISTANT_GUILD_FLAG_KEY: &str = "assistant:guild";
 const ASSISTANT_GUILD_FLAG: FeatureFlagDef = FeatureFlagDef {
     key: ASSISTANT_GUILD_FLAG_KEY,
@@ -673,6 +680,7 @@ pub const FEATURE_FLAGS: &[FeatureFlagDef] = &[
     AGENT_LEARNING_FLAG,
     ASSISTANT_NOTIFICATIONS_FLAG,
     ASSISTANT_GUILD_FLAG,
+    WORKSPACES_FLAG,
     ORG_AGENTS_FLAG,
     ORG_AGENT_ACCESS_FLAG,
     COMBINED_OFFER_FLAG,
@@ -768,6 +776,7 @@ pub const FEATURE_FLAGS: &[FeatureFlagDef] = &[
     AGENT_LEARNING_FLAG,
     ASSISTANT_NOTIFICATIONS_FLAG,
     ASSISTANT_GUILD_FLAG,
+    WORKSPACES_FLAG,
     ORG_AGENTS_FLAG,
     ORG_AGENT_ACCESS_FLAG,
     COMBINED_OFFER_FLAG,
@@ -4072,6 +4081,7 @@ mod tests {
                 "assistant:agent-learning",
                 "assistant:notifications",
                 "assistant:guild",
+                "assistant:workspaces",
                 "assistant:org-agents",
                 "assistant:org-agent-access-lists-v1",
                 "handovers:combined-offer",

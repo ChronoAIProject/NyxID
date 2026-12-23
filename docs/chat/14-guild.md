@@ -32,6 +32,38 @@ Route pushes and new shares to configured replicas. Workers also require
 Before reverting to readers that ignore these fields, stop producers, drain
 runs and receipts, retire dedicated threads and revoke their keys.
 
+## Assistant Workspaces
+
+The personal flag `assistant:workspaces` defaults off and follows the usual
+personal overrides. [Configuration](../ENV.md#workspaces) and a live first-party
+human session are required. Only the open page requests data. For the directory
+alone the configured service account calls `findWorkspaces` with the session
+subject and active organization IDs read from the primary, up to 100 per call.
+The receiver verifies each candidate and returns accessible workspaces,
+effective roles, entry state and organizations eligible for creation. NyxID
+supplies organization names. No browser input selects the subject or candidates.
+
+All other operations, including workspace creation and settings, use the
+[person token](../OIDC.md#first-party-workspaces-token) in zeroizing server
+memory. The browser receives only selected fields. The receiver recognizes
+the reserved client as a first-party people client and uses the verified
+display name on entry. It decides permissions and rechecks changes. Platform
+operator privileges do not apply.
+
+During [drain](../DEPLOYMENT.md#rolling-deploys-and-graceful-drain), a new
+read or change returns 503 for an authorized person. An admitted operation
+finishes with normal authority checks, including between directory batches.
+
+The [page](05-frontend-ui.md#workspaces) holds one event stream for the
+selected workspace. A replica allows four per person and 256 in total. Each
+stream checks session, person and flag every ten seconds, closes on loss or
+drain, and reopens upstream with a fresh token after 270 seconds or on EOF.
+A new connection or an interrupted handshake during drain returns 503.
+Reads start with the board snapshot position. The browser reconnects after
+503 or disconnection and resumes after the last sequence. A jump,
+undecodable frame or expired cursor triggers a fresh read.
+The page receives no upstream event bodies and does no periodic list reads.
+
 ## Signed event receipts
 
 Valid [configuration](../ENV.md#workspaces) enables [POST /guild/events](../API.md#workspace-events)

@@ -40,6 +40,7 @@ import {
   MachinePairPage,
   MachineSetupPage,
   MachinesPage,
+  WorkspacesPage,
   PluginsView,
   scheduleWorkspacePrefetch,
 } from "@/lib/assistant/workspace-views";
@@ -133,6 +134,7 @@ type WorkspaceView =
   | "approvals"
   | "automations"
   | "machines"
+  | "workspaces"
   | "sandboxes"
   | "sandbox-detail"
   | "cma-agent"
@@ -145,6 +147,7 @@ const workspaceTitles: Record<WorkspaceView, string> = {
   approvals: "Approvals",
   automations: "Automations",
   machines: "Machines",
+  get workspaces() { return translateUi("Workspaces"); },
   sandboxes: "Sandboxes",
   "sandbox-detail": "Sandbox",
   "cma-agent": "Cloud assistant",
@@ -182,6 +185,8 @@ function WorkspaceContent({ view }: { readonly view: WorkspaceView }) {
           <AutomationsPage />
         ) : view === "machines" ? (
           <MachinesPage />
+        ) : view === "workspaces" ? (
+          <WorkspacesPage />
         ) : view === "sandboxes" ? (
           <AssistantCmaSandboxesPage />
         ) : view === "sandbox-detail" ? (

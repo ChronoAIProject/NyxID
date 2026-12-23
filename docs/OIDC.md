@@ -533,6 +533,27 @@ Response (inactive/invalid token):
 
 ---
 
+### First-party Workspaces token
+
+For the [assistant page](chat/14-guild.md#assistant-workspaces), the server signs
+a separate RS256 profile with the active `kid` and `typ=nyxid-workspaces+jwt`.
+Its only claims are `iss`, `aud` (the receiver's configured NyxID access
+audience), `sub` (person UUID), `name` (display name when set), `sid`, `client_id`, `iat`, `exp` (at most
+300 seconds later), a fresh `jti`, `token_type=access` and
+`purpose=assistant_workspaces`. Ordinary access decoders require `scope`,
+which is absent by design even on mixed-version fleets. Ordinary OAuth
+registration and grants cannot use the reserved client identifier. This
+internal profile has no consent record, refresh token or browser exchange.
+
+Only the configured active confidential client can introspect it. Each mint
+and introspection checks an active person, the exact authenticated, unexpired
+and unrevoked session for that person, configuration and the personal flag.
+The active response contains only `active`, `sub`, `client_id`, `token_type`,
+`iat` and `exp`. Neither the token nor the response carries roles, permissions
+or groups, including for platform administrators. A refusal returns only
+`{"active":false}`. A valid profile presented to a draining replica returns
+503, as does an unavailable authority. Neither response grants access.
+
 ## Token Revocation
 
 RFC 7009 token revocation. Always returns `200 OK` regardless of outcome.

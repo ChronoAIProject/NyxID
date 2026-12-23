@@ -749,8 +749,10 @@ SIGTERM or ctrl-c marks the process as draining. The unauthenticated `GET /ready
 returns 503 immediately; `GET /health` keeps its existing 200 liveness response.
 Both public and internal replica listeners continue serving during the work wait,
 including ordinary requests and new turns that arrive while routing converges.
-There is no drain rejection on these request paths and `/ready` never accesses
-the database. Readiness also returns 503 during a
+[Workspaces](chat/14-guild.md#assistant-workspaces) declines new operations
+and person-token introspections with a retryable 503. Admitted operations
+continue. Other ordinary requests have no drain rejection. `/ready` never
+accesses the database. Readiness also returns 503 during a
 [lease-controlled withdrawal](#mongodb-pool-saturation). The staging platform,
 load balancer and chrono-probe can use the same empty-body signal.
 Monitor MongoDB availability separately (see
@@ -782,7 +784,9 @@ drain starts, allowing readiness propagation before reconnecting. MCP clients
 resume the durable outbox with `Last-Event-ID`; assistant clients poll and refresh
 on `ready`/`resync` after reconnect. Dedicated CMA observers display Disconnected
 and retain the cursor for their existing Reconnect action; closing observation
-does not cancel the remote task. Generic proxy streams remain work because their
+does not cancel the remote task. The [Workspaces observer](chat/14-guild.md#assistant-workspaces)
+stops its upstream request when intake closes. Its resumable SSE response
+has the subscription grace bound. Generic proxy streams remain work because their
 upstream resume guarantees vary. An otherwise idle drain waits for those bodies
 to close. Turn/provider streams, downloads, managed setup results, native response
 replay delivery barriers and interactive sessions still wait for completion and

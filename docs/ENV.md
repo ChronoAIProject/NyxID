@@ -213,7 +213,16 @@ for the complete limits, failure behavior and deployment contract.
 
 ### Workspaces
 
-`GUILD_CONFIG_PATH` is the only setting for [Workspace assignments](chat/14-guild.md).
+The [Workspaces page](chat/14-guild.md#assistant-workspaces) uses the HTTPS
+base URL in `GUILD_CONFIG_PATH`. Set `GUILD_WORKSPACES_CLIENT_ID` to a dedicated
+identifier in the reserved `nyxid-workspaces-` namespace (1–64 ASCII letters,
+digits, underscores or hyphens after the prefix). Add it to both the receiver's
+client and people lists. Set `GUILD_INTROSPECTION_CLIENT_ID` to the receiver's
+separate confidential OAuth registration. The reserved identifier has no OAuth
+registration. The receiver lists the configured service account subject for both
+service and directory access. Use the same settings across replicas.
+Missing or invalid settings hide the page. The worker uses `GUILD_CONFIG_PATH`
+independently.
 It points to a mounted JSON secret file read once at startup, at most 16 KiB.
 Use one object with unique field names and string values.
 

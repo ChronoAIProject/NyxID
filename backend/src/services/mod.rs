@@ -61,6 +61,7 @@ pub mod assistant_tool_files;
 pub mod assistant_turn_observability;
 pub mod assistant_turn_restart;
 pub mod assistant_wire_log_service;
+pub mod assistant_workspaces;
 pub(crate) mod attachment_filename;
 pub mod audit_chain_service;
 pub mod audit_service;
