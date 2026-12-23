@@ -33,3 +33,7 @@ pub(super) const MAX_SUMMARY_CHARS: usize = 20_000;
 pub(crate) const MAX_LIVE_INPUTS: usize = 20;
 pub(super) const REPLAY_DAYS: i64 = 7;
 pub(super) const RUN_MINUTES: u32 = 30;
+pub(super) const SYNTHESIS_ROUNDS: i32 = 2;
+pub(super) const WAIT_STARTS: i32 = 2;
+pub(super) const RETURN_RETRY: std::time::Duration = std::time::Duration::from_secs(2);
+pub(super) const MAX_LINE_MESSAGES: u32 = 200;

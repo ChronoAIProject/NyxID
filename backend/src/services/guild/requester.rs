@@ -1,0 +1,99 @@
+//! The signed push supplies references, never an address or authority.
+//! One leased link owns creation, steering and idle admission across replicas.
+mod access;
+mod children;
+pub(crate) mod create;
+mod delivery;
+mod render;
+mod store;
+#[cfg(test)]
+mod tests;
+
+use super::{directory::Directory, limits, registration, routing::digest, worker};
+use crate::{
+    AppState,
+    errors::{AppError, AppResult},
+    models::{
+        assistant_conversation::{self, AssistantConversation, TurnOrigin},
+        guild_event::{Identity, Route},
+        guild_link::{self, Delivery, Destination, Link, Parent},
+        guild_run::{self, Run},
+        guild_share::{self, Share, Tools},
+        guild_turn::{Continuation, Creator, Input},
+    },
+    services::{
+        assistant_nyxagent as chat, assistant_team_service as team, erasure_admission,
+        transaction_service,
+    },
+};
+use chrono::Utc;
+use guild_client::{
+    Client,
+    contract::{
+        common::{Actor, Assignee, Party},
+        ids::{AgentId, WorkspaceId},
+        work::*,
+    },
+};
+use mongodb::{
+    ClientSession, Database,
+    bson::{self, DateTime, Document, doc},
+    options::ReturnDocument,
+};
+use serde_json::{Value, json};
+use std::time::Duration;
+use store::{links, owned, release};
+use uuid::Uuid;
+
+pub(crate) use access::report_only;
+pub(crate) use children::Batch;
+pub(super) use children::{consume, resume};
+pub(crate) use delivery::{Admission, admit, before_publish, check_turn, settled, steering};
+pub(super) use store::{acquire, ensure_indexes, signal};
+
+fn invalid() -> AppError {
+    AppError::AssistantTurnRequired
+}
+fn deferred() -> AppError {
+    AppError::Internal("Workspace delivery deferred".into())
+}
+
+async fn ready(db: &Database) -> AppResult<()> {
+    #[cfg(test)]
+    if registration::TEST_READY.try_with(|_| ()).is_ok() {
+        return Ok(());
+    }
+    crate::services::security_readiness_service::require_serving(db, super::REQUESTER_READINESS)
+        .await
+}
+
+pub(super) async fn drive(state: &AppState, db: &Database, row: Link, engine: &dyn worker::Engine) {
+    let work = async {
+        ready(db).await?;
+        if row.phase == "creating" {
+            return Box::pin(create::send(state, db, &row)).await;
+        }
+        Box::pin(delivery::process(state, db, &row, engine)).await
+    };
+    let renew = async {
+        loop {
+            tokio::time::sleep(Duration::from_secs(limits::LOCAL_RENEW_SECONDS)).await;
+            if !matches!(links(db).update_one(owned(&row),vec![doc!{"$set":{"lease_until":{"$add":["$$NOW",limits::LOCAL_LEASE_MS]}}}]).await,Ok(r) if r.matched_count==1)
+            {
+                return;
+            }
+        }
+    };
+    tokio::select! {
+        biased;
+        ()=renew=>tracing::warn!("Workspace delivery lease lost"),
+        result=work=>{
+            let outcome=match result{
+                Ok(next)=>release(db,&row,next).await,
+                Err(AppError::AssistantTurnRequired | AppError::NotFound(_))=>store::close(db,&row,"access_lost").await,
+                Err(_)=>release(db,&row,Some(limits::RETURN_RETRY)).await
+            };
+            if outcome.is_err(){tracing::warn!("Workspace delivery checkpoint deferred")}
+        }
+    }
+}

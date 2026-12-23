@@ -101,7 +101,7 @@ impl From<Option<Share>> for Selection {
 
 #[derive(Deserialize)]
 pub(super) struct Agent {
-    kind: AgentKind,
+    pub(super) kind: AgentKind,
     pub name: String,
 }
 

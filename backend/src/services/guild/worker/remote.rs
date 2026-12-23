@@ -8,7 +8,7 @@ fn agent(row: &Run, directory: &Directory) -> AppResult<Client> {
         .as_agent(&AgentId::try_from(row.remote_id.clone()).map_err(|_| invalid())?))
 }
 
-fn held(row: &Run) -> AppResult<Held> {
+pub(in crate::services::guild) fn held(row: &Run) -> AppResult<Held> {
     Ok(Held {
         workspace_id: WorkspaceId::try_from(row.workspace_id.clone()).map_err(|_| invalid())?,
         run_id: RunId::try_from(row.run_id.clone().ok_or_else(invalid)?).map_err(|_| invalid())?,
@@ -69,7 +69,7 @@ fn matches_run(row: &Run, run: &guild_client::contract::work::Run) -> bool {
         && run.accepts_guidance
 }
 
-fn delay(e: &guild_client::Error) -> Option<Duration> {
+pub(in crate::services::guild) fn delay(e: &guild_client::Error) -> Option<Duration> {
     (super::super::directory::unauthorized(e)
         || matches!(e, guild_client::Error::Unreadable { .. }))
     .then_some(Duration::ZERO)
@@ -163,7 +163,7 @@ pub(super) struct Session {
     pub next: Instant,
     pub cutoff: Instant,
 }
-pub(super) fn ends(error: &guild_client::Error) -> bool {
+pub(in crate::services::guild) fn ends(error: &guild_client::Error) -> bool {
     error.ends_run()
         || matches!(error,guild_client::Error::Status{status,..} if matches!(status.as_u16(),403|404))
         || matches!(error,guild_client::Error::Refused(r) if matches!(r.problem.status,403|404))
@@ -398,7 +398,11 @@ pub(super) async fn finish(state: &AppState, db: &Database, row: &Run) -> AppRes
     let directory = Directory::connect(state).await.map_err(|_| invalid())?;
     let client = agent(row, &directory)?;
     let held = held(row)?;
-    let key = format!("finish-{}", row.id);
+    let key = if row.finish_attempt == 0 {
+        format!("finish-{}", row.id)
+    } else {
+        format!("finish-{}-{}", row.id, row.finish_attempt)
+    };
     if jobs(db).find_one(store::local(row)).await?.is_none() {
         return Err(invalid());
     }
@@ -429,8 +433,85 @@ pub(super) async fn finish(state: &AppState, db: &Database, row: &Run) -> AppRes
             if let Some(wait) = delay(&e) {
                 return defer(db, row, wait).await;
             }
+            if matches!(action, Finish::Submit(_))
+                && e.code() == Some(guild_client::contract::error::ErrorCode::OpenChildren)
+            {
+                // This key is definitively refused. Return to the held lease,
+                // without restarting the model or repeating that submission.
+                let refused = change(
+                    db,
+                    row,
+                    doc! {"phase":"settled","sealed":null,
+                    "open_children":null,"finish_attempt":i64::from(row.finish_attempt)+1},
+                )
+                .await?;
+                return defer(db, &refused, Duration::ZERO).await;
+            }
             end(db, row, "finish_refused").await
         }
         _ => end(db, row, "finish_unknown").await,
     }
+}
+
+/// A definitive refusal may reveal a child created outside this runtime.
+/// List once per refusal. Subsequent wakes use the local signed receipt index.
+pub(super) async fn children_closed(
+    db: &Database,
+    row: &Run,
+    session: &Session,
+) -> AppResult<bool> {
+    if row.finish_attempt > limits::CHILDREN_PER_PARENT {
+        turn::latch(db, row, "child_unavailable").await?;
+        return Ok(false);
+    }
+    let ids = if let Some(ids) = &row.open_children {
+        ids.clone()
+    } else {
+        let parent = WorkItemId::try_from(row.item.clone()).map_err(|_| invalid())?;
+        let query = WorkItemQuery {
+            parent_id: Some(parent.clone()),
+            limit: Some(200),
+            ..Default::default()
+        };
+        let page = session
+            .client
+            .list_work_items(&session.held.workspace_id, &query)
+            .await
+            .map_err(|e| {
+                session.directory.rejected(&e);
+                AppError::Internal("Workspace reconciliation deferred".into())
+            })?;
+        if page.next_cursor.is_some()
+            || page.items.is_empty()
+            || page.items.iter().any(|w| {
+                w.workspace_id != session.held.workspace_id
+                    || w.parent_id.as_ref() != Some(&parent)
+                    || w.root_id.as_str() != row.root
+            })
+        {
+            turn::latch(db, row, "child_unavailable").await?;
+            return Ok(false);
+        }
+        let ids: Vec<_> = page
+            .items
+            .into_iter()
+            .filter(|w| !w.status.is_terminal())
+            .map(|w| w.id.to_string())
+            .collect();
+        change(db, row, doc! {"open_children":&ids}).await?;
+        ids
+    };
+    if ids.is_empty() {
+        return Ok(true);
+    }
+    let closed = db
+        .collection::<Document>(guild_event::COLLECTION_NAME)
+        .distinct(
+            "route.item",
+            doc! {"runtime_id":&row.runtime_id,"workspace_id":&row.workspace_id,
+            "route.item":{"$in":&ids},"event_type":"work_item.moved",
+            "route.status":{"$in":["completed","failed","canceled","rejected"]}},
+        )
+        .await?;
+    Ok(closed.len() == ids.len())
 }

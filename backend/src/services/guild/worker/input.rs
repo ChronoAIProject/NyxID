@@ -11,6 +11,7 @@ pub(crate) struct ClaimInput {
     pub marker: Execution,
     pub guidance: Vec<String>,
     pub events: Vec<String>,
+    pub children: Vec<requester::Batch>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -161,6 +162,7 @@ pub(super) async fn start(
             round: 0,
             share_generation: row.generation,
         },
+        children: vec![],
         guidance: brief.messages.iter().map(|g| g.id.to_string()).collect(),
         events: events.into_iter().map(|r| r.identity.event_id).collect(),
     };
@@ -172,6 +174,36 @@ pub(super) async fn acknowledge(
     row: &Run,
     session: &remote::Session,
 ) -> AppResult<()> {
+    // Directed messages belong to the creator even when it holds a run.
+    // W17 requires Acting-As alone for these acknowledgements.
+    if row.response_started.is_some() {
+        for (item, id) in &row.child_receipts {
+            if row.taken.contains(id) {
+                continue;
+            }
+            let item = WorkItemId::try_from(item.clone()).map_err(|_| invalid())?;
+            let guidance = GuidanceId::try_from(id.clone()).map_err(|_| invalid())?;
+            let g = session
+                .client
+                .take_guidance(&session.held.workspace_id, &item, &guidance)
+                .await
+                .map_err(|e| {
+                    session.directory.rejected(&e);
+                    AppError::Internal("Workspace receipt deferred".into())
+                })?;
+            if g.id != guidance
+                || g.work_item_id != item
+                || g.state != GuidanceState::Taken
+                || g.to.as_ref().map(|id| id.as_str()) != Some(row.remote_id.as_str())
+                || g.taken_by.is_some()
+            {
+                return Err(invalid());
+            }
+            jobs(db)
+                .update_one(store::local(row), doc! {"$addToSet":{"taken":id}})
+                .await?;
+        }
+    }
     for id in &row.delivered {
         if row.taken.contains(id) {
             continue;

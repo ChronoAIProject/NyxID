@@ -57,10 +57,20 @@ pub(crate) fn personal_control(
 }
 
 pub fn unavailable(row: &AssistantConversation, turn_id: &str) -> Option<&'static str> {
+    unavailable_for(row, turn_id, false)
+}
+
+/// A private channel is eligible only for an internal requester delivery.
+/// The reservation also verifies the saved transport binding and generation.
+pub(crate) fn unavailable_for(
+    row: &AssistantConversation,
+    turn_id: &str,
+    requester: bool,
+) -> Option<&'static str> {
     if row.guest_turn
         || row.group_id.is_some()
         || row.voice_parent_conversation_id.is_some()
-        || row.channel.is_some()
+        || (!requester && row.channel.is_some())
     {
         return Some("steer_unsupported");
     }
@@ -75,7 +85,7 @@ pub fn unavailable(row: &AssistantConversation, turn_id: &str) -> Option<&'stati
     }) {
         return Some("no_active_turn");
     }
-    if turn.origin == TurnOrigin::Channel || turn.voice_request_id.is_some() {
+    if (!requester && turn.origin == TurnOrigin::Channel) || turn.voice_request_id.is_some() {
         return Some("steer_unsupported");
     }
     match &turn.running_response {
@@ -168,7 +178,7 @@ pub async fn set_running_response(
         .await?
         .matched_count
         == 1;
-    if updated && guild && response.is_some() {
+    if updated && super::guild::execution_thread(row) && response.is_some() {
         super::guild::worker::response_started(db, row).await?;
     }
     Ok(updated)
@@ -217,7 +227,7 @@ pub(crate) async fn reserve_input(
     client_id: &str,
     text: &str,
     desktop: Option<super::machine_desktop_service::handoff::Continuation>,
-    guild: Option<(crate::models::guild_turn::Input, usize)>,
+    guild: Option<(crate::models::guild_turn::Input, usize, Option<i64>)>,
 ) -> AppResult<Admission> {
     let db = db.clone();
     let (owner, id, turn_id, client_id, text) = (
@@ -240,19 +250,26 @@ pub(crate) async fn reserve_input(
             let Some(mut row) = conversations.find_one(doc! {"_id": &id, "user_id": &owner}).session(&mut *session).await? else {
                 return Ok(Admission::Refused("not_found"));
             };
-            if let Some(reason) = unavailable(&row, &turn_id) { return Ok(Admission::Refused(reason)); }
-            if let Some((input,limit))=&guild {
-                if row.guild_run_id.as_deref()!=Some(&input.source_id) || desktop.is_some(){
-                    return Err(AppError::AssistantTurnRequired)
-                }
-                super::guild::worker::check_turn(&db,&row).await?;
-                let turn=row.active_turn.as_mut().ok_or(AppError::AssistantTurnRequired)?;
+            let requester=guild.as_ref().is_some_and(|(input,_,epoch)|input.creator.is_some() && epoch.is_some());
+            if let Some(reason) = unavailable_for(&row, &turn_id,requester) { return Ok(Admission::Refused(reason)); }
+            if let Some((input,limit,epoch))=&guild {
+                if desktop.is_some(){return Err(AppError::AssistantTurnRequired)}
+                let turn=row.active_turn.as_ref().ok_or(AppError::AssistantTurnRequired)?;
                 if turn.events.iter().filter(|e|e.guild_input.is_some()).count()>=(*limit).min(super::guild::MAX_LIVE_INPUTS) {
                     return Ok(Admission::Refused("steer_limit"))
                 }
+                if input.creator.is_some(){
+                    Box::pin(super::guild::requester::steering(&db,session,&mut row,input,epoch.ok_or(AppError::AssistantTurnRequired)?)).await?;
+                }else{
+                    if row.guild_run_id.as_deref()!=Some(&input.source_id){return Err(AppError::AssistantTurnRequired)}
+                    super::guild::worker::check_turn(&db,&row).await?;
+                }
+                let turn=row.active_turn.as_mut().ok_or(AppError::AssistantTurnRequired)?;
                 let mut event=super::assistant_team_service::event("message",String::new(),None);
                 event.guild_input=Some(Box::new(input.clone()));
                 turn.events.push(event);
+            } else if super::guild::requires_authority(&row) && !super::guild::execution_thread(&row){
+                return Err(AppError::AssistantTurnActive)
             } else if super::guild::requires_authority(&row) {
                 return Err(AppError::AssistantTurnRequired)
             }

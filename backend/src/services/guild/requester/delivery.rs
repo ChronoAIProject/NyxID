@@ -1,0 +1,549 @@
+use super::*;
+use crate::models::{assistant_conversation::AgentEvent, assistant_message};
+use crate::services::assistant_steering;
+use access::Access;
+
+#[derive(Clone)]
+pub(crate) struct Admission {
+    input: Input,
+    epoch: i64,
+}
+
+fn input(row: &Link, d: &Delivery) -> Input {
+    Input {
+        source_id: row.id.clone(),
+        receipt_id: d.receipt.clone(),
+        event_id: d.event.clone(),
+        work_item_id: d.item.clone(),
+        creator: Some(Creator {
+            creator_ref: row.creator_ref.clone(),
+            conversation_id: row.conversation_id.clone(),
+            turn_id: row.turn_id.clone(),
+        }),
+    }
+}
+
+fn verify(row: &Link, i: &Input) -> AppResult<()> {
+    if row.id != i.source_id
+        || row.item.as_ref() != Some(&i.work_item_id)
+        || row.phase != "linked"
+        || !i.creator.as_ref().is_some_and(|c| {
+            c.creator_ref == row.creator_ref
+                && c.conversation_id == row.conversation_id
+                && c.turn_id == row.turn_id
+        })
+        || !row
+            .pending
+            .first()
+            .into_iter()
+            .chain(row.in_flight.as_ref())
+            .any(|d| d.receipt == i.receipt_id && d.event == i.event_id && d.item == i.work_item_id)
+    {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
+fn history(thread: &mut AssistantConversation, i: &Input, started: bool) {
+    let starts = thread.guild_continuation.as_ref().map_or(0, |c| c.starts);
+    thread.guild_continuation = Some(Box::new(Continuation {
+        receipt_id: i.receipt_id.clone(),
+        work_item_id: i.work_item_id.clone(),
+        starts: starts.saturating_add(i32::from(started)),
+    }));
+}
+
+fn queue_id(receipt: &str) -> String {
+    format!("workspace-{receipt}")
+}
+
+async fn queue(db: &Database, row: &Link, d: &Delivery) -> AppResult<()> {
+    transaction_service::run_db_only(db, &(db, row, d), |tx, (db, row, d)| {
+        Box::pin(async move {
+            let thread = db
+                .collection::<AssistantConversation>(assistant_conversation::COLLECTION_NAME)
+                .find_one(doc! {"_id":&row.conversation_id,"user_id":&row.user_id})
+                .session(&mut *tx)
+                .await?
+                .ok_or_else(invalid)?;
+            access::fence(db, tx, row, &thread).await?;
+            let mut filter = owned(row);
+            filter.extend(doc! {"pending.0.receipt":&d.receipt,"pending.0.turn":null});
+            if links(db)
+                .update_one(filter, doc! {"$set":{"pending.0.queued":true}})
+                .session(&mut *tx)
+                .await?
+                .matched_count
+                != 1
+            {
+                return Err(deferred());
+            }
+            let mut event = team::event("message", String::new(), None);
+            event.id = queue_id(&d.receipt);
+            event.guild_input = Some(Box::new(input(row, d)));
+            if !chat::append_events_in_session(db, &row.user_id, &row.conversation_id, &[event], tx)
+                .await?
+            {
+                return Err(invalid());
+            }
+            Ok(())
+        })
+    })
+    .await
+}
+
+pub(crate) async fn admit(
+    db: &Database,
+    tx: &mut ClientSession,
+    thread: &mut AssistantConversation,
+    turn: &str,
+    a: &Admission,
+) -> AppResult<AgentEvent> {
+    let row = links(db)
+        .find_one(
+            doc! {"_id":&a.input.source_id,"epoch":a.epoch,"parent":null,"pending.0.queued":true,
+            "pending.0.turn":null,"$expr":{"$gt":["$lease_until","$$NOW"]}},
+        )
+        .session(&mut *tx)
+        .await?
+        .ok_or_else(invalid)?;
+    verify(&row, &a.input)?;
+    access::fence(db, tx, &row, thread).await?;
+    let d = &row.pending[0];
+    if !matches!(d.kind.as_str(), "terminal" | "wait" | "message") || stale(&row, d) {
+        return Err(invalid());
+    }
+    if thread.event_streak >= team::MAX_EVENT_STREAK {
+        return Err(AppError::RateLimited);
+    }
+    let index = thread
+        .pending_events
+        .iter()
+        .position(|e| e.id == queue_id(&d.receipt))
+        .ok_or_else(invalid)?;
+    let mut event = thread.pending_events.remove(index);
+    verify(&row, event.guild_input.as_ref().ok_or_else(invalid)?)?;
+    event.reply_to = row.destination.iter().map(|d| d.origin.clone()).collect();
+    history(thread, &a.input, true);
+    let mut admitted = d.clone();
+    admitted.turn = Some(turn.to_owned());
+    let mut guard = owned(&row);
+    guard.extend(doc! {"in_flight":null,"pending.0.receipt":&d.receipt});
+    let due = (row.pending.len() > 1).then(DateTime::now);
+    let update = doc! {"$pop":{"pending":-1},"$set":{
+    "in_flight":bson::to_bson(&admitted).map_err(|_|invalid())?,"lease_until":null,"due_at":due}};
+    if links(db)
+        .update_one(guard, update)
+        .session(tx)
+        .await?
+        .matched_count
+        != 1
+    {
+        return Err(deferred());
+    }
+    Ok(event)
+}
+
+fn stale(row: &Link, d: &Delivery) -> bool {
+    d.item != row.item.as_deref().unwrap_or_default()
+        || (d.kind == "wait"
+            && (row.waits >= limits::WAIT_STARTS
+                || row.pending.iter().any(|p| p.kind == "terminal")))
+        || (d.kind != "terminal" && d.ask.is_none() && d.revision.is_some_and(|r| r < row.revision))
+}
+
+fn steering_target<'a>(row: &Link, thread: &'a AssistantConversation) -> Option<&'a str> {
+    let turn = thread.active_turn.as_ref()?;
+    if turn.turn_id == row.turn_id
+        || row
+            .in_flight
+            .as_ref()
+            .is_some_and(|d| d.turn.as_ref() == Some(&turn.turn_id))
+        || row.parent.as_ref().is_some_and(|p| {
+            turn.guild
+                .as_ref()
+                .is_some_and(|m| m.run_id == p.run && m.round == p.round)
+        })
+    {
+        return Some(&turn.turn_id);
+    }
+    None
+}
+
+pub(crate) async fn steering(
+    db: &Database,
+    tx: &mut ClientSession,
+    thread: &mut AssistantConversation,
+    i: &Input,
+    epoch: i64,
+) -> AppResult<()> {
+    let row = links(db)
+        .find_one(
+            doc! {"_id":&i.source_id,"epoch":epoch,"pending.0.turn":null,"pending.0.queued":false,
+            "$expr":{"$gt":["$lease_until","$$NOW"]}},
+        )
+        .session(&mut *tx)
+        .await?
+        .ok_or_else(invalid)?;
+    verify(&row, i)?;
+    let turn = thread.active_turn.as_ref().ok_or_else(invalid)?;
+    if steering_target(&row, thread).is_none()
+        || stale(&row, &row.pending[0])
+        || row.pending[0].receipt != i.receipt_id
+    {
+        return Err(invalid());
+    }
+    access::fence(db, tx, &row, thread).await?;
+    if row.parent.is_some() {
+        worker::check_turn(db, thread).await?
+    }
+    links(db)
+        .update_one(
+            owned(&row),
+            doc! {"$set":{"pending.0.turn":&turn.turn_id,"pending.0.steering":true}},
+        )
+        .session(tx)
+        .await?;
+    history(thread, i, false);
+    Ok(())
+}
+
+pub(crate) async fn check_turn(db: &Database, thread: &AssistantConversation) -> AppResult<()> {
+    let turn = chat::live_turn(thread, Utc::now())
+        .filter(|t| !t.stop_requested)
+        .ok_or_else(invalid)?;
+    for i in turn.events.iter().filter_map(|e| e.guild_input.as_deref()) {
+        let row = links(db)
+            .find_one(doc! {"_id":&i.source_id})
+            .await?
+            .ok_or_else(invalid)?;
+        let active = row
+            .pending
+            .first()
+            .into_iter()
+            .chain(row.in_flight.as_ref())
+            .any(|p| p.turn.as_ref() == Some(&turn.turn_id) && p.receipt == i.receipt_id);
+        if active {
+            verify(&row, i)?
+        } else if steering_target(&row, thread).is_none() || !row.consumed.contains(&i.receipt_id) {
+            return Err(invalid());
+        }
+        access::local(db, &row, thread).await?;
+    }
+    Ok(())
+}
+
+pub(crate) async fn before_publish(
+    state: &AppState,
+    thread: &AssistantConversation,
+) -> AppResult<()> {
+    let i = thread
+        .active_turn
+        .as_ref()
+        .and_then(|t| t.events.first())
+        .and_then(|e| e.guild_input.as_ref())
+        .ok_or_else(invalid)?;
+    let row = links(&state.db)
+        .find_one(doc! {"_id":&i.source_id})
+        .await?
+        .ok_or_else(invalid)?;
+    verify(&row, i)?;
+    if row.in_flight.as_ref().and_then(|d| d.turn.as_ref())
+        != thread.active_turn.as_ref().map(|t| &t.turn_id)
+    {
+        return Err(invalid());
+    }
+    access::local(&state.db, &row, thread).await?;
+    Access::load(state, &row).await?.read(&row).await?;
+    Ok(())
+}
+
+/// Release one reservation in the transaction that commits the answer.
+/// A wait and its eventual terminal event never share a reservation.
+async fn complete(
+    db: &Database,
+    tx: &mut ClientSession,
+    row: &Link,
+    d: &Delivery,
+    taken: bool,
+) -> AppResult<()> {
+    let admitted = d.turn.is_some() && !d.steering;
+    let mut set = doc! {"due_at":DateTime::now()};
+    if admitted {
+        set.insert("in_flight", bson::Bson::Null);
+    } else {
+        set.insert("lease_until", bson::Bson::Null);
+    }
+    if d.kind == "terminal" {
+        set.insert("terminal", true);
+    }
+    let mut update = doc! {"$set":set,"$inc":{"waits":i32::from(d.kind=="wait")}};
+    if !admitted {
+        update.insert("$pop", doc! {"pending":-1});
+    }
+    // Revisions cover status updates. Keep the bounded directed-message IDs
+    // through closure so a newer event ID cannot re-present the same message.
+    let mut add = Document::new();
+    if d.kind != "update" || d.steering {
+        add.insert("consumed", &d.receipt);
+    }
+    if let Some(revision) = d.revision
+        && d.ask.is_none()
+    {
+        update.insert("$max", doc! {"revision":revision});
+    }
+    if taken && let Some(id) = &d.guidance {
+        add.insert("ack", id);
+    }
+    if !add.is_empty() {
+        update.insert("$addToSet", add);
+    }
+    let filter = if admitted {
+        doc! {"_id":&row.id,"phase":"linked","in_flight.receipt":&d.receipt,"in_flight.turn":&d.turn}
+    } else {
+        let mut filter = owned(row);
+        filter.extend(doc! {"pending.0.receipt":&d.receipt,"pending.0.turn":&d.turn});
+        filter
+    };
+    if links(db)
+        .update_one(filter, update)
+        .session(&mut *tx)
+        .await?
+        .matched_count
+        != 1
+    {
+        return Err(deferred());
+    }
+    if d.queued && d.turn.is_none() {
+        db.collection::<Document>(assistant_conversation::COLLECTION_NAME)
+            .update_one(
+                doc! {"_id":&row.conversation_id,"user_id":&row.user_id},
+                doc! {"$pull":{"pending_events":{"id":queue_id(&d.receipt)}}},
+            )
+            .session(tx)
+            .await?;
+    }
+    Ok(())
+}
+
+pub(crate) async fn settled(
+    db: &Database,
+    tx: &mut ClientSession,
+    thread: &AssistantConversation,
+    success: bool,
+) -> AppResult<bool> {
+    let turn = thread.active_turn.as_ref().ok_or_else(invalid)?;
+    let i = turn
+        .events
+        .first()
+        .and_then(|e| e.guild_input.as_deref())
+        .ok_or_else(invalid)?;
+    let Some(row) = links(db)
+        .find_one(doc! {"_id":&i.source_id,"in_flight.turn":&turn.turn_id})
+        .session(&mut *tx)
+        .await?
+    else {
+        return Ok(false);
+    };
+    verify(&row, i)?;
+    if turn.stop_requested {
+        store::end_in_session(db, tx, &row, "stopped").await?;
+        return Ok(false);
+    }
+    let allowed = match access::fence(db, tx, &row, thread).await {
+        Ok(()) => true,
+        Err(
+            AppError::AssistantTurnRequired
+            | AppError::NotFound(_)
+            | AppError::SecurityReadinessUnavailable,
+        ) => false,
+        Err(e) => return Err(e),
+    };
+    complete(
+        db,
+        tx,
+        &row,
+        row.in_flight.as_ref().ok_or_else(invalid)?,
+        allowed && success,
+    )
+    .await?;
+    Ok(allowed)
+}
+
+async fn finish(db: &Database, row: &Link, d: &Delivery, taken: bool) -> AppResult<()> {
+    transaction_service::run_db_only(db, &(db, row, d, taken), |tx, (db, row, d, taken)| {
+        Box::pin(complete(db, tx, row, d, *taken))
+    })
+    .await
+}
+
+async fn notice(db: &Database, row: &Link, d: &Delivery, text: &str) -> AppResult<()> {
+    transaction_service::run_db_only(db, &(db, row, d, text), |tx, (db, row, d, text)| {
+        Box::pin(write_notice(db, tx, row, d, text))
+    })
+    .await
+}
+
+async fn write_notice(
+    db: &Database,
+    tx: &mut ClientSession,
+    row: &Link,
+    d: &Delivery,
+    text: &str,
+) -> AppResult<()> {
+    let thread = db
+        .collection::<AssistantConversation>(assistant_conversation::COLLECTION_NAME)
+        .find_one_and_update(
+            doc! {"_id":&row.conversation_id,"user_id":&row.user_id,"active_turn":null},
+            doc! {"$inc":{"message_count":1_i64},"$currentDate":{"updated_at":true}},
+        )
+        .session(&mut *tx)
+        .await?
+        .ok_or_else(deferred)?;
+    access::fence(db, tx, row, &thread).await?;
+    db.collection::<Document>(assistant_message::COLLECTION_NAME).insert_one(doc!{
+        "_id":Uuid::new_v4().to_string(),"user_id":&row.user_id,"conversation_id":&thread.id,
+        "turn_id":&row.turn_id,"seq":thread.message_count+1,"role":"event","text":text,"status":"completed",
+        "created_at":DateTime::now(),"origin":"event","activities":[],"attachments":[],"activity_total":0_i64
+    }).session(&mut *tx).await?;
+    complete(db, tx, row, d, true).await
+}
+
+async fn resolve_steering(db: &Database, row: &Link, d: &Delivery) -> AppResult<()> {
+    let ledger = db
+        .collection::<Document>(assistant_message::COLLECTION_NAME)
+        .find_one(
+            doc! {"conversation_id":&row.conversation_id,"user_id":&row.user_id,"turn_id":&d.turn,
+            "steering.client_request_id":format!("guild-{}",d.receipt)},
+        )
+        .projection(doc! {"steering.outcome":1})
+        .await?;
+    let outcome = ledger
+        .as_ref()
+        .and_then(|r| r.get_document("steering").ok())
+        .and_then(|s| s.get_str("outcome").ok());
+    if outcome == Some("refused") {
+        // A definite refusal may be presented once at the next boundary.
+        let mut filter = owned(row);
+        filter.insert("pending.0.receipt", &d.receipt);
+        links(db)
+            .update_one(
+                filter,
+                doc! {"$set":{"pending.0.boundary_only":true,"pending.0.turn":null,
+                "pending.0.steering":false,"lease_until":null,"due_at":DateTime::now()},
+                "$addToSet":{"consumed":&d.receipt}},
+            )
+            .await?;
+        return Ok(());
+    }
+    // Never turn an ambiguous send into another model dispatch.
+    finish(db, row, d, outcome == Some("applied")).await
+}
+
+pub(super) async fn process(
+    state: &AppState,
+    db: &Database,
+    row: &Link,
+    engine: &dyn worker::Engine,
+) -> AppResult<Option<Duration>> {
+    let thread = access::thread(db, row).await?;
+    access::local(db, row, &thread).await?;
+    if let Some(id) = row.ack.first() {
+        render::acknowledge(&Access::load(state, row).await?, row, id).await?;
+        links(db)
+            .update_one(owned(row), doc! {"$pull":{"ack":id}})
+            .await?;
+        return Ok(Some(Duration::ZERO));
+    }
+    let Some(d) = row.pending.first() else {
+        if row.terminal && row.parent.is_none() && row.in_flight.is_none() {
+            store::close(db, row, "delivered").await?
+        }
+        return Ok(None);
+    };
+    if d.steering {
+        resolve_steering(db, row, d).await?;
+        return Ok(None);
+    }
+    if d.turn.is_some() {
+        return Ok(None);
+    }
+    if stale(row, d) {
+        finish(db, row, d, false).await?;
+        return Ok(None);
+    }
+    let active = thread.active_turn.as_ref();
+    let target = steering_target(row, &thread).filter(|id| {
+        !d.queued
+            && !d.boundary_only
+            && assistant_steering::unavailable_for(&thread, id, true).is_none()
+    });
+    let child = row.parent.is_some();
+    let wakes = matches!(d.kind.as_str(), "terminal" | "wait" | "message");
+    if child && d.kind == "message" && active.is_none() {
+        return Ok(None);
+    }
+    if target.is_none() && active.is_some() && !(child && d.kind == "terminal") {
+        return Ok(Some(limits::RETURN_RETRY));
+    }
+    let a = Access::load(state, row).await?;
+    let Some(text) = render::text(&a, row, d).await? else {
+        if d.kind == "terminal" {
+            // A contradictory snapshot cannot spend the single terminal slot.
+            // Reconcile the saved reference on the next authorized read.
+            return Err(deferred());
+        }
+        finish(db, row, d, false).await?;
+        return Ok(None);
+    };
+    let i = input(row, d);
+    if let Some(turn) = target {
+        let result = Box::pin(engine.guide(state, row, turn, i, text)).await;
+        let updated = links(db).find_one(owned(row)).await?.ok_or_else(deferred)?;
+        if let Some(first) = updated
+            .pending
+            .first()
+            .filter(|p| p.steering && p.receipt == d.receipt)
+        {
+            if matches!(result, Ok(true)) {
+                finish(db, &updated, first, true).await?;
+            } else {
+                resolve_steering(db, &updated, first).await?;
+            }
+            return Ok(None);
+        }
+        // No steering reservation was made (for example a deployment
+        // without steering support). Wait for an eligible boundary.
+        let mut filter = owned(row);
+        filter.insert("pending.0.receipt", &d.receipt);
+        links(db)
+            .update_one(filter, doc! {"$set":{"pending.0.boundary_only":true}})
+            .await?;
+        return Ok(Some(limits::RETURN_RETRY));
+    }
+    if child {
+        finish(db, row, d, false).await?;
+        return Ok(None);
+    }
+    if !wakes || thread.event_streak >= team::MAX_EVENT_STREAK {
+        notice(db, row, d, &text).await?;
+        return Ok(None);
+    }
+    if !d.queued {
+        queue(db, row, d).await?;
+    }
+    let admission = Admission {
+        input: i,
+        epoch: row.epoch,
+    };
+    match Box::pin(engine.deliver(state, row, admission, text.clone())).await {
+        Ok(true) => Ok(None),
+        Err(AppError::RateLimited) => {
+            let mut d = d.clone();
+            d.queued = true;
+            notice(db, row, &d, &text).await?;
+            Ok(None)
+        }
+        _ => Ok(Some(limits::RETURN_RETRY)),
+    }
+}

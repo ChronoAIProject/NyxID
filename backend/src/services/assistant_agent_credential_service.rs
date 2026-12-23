@@ -199,6 +199,35 @@ pub(crate) async fn authority_with_access(
     if super::guild::requires_authority(conversation) {
         Box::pin(super::guild::worker::check_turn(db, conversation)).await?;
     }
+    resolve_key_authority(db, conversation, session, snapshot, turn_admission).await
+}
+
+/// Only a synthesis admission may resolve an idle execution key. The caller
+/// must consume the same settled round in this transaction before dispatch.
+pub(super) async fn synthesis_authority(
+    db: &Database,
+    conversation: &AssistantConversation,
+    session: &mut ClientSession,
+    claim: &super::guild::worker::ClaimInput,
+) -> AppResult<KeyAuthority> {
+    if conversation.guild_run_id.as_ref() != Some(&claim.marker.run_id)
+        || conversation.active_turn.is_some()
+        || !conversation.automation_thread
+        || claim.marker.round <= 0
+        || claim.children.is_empty()
+    {
+        return Err(AppError::AssistantTurnRequired);
+    }
+    resolve_key_authority(db, conversation, session, None, true).await
+}
+
+async fn resolve_key_authority(
+    db: &Database,
+    conversation: &AssistantConversation,
+    session: &mut ClientSession,
+    snapshot: Option<&std::sync::Arc<super::org_agent_service::RequestAccess>>,
+    turn_admission: bool,
+) -> AppResult<KeyAuthority> {
     if !conversation.credential_api_key_id.is_empty() {
         require_ordinary_key(
             db,

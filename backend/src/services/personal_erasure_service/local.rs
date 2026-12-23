@@ -10,7 +10,7 @@ const PAGE: i64 = 32;
 
 /// Bump only when the local inventory gains coverage. `INVENTORY_VERSION` is
 /// the durable domain shape and intentionally remains unchanged for old jobs.
-pub(crate) const LOCAL_INVENTORY_REVISION: u32 = 12;
+pub(crate) const LOCAL_INVENTORY_REVISION: u32 = 13;
 
 pub(crate) fn inventory(owner: &str) -> Vec<(&'static str, Document)> {
     use crate::models as m;
@@ -377,6 +377,7 @@ pub(crate) fn inventory(owner: &str) -> Vec<(&'static str, Document)> {
             doc! {"user_id":owner},
         ),
         (m::assistant_voice::REQUESTS, doc! {"user_id":owner}),
+        (m::guild_link::COLLECTION_NAME, doc! {"user_id":owner}),
         (m::guild_run::COLLECTION_NAME, doc! {"user_id":owner}),
         (m::guild_share::COLLECTION_NAME, doc! {"user_id":owner}),
         (m::assistant_settings::COLLECTION_NAME, doc! {"_id":owner}),

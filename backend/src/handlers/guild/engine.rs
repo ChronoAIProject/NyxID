@@ -10,6 +10,52 @@ pub(crate) struct Engine;
 
 #[async_trait::async_trait]
 impl worker::Engine for Engine {
+    async fn deliver(
+        &self,
+        state: &AppState,
+        link: &crate::models::guild_link::Link,
+        admission: crate::services::guild::requester::Admission,
+        text: String,
+    ) -> AppResult<bool> {
+        let mut start = crate::handlers::assistant_team::event_turn(&link.conversation_id);
+        start.agent_id = Some(link.agent_id.clone());
+        start.text = text;
+        start.guild = Some(crate::services::guild::Start::Return(Box::new(admission)));
+        let pool = team::Pool::Team {
+            owner: &link.user_id,
+            limit: team::team_pool_limit(state, &link.user_id).await,
+        };
+        Ok(matches!(
+            Box::pin(team::start_server_turn(state, &link.user_id, start, pool)).await?,
+            team::Started::Turn { .. }
+        ))
+    }
+    async fn guide(
+        &self,
+        state: &AppState,
+        link: &crate::models::guild_link::Link,
+        turn: &str,
+        input: crate::models::guild_turn::Input,
+        text: String,
+    ) -> AppResult<bool> {
+        let row = crate::services::assistant_nyxagent::get(
+            &state.db,
+            &link.user_id,
+            &link.conversation_id,
+        )
+        .await?;
+        Box::pin(
+            crate::handlers::assistant_nyxagent::steering::workspace_input(
+                state,
+                row,
+                turn,
+                input,
+                Some(link.epoch),
+                text,
+            ),
+        )
+        .await
+    }
     async fn start(
         &self,
         state: &AppState,
@@ -18,9 +64,9 @@ impl worker::Engine for Engine {
         text: String,
     ) -> AppResult<bool> {
         let mut start = team::event_turn("");
-        start.conversation_id = None;
+        start.conversation_id = row.conversation_id.clone();
         start.agent_id = Some(row.agent_id.clone());
-        start.guild = Some(claim);
+        start.guild = Some(crate::services::guild::Start::Worker(claim));
         start.origin = TurnOrigin::Trigger;
         start.text = text;
         start.title = Some("Workspace task".into());

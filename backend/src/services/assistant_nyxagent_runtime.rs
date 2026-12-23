@@ -1669,6 +1669,10 @@ async fn drive_owner_turn(
             .await;
         }
     }
+    if super::guild::requester::report_only(&row) && Box::pin(super::guild::requester::before_publish(&state,&row)).await.is_err(){
+        result.text.clear();
+        result.error=Some(engine::TurnError::internal("credential_revoked","workspace_access"));
+    }
     // Never echo the system-managed credential, even if an upstream reflects it.
     result.text = super::assistant_citation_markers::sanitize(&result.text)
         .replace(credential.raw_key.as_str(), "[redacted]");
@@ -3155,12 +3159,13 @@ async fn execute_turn_inner(
     } else {
         None
     };
-    let mut continuations =
-        crate::services::assistant_continuation::Continuations::new(if row.guest_model_setup {
+    let mut continuations = crate::services::assistant_continuation::Continuations::new(
+        if row.guest_model_setup || super::guild::requester::report_only(row) {
             0
         } else {
             settings.max_auto_continuations
-        });
+        },
+    );
     let mut expected_window = turn
         .restart_admission
         .as_ref()

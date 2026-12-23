@@ -30,7 +30,7 @@ use crate::{
 /// never contains key material.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AssistantTurnFence {
-    pub(crate) guild: Option<crate::models::guild_turn::Execution>,
+    pub(crate) guild: Option<super::guild::Authority>,
     pub channel_adapter_origin: Option<crate::models::channel_adapter::TurnAuthority>,
     pub invocation_id: Option<String>,
     pub invocation_controlled: bool,
@@ -77,6 +77,19 @@ pub async fn enforce_turn_gate(
 ) -> AppResult<()> {
     if let Some(guild) = &fence.guild {
         fence.require_live()?;
+        let super::guild::Authority::Worker(guild) = guild else {
+            if !matches!(route, "proxy.uuid" | "proxy.slug") {
+                return Err(AppError::AssistantTurnRequired);
+            }
+            let row = super::assistant_nyxagent::get(db, user_id, &fence.conversation_id).await?;
+            if !super::guild::requester::report_only(&row)
+                || row.active_turn.as_ref().map(|t| &t.turn_id) != fence.turn_id.as_ref()
+                || Some(row.credential_api_key_id.as_str()) != api_key_id
+            {
+                return Err(AppError::AssistantTurnRequired);
+            }
+            return Box::pin(super::guild::requester::check_turn(db, &row)).await;
+        };
         return Box::pin(super::guild::worker::authorize(
             db,
             guild,
@@ -301,7 +314,7 @@ pub async fn effective_access_mode(
     effective_mode_for_agent(db, &chat.user_id, &chat.agent_id).await
 }
 
-async fn effective_mode_for_agent(
+pub(super) async fn effective_mode_for_agent(
     db: &Database,
     user: &str,
     agent: &str,
@@ -1423,7 +1436,7 @@ mod access_mode_tests {
 
 #[derive(Clone)]
 pub struct ChatAuthority {
-    pub(crate) guild: Option<crate::models::guild_turn::Execution>,
+    pub(crate) guild: Option<super::guild::Authority>,
     pub(crate) turn_usage: Option<Box<crate::models::usage_meter::TurnUsageIdentity>>,
     pub(crate) key_version: i64,
     pub(crate) voice_parent_conversation_id: Option<String>,
@@ -1472,6 +1485,10 @@ pub struct ChatAuthority {
     pub with_nyxbot: bool,
 }
 impl ChatAuthority {
+    pub(crate) fn workspace_report(&self) -> bool {
+        matches!(self.guild, Some(super::guild::Authority::Report))
+    }
+
     pub(crate) fn is_org_channel_guest(&self) -> bool {
         self.guest
             && self
@@ -2202,7 +2219,12 @@ async fn chat_with_override(
         .map(|turn| (turn.report_to.clone(), turn.with_nyxbot))
         .unwrap_or((None, false));
     let chat = ChatAuthority {
-        guild: live.and_then(|t| t.guild.as_deref().cloned()),
+        guild: if super::guild::requester::report_only(&conversation) {
+            Some(super::guild::Authority::Report)
+        } else {
+            live.and_then(|t| t.guild.as_deref().cloned())
+                .map(super::guild::Authority::Worker)
+        },
         key_version: version,
         turn_usage: live.and_then(|_| super::billing::turn_usage_identity(&conversation)),
         voice_parent_conversation_id: conversation.voice_parent_conversation_id.clone(),

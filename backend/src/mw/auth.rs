@@ -198,6 +198,18 @@ impl AuthUser {
         method: &Method,
         path: &str,
     ) -> AppResult<()> {
+        if self
+            .assistant_chat
+            .as_ref()
+            .is_some_and(|chat| chat.workspace_report())
+            && (*method != Method::POST
+                || !path
+                    .strip_prefix("/api/v1")
+                    .unwrap_or(path)
+                    .starts_with("/proxy/"))
+        {
+            return Err(AppError::AssistantTurnRequired);
+        }
         if self.assistant_turn_fence.is_some()
             && path
                 .strip_prefix("/api/v1")

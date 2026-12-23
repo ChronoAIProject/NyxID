@@ -202,7 +202,7 @@ impl Source<'_> {
             }
             Adapter::GuildRun => {
                 use crate::services::guild::record;
-                let Some(data) = record::material(self.row)? else {
+                let Some(data) = record::material(self.family.entry.collection, self.row)? else {
                     out.instances.push((field, Storage::Absent));
                     return Ok(());
                 };

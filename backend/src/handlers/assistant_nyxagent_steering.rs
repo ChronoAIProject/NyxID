@@ -211,10 +211,31 @@ pub(in crate::handlers) async fn guild_input(
         .ok_or(AppError::AssistantTurnRequired)?;
     let row = engine::get(&state.db, &run.user_id, id).await?;
     crate::services::guild::worker::check_turn(&state.db, &row).await?;
-    let auth = super::super::assistant_team::owner_auth(&run.user_id)?;
+    workspace_input(
+        state,
+        row,
+        run.turn_id
+            .as_deref()
+            .ok_or(AppError::AssistantTurnRequired)?,
+        input,
+        None,
+        text,
+    )
+    .await
+}
+
+pub(in crate::handlers) async fn workspace_input(
+    state: &AppState,
+    row: AssistantConversation,
+    turn: &str,
+    input: crate::models::guild_turn::Input,
+    epoch: Option<i64>,
+    text: String,
+) -> AppResult<bool> {
+    let auth = super::super::assistant_team::owner_auth(&row.user_id)?;
     let body = SteerRequest {
         text,
-        turn_id: run.turn_id.clone().ok_or(AppError::AssistantTurnRequired)?,
+        turn_id: turn.into(),
         client_request_id: format!("guild-{}", input.receipt_id),
     };
     let response = dispatch(
@@ -224,7 +245,7 @@ pub(in crate::handlers) async fn guild_input(
         body,
         Some(super::SERVER_TURN_POLICY),
         None,
-        Some(input),
+        Some((input, epoch)),
     )
     .await?;
     Ok(response.status() == StatusCode::OK)
@@ -237,7 +258,7 @@ async fn dispatch(
     body: SteerRequest,
     policy: Option<BillingRoutePolicy>,
     desktop: Option<crate::services::machine_desktop_service::handoff::Continuation>,
-    guild: Option<crate::models::guild_turn::Input>,
+    guild: Option<(crate::models::guild_turn::Input, Option<i64>)>,
 ) -> AppResult<Response> {
     let owner = auth.user_id.to_string();
     let id = row.id.as_str();
@@ -269,6 +290,9 @@ async fn dispatch(
         return Ok(refusal("invalid_request"));
     }
     // Reserve rechecks Stop/liveness in the same transaction that appends the row.
+    let requester = guild
+        .as_ref()
+        .is_some_and(|(input, epoch)| input.creator.is_some() && epoch.is_some());
     let message = match Box::pin(steering::reserve_input(
         &state.db,
         &owner,
@@ -277,7 +301,7 @@ async fn dispatch(
         &body.client_request_id,
         &body.text,
         desktop,
-        guild.map(|input| (input, cap.max_per_turn)),
+        guild.map(|(input, epoch)| (input, cap.max_per_turn, epoch)),
     ))
     .await?
     {
@@ -291,11 +315,12 @@ async fn dispatch(
     };
     let receipt = message.steering.as_ref().unwrap();
     let current = engine::get(&state.db, &owner, id).await?;
-    let local_refusal = steering::unavailable(&current, &body.turn_id).or_else(|| {
-        (current.credential_api_key_id != credential.api_key_id
-            || row.credential_api_key_id != credential.api_key_id)
-            .then_some("no_active_turn")
-    });
+    let local_refusal =
+        steering::unavailable_for(&current, &body.turn_id, requester).or_else(|| {
+            (current.credential_api_key_id != credential.api_key_id
+                || row.credential_api_key_id != credential.api_key_id)
+                .then_some("no_active_turn")
+        });
     let outcome = if let Some(code) = local_refusal {
         ("refused", Some(code), refusal(code).status().as_u16())
     } else {

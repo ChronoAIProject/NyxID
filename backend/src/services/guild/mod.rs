@@ -5,6 +5,7 @@ mod limits;
 mod receipts;
 pub(crate) mod record;
 pub(crate) mod registration;
+pub(crate) mod requester;
 mod routing;
 mod sync;
 pub(crate) mod worker;
@@ -16,12 +17,28 @@ pub(crate) use limits::{MAX_LIVE_INPUTS, MAX_PUSH_BYTES, PUSH_TIMEOUT};
 pub(crate) use sync::spawn;
 
 pub(crate) async fn ensure_indexes(db: &mongodb::Database) -> mongodb::error::Result<()> {
+    requester::ensure_indexes(db).await?;
     receipts::ensure_indexes(db).await?;
     worker::ensure_indexes(db).await?;
     registration::ensure_indexes(db).await
 }
 
 use crate::models::assistant_conversation::AssistantConversation;
+
+pub const REQUESTER_READINESS: &str = "assistant:guild-requester-v1";
+
+/// Request-local only. A report has no assignment, tools or approval path.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Authority {
+    Worker(crate::models::guild_turn::Execution),
+    Report,
+}
+
+#[derive(Clone)]
+pub(crate) enum Start {
+    Worker(worker::ClaimInput),
+    Return(Box<requester::Admission>),
+}
 
 pub const READINESS: &str = "assistant:guild-v1";
 

@@ -46,7 +46,21 @@ pub struct Run {
     #[serde(default)]
     pub inputs: Vec<String>,
     #[serde(default)]
+    pub round: i32,
+    #[serde(default)]
+    pub previous_turns: Vec<String>,
+    #[serde(default)]
+    pub has_children: bool,
+    /// Only a definite open_children refusal advances the finish key.
+    #[serde(default)]
+    pub finish_attempt: u32,
+    #[serde(default)]
+    pub open_children: Option<Vec<String>>,
+    #[serde(default)]
     pub delivered: Vec<String>,
+    /// Directed messages presented with a synthesis round, awaiting response.created.
+    #[serde(default)]
+    pub child_receipts: Vec<(String, String)>,
     #[serde(default)]
     pub taken: Vec<String>,
 }

@@ -29,7 +29,7 @@ pub(super) struct Effect {
 
 // The creating link will match these digests. Never persist user-supplied
 // creator references or actor identities in shared receipts.
-fn digest(value: &str) -> String {
+pub(super) fn digest(value: &str) -> String {
     use sha2::{Digest, Sha256};
     hex::encode(Sha256::digest(value.as_bytes()))
 }
@@ -115,6 +115,7 @@ impl Effect {
             return Ok(());
         };
         let id = &row.identity;
+        super::requester::signal(db, tx, id, route).await?;
         let runs = db.collection::<bson::Document>(guild_run::COLLECTION_NAME);
         if route.lost {
             runs.update_one(
