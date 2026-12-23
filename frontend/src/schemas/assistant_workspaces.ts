@@ -16,19 +16,22 @@ export const directory = z.object({
   organizations: z.record(z.string(), z.string()),
 });
 export const workspace = z.object({
+  nyxid_runtime: id("rtm").nullish(), spend_unit: z.string().nullish(),
   id: workspaceId, name: z.string(), owner: actor, state: z.string(), revision: z.number().int().positive(), organization_access: access.nullish(),
 });
 export const agent = z.object({
   id: id("agt"), name: z.string(), runtime_id: id("rtm"), owner: actor,
-  state: z.string(), enabled: z.boolean(),
+  state: z.string(), enabled: z.boolean(), access: z.string().optional(),
 });
 export const member = z.object({ id: memberId, display_name: z.string() });
-export const connection = z.object({ runtime_id: id("rtm"), delivery_state: z.string() });
+export const connection = z.object({ runtime_id: id("rtm"), delivery_state: z.string(), scopes: z.array(z.string()).default([]) });
 const result = z.object({ summary: z.string() }).nullish();
 const failure = z.object({ message: z.string() }).nullish();
 export const workItem = z.object({
   id: itemId, key: z.string(), title: z.string(), goal: z.string(), status: z.string(),
   assignee: actor.nullish(), result, failure,
+  originator: memberId.optional(), leader: actor.nullish(),
+  parent_id: itemId.nullish(), parent_open: z.boolean().nullish(),
   acceptance_criteria: z.array(z.string()), blocked_by: z.array(itemId),
   holds: z.array(z.string()),
   waiting_for: z.object({ type: z.string(), reason: z.string().nullish(), until: z.string().nullish() }).nullish(),
@@ -44,13 +47,22 @@ export const question = z.object({
   id: id("ask"), from: actor, to: actor, state: z.string(),
   body: z.object({
     kind: z.string(), text: z.string().optional(), choices: z.array(z.string()).optional(),
+    options: z.array(z.string()).optional(), unclaimed: z.boolean().optional(),
     detail: z.string().nullish(), reason: z.string().optional(), declined_reason: z.string().nullish(),
   }),
   answer: z.object({
     text: z.string().optional(), verdict: z.string().optional(), feedback: z.string().optional(),
-    choice: z.string().optional(), note: z.string().optional(),
+    assignee: actor.nullish(), choice: z.string().optional(), note: z.string().optional(),
   }).nullish(),
 });
+export const invitationRole = z.enum(["viewer", "member", "admin"]);
+export const invitation = z.object({ id: id("inv"), role: invitationRole, expires_at: z.string() });
+export const invitationPreview = z.object({
+  workspace_name: z.string(), role: invitationRole, expires_at: z.string(), current_role: z.string().nullish(),
+});
+export const createdInvitation = z.object({ invitation, token: z.string().regex(/^[a-zA-Z0-9_-]{43}$/) });
+export type InviteRole = z.infer<typeof invitationRole>;
+export type Decision = "accept" | "cancel" | "continue" | "reassign";
 export const position = z.string().regex(/^\d{19}$/);
 export function page<T>(row: z.ZodType<T>) {
   return z.object({
@@ -68,6 +80,11 @@ export type Action =
   | { kind: "settings"; name: string; revision: number; access?: Access }
   | { kind: "create"; title: string; goal: string; assignee?: string }
   | { kind: "comment"; item: string; text: string }
+  | { kind: "connect_nyxid" }
+  | { kind: "start"; item: string }
+  | { kind: "assign"; item: string; assignee: string }
+  | { kind: "route"; ask: string; assignee: string }
+  | { kind: "decide"; ask: string; choice: Decision; assignee?: string }
   | { kind: "cancel"; item: string; reason: string }
   | { kind: "answer"; ask: string; text: string }
   | { kind: "review"; ask: string; approve: boolean; feedback: string };

@@ -1,4 +1,6 @@
 import { useState, type ReactNode } from "react";
+import { InvitationLanding, InvitationManager } from "@/components/assistant/workspace-invitations";
+import { PersonalWorkspaceAgents } from "@/components/assistant/workspace-agents";
 import { toast } from "sonner";
 import { Link, useNavigate, useSearch } from "@tanstack/react-router";
 import { ArrowLeft, Bot, Building2, CheckCircle2, ChevronRight, Circle, CircleDashed, CircleDot, Clock3, Layers3, Plus, UserRound } from "lucide-react";
@@ -22,7 +24,7 @@ import { FEATURE_FLAG } from "@/lib/feature-flags";
 import { getFormattingLocale } from "@/lib/formatting-locale";
 import { useAuthStore } from "@/stores/auth-store";
 import * as schema from "@/schemas/assistant_workspaces";
-import type { Access, Action, Actor, Agent, Item, Membership, Question } from "@/schemas/assistant_workspaces";
+import type { Access, Action, Actor, Agent, Decision, Item, Membership, Question } from "@/schemas/assistant_workspaces";
 
 const route = "/assistant/workspaces";
 const secondary = "type-secondary text-text-tertiary";
@@ -58,7 +60,7 @@ function problem(error: unknown, command?: Command) {
     switch (error.errorResponse.error) {
       case "already_answered": return translateUi("Someone already answered this question or the work closed.");
       case "open_children": return translateUi("Finish the open plan parts first.");
-      case "invalid_state": return translateUi("This action is unavailable at the current stage of work.");
+      case "invalid_state": return command === "start" ? translateUi("This workspace can’t start this item in its current state.") : translateUi("This action is unavailable at the current stage of work.");
       case "already_exists": return translateUi("This workspace already exists.");
       case "idempotency_in_flight": return translateUi("This request is still in progress.");
       case "idempotency_conflict": return translateUi("The earlier request had different details. Review the work and try again.");
@@ -72,7 +74,7 @@ function problem(error: unknown, command?: Command) {
     case 401: return translateUi("Sign in again to continue.");
     case 403:
       if (command === "cancel") return translateUi("Only the person who requested the work, a lead or an administrator can cancel it.");
-      if (command === "answer" || command === "accept" || command === "revise") return translateUi("Only the person asked can respond.");
+      if (command && ["answer", "accept", "revise", "route", "decide"].includes(command)) return translateUi("Only the person asked can respond.");
       return translateUi("You don’t have access to this workspace or action.");
     case 404: return translateUi("This workspace or work item could not be found.");
     case 409: return translateUi("This action conflicts with the current state of the work.");
@@ -143,6 +145,7 @@ function Directory({ session }: { session: Session }) {
       </div>
       <p className={`mt-2 ${secondary}`}>{translateUi("Follow work, answer questions and review results with your team and agents.")}</p>
     </header>
+    <InvitationLanding session={session} />
     <Feedback query={places} />
     {places.isSuccess && (places.data.workspaces.length ? <div>
       {places.data.workspaces.slice(0, limit).map((place: Membership) => {
@@ -190,6 +193,7 @@ function BoardView({ board, work, item, initial, workspace, role }: {
   const manage = role === "admin" || role === "owner";
   const writable = (manage || role === "member") && workspace.state === "active";
   const live = useWorkspaceStream(board, initial);
+  const identity = useWorkspaceRead({ ...board, view: "identity" }, schema.memberId.nullable());
   const agents = useWorkspacePages({ ...board, view: "agents" }, schema.agent);
   const members = useWorkspacePages({ ...board, view: "members" }, schema.member);
   const connections = useWorkspacePages({ ...board, view: "connections" }, schema.connection);
@@ -197,6 +201,10 @@ function BoardView({ board, work, item, initial, workspace, role }: {
     if (!actor) return translateUi("Unassigned");
     const found = agents.rows.find((a) => a.id === actor.id)?.name ?? members.rows.find((m) => m.id === actor.id)?.display_name;
     return found || [label(actor.type), actor.id?.slice(-6)].filter(Boolean).join(" · ");
+  };
+  const picker: Picker = {
+    agents, who, runtime: workspace.nyxid_runtime, manage,
+    member: identity.isSuccess ? identity.data : null,
   };
   if (live === "refused") return <><Back>{translateUi("Workspaces")}</Back><p role="alert">{translateUi("You don’t have access to this workspace or action.")}</p></>;
   return <>
@@ -207,12 +215,13 @@ function BoardView({ board, work, item, initial, workspace, role }: {
         {live === "live" ? translateUi("Live") : live === "connecting" ? translateUi("Connecting…") : translateUi("Reconnecting")}
       </span>
     </div>
-    {item ? <Detail key={item} board={board} id={item} who={who} writable={writable} /> : <>
+    {identity.isError && <Feedback query={identity} />}
+    {item ? <Detail key={item} board={board} id={item} picker={picker} writable={writable} /> : <>
       <header className="flex flex-wrap items-center justify-between gap-3">
         <div className="min-w-0"><div className={secondary}>{ownerLabel(owner)}{role && ` · ${label(role)}`}{workspace.state !== "active" && ` · ${label(workspace.state)}`}</div><h1 className={heading}>{name}</h1></div>
         <div className="flex flex-wrap gap-2">
           {writable && manage && <WorkspaceForm session={board} workspace={workspace} />}
-          {writable && <Change board={board} kind="create" agents={agents.rows} />}
+          {writable && <Change board={board} kind="create" picker={picker} />}
         </div>
       </header>
       <div className="grid items-start gap-8 lg:grid-cols-[minmax(0,1fr)_16rem]">
@@ -232,6 +241,8 @@ function BoardView({ board, work, item, initial, workspace, role }: {
         </div>
         <aside className="min-w-0 lg:border-l lg:border-hairline lg:pl-6">
           <h2 className="mb-2 type-section-heading">{translateUi("Agents")}</h2>
+          {writable && <PersonalWorkspaceAgents board={board} workspace={workspace} manage={manage}
+            connections={connections.rows} complete={connections.isSuccess && !connections.hasNextPage} />}
           <Feedback query={agents} /><Feedback query={connections} />
           {agents.isSuccess && !agents.rows.length && <p className={secondary}>{translateUi("No agents in this workspace.")}</p>}
           {agents.rows.map((a) => {
@@ -245,7 +256,10 @@ function BoardView({ board, work, item, initial, workspace, role }: {
           })}
           <More query={agents} /><More query={connections} />
           {manage && <>
-          <h2 className="mb-2 mt-6 type-section-heading">{translateUi("People")}</h2>
+          <div className="mb-2 mt-6 flex flex-wrap items-center justify-between gap-2">
+            <h2 className="type-section-heading">{translateUi("People")}</h2>
+            {writable && <InvitationManager board={board} owner={role === "owner"} />}
+          </div>
           <Feedback query={members} />
           {members.rows.map((person) => <div key={person.id} className={row}><UserRound className="size-4 shrink-0 text-text-tertiary" />{person.display_name}</div>)}
           <More query={members} />
@@ -256,9 +270,29 @@ function BoardView({ board, work, item, initial, workspace, role }: {
   </>;
 }
 
+function stopReason(reason: string) {
+  switch (reason) {
+    case "unclaimed": return translateUi("No one picked up this work.");
+    case "declined": return translateUi("The assignee declined this work.");
+    case "assignee_gone": return translateUi("The assignee is no longer available.");
+    case "no_reviewer": return translateUi("No independent reviewer is available.");
+    case "blocker_failed": return translateUi("A task this work depends on failed.");
+    case "depth": return translateUi("The plan reached its depth limit.");
+    case "children": case "descendants": return translateUi("The plan reached its limit on work items.");
+    case "handoffs": return translateUi("The handoff limit was reached.");
+    case "revisions": return translateUi("The revision limit was reached.");
+    case "attempts": return translateUi("The attempt limit was reached.");
+    case "returns": return translateUi("The return limit was reached.");
+    case "runs_per_period": return translateUi("The run limit for this period was reached.");
+    case "spend_per_period": return translateUi("The spending limit for this period was reached.");
+    case "spend_per_root": return translateUi("The spending limit for this work was reached.");
+    default: return translateUi("Decision needed");
+  }
+}
+
 function waitFor(item: Item) {
   const wait = item.waiting_for;
-  return [wait && label(wait.type), wait?.reason, wait?.until && date(wait.until), ...item.holds.map(label)].filter(Boolean).join(" · ");
+  return [wait && label(wait.type), wait?.reason && stopReason(wait.reason), wait?.until && date(wait.until), ...item.holds.map(label)].filter(Boolean).join(" · ");
 }
 
 function ItemLink({ board, item, who }: { board: Board; item: Item; who: Names }) {
@@ -279,8 +313,17 @@ function Section({ title, query, empty, children }: { title: string; query: Page
   </section>;
 }
 
-function Detail({ board, id, who, writable }: { board: Board; id: string; who: Names; writable: boolean }) {
-  const identity = useWorkspaceRead({ ...board, view: "identity" }, schema.memberId.nullable());
+type Picker = {
+  agents: Pages & { rows: Agent[] };
+  who: Names;
+  member: string | null;
+  manage: boolean;
+  runtime?: string | null;
+  originator?: string;
+};
+
+function Detail({ board, id, picker, writable }: { board: Board; id: string; picker: Picker; writable: boolean }) {
+  const { who, member } = picker;
   const request = { ...board, item: id };
   const detail = useWorkspaceRead({ ...request, view: "item" }, schema.workItem);
   const questions = useWorkspacePages({ ...request, view: "questions" }, schema.question);
@@ -290,12 +333,21 @@ function Detail({ board, id, who, writable }: { board: Board; id: string; who: N
   const comments = useWorkspacePages({ ...request, view: "comments" }, schema.comment);
   if (!detail.isSuccess) return <Feedback query={detail} />;
   const item = detail.data;
+  const canPlan = writable && (picker.manage || (!!member && (member === item.originator ||
+    (item.leader?.type === "member" && item.leader.id === member))));
+  const assign = { ...picker, originator: item.originator };
+  const canStart = item.status === "backlog" || (item.status === "failed" && (!item.parent_id || item.parent_open));
   const open = ["backlog", "queued", "working", "waiting", "in_review"].includes(item.status);
   return <>
     <header>
       <p className={secondary}>{item.key} · {label(item.status)} · {who(item.assignee)}</p>
       <h1 className={`mt-1 ${heading}`}>{item.title}</h1>
       {waitFor(item) && <p className="mt-2 type-secondary text-primary-text">{waitFor(item)}</p>}
+      {canPlan && <div className="mt-3 flex flex-wrap gap-2">
+        {canStart && <Change board={board} kind="start" target={id} restart={item.status === "failed"} picker={assign} current={item.assignee} />}
+        {["queued", "backlog", "working"].includes(item.status) &&
+          <Change board={board} kind="assign" target={id} picker={assign} current={item.assignee} working={item.status === "working"} />}
+      </div>}
     </header>
     <div className="grid gap-8 lg:grid-cols-[minmax(0,3fr)_minmax(0,2fr)]">
       <div className="min-w-0 space-y-6">
@@ -310,10 +362,9 @@ function Detail({ board, id, who, writable }: { board: Board; id: string; who: N
           <h2 className="type-section-heading">{translateUi("Result")}</h2>
           <p className={prose}>{item.result?.summary ?? item.failure?.message}</p>
         </section>}
-        {identity.isError && <Feedback query={identity} />}
         <Section title={translateUi("Questions and reviews")} query={questions} empty={translateUi("No questions yet.")}>
-          {questions.rows.map((q) => <Ask key={q.id} board={board} question={q} who={who}
-            answerable={writable && open && identity.isSuccess && !!identity.data && q.state === "open" && q.to.type === "member" && q.to.id === identity.data} />)}
+          {questions.rows.map((q) => <Ask key={q.id} board={board} question={q} picker={assign}
+            answerable={writable && open && !!member && q.state === "open" && q.to.type === "member" && q.to.id === member} />)}
         </Section>
         <Section title={translateUi("Comments")} query={comments} empty={translateUi("No comments yet.")}>
           {comments.rows.map((c) => <div key={c.id}>
@@ -347,12 +398,18 @@ function Detail({ board, id, who, writable }: { board: Board; id: string; who: N
   </>;
 }
 
-function Ask({ board, question: q, who, answerable }: { board: Board; question: Question; who: Names; answerable: boolean }) {
+function Ask({ board, question: q, picker, answerable }: { board: Board; question: Question; picker: Picker; answerable: boolean }) {
+  const { who } = picker;
+  const options = q.body.options?.filter((v): v is Decision => ["accept","cancel","continue","reassign"].includes(v));
   return <article className="space-y-2 rounded-lg border border-hairline p-4">
     <p className={secondary}>{who(q.from)} → {who(q.to)} · {label(q.state)}</p>
+    {q.body.kind === "decision" && q.body.reason && <p className="type-secondary-emphasis">{stopReason(q.body.reason)}</p>}
+    {q.body.kind === "routing" && q.body.unclaimed && <p className="type-secondary-emphasis">{stopReason("unclaimed")}</p>}
     <p className={prose}>{q.body.text ?? q.body.detail ?? q.body.declined_reason ?? label(q.body.kind)}</p>
     {q.answer && <p className={prose}>{[q.answer.verdict && label(q.answer.verdict), q.answer.text,
-      q.answer.feedback, q.answer.choice && label(q.answer.choice), q.answer.note].filter(Boolean).join(" · ")}</p>}
+      q.answer.feedback, q.answer.choice && label(q.answer.choice), q.answer.note, q.answer.assignee && who(q.answer.assignee)].filter(Boolean).join(" · ")}</p>}
+    {answerable && q.body.kind === "routing" && <Change board={board} kind="route" target={q.id} picker={picker} />}
+    {answerable && q.body.kind === "decision" && !!options?.length && <Change board={board} kind="decide" target={q.id} picker={picker} options={options} />}
     {answerable && q.body.kind === "question" && <Change board={board} kind="answer" target={q.id} choices={q.body.choices} />}
     {answerable && q.body.kind === "review" && <div className="flex flex-wrap gap-2">
       <Change board={board} kind="accept" target={q.id} />
@@ -361,30 +418,75 @@ function Ask({ board, question: q, who, answerable }: { board: Board; question: 
   </article>;
 }
 
-type Command = "create" | "comment" | "cancel" | "answer" | "accept" | "revise";
-function Change({ board, kind, target = "", agents = [], choices = [] }: {
-  board: Board; kind: Command; target?: string; agents?: Agent[]; choices?: string[];
+type Command = "start" | "assign" | "route" | "decide" | "create" | "comment" | "cancel" | "answer" | "accept" | "revise";
+function agentChoices(picker: Picker, current?: Actor | null) {
+  return picker.agents.rows.filter((a) => {
+    if (!a.enabled || a.state !== "active" || current?.id === a.id) return false;
+    if (a.access === "owner") {
+      if (a.owner.type === "workspace") return picker.manage;
+      return !!picker.member && picker.member === a.owner.id && (!picker.originator || picker.originator === picker.member);
+    }
+    return a.access !== "unknown";
+  });
+}
+
+function agentLabel(agent: Agent, picker: Picker, duplicate: boolean) {
+  const owner = agent.owner.type === "workspace" ? translateUi("Organization") : picker.who(agent.owner);
+  const product = agent.runtime_id === picker.runtime ? translateUi("NyxID") : translateUi("Other product");
+  return [agent.name, product, owner, duplicate && agent.id.slice(-6)].filter(Boolean).join(" · ");
+}
+
+function decisionLabel(choice: Decision) {
+  if (choice === "accept") return translateUi("Accept result");
+  if (choice === "cancel") return translateUi("Cancel work");
+  return label(choice);
+}
+
+function Change({ board, kind, target = "", picker, choices = [], options = [], restart, current, working }: {
+  board: Board; kind: Command; target?: string; picker?: Picker; choices?: string[];
+  options?: Decision[]; restart?: boolean; current?: Actor | null; working?: boolean;
 }) {
   const navigate = useNavigate();
   const [open, setOpen] = useState(false);
   const submit = useWorkspaceChange(board);
-  const form = useAppForm({ defaultValues: { title: "", text: "", agent: "" } });
+  const form = useAppForm({ defaultValues: { title: "", text: "", agent: "", choice: "" } });
+  const requested = form.watch("choice");
+  const choice = options.find((v) => v === requested);
+  const pick = kind === "create" || kind === "assign" || kind === "route" || choice === "reassign";
+  const agents = picker && pick ? agentChoices(picker, current) : [];
+  const seen = new Set<string>();
+  const duplicates = new Set<string>();
+  for (const a of agents) {
+    if (seen.has(a.name)) duplicates.add(a.name);
+    seen.add(a.name);
+  }
+  const startingAgent = kind === "start" && current?.type === "agent";
+  const needsText = ["create","comment","answer","cancel","accept","revise"].includes(kind);
   const agent = form.watch("agent");
-  const selected = agents.find((a) => a.id === agent);
-  const missingAgent = !!agent && !selected;
+  const selected = startingAgent ? picker?.agents.rows.find((a) => a.id === current.id) : agents.find((a) => a.id === agent);
+  const missingAgent = pick && !!agent && !selected;
+  const blocked = missingAgent || (pick && kind !== "create" && !selected) || (kind === "decide" && !choice) || (startingAgent && !selected);
   const title = {
+    start: restart ? translateUi("Start again") : translateUi("Start work"),
+    assign: current ? translateUi("Reassign work") : translateUi("Assign work"),
+    route: translateUi("Choose a worker"), decide: translateUi("Make a decision"),
     create: translateUi("Create work"), comment: translateUi("Add comment"), answer: translateUi("Answer"),
     accept: translateUi("Accept result"), revise: translateUi("Request changes"), cancel: translateUi("Cancel work"),
   }[kind];
   const field = {
+    start: "", assign: "", route: "", decide: "",
     create: translateUi("Goal"), comment: translateUi("Comment"), answer: translateUi("Your answer"),
     accept: translateUi("Feedback (optional)"), revise: translateUi("What should change?"), cancel: translateUi("Reason for canceling"),
   }[kind];
   const confirm = form.handleSubmit((values) => {
-    if (missingAgent) return;
+    if (blocked) return;
     const text = values.text.trim();
     let action: Action;
     switch (kind) {
+      case "start": action = { kind, item: target }; break;
+      case "assign": action = { kind, item: target, assignee: selected!.id }; break;
+      case "route": action = { kind, ask: target, assignee: selected!.id }; break;
+      case "decide": action = { kind, ask: target, choice: choice!, assignee: selected?.id }; break;
       case "create": action = { kind, title: values.title.trim(), goal: text, assignee: selected?.id }; break;
       case "comment": action = { kind, item: target, text }; break;
       case "cancel": action = { kind, item: target, reason: text }; break;
@@ -407,33 +509,56 @@ function Change({ board, kind, target = "", agents = [], choices = [] }: {
       <DialogContent>
         <DialogHeader>
           <DialogTitle>{title}</DialogTitle>
-          <DialogDescription>{kind === "cancel" ? translateUi("This also cancels unfinished plan parts.") : translateUi("Review the details before sending.")}</DialogDescription>
+          <DialogDescription>{kind === "cancel" ? translateUi("This also cancels unfinished plan parts.") :
+            working ? translateUi("Reassigning stops the current run.") :
+            restart ? translateUi("The work keeps its history and goes back in the queue.") : translateUi("Review the details before sending.")}</DialogDescription>
         </DialogHeader>
         <form onSubmit={(event) => void confirm(event)} className="space-y-4">
-          {kind === "create" && <>
+          {kind === "decide" && <Label className="block space-y-2"><span>{translateUi("Decision")}</span>
+            <NativeSelect required {...form.register("choice")}>
+              <option value="">{translateUi("Choose an option")}</option>
+              {options.map((c) => <option key={c} value={c}>{decisionLabel(c)}</option>)}
+            </NativeSelect>
+          </Label>}
+          {kind === "create" &&
             <Label className="block space-y-2"><span>{translateUi("Title")}</span>
-              <Input required maxLength={200} {...form.register("title")} /></Label>
+              <Input required maxLength={200} {...form.register("title")} /></Label>}
+          {pick && picker && <>
             <Label className="block space-y-2"><span>{translateUi("Assign to")}</span>
-              <NativeSelect {...form.register("agent")}>
-                <option value="">{translateUi("Unassigned")}</option>
-                {agents.map((a) => <option key={a.id} value={a.id}>{a.name}</option>)}
+              <NativeSelect className="truncate" required={kind !== "create"} {...form.register("agent")}>
+                <option value="">{kind === "create" ? translateUi("Unassigned") : translateUi("Choose an agent")}</option>
+                {agents.map((a) => <option key={a.id} value={a.id}>{agentLabel(a, picker, duplicates.has(a.name))}</option>)}
               </NativeSelect>
             </Label>
             {missingAgent && <p role="alert" className={secondary}>{translateUi("This agent is no longer available. Choose another assignee.")}</p>}
+            {!agents.length && !picker.agents.isPending && <p className={secondary}>{translateUi("No available agents on this page.")}</p>}
+          </>}
+          {(pick || startingAgent) && picker && <>
+            <Feedback query={picker.agents} /><More query={picker.agents} />
+            {startingAgent && <p className={secondary}>{picker.who(current)}</p>}
+            {startingAgent && !selected && picker.agents.hasNextPage && <p className={secondary}>
+              {translateUi("Load more agents to check who pays before starting.")}
+            </p>}
+            {startingAgent && !selected && !picker.agents.hasNextPage && !picker.agents.isPending && !picker.agents.isError &&
+              <p role="alert" className={secondary}>{translateUi("The assignee is no longer available.")}</p>}
             {selected && <p role="status" className={secondary}>
-              {selected.owner.type === "workspace" ? translateUi("The organization pays for this agent’s work.") : translateUi("The agent’s owner pays for this work.")}
+              {selected.owner.type === "workspace"
+                ? translateUi("The organization pays for this agent’s work.")
+                : selected.owner.id === picker.member
+                  ? translateUi("You pay for this agent’s work.")
+                  : translateUi("The agent’s owner pays for this work.")}
             </p>}
           </>}
-          <Label className="block space-y-2"><span>{field}</span>
+          {needsText && <Label className="block space-y-2"><span>{field}</span>
             {choices.length ? <NativeSelect required {...form.register("text")}>
               <option value="">{translateUi("Select an answer")}</option>
               {choices.map((choice) => <option key={choice} value={choice}>{choice}</option>)}
             </NativeSelect> : <Textarea required={kind !== "accept"} maxLength={kind === "cancel" ? 2000 : 20000} {...form.register("text")} />}
-          </Label>
+          </Label>}
           {submit.isError && <p role="alert" className="type-secondary text-destructive">{problem(submit.error, kind)}</p>}
           <DialogFooter>
             <Button type="button" variant="ghost" disabled={submit.isPending} onClick={() => setOpen(false)}>{translateUi("Back")}</Button>
-            <Button variant={variant} type="submit" disabled={submit.isPending || missingAgent}>{title}</Button>
+            <Button variant={variant} type="submit" disabled={submit.isPending || blocked}>{title}</Button>
           </DialogFooter>
         </form>
       </DialogContent>

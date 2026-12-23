@@ -66,6 +66,26 @@ Reads start with the board snapshot position. The browser reconnects after
 undecodable frame or expired cursor triggers a fresh read.
 The page receives no upstream event bodies and does no periodic list reads.
 
+### Planning and invitations
+
+The server forwards assignment, start and answers to the receiver as the
+person. Agent rows include access and ownership. Item detail resolves the
+active department leader and, for failed child work, whether its parent is
+still open. These facts guide the controls. The receiver checks authority,
+the current status, the chosen agent and the options of an open decision.
+Starting failed work requires a receiver supporting that transition.
+An unsupported transition leaves the item intact.
+
+Administrators list, create and revoke invitations. Only an owner can
+offer admin access and nobody can offer owner access. Preview and acceptance
+require a person, without requiring existing membership. Every request
+uses a fixed operation, a validated workspace ID and, where applicable,
+a validated invitation ID. Only the creation response includes a secret.
+The server accepts it in JSON bodies, never in the path or query. Responses
+are private and uncached. No secret enters diagnostics, telemetry or audit.
+Creation and acceptance use one key per action. A repeated creation can
+rotate the secret, so only the latest successful link is shown.
+
 ## Signed event receipts
 
 Valid [configuration](../ENV.md#workspaces) enables [POST /guild/events](../API.md#workspace-events)
@@ -154,6 +174,17 @@ would require Sensitive classification. In a workspace run only the standing
 approval above can bypass the `changes` floor. Recheck ownership, consent,
 limits and the current parent lease before each child. If any action needs a
 card, fail the run visibly before taking the action and leave no open card.
+
+### Connecting NyxID
+
+An administrator or owner can explicitly connect the configured NyxID
+runtime before anyone shares an agent. The page requests only
+`agents_manage`, `work_perform` and `work_create`. It explains these
+permissions separately from personal sharing consent. The server checks
+the worker flag, engine and readiness, scans connections with the person's
+token and declines to edit an existing connection. The receiver enforces
+administrative rights. Its PUT is an upsert without a conditional-create
+option. Administrators should avoid concurrent setup of the same runtime.
 
 ### Registration and withdrawal
 

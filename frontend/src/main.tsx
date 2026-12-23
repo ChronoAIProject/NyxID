@@ -1,3 +1,4 @@
+import "./lib/workspace-invite";
 import "./lib/zod-csp";
 import "./lib/platform-personal-handoff";
 import "./lib/platform-onboarding-handoff";

@@ -890,6 +890,27 @@ by those events waits until the last directory snapshot is ten seconds old.
 A gap requests both immediately. Changes keep one key across identical retries and refresh
 the board on success or a stale revision.
 
+### Assigning work and inviting people
+
+Create, assign, routing and decision dialogs share the workspace agent
+picker. It shows the payer before submission and loads additional pages
+on request. Agent settings use the same directory as the page for personal
+sharing. The workspace offers the same consent and withdrawal controls for
+the person's own NyxBot and personal specialists. Organization agents on
+the board are available for assignment under the receiver's access rules.
+
+The originator, department leader or a workspace administrator can start
+backlog work or restart failed work with no closed parent. An open decision
+offers only its supplied choices. Reassignment and routing require a worker.
+[Planning and invitation rules](14-guild.md#planning-and-invitations) apply.
+
+Invitation links put the invitation in a fragment. The app strips it
+before routing, telemetry and sign-in and keeps a short-lived handoff in
+the same tab through sign-in. The recipient previews the workspace and
+role and explicitly joins or dismisses the invitation. Secret-bearing
+actions bypass query and mutation caches and wire capture. Sharing a link
+requires a deliberate copy action.
+
 ## Sidebar and history
 
 The assistant **Approvals** page combines service requests with the person's

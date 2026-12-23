@@ -3,16 +3,17 @@
 use std::time::Duration;
 
 use guild_client::contract::{
-    ask::{Answer, AnswerAsk, AskBody, AskState, Verdict},
+    ask::{Answer, AnswerAsk, AskBody, AskState, Choice, Verdict},
     common::{Actor, Assignee, Page, Party, Revision, Timestamp},
     ids::{
-        AgentId, AskId, CommentId, GuidanceId, MemberId, RunId, RuntimeId, WorkItemId, WorkspaceId,
+        AgentId, AskId, CommentId, DepartmentId, GuidanceId, MemberId, RunId, RuntimeId,
+        WorkItemId, WorkspaceId,
     },
     lifecycle::Status,
     operation::{Method, OPERATIONS, Repeat},
     org::{CreateWorkspace, Lifecycle, Owner, Role, UpdateWorkspace},
-    runtime::{AgentOwner, AgentState, DeliveryState},
-    work::{Close, CloseAs, CreateComment, CreateWorkItem, Hold, RunState},
+    runtime::{AgentAccess, AgentOwner, AgentState, DeliveryState, Scope},
+    work::{Assign, Close, CloseAs, CreateComment, CreateWorkItem, Hold, RunState},
 };
 use reqwest::{RequestBuilder, StatusCode, header};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -20,6 +21,9 @@ use serde_json::{Value, json};
 
 use super::{AppState, Person, Uuid};
 use crate::errors::AppError;
+
+mod connection;
+mod invitations;
 
 const PAGE_SIZE: usize = 30;
 const MAX_REPLY: usize = 2 * 1024 * 1024;
@@ -100,6 +104,7 @@ enum View {
     Comments,
     Messages,
     Questions,
+    Invitations,
 }
 
 #[derive(Deserialize)]
@@ -150,6 +155,37 @@ enum Action {
         ask: AskId,
         approve: bool,
         feedback: String,
+    },
+    Assign {
+        item: WorkItemId,
+        assignee: AgentId,
+    },
+    Start {
+        item: WorkItemId,
+    },
+    Route {
+        ask: AskId,
+        assignee: AgentId,
+    },
+    Decide {
+        ask: AskId,
+        choice: Choice,
+        assignee: Option<AgentId>,
+    },
+    ConnectNyxid {},
+    CreateInvitation {
+        role: Role,
+    },
+    RevokeInvitation {
+        invitation: invitations::Id,
+    },
+    PreviewInvitation {
+        invitation: invitations::Id,
+        token: zeroize::Zeroizing<String>,
+    },
+    AcceptInvitation {
+        invitation: invitations::Id,
+        token: zeroize::Zeroizing<String>,
     },
     Cancel {
         item: WorkItemId,
@@ -202,6 +238,9 @@ struct Workspace {
     state: Lifecycle,
     revision: Revision,
     organization_access: Option<Access>,
+    spend_unit: Option<String>,
+    #[serde(skip_deserializing)]
+    nyxid_runtime: Option<String>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -210,6 +249,7 @@ struct Agent {
     name: String,
     runtime_id: RuntimeId,
     owner: AgentOwner,
+    access: AgentAccess,
     state: AgentState,
     enabled: bool,
 }
@@ -224,6 +264,7 @@ struct Member {
 struct Connection {
     runtime_id: RuntimeId,
     delivery_state: DeliveryState,
+    scopes: Vec<Scope>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -233,6 +274,13 @@ struct Item {
     title: String,
     goal: String,
     status: Status,
+    originator: MemberId,
+    parent_id: Option<WorkItemId>,
+    department_id: Option<DepartmentId>,
+    #[serde(skip_deserializing)]
+    leader: Option<Party>,
+    #[serde(skip_deserializing)]
+    parent_open: Option<bool>,
     assignee: Option<Assignee>,
     waiting_for: Option<Waiting>,
     holds: Vec<Hold>,
@@ -538,6 +586,13 @@ pub(crate) async fn read(state: &AppState, person: Person, query: Read) -> Resul
         return Err(Error::Invalid);
     }
     let name = match view {
+        View::Invitations => {
+            if item.is_some() {
+                return Err(Error::Invalid);
+            }
+            return invitations::list(state, person, workspace.ok_or(Error::Invalid)?, cursor)
+                .await;
+        }
         View::Mine => {
             if workspace.is_some() || item.is_some() || cursor.is_some() {
                 return Err(Error::Invalid);
@@ -577,7 +632,7 @@ pub(crate) async fn read(state: &AppState, person: Person, query: Read) -> Resul
     }
     let bytes = request.send(state, person).await?;
     match view {
-        View::Mine => Err(Error::Invalid),
+        View::Mine | View::Invitations => Err(Error::Invalid),
         View::Identity => {
             let me: Me = parse(&bytes)?;
             if me.subject != person.user.to_string() {
@@ -587,17 +642,96 @@ pub(crate) async fn read(state: &AppState, person: Person, query: Read) -> Resul
             let member = me.memberships.into_iter().find(|m| m.workspace_id == id);
             value(member.map(|m| m.member_id))
         }
-        View::Workspace => value(parse::<Workspace>(&bytes)?),
+        View::Workspace => {
+            let mut place: Workspace = parse(&bytes)?;
+            place.nyxid_runtime = state.guild.as_ref().map(|config| config.runtime_id.clone());
+            value(place)
+        }
         View::Agents => page::<Agent>(&bytes),
         View::Members => page::<Member>(&bytes),
         View::Connections => page::<Connection>(&bytes),
         View::Work | View::Parts => page::<Item>(&bytes),
-        View::Item => value(parse::<Item>(&bytes)?),
+        View::Item => {
+            let mut detail: Item = parse(&bytes)?;
+            if let Some(id) = &detail.department_id {
+                detail.leader =
+                    leader(state, person, workspace.as_ref().ok_or(Error::Invalid)?, id)
+                        .await
+                        .ok()
+                        .flatten();
+            }
+            if matches!(detail.status, Status::Failed)
+                && let Some(parent) = &detail.parent_id
+            {
+                detail.parent_open = parent_open(
+                    state,
+                    person,
+                    workspace.as_ref().ok_or(Error::Invalid)?,
+                    parent,
+                )
+                .await
+                .ok();
+            }
+            value(detail)
+        }
         View::Runs => page::<Run>(&bytes),
         View::Comments => page::<Comment>(&bytes),
         View::Messages => page::<Message>(&bytes),
         View::Questions => page::<Question>(&bytes),
     }
+}
+
+// Optional planning facts. An unavailable lookup hides the corresponding
+// control without hiding the work item or guessing at a person's authority.
+async fn leader(
+    state: &AppState,
+    person: Person,
+    ws: &WorkspaceId,
+    id: &DepartmentId,
+) -> Result<Option<Party>> {
+    #[derive(Deserialize)]
+    struct Department {
+        leader: Party,
+        state: Lifecycle,
+    }
+    let op = OPERATIONS
+        .iter()
+        .find(|o| {
+            o.id == "getDepartment" && matches!((o.method, o.repeat), (Method::Get, Repeat::Safe))
+        })
+        .ok_or(Error::Unavailable)?;
+    let config = state.workspaces.as_ref().ok_or(Error::Refused)?;
+    let path = op
+        .path
+        .replace("{workspace_id}", ws.as_str())
+        .replace("{department_id}", id.as_str());
+    let bytes = Call {
+        request: config.http.get(format!("{}{path}", config.base)),
+        success: op.success(),
+    }
+    .send(state, person)
+    .await?;
+    let department: Department = parse(&bytes)?;
+    Ok(matches!(department.state, Lifecycle::Active).then_some(department.leader))
+}
+
+async fn parent_open(
+    state: &AppState,
+    person: Person,
+    ws: &WorkspaceId,
+    id: &WorkItemId,
+) -> Result<bool> {
+    #[derive(Deserialize)]
+    struct Parent {
+        status: Status,
+    }
+    let bytes = call(state, "getWorkItem", Some(ws), Some(id), None)?
+        .send(state, person)
+        .await?;
+    Ok(matches!(
+        parse::<Parent>(&bytes)?.status,
+        Status::Backlog | Status::Queued | Status::Working | Status::Waiting | Status::InReview
+    ))
 }
 
 pub(crate) async fn change(state: &AppState, person: Person, change: Change) -> Result<Value> {
@@ -614,6 +748,66 @@ pub(crate) async fn change(state: &AppState, person: Person, change: Change) -> 
     }
     let creating = matches!(action, Action::Create { .. });
     let (mut request, body) = match action {
+        Action::ConnectNyxid {} => {
+            return tokio::time::timeout(
+                Duration::from_secs(15),
+                connection::connect(state, person, ws.ok_or(Error::Invalid)?),
+            )
+            .await
+            .map_err(|_| Error::Unavailable)?;
+        }
+        Action::CreateInvitation { .. }
+        | Action::RevokeInvitation { .. }
+        | Action::PreviewInvitation { .. }
+        | Action::AcceptInvitation { .. } => {
+            return invitations::change(state, person, ws.ok_or(Error::Invalid)?, key, action)
+                .await;
+        }
+        Action::Start { item } => {
+            let mut start = call(state, "startWorkItem", ws, Some(&item), None)?;
+            start.request = start.request.header("Idempotency-Key", key.to_string());
+            start.send(state, person).await?;
+            return Ok(json!({"ok":true}));
+        }
+        Action::Assign { item, assignee } => (
+            call(state, "assignWorkItem", ws, Some(&item), None)?,
+            value(Assign {
+                assignee: Some(Assignee::Agent(assignee)),
+                note: String::new(),
+            })?,
+        ),
+        Action::Route { ask, assignee } => (
+            call(state, "answerAsk", ws, None, Some(&ask))?,
+            value(AnswerAsk {
+                answer: Answer::Routing {
+                    assignee: Party::Agent(assignee),
+                    note: String::new(),
+                },
+                usage: None,
+            })?,
+        ),
+        Action::Decide {
+            ask,
+            choice,
+            assignee,
+        } => {
+            if matches!(choice, Choice::Unknown)
+                || matches!(choice, Choice::Reassign) != assignee.is_some()
+            {
+                return Err(Error::Invalid);
+            }
+            (
+                call(state, "answerAsk", ws, None, Some(&ask))?,
+                value(AnswerAsk {
+                    answer: Answer::Decision {
+                        choice,
+                        assignee: assignee.map(Assignee::Agent),
+                        note: String::new(),
+                    },
+                    usage: None,
+                })?,
+            )
+        }
         Action::NewWorkspace {
             name,
             key_prefix,
