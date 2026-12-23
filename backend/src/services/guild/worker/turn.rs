@@ -181,10 +181,19 @@ pub(in crate::services::guild) async fn latch(
     reason: &str,
 ) -> AppResult<()> {
     let mut filter = store::local(row);
+    filter.insert("phase", &row.phase);
     filter.insert("reason", bson::Bson::Null);
-    jobs(db)
+    if jobs(db)
         .update_one(filter, doc! {"$set":{"reason":reason}})
-        .await?;
+        .await?
+        .matched_count
+        == 0
+    {
+        let current = store::owned(db, row).await?;
+        if current.phase != row.phase || current.reason.as_deref() != Some(reason) {
+            return Err(invalid());
+        }
+    }
     Ok(())
 }
 

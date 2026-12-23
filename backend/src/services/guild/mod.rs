@@ -41,6 +41,7 @@ pub(crate) enum Start {
 }
 
 pub const READINESS: &str = "assistant:guild-v1";
+pub const RECOVERY_READINESS: &str = "assistant:guild-recovery-v1";
 
 pub(super) fn execution_thread(row: &AssistantConversation) -> bool {
     row.guild_run_id.is_some()

@@ -108,6 +108,10 @@ pub(super) async fn claim(
     {
         return Err(invalid());
     }
+    let Some(_claim) = state.shutdown.background() else {
+        defer(db, row, Duration::ZERO).await?;
+        return Ok(None);
+    };
     // The kit accepts precisely 201, including on same-key recovery.
     let briefing = match agent(row, directory)?
         .claim_work_item(&ws, &item, &request, &row.id)
@@ -136,6 +140,7 @@ pub(super) async fn claim(
         end(db, row, "invalid_claim").await?;
         return Ok(None);
     }
+    let earlier = usage::earlier(db, row, &briefing).await?;
     let input = input::briefing(&briefing);
     let sealed = store::seal(state, row, "briefing", &input).await?;
     let initial = row.sent_at.ok_or_else(invalid)?.to_chrono()
@@ -145,6 +150,9 @@ pub(super) async fn claim(
             db,
             row,
             doc! {"phase":"held","run_id":r.id.as_str(),"fence":r.fence.0 as i64,
+            "earlier_usage":bson::to_bson(&earlier).map_err(|_|invalid())?,
+            "creator_hash":input::creator_hash(&w.created_by),
+            "parent_hash":w.parent_id.as_ref().map(|id|super::super::routing::digest(id.as_str())),
             "sealed":sealed,"remote_until":DateTime::from_chrono(initial)},
         )
         .await?,
@@ -306,13 +314,13 @@ enum Finish {
     Submit(Submit),
     Fail(Fail),
     Release(Release),
+    Pause(Pause),
 }
 
 fn failure(code: &str, usage: Option<Usage>) -> Finish {
     let message = match code {
         "confirmation_required" => "This work needed your confirmation. The action was not taken.",
         "timeout" => "This work reached its time limit.",
-        "turn_lost" => "This work was interrupted. Execution was not repeated.",
         _ => "This work could not be completed safely.",
     };
     Finish::Fail(Fail {
@@ -336,39 +344,66 @@ pub(super) async fn settle(
     }
     turn::cleanup(db, row).await?;
     let usage = usage::snapshot(db, row).await?;
-    let intent = match reason {
-        Some("shutdown" | "capacity") => Finish::Release(Release {
-            reason: "Worker unavailable".into(),
-            counts: false,
+    let stop = match reason {
+        Some("turn_lost" | "shutdown") if row.admitted_at.is_some() => {
+            recovery::guarded(db, row).await?
+        }
+        Some(recovery::ACTIONS) => Some(recovery::ACTIONS),
+        Some(recovery::LIMIT) => Some(recovery::LIMIT),
+        _ => None,
+    };
+    let intent = if let Some(stop) = stop {
+        recovery::require_ready(db).await?;
+        // Permanent failure would close the item. Only the person can
+        // authorize a fresh attempt here. This runtime never sends Resume.
+        let message = if stop == recovery::ACTIONS {
+            "This work was interrupted after it started taking actions. Check what happened, then resume the work to start it again."
+        } else {
+            "This work was interrupted too many times. Resume the work to start it again."
+        };
+        Finish::Pause(Pause {
+            until: WaitFor::Authorization {
+                reason: message.into(),
+                url: None,
+            },
             continuation: None,
             usage,
-        }),
-        Some(code) => failure(code, usage),
-        None => {
-            let result = engine::post_turn_reply(
-                db,
-                &row.user_id,
-                row.conversation_id.as_deref().ok_or_else(invalid)?,
-                row.turn_id.as_deref().ok_or_else(invalid)?,
-            )
-            .await?;
-            if let Some(reply) = result.filter(|r| {
-                r.status == "completed"
-                    && !r.text.trim().is_empty()
-                    && r.text.chars().count() <= limits::MAX_SUMMARY_CHARS
-                    && !crate::services::assistant_team_service::looks_secret(&r.text)
-            }) {
-                Finish::Submit(Submit {
-                    result: Submission {
-                        summary: reply.text,
-                        output: None,
-                    },
-                    artifacts: vec![],
-                    usage,
-                    continuation: None,
-                })
-            } else {
-                failure("turn_failed", usage)
+        })
+    } else {
+        match reason {
+            Some("shutdown" | "capacity" | "turn_lost") => Finish::Release(Release {
+                reason: "Worker unavailable".into(),
+                counts: false,
+                continuation: None,
+                usage,
+            }),
+            Some(code) => failure(code, usage),
+            None => {
+                let result = engine::post_turn_reply(
+                    db,
+                    &row.user_id,
+                    row.conversation_id.as_deref().ok_or_else(invalid)?,
+                    row.turn_id.as_deref().ok_or_else(invalid)?,
+                )
+                .await?;
+                if let Some(reply) = result.filter(|r| {
+                    r.status == "completed"
+                        && !r.text.trim().is_empty()
+                        && r.text.chars().count() <= limits::MAX_SUMMARY_CHARS
+                        && !crate::services::assistant_team_service::looks_secret(&r.text)
+                }) {
+                    Finish::Submit(Submit {
+                        result: Submission {
+                            summary: reply.text,
+                            output: None,
+                        },
+                        artifacts: vec![],
+                        usage,
+                        continuation: None,
+                    })
+                } else {
+                    failure("turn_failed", usage)
+                }
             }
         }
     };
@@ -380,7 +415,10 @@ pub(super) async fn settle(
         filter.extend(store::live(&row.id, row.epoch, row.generation));
     }
     let stored = jobs(db)
-        .find_one_and_update(filter, doc! {"$set":{"phase":"finishing","sealed":sealed}})
+        .find_one_and_update(
+            filter,
+            doc! {"$set":{"phase":"finishing","sealed":sealed,"restart_pause":stop.is_some()}},
+        )
         .return_document(mongodb::options::ReturnDocument::After)
         .await?
         .ok_or_else(invalid)?;
@@ -413,6 +451,7 @@ pub(super) async fn finish(state: &AppState, db: &Database, row: &Run) -> AppRes
             }
             client.submit_run(&held, submit, &key).await
         }
+        Finish::Pause(pause) => client.pause_run(&held, pause, &key).await,
         Finish::Fail(fail) => client.fail_run(&held, fail, &key).await,
         Finish::Release(release) => client.release_run(&held, release, &key).await,
     };
@@ -421,6 +460,7 @@ pub(super) async fn finish(state: &AppState, db: &Database, row: &Run) -> AppRes
             let reason = match &action {
                 Finish::Submit(_) => "submitted",
                 Finish::Release(_) => "released",
+                Finish::Pause(_) => "restart_required",
                 Finish::Fail(f) => &f.failure.code,
             };
             end(db, row, reason).await

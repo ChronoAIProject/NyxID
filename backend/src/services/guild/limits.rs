@@ -15,6 +15,7 @@ pub(super) const MAX_DEPTH: u32 = 3;
 pub(super) const CHILDREN_PER_PARENT: u32 = 4;
 pub(super) const DESCENDANTS_PER_ROOT: u32 = 12;
 pub(super) const STARTS_PER_ROOT: u32 = 16;
+pub(super) const MAX_AUTOMATIC_REPEATS: u32 = 2;
 pub(super) const STARTS_PER_HOUR: u32 = 30;
 pub(super) const STARTS_PER_DAY: u32 = 300;
 pub(super) const ACTIVE_PER_OWNER: u32 = 3;

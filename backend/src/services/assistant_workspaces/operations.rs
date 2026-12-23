@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use guild_client::contract::{
     ask::{Answer, AnswerAsk, AskBody, AskState, Choice, Verdict},
-    common::{Actor, Assignee, Page, Party, Revision, Timestamp},
+    common::{Actor, Assignee, Fence, Page, Party, Revision, Timestamp},
     ids::{
         AgentId, AskId, CommentId, DepartmentId, GuidanceId, MemberId, RunId, RuntimeId,
         WorkItemId, WorkspaceId,
@@ -13,7 +13,7 @@ use guild_client::contract::{
     operation::{Method, OPERATIONS, Repeat},
     org::{CreateWorkspace, Lifecycle, Owner, Role, UpdateWorkspace},
     runtime::{AgentAccess, AgentOwner, AgentState, DeliveryState, Scope},
-    work::{Assign, Close, CloseAs, CreateComment, CreateWorkItem, Hold, RunState},
+    work::{Assign, Close, CloseAs, CreateComment, CreateWorkItem, Hold, Resume, RunState},
 };
 use reqwest::{RequestBuilder, StatusCode, header};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -187,6 +187,10 @@ enum Action {
         invitation: invitations::Id,
         token: zeroize::Zeroizing<String>,
     },
+    Resume {
+        item: WorkItemId,
+        run: RunId,
+    },
     Cancel {
         item: WorkItemId,
         reason: String,
@@ -283,6 +287,10 @@ struct Item {
     parent_open: Option<bool>,
     assignee: Option<Assignee>,
     waiting_for: Option<Waiting>,
+    #[serde(skip_serializing)]
+    fence: Option<Fence>,
+    #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
+    resume_run: Option<RunId>,
     holds: Vec<Hold>,
     blocked_by: Vec<WorkItemId>,
     acceptance_criteria: Vec<String>,
@@ -571,6 +579,35 @@ async fn directory(state: &AppState, person: Person) -> Result<Value> {
     Ok(result)
 }
 
+// Only a person viewing this exact item can learn the paused run. Never
+// accept an early resume against a running turn, or infer a pause from text.
+async fn detail(state: &AppState, ws: &WorkspaceId, id: &WorkItemId, bytes: &[u8]) -> Result<Item> {
+    let mut item = parse::<Item>(bytes)?;
+    if &item.id != id {
+        return Err(Error::Unavailable);
+    }
+    if item.status == Status::Waiting
+        && item
+            .waiting_for
+            .as_ref()
+            .is_some_and(|w| w.kind == "authorization")
+        && let Some(fence) = item.fence.and_then(|f| i64::try_from(f.0).ok())
+    {
+        let row = state
+            .db
+            .collection::<bson::Document>(crate::models::guild_run::COLLECTION_NAME)
+            .find_one(
+                bson::doc! {"workspace_id":ws.as_str(),"item":id.as_str(),"fence":fence,
+                "restart_pause":true},
+            )
+            .projection(bson::doc! {"run_id":1})
+            .await
+            .map_err(|_| Error::Unavailable)?;
+        item.resume_run = row.and_then(|d| d.get_str("run_id").ok()?.to_owned().try_into().ok());
+    }
+    Ok(item)
+}
+
 pub(crate) async fn read(state: &AppState, person: Person, query: Read) -> Result<Value> {
     person.admit(state).await?;
     let Read {
@@ -627,7 +664,7 @@ pub(crate) async fn read(state: &AppState, person: Person, query: Read) -> Resul
             };
             request.request = request
                 .request
-                .query(&[(field, item.ok_or(Error::Invalid)?)]);
+                .query(&[(field, item.as_ref().ok_or(Error::Invalid)?)]);
         }
     }
     let bytes = request.send(state, person).await?;
@@ -652,7 +689,13 @@ pub(crate) async fn read(state: &AppState, person: Person, query: Read) -> Resul
         View::Connections => page::<Connection>(&bytes),
         View::Work | View::Parts => page::<Item>(&bytes),
         View::Item => {
-            let mut detail: Item = parse(&bytes)?;
+            let mut detail = detail(
+                state,
+                workspace.as_ref().ok_or(Error::Invalid)?,
+                item.as_ref().ok_or(Error::Invalid)?,
+                &bytes,
+            )
+            .await?;
             if let Some(id) = &detail.department_id {
                 detail.leader =
                     leader(state, person, workspace.as_ref().ok_or(Error::Invalid)?, id)
@@ -884,6 +927,22 @@ pub(crate) async fn change(state: &AppState, person: Person, change: Change) -> 
                 mentions: vec![],
             })?,
         ),
+        Action::Resume { item, run } => {
+            let bytes = call(state, "getWorkItem", ws, Some(&item), None)?
+                .send(state, person)
+                .await?;
+            let current = detail(state, ws.ok_or(Error::Invalid)?, &item, &bytes).await?;
+            if current.resume_run.as_ref() != Some(&run) {
+                return Err(Error::Changed);
+            }
+            (
+                call(state, "resumeWorkItem", ws, Some(&item), None)?,
+                value(Resume {
+                    run_id: Some(run),
+                    note: String::new(),
+                })?,
+            )
+        }
         Action::Cancel { item, reason } => (
             call(state, "closeWorkItem", ws, Some(&item), None)?,
             value(Close {

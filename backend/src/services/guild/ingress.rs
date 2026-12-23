@@ -8,7 +8,8 @@ use guild_client::{
     contract::{
         common::{Sequence, Timestamp},
         event::{ActorType, EVENT_TYPES, EventBody, JsonMediaType, SCHEMA_BASE, SpecVersion},
-        ids::{DeliveryId, EventId, WorkItemId, WorkspaceId},
+        ids::{DeliveryId, EventId, MemberId, WorkItemId, WorkspaceId},
+        lifecycle::{Cause, Status},
         request::Received,
         signing::{ID_HEADER, SIGNATURE_HEADER, TIMESTAMP_HEADER},
     },
@@ -136,7 +137,22 @@ fn validate(
             _ => false,
         };
         let effect = match &event {
-            Received::Known(event) => Effect::new(&event.body, reconcile),
+            Received::Known(event) => {
+                let mut effect = Effect::new(&event.body, reconcile);
+                if let EventBody::WorkItemMoved(m) = &event.body
+                    && m.cause == Cause::Resume
+                    && m.from == Status::Waiting
+                    && m.work_item.status == Status::Queued
+                    && e.actortype == ActorType::Member
+                    && e.actorid
+                        .clone()
+                        .is_some_and(|id| MemberId::try_from(id).is_ok())
+                    && let Some(route) = &mut effect.route
+                {
+                    route.member_resume = true;
+                }
+                effect
+            }
             _ => Effect::default(),
         };
         let event_type = match event {

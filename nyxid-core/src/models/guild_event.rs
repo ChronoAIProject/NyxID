@@ -22,6 +22,8 @@ pub struct Route {
     pub run: Option<String>,
     pub fence: Option<i64>,
     pub lost: bool,
+    pub member_resume: bool,
+    pub authorization_pause: bool,
     pub revision: Option<i64>,
     pub guidance: Option<String>,
     pub requester: bool,

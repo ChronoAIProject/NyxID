@@ -2459,8 +2459,11 @@ bandwidth measurements are in [validation and measurements](../MACHINE_NODES.md#
 marker. Ordinary admission rejects marked executions. The dedicated key
 requires a live [worker lease](14-guild.md#worker-leases-and-input) and
 current sharing authority. A workspace marker never supplies a schedule claim.
-Internal steering binds the active session and response and records untrusted
-input as an event. Public steering still requires a first-party person.
+Internal steering binds the active session and response and records workspace
+input as an event. The [workspace worker](14-guild.md#worker-leases-and-input)
+distinguishes requester corrections from colleague information and handles
+interruption recovery on a fresh claim. Public steering still requires a
+first-party person.
 A [return to the creator](14-guild.md#work-and-return-routing) uses the
 original chat and a separate event admission. Its callback allows only
 stateless model generation with tools disabled. An owner message during

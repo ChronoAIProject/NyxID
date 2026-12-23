@@ -879,7 +879,9 @@ The directory also offers personal creation and organization creation for the
 organizations returned by the receiver. Effective role and state guide the
 controls. Viewers have read-only access. Only admins and owners see People
 and Settings. An open question or review offers a response to its recipient.
-The receiver enforces each action. A refusal explains the reason and refreshes
+A [restart pause](14-guild.md#assistant-workspaces) offers **Resume work**
+with a warning that earlier actions can repeat. A new pause requires a new
+confirmation. The receiver enforces each action. A refusal explains the reason and refreshes
 the view. Before assigning an agent the
 form identifies the payer. The organization pays for its own agents, and an
 agent's personal owner pays for theirs. The page never displays platform
@@ -900,7 +902,8 @@ the person's own NyxBot and personal specialists. Organization agents on
 the board are available for assignment under the receiver's access rules.
 
 The originator, department leader or a workspace administrator can start
-backlog work or restart failed work with no closed parent. An open decision
+backlog work or restart failed work with no closed parent. Start again and
+Resume both warn that actions the agent already took may repeat. An open decision
 offers only its supplied choices. Reassignment and routing require a worker.
 [Planning and invitation rules](14-guild.md#planning-and-invitations) apply.
 

@@ -30,6 +30,7 @@ const keys: string[] = [];
 let role: string;
 const member = "mem_00000000000000000000000000";
 let status: string;
+let pausedRun: string | undefined;
 let actions: unknown[];
 let recipient: string;
 let askKind: string;
@@ -68,6 +69,7 @@ beforeEach(() => {
   keys.length = 0;
   role = "member";
   status = "queued";
+  pausedRun = undefined;
   recipient = member;
   askKind = "review";
   worker = false;
@@ -114,7 +116,8 @@ beforeEach(() => {
     if (view === "invitations") return Response.json({items:[link]});
     if (view === "connections" && worker) return Response.json({items:[{runtime_id:agent.runtime_id, delivery_state:"healthy", scopes:["work_create","work_perform","agents_manage"]}]});
     if (view === "workspace") return Response.json({...place,nyxid_runtime:agent.runtime_id,spend_unit:"credit"});
-    if (view === "item") return Response.json({ ...entry, status, ...planning });
+    if (view === "item") return Response.json({ ...entry, status, ...planning, resume_run: pausedRun,
+      waiting_for: pausedRun ? { type: "authorization", reason: "Work was interrupted" } : undefined });
     if (view === "questions") return Response.json({ items: [{
       id: "ask_00000000000000000000000000", state: "open", from: agent.owner, to: { type: "member", id: recipient },
       body: { kind: askKind, options, text: askKind === "question" ? "Ready?" : undefined },
@@ -155,6 +158,8 @@ it("separates directory answers when the account changes", async () => {
 
 it("leaves untrusted content as text and makes a viewer read-only", async () => {
   role = "viewer";
+  status = "waiting";
+  pausedRun = "run_00000000000000000000000001";
   location.item = item;
   show();
   expect(await screen.findByText(entry.goal)).toBeVisible();
@@ -162,6 +167,26 @@ it("leaves untrusted content as text and makes a viewer read-only", async () => 
   expect(screen.queryByText("Add comment")).toBeNull();
   expect(screen.queryByText("Cancel work")).toBeNull();
   expect(screen.queryByText("Accept result")).toBeNull();
+  expect(screen.queryByText("Resume work")).toBeNull();
+});
+
+it("confirms a deliberate restart for the exact interrupted run and clears a stale confirmation", async () => {
+  const user = userEvent.setup();
+  location.item = item;
+  status = "waiting";
+  pausedRun = "run_00000000000000000000000001";
+  show();
+  const resume = { name: "Resume work" };
+  await user.click(await screen.findByRole("button", resume));
+  expect(screen.getByRole("dialog")).toHaveTextContent("Starting again may repeat those actions");
+  expect(actions).toHaveLength(0);
+  pausedRun = "run_00000000000000000000000002";
+  await act(() => client.invalidateQueries());
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  expect(actions).toHaveLength(0);
+  await user.click(await screen.findByRole("button", resume));
+  await user.click(within(screen.getByRole("dialog")).getByRole("button", resume));
+  await waitFor(() => expect(actions).toEqual([{ kind: "resume", item, run: pausedRun }]));
 });
 
 it("shows the organization payer and keeps a single action key on retry", async () => {
@@ -343,6 +368,9 @@ it.each(["failed","backlog"])("starts %s work for its originator with the same i
   const title = state === "failed" ? "Start again" : "Start work";
   await user.click(await screen.findByRole("button",{name:title}));
   const dialog = within(screen.getByRole("dialog"));
+  const warning = dialog.queryByText("Check what the agent already did. Starting again may repeat those actions.");
+  if (state === "failed") expect(warning).toBeVisible();
+  else expect(warning).toBeNull();
   expect(dialog.getByText(/organization pays/)).toBeVisible();
   await user.click(dialog.getByRole("button",{name:title}));
   await waitFor(() => expect(actions).toEqual([{kind:"start",item}]));

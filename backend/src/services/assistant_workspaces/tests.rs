@@ -1244,3 +1244,69 @@ async fn connecting_requires_worker_support_and_never_edits_a_listed_runtime() {
     }
     readiness::stop_test_replica(&state.db).await;
 }
+
+#[tokio::test]
+async fn resume_requires_the_exact_interrupted_assignment_and_uses_the_person() {
+    let server = MockServer::start().await;
+    let (state, auth) = fixture(&server.uri()).await;
+    let person = Person::authenticated(&auth).unwrap();
+    let item = format!("/v1/workspaces/{WS}/work-items/{ITEM}");
+    let run = "run_00000000000000000000000001";
+    let different = "run_00000000000000000000000002";
+    let key = Uuid::new_v4();
+    Mock::given(method("GET"))
+        .and(path(&item))
+        .respond_with(ResponseTemplate::new(200).set_body_json(
+            json!({"id":ITEM,"key":"P-1","title":"Test","goal":"Test","status":"waiting","originator":"mem_00000000000000000000000000",
+            "waiting_for":{"type":"authorization","reason":"Check what happened"},
+            "holds":[],"blocked_by":[],"acceptance_criteria":[],"fence":7,"resume_run":different}),
+        ))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path(format!("{item}/resume")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"id":ITEM})))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let query =
+        || serde_json::from_value(json!({"view":"item","workspace":WS,"item":ITEM})).unwrap();
+    let request = |id: &str| {
+        serde_json::from_value(
+            json!({"workspace":WS,"key":key,"action":{"kind":"resume","item":ITEM,"run":id}}),
+        )
+        .unwrap()
+    };
+    let first = operations::read(&state, person, query()).await.unwrap();
+    assert!(first.get("resume_run").is_none() && first.get("fence").is_none());
+    assert!(matches!(
+        operations::change(&state, person, request(run)).await,
+        Err(operations::Error::Changed)
+    ));
+    state
+        .db
+        .collection::<bson::Document>(crate::models::guild_run::COLLECTION_NAME)
+        .insert_one(doc! {
+        "workspace_id":WS,"item":ITEM,"fence":7_i64,"run_id":run,"restart_pause":true})
+        .await
+        .unwrap();
+    let next = operations::read(&state, person, query()).await.unwrap();
+    assert_eq!(next["resume_run"], run);
+    assert!(matches!(
+        operations::change(&state, person, request(different)).await,
+        Err(operations::Error::Changed)
+    ));
+    operations::change(&state, person, request(run))
+        .await
+        .unwrap();
+    let calls = server.received_requests().await.unwrap();
+    let sent = calls.last().unwrap();
+    assert_eq!(sent.headers["idempotency-key"], key.to_string());
+    assert!(!sent.headers.contains_key("acting-as"));
+    assert!(sent.headers.contains_key("authorization"));
+    assert_eq!(
+        sent.body_json::<Value>().unwrap(),
+        json!({"run_id":run,"note":""})
+    );
+    state.db.drop().await.unwrap();
+}

@@ -221,11 +221,15 @@ pub(super) async fn enabled(db: &Database, owner: &str) -> AppResult<bool> {
 }
 
 pub(super) async fn ready(db: &Database) -> AppResult<bool> {
+    capability_ready(db, READINESS).await
+}
+
+pub(super) async fn capability_ready(db: &Database, capability: &str) -> AppResult<bool> {
     #[cfg(test)]
     if TEST_READY.try_with(|_| ()).is_ok() {
         return Ok(true);
     }
-    match security_readiness_service::require_serving(db, READINESS).await {
+    match security_readiness_service::require_serving(db, capability).await {
         Ok(()) => Ok(true),
         Err(AppError::SecurityReadinessUnavailable) => Ok(false),
         Err(error) => Err(error),
