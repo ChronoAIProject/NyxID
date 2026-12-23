@@ -1,4 +1,5 @@
 //! Per-process HTTP series. Only first admission of a label pair can grow the registry.
+use axum::http::StatusCode;
 use std::{
     cell::Cell,
     collections::BTreeMap,
@@ -9,6 +10,12 @@ use std::{
     },
     time::Duration,
 };
+
+// Record one disjoint bin per response. Only the scrape builds cumulative buckets.
+const HEADER_BOUNDS_MS: [u64; 14] = [
+    5, 10, 25, 50, 100, 200, 300, 500, 1_000, 2_000, 5_000, 10_000, 30_000, 60_000,
+];
+const HEADER_HISTOGRAM: &str = "nyxid_http_response_header_seconds";
 
 const MAX_SERIES: usize = 1_000;
 const EXACT_SERIES: usize = 900;
@@ -108,6 +115,10 @@ impl Requests {
                 .unwrap();
             }
         }
+        writeln!(text, "# HELP {HEADER_HISTOGRAM} Seconds from admission to response headers.\n# TYPE {HEADER_HISTOGRAM} histogram").unwrap();
+        for counters in &series {
+            counters.render_header_histogram(text);
+        }
     }
 }
 
@@ -120,8 +131,37 @@ struct Counters {
     large_bodies_total: AtomicU64,
     requests_total: AtomicU64,
     responses_total: AtomicU64,
+    client_errors_total: AtomicU64,
+    too_many_requests_total: AtomicU64,
     server_errors_total: AtomicU64,
+    header_bins: [AtomicU64; HEADER_BOUNDS_MS.len() + 1],
     response_header_microseconds_total: AtomicU64,
+}
+
+impl Counters {
+    fn render_header_histogram(&self, text: &mut String) {
+        let labels = &self.labels;
+        let mut count = 0;
+        for (ms, bin) in HEADER_BOUNDS_MS.iter().zip(&self.header_bins) {
+            count += bin.load(Relaxed);
+            let seconds = *ms as f64 / 1000.0;
+            writeln!(
+                text,
+                r#"{HEADER_HISTOGRAM}_bucket{{{labels},le="{seconds}"}} {count}"#
+            )
+            .unwrap();
+        }
+        // Derive +Inf and _count from the same scan even when new responses arrive.
+        count += self.header_bins[HEADER_BOUNDS_MS.len()].load(Relaxed);
+        let sum = self.response_header_microseconds_total.load(Relaxed) as f64 / 1_000_000.0;
+        writeln!(
+            text,
+            r#"{HEADER_HISTOGRAM}_bucket{{{labels},le="+Inf"}} {count}"#
+        )
+        .unwrap();
+        writeln!(text, "{HEADER_HISTOGRAM}_sum{{{labels}}} {sum}").unwrap();
+        writeln!(text, "{HEADER_HISTOGRAM}_count{{{labels}}} {count}").unwrap();
+    }
 }
 
 type Family = (
@@ -130,7 +170,7 @@ type Family = (
     &'static str,
     fn(&Counters) -> &AtomicU64,
 );
-const FAMILIES: [Family; 8] = [
+const FAMILIES: [Family; 10] = [
     (
         "requests_in_flight",
         "gauge",
@@ -165,6 +205,18 @@ const FAMILIES: [Family; 8] = [
         |c| &c.responses_total,
     ),
     (
+        "client_errors_total",
+        "counter",
+        "Responses with HTTP 4xx status, including 429.",
+        |c| &c.client_errors_total,
+    ),
+    (
+        "too_many_requests_total",
+        "counter",
+        "Responses with HTTP 429 status.",
+        |c| &c.too_many_requests_total,
+    ),
+    (
         "server_errors_total",
         "counter",
         "Responses with HTTP 5xx status.",
@@ -189,11 +241,18 @@ tokio::task_local! {
 }
 
 impl InFlight {
-    pub(crate) fn response(&self, elapsed: Duration, server_error: bool) {
+    pub(crate) fn response(&self, elapsed: Duration, status: StatusCode) {
         self.counters.responses_total.fetch_add(1, Relaxed);
-        if server_error {
+        if status.is_client_error() {
+            self.counters.client_errors_total.fetch_add(1, Relaxed);
+            if status == StatusCode::TOO_MANY_REQUESTS {
+                self.counters.too_many_requests_total.fetch_add(1, Relaxed);
+            }
+        } else if status.is_server_error() {
             self.counters.server_errors_total.fetch_add(1, Relaxed);
         }
+        let bin = HEADER_BOUNDS_MS.partition_point(|&ms| elapsed > Duration::from_millis(ms));
+        self.counters.header_bins[bin].fetch_add(1, Relaxed);
         self.counters
             .response_header_microseconds_total
             .fetch_add(elapsed.as_micros() as u64, Relaxed);
