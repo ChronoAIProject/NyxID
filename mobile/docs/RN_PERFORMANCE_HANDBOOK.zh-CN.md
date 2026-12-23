@@ -27,6 +27,12 @@ Android vitals 和 Apple 的平台报告各有分发、用户共享设置和聚�
 - **计时**从平台提供的原生启动时点出发，在同一单调时钟下记录间隔。Android 可在上述条件成立时调用 `reportFullyDrawn`，由 Macrobenchmark 读取 TTFD；iOS 用启动指标加业务 signpost。只拿得到 JS 计时的版本可以报告“JS 初始化到可输入”。后台恢复用后台到前台的真实转换单列，排除权限弹窗、控制中心造成的短暂失焦。
 - **项目排查点**依次观察域配置、字体、会话恢复、导航和首屏就绪。现有字体等待有 8 秒兜底，可记录触发次数。完成启动才能发出的业务事件会漏掉中途退出、无响应或崩溃的启动，读图时并排看平台启动与稳定性数据。[Android 启动定义](https://developer.android.google.cn/topic/performance/vitals/launch-time?hl=zh-cn) · [Apple 启动耗时](https://developer.apple.com/documentation/xcode/reducing-your-app-s-launch-time) · [NyxID 字体和启动流程](https://github.com/ChronoAIProject/NyxID/blob/9e25a66955abe4a0d8d685392fb4b60d77292e55/mobile/src/app/App.tsx)
 
+#### 返回用户的冷启动到首字符
+
+使用目标提交编译的原生应用及内嵌优化 Hermes bundle。固定设备和系统版本、已登录测试账号、本机 Keychain、域配置和网络条件，使用可独占的测试主机。测量前记录样本数、版本交替顺序和超时窗口。复现交替对比时，每个版本保留 20 次启动。每次结束应用进程，保留登录状态，由系统桌面图标重新打开。使用同一单调时钟记录系统接收启动点击的时间，随后点击真实聊天输入框，输入一个测试字符并读取输入框中的该字符。布局完成和首字符读回分别计量。
+
+逐次保留构建版本、交互时间、结果和超时。同步记录主机负载、swap 和其他编译或模拟器进程。按全部尝试判定中位数 ≤ 2 秒、P90 ≤ 3 秒，P90 使用最近秩，超时排在已完成样本之后。分位落在超时样本时标记为删失，同时记录完成数和两道阈值内完成的次数。 [iOS 原生注册分类器验证](../README.md#expo-module-registration)
+
 ### 掉帧和点击反馈
 
 60 Hz 屏幕两帧约隔 16.7 ms，120 Hz 约隔 8.3 ms，设备也可能动态调整刷新率。平均 FPS 可能几乎不动，用户仍能感觉到键盘弹出的一瞬间卡住。Android 的 Macrobenchmark FrameTimingMetric 可按每帧实际截止时间记录超时，优先看慢帧占比、超时长度和连续慢帧。iOS 看动画 hitch time ratio，即动画停顿时间相对于观测动画时间的比例，保留工具显示的单位。两种定义分别画图。[Android 帧指标](https://developer.android.google.cn/topic/performance/benchmarking/macrobenchmark-metrics?hl=zh-cn) · [Apple 响应性分析](https://developer.apple.com/documentation/xcode/analyzing-responsiveness-issues-in-your-shipping-app)
