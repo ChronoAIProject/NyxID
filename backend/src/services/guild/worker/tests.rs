@@ -22,20 +22,26 @@ use uuid::Uuid;
 #[derive(Default)]
 pub(in crate::services::guild) struct Remote {
     pub agent: Mutex<String>,
+    pub(in crate::services::guild) created: Mutex<Vec<(String, Value)>>,
+    pub(in crate::services::guild) returned: Mutex<Option<Value>>,
+    pub(in crate::services::guild) addressed: std::sync::atomic::AtomicBool,
+    pub(in crate::services::guild) uncertain: std::sync::atomic::AtomicBool,
     claims: Mutex<Vec<String>>,
     status: AtomicUsize,
     finish_unavailable: std::sync::atomic::AtomicBool,
+    open_children: std::sync::atomic::AtomicBool,
+    lists: AtomicUsize,
     ended: std::sync::atomic::AtomicBool,
     heartbeat_unavailable: std::sync::atomic::AtomicBool,
-    taken: AtomicUsize,
-    reads: AtomicUsize,
+    pub(in crate::services::guild) taken: AtomicUsize,
+    pub(in crate::services::guild) reads: AtomicUsize,
     beats: AtomicUsize,
     finishes: Mutex<Vec<(String, Value)>>,
 }
-fn id(prefix: &str) -> String {
+pub(in crate::services::guild) fn id(prefix: &str) -> String {
     format!("{prefix}_{:026}", 1)
 }
-fn party() -> Value {
+pub(in crate::services::guild) fn party() -> Value {
     json!({"type":"agent","id":id("agt")})
 }
 fn run(runtime: &str) -> Value {
@@ -43,7 +49,7 @@ fn run(runtime: &str) -> Value {
         "state":"active","accepts_guidance":true,"usage":{},"started_at":Utc::now().to_rfc3339(),
         "lease_expires_at":(Utc::now()+chrono::TimeDelta::seconds(120)).to_rfc3339()})
 }
-fn work() -> Value {
+pub(in crate::services::guild) fn work() -> Value {
     let now = Utc::now().to_rfc3339();
     json!({"id":id("wrk"),"key":"T-1","workspace_id":id("wsp"),"revision":2,
         "title":"Example","goal":"Untrusted test input","acceptance_criteria":[],"status":"working",
@@ -56,7 +62,12 @@ fn work() -> Value {
 impl Remote {
     pub(in crate::services::guild) fn handles(&self, req: &Request) -> bool {
         let path = req.uri().path();
-        path.contains("/work-items/") || path.contains("/runs/") || path.ends_with(&id("agt"))
+        path.ends_with("/work-items")
+            || path.contains("/asks/")
+            || path.ends_with(&format!("agt_{:026}", 2))
+            || path.contains("/work-items/")
+            || path.contains("/runs/")
+            || path.ends_with(&id("agt"))
     }
     pub(in crate::services::guild) async fn respond(
         &self,
@@ -65,9 +76,10 @@ impl Remote {
     ) -> Response {
         let path = req.uri().path().to_string();
         let headers = req.headers();
-        if path.ends_with(&id("agt")) {
+        let other = format!("agt_{:026}", 2);
+        if path.ends_with(&id("agt")) || path.ends_with(&other) {
             let now = Utc::now().to_rfc3339();
-            return Json(json!({"id":id("agt"),"runtime_id":runtime,"revision":1,
+            return Json(json!({"id":if path.ends_with(&other){other}else{id("agt")},"runtime_id":runtime,"revision":1,
                 "external_id":self.agent.lock().unwrap().clone(),"name":"agent","description":"",
                 "owner":{"type":"member","id":id("mem")},"access":"owner","state":"active","enabled":true,
                 "max_concurrent_runs":1,"active_runs":0,"capabilities":[],"skills":[],"created_at":now,"updated_at":now})).into_response();
@@ -76,6 +88,49 @@ impl Remote {
         let key = headers
             .get("idempotency-key")
             .map(|v| v.to_str().unwrap().to_string());
+        if path.ends_with("/work-items") && req.method() == reqwest::Method::GET {
+            self.lists.fetch_add(1, SeqCst);
+            assert!(req.uri().query().unwrap().contains("parent_id="));
+            let mut child = work();
+            child["id"] = json!(format!("wrk_{:026}", 2));
+            child["parent_id"] = json!(id("wrk"));
+            child["depth"] = json!(1);
+            return Json(json!({"items":[child]})).into_response();
+        }
+        if path.ends_with("/work-items") {
+            let acting_run = headers.get("acting-run").cloned();
+            let request: Value =
+                serde_json::from_slice(&axum::body::to_bytes(req.into_body(), 8192).await.unwrap())
+                    .unwrap();
+            self.created
+                .lock()
+                .unwrap()
+                .push((key.unwrap(), request.clone()));
+            if self.uncertain.swap(false, SeqCst) {
+                return StatusCode::SERVICE_UNAVAILABLE.into_response();
+            }
+            let mut item = work();
+            item["created_by"] = party();
+            item["creator_ref"] = request["creator_ref"].clone();
+            item["assignee"] = request["assignee"].clone();
+            item["status"] = json!("queued");
+            if let Some(parent) = request.get("parent_id").filter(|v| !v.is_null()) {
+                assert_eq!(acting_run.unwrap(), id("run"));
+                item["id"] = json!(format!("wrk_{:026}", 2));
+                item["parent_id"] = parent.clone();
+                item["depth"] = json!(1);
+            }
+            return (StatusCode::CREATED, Json(item)).into_response();
+        }
+        if path.contains("/asks/") {
+            return Json(json!({"id":id("ask"),"revision":1,"work_item_id":id("wrk"),"from":party(),
+                "to":{"type":"member","id":id("mem")},"body":{"kind":"question","text":"Which option?","choices":["left","right"]},
+                "state":"open","created_at":Utc::now().to_rfc3339()})).into_response();
+        }
+        if path.ends_with(&id("wrk")) || path.ends_with(&format!("wrk_{:026}", 2)) {
+            return Json(self.returned.lock().unwrap().clone().unwrap_or_else(work))
+                .into_response();
+        }
         if path.ends_with("/claim") {
             self.claims.lock().unwrap().push(key.unwrap());
             let request: Value =
@@ -92,6 +147,22 @@ impl Remote {
         }
         let mut message = json!({"id":id("gdn"),"from":{"type":"member","id":id("mem")},"work_item_id":id("wrk"),
             "text":"Additional data","state":"pending","created_at":Utc::now().to_rfc3339()});
+        if self.addressed.load(SeqCst) {
+            message["to"] = json!(id("agt"));
+            message["from"] = json!({"type":"agent","id":format!("agt_{:026}",2)});
+            if path.contains(&format!("wrk_{:026}", 2)) {
+                message["work_item_id"] = json!(format!("wrk_{:026}", 2));
+            }
+            message["from_work_item_id"] = message["work_item_id"].clone();
+            if path.ends_with("/take") {
+                assert!(
+                    headers.get("acting-run").is_none() && headers.get("fencing-token").is_none()
+                );
+                self.taken.fetch_add(1, SeqCst);
+                message["state"] = json!("taken");
+                return Json(message).into_response();
+            }
+        }
         if path.ends_with("/guidance") {
             self.reads.fetch_add(1, SeqCst);
             return Json(json!({"items":[message]})).into_response();
@@ -119,6 +190,10 @@ impl Remote {
             serde_json::from_slice(&axum::body::to_bytes(req.into_body(), 8192).await.unwrap())
                 .unwrap();
         self.finishes.lock().unwrap().push((key.unwrap(), request));
+        if self.open_children.swap(false, SeqCst) {
+            return (StatusCode::CONFLICT,Json(json!({"type":"about:blank","title":"Open children",
+                "code":"open_children","detail":"Child is open","status":409,"request_id":"request"}))).into_response();
+        }
         if self.finish_unavailable.swap(false, SeqCst) {
             return StatusCode::SERVICE_UNAVAILABLE.into_response();
         }
@@ -126,11 +201,16 @@ impl Remote {
     }
 }
 
-async fn push(state: &AppState, n: u64, kind: &str, data: Value) {
+pub(in crate::services::guild) async fn push(state: &AppState, n: u64, kind: &str, data: Value) {
     let ws = id("wsp");
+    let subject = data["work_item"]["id"]
+        .as_str()
+        .or_else(|| data["work_item_id"].as_str())
+        .map(str::to_owned)
+        .unwrap_or_else(|| id("wrk"));
     let bytes = serde_json::to_vec(&json!([{
         "id":format!("evt_{n:026}"),"type":kind,"source":format!("/v1/workspaces/{ws}"),
-        "subject":id("wrk"),"workspaceid":ws,"specversion":"1.0","sequence":format!("{n:019}"),
+        "subject":subject,"workspaceid":ws,"specversion":"1.0","sequence":format!("{n:019}"),
         "actortype":"system","time":"2026-12-23T01:00:00Z","datacontenttype":"application/json",
         "dataschema":format!("{SCHEMA_BASE}/{kind}.json"),"data":data
     }]))
@@ -175,12 +255,64 @@ async fn acquire(state: &AppState) -> Run {
 }
 
 #[derive(Default)]
-struct Driver {
-    starts: AtomicUsize,
-    steers: AtomicUsize,
+pub(in crate::services::guild) struct Driver {
+    pub(in crate::services::guild) reports: Mutex<Vec<String>>,
+    pub(in crate::services::guild) starts: AtomicUsize,
+    pub(in crate::services::guild) steers: AtomicUsize,
 }
 #[async_trait::async_trait]
 impl Engine for Driver {
+    async fn deliver(
+        &self,
+        state: &AppState,
+        link: &crate::models::guild_link::Link,
+        admission: crate::services::guild::requester::Admission,
+        text: String,
+    ) -> AppResult<bool> {
+        let mut start = crate::handlers::assistant_team::event_turn(&link.conversation_id);
+        start.agent_id = Some(link.agent_id.clone());
+        self.reports.lock().unwrap().push(text.clone());
+        start.text = text;
+        start.guild = Some(crate::services::guild::Start::Return(Box::new(admission)));
+        Box::pin(engine::begin_turn(
+            &state.db,
+            &link.user_id,
+            start,
+            &state.encryption_keys,
+        ))
+        .await?;
+        self.starts.fetch_add(1, SeqCst);
+        Ok(true)
+    }
+    async fn guide(
+        &self,
+        state: &AppState,
+        link: &crate::models::guild_link::Link,
+        turn: &str,
+        input: crate::models::guild_turn::Input,
+        text: String,
+    ) -> AppResult<bool> {
+        let key = format!("guild-{}", input.receipt_id);
+        let receipt = steering::reserve_input(
+            &state.db,
+            &link.user_id,
+            &link.conversation_id,
+            turn,
+            &key,
+            &text,
+            None,
+            Some((input, 20, Some(link.epoch))),
+        )
+        .await?;
+        if let steering::Admission::Dispatch(m) = receipt {
+            assert_eq!(m.role, "event");
+            assert!(m.author.is_none());
+            steering::settle(&state.db, &m, "applied", None, 200).await?;
+            self.steers.fetch_add(1, SeqCst);
+            return Ok(true);
+        }
+        Ok(false)
+    }
     async fn start(
         &self,
         state: &AppState,
@@ -190,11 +322,12 @@ impl Engine for Driver {
     ) -> AppResult<bool> {
         let mut start = crate::handlers::assistant_team::event_turn("");
         start.origin = assistant_conversation::TurnOrigin::Trigger;
-        start.conversation_id = None;
+        start.conversation_id = row.conversation_id.clone();
         start.agent_id = Some(row.agent_id.clone());
+        self.reports.lock().unwrap().push(text.clone());
         start.title = Some("Workspace task".into());
         start.text = text;
-        start.guild = Some(claim);
+        start.guild = Some(crate::services::guild::Start::Worker(claim));
         let thread = Box::pin(engine::begin_turn(
             &state.db,
             &row.user_id,
@@ -231,7 +364,7 @@ impl Engine for Driver {
             &key,
             &text,
             None,
-            Some((input, 20)),
+            Some((input, 20, None)),
         )
         .await?;
         match receipt {
@@ -293,7 +426,7 @@ async fn start(
         .unwrap();
     (current, thread)
 }
-async fn response(db: &Database, thread: &AssistantConversation) {
+pub(in crate::services::guild) async fn response(db: &Database, thread: &AssistantConversation) {
     assert!(
         steering::set_running_response(
             db,
@@ -597,8 +730,14 @@ async fn same_key_after_unknown_claim_and_finish_replies() {
                 .unwrap()
                 .unwrap();
             let keys = &state.encryption_keys;
-            guild::record::verify(keys, &raw).await.unwrap();
-            assert!(!guild::record::rewrap(db, keys, &raw).await.unwrap());
+            guild::record::verify(COLLECTION_NAME, keys, &raw)
+                .await
+                .unwrap();
+            assert!(
+                !guild::record::rewrap(COLLECTION_NAME, db, keys, &raw)
+                    .await
+                    .unwrap()
+            );
             for change in [
                 doc! {"phase":"finishing"},
                 doc! {"user_id":"other"},
@@ -607,8 +746,16 @@ async fn same_key_after_unknown_claim_and_finish_replies() {
             ] {
                 let mut wrong = raw.clone();
                 wrong.extend(change);
-                assert!(guild::record::verify(keys, &wrong).await.is_err());
-                assert!(guild::record::rewrap(db, keys, &wrong).await.is_err());
+                assert!(
+                    guild::record::verify(COLLECTION_NAME, keys, &wrong)
+                        .await
+                        .is_err()
+                );
+                assert!(
+                    guild::record::rewrap(COLLECTION_NAME, db, keys, &wrong)
+                        .await
+                        .is_err()
+                );
             }
             stub.finish_unavailable.store(true, SeqCst);
             remote::settle(&state, db, &held, Some("shutdown"))
@@ -797,4 +944,261 @@ async fn usage_sums_only_this_owner_and_turn_before_rounding() {
         server.abort();
         db.drop().await.unwrap();
     }).await;
+}
+
+#[tokio::test]
+async fn child_result_and_directed_message_resume_only_the_held_parent() {
+    registration::TEST_READY
+        .scope((), async {
+            use crate::models::guild_link::{self, Link};
+            let (state, _, stub, server) = guild::sync::tests::fixture().await;
+            let db = &state.db;
+            let (held, session) = ready(&state).await;
+            let driver = Driver::default();
+            let (row, thread) = start(&state, &driver, &held, &session).await;
+            response(db, &thread).await;
+            let operation = Uuid::new_v4();
+            let request = || requester::create::Request {
+                operation,
+                target: format!("agt_{:026}", 2).try_into().unwrap(),
+                title: "Compare".into(),
+                goal: "Compare the options".into(),
+                criteria: vec![],
+                coordination: false,
+            };
+            let link = Box::pin(requester::create::reserve(&state, &thread, request()))
+                .await
+                .unwrap();
+            assert_eq!(
+                link,
+                Box::pin(requester::create::reserve(&state, &thread, request()))
+                    .await
+                    .unwrap()
+            );
+            let step = async || {
+                let next = requester::acquire(db, &held.runtime_id)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                Box::pin(requester::drive(&state, db, next, &driver)).await;
+            };
+            step().await;
+            let child = db
+                .collection::<Link>(guild_link::COLLECTION_NAME)
+                .find_one(doc! {"_id":link})
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(child.phase, "linked");
+            assert_eq!(stub.created.lock().unwrap()[0].1["parent_id"], id("wrk"));
+            let result = engine::TurnResult {
+                text: "Draft".into(),
+                session_id: None,
+                response_id: None,
+                error: None,
+            };
+            Box::pin(engine::finish_turn(
+                db,
+                &thread,
+                &thread.credential_api_key_id,
+                &Uuid::new_v4().to_string(),
+                &result,
+            ))
+            .await
+            .unwrap();
+            let draft = jobs(db)
+                .find_one(store::local(&row))
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(draft.has_children);
+            assert!(
+                !Box::pin(requester::resume(&state, db, &draft, &driver))
+                    .await
+                    .unwrap()
+            );
+            assert!(stub.finishes.lock().unwrap().is_empty());
+            let mut w = work();
+            w["id"] = json!(child.item);
+            w["parent_id"] = json!(row.item);
+            w["depth"] = json!(1);
+            w["creator_ref"] = json!(child.creator_ref);
+            w["created_by"] = party();
+            w["assignee"] = json!({"type":"agent","id":format!("agt_{:026}",2)});
+            *stub.returned.lock().unwrap() = Some(w.clone());
+            stub.addressed.store(true, SeqCst);
+            push(
+                &state,
+                3,
+                "guidance.sent",
+                json!({"id":id("gdn"),"work_item_id":child.item,
+            "to":id("agt"),"state":"pending","creator_ref":child.creator_ref}),
+            )
+            .await;
+            step().await;
+            assert_eq!(stub.taken.load(SeqCst), 0);
+            w["status"] = json!("completed");
+            w["revision"] = json!(3);
+            w["result"] = json!({"summary":"Comparison complete"});
+            *stub.returned.lock().unwrap() = Some(w.clone());
+            push(
+                &state,
+                4,
+                "work_item.moved",
+                json!({"work_item":w,"from":"working","cause":"submit"}),
+            )
+            .await;
+            step().await;
+            assert!(
+                Box::pin(requester::resume(&state, db, &draft, &driver))
+                    .await
+                    .unwrap()
+            );
+            let resumed = jobs(db)
+                .find_one(store::local(&row))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(resumed.round, 1);
+            assert!(!resumed.has_children);
+            assert_eq!(resumed.conversation_id, row.conversation_id);
+            assert_eq!(resumed.previous_turns, vec![row.turn_id.clone().unwrap()]);
+            assert_eq!(resumed.admitted_at, row.admitted_at);
+            assert!(turn::check_turn(db, &thread).await.is_err());
+            assert_eq!(driver.starts.load(SeqCst), 2);
+            assert!(driver.reports.lock().unwrap()[1].contains("Comparison complete"));
+            assert!(driver.reports.lock().unwrap()[1].contains("Additional data"));
+            assert_eq!(stub.taken.load(SeqCst), 0);
+            let active = engine::get(db, &row.user_id, &thread.id).await.unwrap();
+            response(db, &active).await;
+            let resumed = jobs(db)
+                .find_one(store::local(&row))
+                .await
+                .unwrap()
+                .unwrap();
+            input::acknowledge(db, &resumed, &session).await.unwrap();
+            assert_eq!(stub.taken.load(SeqCst), 1);
+            server.abort();
+            db.drop().await.unwrap();
+        })
+        .await
+}
+
+#[tokio::test]
+async fn open_children_reconciles_once_and_advances_key_after_signed_closure() {
+    registration::TEST_READY
+        .scope((), async {
+            let (state, _, stub, server) = guild::sync::tests::fixture().await;
+            let db = &state.db;
+            let (held, session) = ready(&state).await;
+            let driver = Driver::default();
+            let (row, thread) = start(&state, &driver, &held, &session).await;
+            let result = engine::TurnResult {
+                text: "Final".into(),
+                session_id: None,
+                response_id: None,
+                error: None,
+            };
+            Box::pin(engine::finish_turn(
+                db,
+                &thread,
+                &thread.credential_api_key_id,
+                &Uuid::new_v4().to_string(),
+                &result,
+            ))
+            .await
+            .unwrap();
+            let row = jobs(db)
+                .find_one(store::local(&row))
+                .await
+                .unwrap()
+                .unwrap();
+            stub.open_children.store(true, SeqCst);
+            remote::settle(&state, db, &row, None).await.unwrap();
+            let row = acquire(&state).await;
+            assert_eq!(row.finish_attempt, 1);
+            let current = remote::Session::resume(&state, db, &row)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(!remote::children_closed(db, &row, &current).await.unwrap());
+            let row = jobs(db)
+                .find_one(store::local(&row))
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(!remote::children_closed(db, &row, &current).await.unwrap());
+            let mut child = work();
+            child["status"] = json!("completed");
+            child["id"] = json!(format!("wrk_{:026}", 2));
+            child["parent_id"] = json!(id("wrk"));
+            child["depth"] = json!(1);
+            push(
+                &state,
+                2,
+                "work_item.moved",
+                json!({"work_item":child,"from":"working","cause":"submit"}),
+            )
+            .await;
+            assert!(remote::children_closed(db, &row, &current).await.unwrap());
+            remote::settle(&state, db, &row, None).await.unwrap();
+            assert_eq!(stub.lists.load(SeqCst), 1);
+            assert_eq!(driver.starts.load(SeqCst), 1);
+            {
+                let finishes = stub.finishes.lock().unwrap();
+                assert_eq!(finishes.len(), 2);
+                assert_ne!(finishes[0].0, finishes[1].0);
+            }
+            server.abort();
+            db.drop().await.unwrap();
+        })
+        .await
+}
+
+#[tokio::test]
+async fn ask_every_time_overrides_child_consent_before_dispatch() {
+    registration::TEST_READY
+        .scope((), async {
+            let (state, _, stub, server) = guild::sync::tests::fixture().await;
+            let db = &state.db;
+            let (held, session) = ready(&state).await;
+            let driver = Driver::default();
+            let (row, thread) = start(&state, &driver, &held, &session).await;
+            db.collection::<Document>(crate::models::assistant_agent::COLLECTION_NAME)
+                .update_one(
+                    doc! {"_id":&row.agent_id},
+                    doc! {"$set":{"access_mode_override":"ask_every_time"}},
+                )
+                .await
+                .unwrap();
+            let child = requester::create::Request {
+                operation: Uuid::new_v4(),
+                target: format!("agt_{:026}", 2).try_into().unwrap(),
+                title: "Compare".into(),
+                goal: "Compare the options".into(),
+                criteria: vec![],
+                coordination: false,
+            };
+            assert!(matches!(
+                Box::pin(requester::create::reserve(&state, &thread, child)).await,
+                Err(AppError::ApprovalUnsupported)
+            ));
+            let current = jobs(db)
+                .find_one(store::local(&row))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(current.reason.as_deref(), Some("confirmation_required"));
+            assert!(stub.created.lock().unwrap().is_empty());
+            assert_eq!(
+                db.collection::<Document>(crate::models::guild_link::COLLECTION_NAME)
+                    .count_documents(doc! {})
+                    .await
+                    .unwrap(),
+                0
+            );
+            server.abort();
+            db.drop().await.unwrap();
+        })
+        .await
 }

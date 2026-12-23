@@ -40,7 +40,7 @@ async fn evidence(
         .collection::<UsageMeterRow>(usage_meter::COLLECTION_NAME)
         .find(doc! {
             "billing_owner_id":&row.user_id,"turn_usage.conversation_id":thread,
-            "turn_usage.turn_id":turn,"turn_usage.agent_id":&row.agent_id,
+            "turn_usage.turn_id":{"$in":row.previous_turns.iter().map(String::as_str).chain([turn]).collect::<Vec<_>>()},"turn_usage.agent_id":&row.agent_id,
             "created_at":{"$gte":row.created_at}
         })
         .await?;

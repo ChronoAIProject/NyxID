@@ -15,15 +15,37 @@ pub(crate) async fn admit(
 ) -> AppResult<()> {
     let m = &claim.marker;
     let mut filter = store::live(&m.run_id, m.worker_epoch, m.share_generation);
-    filter.extend(doc! {"phase":"held","agent_id":agent,"user_id":owner,"turn_id":null});
+    filter.extend(doc! {"agent_id":agent,"user_id":owner});
+    let mut update = doc! {"$set":{"phase":"running","conversation_id":thread,"turn_id":turn,"sealed":null,
+    "delivered":&claim.guidance,"inputs":&claim.events,"round":m.round,"has_children":false,"response_started":null}};
+    if m.round == 0 {
+        filter.extend(doc! {"phase":"held","turn_id":null});
+        update.insert("$currentDate", doc! {"admitted_at":true});
+    } else if (1..=limits::SYNTHESIS_ROUNDS).contains(&m.round) {
+        filter.extend(
+            doc! {"phase":"settled","has_children":true,"round":m.round-1,"conversation_id":thread},
+        );
+        let prior = jobs(db)
+            .find_one(filter.clone())
+            .session(&mut *tx)
+            .await?
+            .ok_or_else(invalid)?;
+        let delivered = requester::consume(db, tx, &prior, &claim.children).await?;
+        let receipts = bson::to_bson(&delivered).map_err(|_| invalid())?;
+        update
+            .get_document_mut("$set")
+            .map_err(|_| invalid())?
+            .insert("child_receipts", receipts);
+        update.insert(
+            "$push",
+            doc! {"previous_turns":prior.turn_id.ok_or_else(invalid)?},
+        );
+    } else {
+        return Err(invalid());
+    }
     erasure_admission::fence_in_session(db, owner, tx).await?;
     let row = jobs(db)
-        .find_one_and_update(
-            filter,
-            doc! {"$set":{"phase":"running",
-            "conversation_id":thread,"turn_id":turn,"sealed":null,"delivered":&claim.guidance,
-            "inputs":&claim.events},"$currentDate":{"admitted_at":true}},
-        )
+        .find_one_and_update(filter, update)
         .session(&mut *tx)
         .await?
         .ok_or_else(invalid)?;
@@ -88,6 +110,9 @@ pub(crate) async fn check_turn(db: &Database, row: &AssistantConversation) -> Ap
     let turn = engine::live_turn(row, Utc::now())
         .filter(|t| !t.stop_requested)
         .ok_or_else(invalid)?;
+    if !super::super::execution_thread(row) {
+        return Box::pin(super::super::requester::check_turn(db, row)).await;
+    }
     let m = turn
         .guild
         .as_ref()
@@ -99,7 +124,10 @@ pub(crate) async fn check_turn(db: &Database, row: &AssistantConversation) -> Ap
 /// Latch before any approval or card writer. The same run write conflicts
 /// with transcript settlement. A losing draft cannot become a submission.
 pub(crate) async fn confirmation(db: &Database, chat: &ChatAuthority) -> AppResult<()> {
-    if let Some(m) = &chat.guild {
+    if chat.workspace_report() {
+        return Err(AppError::ApprovalUnsupported);
+    }
+    if let Some(super::super::Authority::Worker(m)) = &chat.guild {
         let filter = execution(
             m,
             &chat.user_id,
@@ -147,7 +175,11 @@ pub(crate) async fn settled(
     Ok(store::share(db, &row).await?.is_some() && !store::revoked(db, &row).await?)
 }
 
-pub(super) async fn latch(db: &Database, row: &Run, reason: &str) -> AppResult<()> {
+pub(in crate::services::guild) async fn latch(
+    db: &Database,
+    row: &Run,
+    reason: &str,
+) -> AppResult<()> {
     let mut filter = store::local(row);
     filter.insert("reason", bson::Bson::Null);
     jobs(db)
@@ -183,7 +215,7 @@ pub(super) async fn cleanup(db: &Database, row: &Run) -> AppResult<()> {
     Ok(())
 }
 
-pub(super) async fn lost(db: &Database, row: &Run) -> AppResult<()> {
+pub(in crate::services::guild) async fn lost(db: &Database, row: &Run) -> AppResult<()> {
     // A terminal signal outranks any in-flight local transition. Persist
     // it before cleanup, including if the model settles in this instant.
     let latest = jobs(db)

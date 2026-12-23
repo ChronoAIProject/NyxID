@@ -16,7 +16,7 @@ must retain their established dimensions during rewrap.
 
 ## Registered fields
 
-The registry has 53 entries for 51 collections, with 53 implemented adapters
+The registry has 54 entries for 52 collections, with 54 implemented adapters
 and 0 Pending entries. Each row lists the exact BSON paths for one adapter.
 A collection may use separate adapters for different fields.
 
@@ -75,6 +75,7 @@ A collection may use separate adapters for different fields.
 | `channel_messages` | `thread_id` | [Discord guest reply handle](../../backend/src/services/channel_guest_access/relay.rs) | Implemented |
 | `gemini_call_signatures` | `signature_encrypted` | [Gemini function-call storage](../../backend/src/services/platform_model_execution/signatures.rs) | Implemented |
 | `guild_runs` | `sealed` | [Workspace assignments](../chat/14-guild.md#worker-leases-and-input) | Implemented |
+| `guild_links` | `sealed` | [Workspace requests](../chat/14-guild.md#work-and-return-routing) | Implemented |
 
 The workspace worker binds each envelope to the row, owner, share generation and briefing or finish purpose. The worker clears it on consumption or termination.
 

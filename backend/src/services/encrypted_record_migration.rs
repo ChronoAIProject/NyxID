@@ -411,6 +411,11 @@ const REGISTRY: &[Entry] = &[
         adapter: Adapter::GuildRun,
         fields: &["sealed"],
     },
+    Entry {
+        collection: "guild_links",
+        adapter: Adapter::GuildRun,
+        fields: &["sealed"],
+    },
 ];
 
 /// Safe control-plane report: no database cursors, record IDs, ciphertext,
@@ -626,6 +631,13 @@ pub async fn status(db: &Database, keys: &EncryptionKeys) -> AppResult<Option<Re
             &row,
             REGISTRY
                 .iter()
+                .map(|entry| (entry.collection, entry.fields)),
+        )?,
+        Some("2358ebeae5a12eed7d75d48ee763e779c2e0157a52674c3f331584e7085b91e7") => project_labels(
+            &row,
+            REGISTRY
+                .iter()
+                .take_while(|entry| entry.collection != "guild_links")
                 .map(|entry| (entry.collection, entry.fields)),
         )?,
         Some("20af054cee07713d2adfb4cf2bb6666bd56eccbea9b5a21ade9691b1edf3e3fa") => project_labels(
@@ -983,7 +995,9 @@ async fn verify(
         Adapter::MetaConsentAssets => {
             Box::pin(super::channel_meta_service::asset_record::verify(keys, row)).await
         }
-        Adapter::GuildRun => Box::pin(super::guild::record::verify(keys, row)).await,
+        Adapter::GuildRun => {
+            Box::pin(super::guild::record::verify(entry.collection, keys, row)).await
+        }
         Adapter::GeminiCallSignature => {
             Box::pin(super::platform_model_execution::signatures::verify(
                 keys, row,
@@ -1188,7 +1202,15 @@ async fn migrate(
             ))
             .await
         }
-        Adapter::GuildRun => Box::pin(super::guild::record::rewrap(db, keys, row)).await,
+        Adapter::GuildRun => {
+            Box::pin(super::guild::record::rewrap(
+                entry.collection,
+                db,
+                keys,
+                row,
+            ))
+            .await
+        }
         Adapter::GeminiCallSignature => {
             Box::pin(super::platform_model_execution::signatures::rewrap(
                 db, keys, row,

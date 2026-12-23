@@ -71,7 +71,7 @@ pub(super) fn local(row: &Run) -> Document {
     "$expr":{"$gt":["$lease_until","$$NOW"]}}
 }
 
-pub(super) fn live(id: &str, epoch: i64, generation: i64) -> Document {
+pub(in crate::services::guild) fn live(id: &str, epoch: i64, generation: i64) -> Document {
     doc! {"_id":id,"epoch":epoch,"generation":generation,"active":true,"revoked":{"$ne":true},"reason":null,
     "$expr":{"$and":[{"$gt":["$lease_until","$$NOW"]},{"$gt":["$remote_until","$$NOW"]},
         {"$gt":["$deadline","$$NOW"]}]}}
@@ -113,9 +113,27 @@ pub(super) async fn defer(db: &Database, row: &Run, delay: Duration) -> AppResul
 }
 
 pub(super) async fn end(db: &Database, row: &Run, reason: &str) -> AppResult<()> {
-    change(db,row,doc!{"active":false,"phase":"ended","reason":reason,"sealed":null,
-        "expires_at":DateTime::from_chrono(Utc::now()+limits::RECEIPT_TTL),"lease_until":null,"due_at":null}).await?;
-    Ok(())
+    let set = doc! {"active":false,"phase":"ended","reason":reason,"sealed":null,
+    "expires_at":DateTime::from_chrono(Utc::now()+limits::RECEIPT_TTL),"lease_until":null,"due_at":null};
+    if !row.has_children && row.round == 0 {
+        change(db, row, set).await?;
+        return Ok(());
+    }
+    transaction_service::run_db_only(db,&(db,row,set),|tx,(db,row,set)|{
+        Box::pin(async move {
+            let mut filter=local(row);
+            filter.insert("phase",&row.phase);
+            if jobs(db).update_one(filter,doc!{"$set":set}).session(&mut *tx).await?.matched_count!=1 {
+                return Err(invalid());
+            }
+            db.collection::<Document>(crate::models::guild_link::COLLECTION_NAME)
+                .update_many(doc!{"parent.run":&row.id,"user_id":&row.user_id},
+                    doc!{"$set":{"phase":"ended","sealed":null,"pending":[],"ack":[],"due_at":null,
+                        "lease_until":null,"expires_at":DateTime::from_chrono(Utc::now()+limits::RECEIPT_TTL)}})
+                .session(tx).await?;
+            Ok(())
+        })
+    }).await
 }
 
 pub(super) async fn share(db: &Database, row: &Run) -> AppResult<Option<Share>> {

@@ -3544,6 +3544,17 @@ pub(crate) async fn start_turn_with_handoff(
     if let Some(watch) = crate::services::async_service_operation::bound(&state.db, &row).await? {
         crate::services::async_service_operation::apply_delivery(&mut row, &watch);
     }
+    if crate::services::guild::requester::report_only(&row) {
+        let saved = row
+            .active_turn
+            .as_ref()
+            .and_then(|t| t.events.first())
+            .and_then(|e| e.reply_to.first())
+            .cloned();
+        if row.channel.is_none() {
+            row.reply_channel = saved
+        }
+    }
     let mut text = engine::turn_input(&row, start);
     if start.origin == crate::models::assistant_conversation::TurnOrigin::Channel
         && let Some(prelude) = Box::pin(super::nyxbot::thread_follow::prelude(state, &row)).await

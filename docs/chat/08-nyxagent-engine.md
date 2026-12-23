@@ -2461,6 +2461,10 @@ requires a live [worker lease](14-guild.md#worker-leases-and-input) and
 current sharing authority. A workspace marker never supplies a schedule claim.
 Internal steering binds the active session and response and records untrusted
 input as an event. Public steering still requires a first-party person.
+A [return to the creator](14-guild.md#work-and-return-routing) uses the
+original chat and a separate event admission. Its callback allows only
+stateless model generation with tools disabled. An owner message during
+that delivery receives `turn_active`.
 
 Scheduled and assistant-webhook work enters the same engine with
 `TurnOrigin::Trigger`, `guest = false` and an internal fenced `TurnClaim`.

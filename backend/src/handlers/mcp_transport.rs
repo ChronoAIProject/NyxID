@@ -3447,6 +3447,12 @@ async fn handle_tools_call_inner(
     billing_egress_permit: crate::services::billing::route_inventory::BillingEgressPermit,
 ) -> Response {
     if let Some(chat) = auth.chat.as_ref() {
+        if chat.workspace_report() {
+            return app_error_to_rpc(
+                request.id.clone(),
+                &crate::errors::AppError::AssistantTurnRequired,
+            );
+        }
         match crate::services::assistant_guest_model_setup::is_setup(
             &state.db,
             &chat.conversation_id,

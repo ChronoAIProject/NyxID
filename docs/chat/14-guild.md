@@ -20,8 +20,10 @@ for the assigned worker. Every supporting replica enforces the stored markers
 and advertises this capability. The normal fleet heartbeat records activation
 after all live generations support it. Direct enables and clearing a deny that
 restores access require serving readiness. Activation leaves the flag off by
-default. Requester delivery, scoped tools and sending need separate capabilities
-when older replicas cannot handle them safely. Keep production off until live
+default. Requester delivery uses `assistant:guild-requester-v1` independently.
+Every replica advertises reader support. Only configured replicas process
+links. Creation and return admission require both capabilities to be serving.
+Scoped tools and sending need separate capabilities. Keep production off until live
 messaging and end-to-end delivery are verified.
 
 Readiness describes the software on each replica. Without valid configuration
@@ -74,8 +76,10 @@ origin, wake and message enums retain their values.
 | `AgentEvent.guild_input` | Durable source and receipt IDs, workspace event and item IDs, plus the creation binding for locally created work. Queued returns and live messages share this format, including steering into a running turn. |
 | `AssistantConversation.guild_continuation` | Last receipt, work item for W20 and number of W19 starts since the last verified human message. This record survives settlement without granting execution authority. |
 
-Ordinary admission and credential resolution reject dedicated threads and
-active workspace execution or delivery, including when live-turn checks are off.
+Ordinary admission rejects dedicated execution threads. An owner sending
+to a chat during delivery gets `turn_active`. Other accounts still see no
+such chat. A report uses only a stateless model callback with tools removed,
+including when ordinary live-turn checks are off.
 Pending references do not give a turn authority. Ordinary events can proceed
 alongside queued workspace input. Queue selection preserves those references and
 ordinary overflow cannot evict them. A return uses a dedicated `Event`
@@ -230,7 +234,19 @@ Record the exact creating conversation and turn before every create. Send
 a fresh opaque random ID as `creator_ref`, stable across retries. Never
 send chat IDs, text or secrets in that field. Only the creating runtime
 receives it back. The local `guild_links` record remains authoritative.
-Without a matching binding there is no chat continuation.
+Without a matching binding there is no chat continuation. The internal
+creation service reserves one intent per source operation before sending.
+It seals the request with the link, owner and generation, retains the same
+key across retries and clears the ciphertext after binding. The owner
+erasure fence serializes reservations. Count the immutable links themselves
+toward four direct children, twelve descendants and depth three. Require
+provable ancestry and reject a repeated ancestor. While children run, keep
+the original claim and heartbeat and release model capacity. Only a terminal
+push for every child admits synthesis on the same execution thread. Charge
+the run budget once and meter all its turns together. A definitive
+`open_children` refusal preserves the lease. List direct children once per
+refusal and wait for their terminal receipts. Re-evaluate submission under
+a fresh key only after closure. Never change the key on an uncertain reply.
 Children return to their held parent. Only the root returns to the original
 chat. Recheck the person, agent, membership, share generation, item access,
 thread binding and saved destination at delivery. Suppress unauthorized
@@ -241,7 +257,12 @@ cancellation or rejection gets one terminal answer.
 W19 permits a continuation only in that conversation, once per event ID,
 on a move to `completed`, `failed`, `canceled`, `rejected` or `waiting`, or
 on `guidance.sent` to that agent. Bound starts between human messages.
-At the limit show the authorized event without starting another turn.
+Use the ordinary event limits of three consecutive starts and twenty starts
+per owner per hour. At either limit append one authorized transcript notice
+without starting another turn. Each link reserves the terminal return
+independently of wait receipts. A newer terminal push supersedes queued waits.
+A question alone cannot start a turn. A wait may show its open questions
+and request a human decision. The agent never answers for the person.
 
 W20 covers turns started by an event and turns receiving one while running.
 Record the source item before delivery. Block fresh roots in this version
@@ -256,3 +277,22 @@ Use the existing steering path for an authorized running response in the
 exact conversation. Otherwise keep a pending receipt for its next eligible
 input boundary. Deduplicate steering against queued consumption. No polling
 or synthetic owner messages.
+
+The receipt transaction saves only references on the link, even for pushes
+arriving before the create reply. A leased consumer checks the returned item,
+creator and lineage, current membership, enabled agent, local grants, person,
+original turn and thread key. A live response on the creating turn or
+its exact active continuation can receive steering. A child message received
+between turns goes into the held parent’s next synthesis. Only response
+acceptance allows an acknowledgement. The local allowance of 200 directed
+messages spans the root and its children.
+An unrelated busy turn defers delivery. An idle continuation consumes one
+metadata-only pending event in the same transaction that binds its turn.
+A full queue leaves the source due. A runtime restart resumes from the link
+and the steering ledger. Never repeat an uncertain dispatch. Take directed
+guidance as its addressed agent without a run after confirmed consumption.
+Commit the receipt with the answer, including interruption or Stop.
+A reporting turn permits stateless text generation with tools disabled.
+It cannot call tools, grant access or create work. Use only
+the saved private transport and binding, never a newer reply preference.
+Deleting the conversation removes its links without canceling external work.

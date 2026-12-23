@@ -8,7 +8,7 @@ pub(super) mod tests;
 mod turn;
 mod usage;
 
-use super::{directory::Directory, limits, registration};
+use super::{directory::Directory, limits, registration, requester};
 use crate::{
     AppState,
     errors::{AppError, AppResult},
@@ -36,14 +36,32 @@ use mongodb::{
     Database,
     bson::{self, DateTime, Document, doc},
 };
+pub(super) use remote::{delay, ends as denied, held};
 use std::{sync::Arc, time::Duration};
 pub(crate) use store::ensure_indexes;
+pub(super) use store::live;
 use store::{change, defer, end, jobs};
 use tokio::sync::broadcast;
 pub(crate) use turn::{admit, authorize, check_turn, confirmation, response_started, settled};
+pub(super) use turn::{latch, lost};
 
 #[async_trait::async_trait]
 pub(crate) trait Engine: Send + Sync {
+    async fn deliver(
+        &self,
+        state: &AppState,
+        link: &crate::models::guild_link::Link,
+        admission: requester::Admission,
+        text: String,
+    ) -> AppResult<bool>;
+    async fn guide(
+        &self,
+        state: &AppState,
+        link: &crate::models::guild_link::Link,
+        turn: &str,
+        input: crate::models::guild_turn::Input,
+        text: String,
+    ) -> AppResult<bool>;
     async fn start(
         &self,
         state: &AppState,
@@ -73,6 +91,10 @@ async fn listen(db: &Database, wake: &Wake) -> AppResult<()> {
         doc!{"$match":{"$or":[
             {"ns.coll":guild_event::COLLECTION_NAME,"operationType":"insert","fullDocument.route":{"$exists":true}},
             {"ns.coll":COLLECTION_NAME,"operationType":"insert"},
+            {"ns.coll":crate::models::guild_link::COLLECTION_NAME,"operationType":"insert"},
+            {"ns.coll":crate::models::guild_link::COLLECTION_NAME,"updateDescription.updatedFields.terminal":true},
+            {"ns.coll":crate::models::guild_link::COLLECTION_NAME,"updateDescription.updatedFields.in_flight":{"$exists":true}},
+            {"ns.coll":crate::models::guild_link::COLLECTION_NAME,"updateDescription.updatedFields.phase":{"$type":"string"}},
             {"ns.coll":COLLECTION_NAME,"updateDescription.updatedFields.reason":{"$type":"string"}},
             {"ns.coll":COLLECTION_NAME,"updateDescription.updatedFields.phase":"settled"},
             {"ns.coll":guild_share::COLLECTION_NAME,"updateDescription.updatedFields.status":{"$exists":true}},
@@ -113,13 +135,33 @@ pub(super) fn spawn(state: AppState, engine: Arc<dyn Engine>) {
         sweep.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut workers=FuturesUnordered::new();
         let mut more=false;
+        let mut returns=FuturesUnordered::new();
+        let mut pending=false;
+        // A push can precede response.created. Retry only due local work
+        // after activity. The regular sweep also covers a missed change.
+        let mut retry=None;
         loop {
             tokio::select! {
                 biased;
                 ()=state.shutdown.intake_stopped()=>break,
                 Some(_)=workers.next(), if !workers.is_empty()=>more=true,
-                _=receiver.recv()=>more=true,
-                _=sweep.tick()=>more=true,
+                Some(_)=returns.next(), if !returns.is_empty()=>{
+                    pending=true;
+                    retry.get_or_insert_with(||tokio::time::Instant::now()+limits::RETURN_RETRY);
+                }
+                ()=async {if let Some(when)=retry {tokio::time::sleep_until(when).await}}, if retry.is_some()=>{
+                    pending=true;
+                    retry=None;
+                }
+                _=receiver.recv()=>{more=true;pending=true;},
+                _=sweep.tick()=>{more=true;pending=true;},
+                result=requester::acquire(&db,&runtime),if pending && returns.len()<limits::MAX_WORKERS=>{
+                    match result {
+                        Ok(Some(link))=>returns.push(Box::pin(requester::drive(&state,&db,link,engine.as_ref()))),
+                        Ok(None)=>pending=false,
+                        Err(_)=>{pending=false; tracing::warn!("Workspace delivery acquisition deferred");}
+                    }
+                }
                 result=store::acquire(&db,&runtime),if more && workers.len()<limits::MAX_WORKERS=>{
                     match result {
                         Ok(Some(row))=>workers.push(Box::pin(process(&state,&db,row,engine.as_ref(),wake.subscribe()))),
@@ -130,6 +172,7 @@ pub(super) fn spawn(state: AppState, engine: Arc<dyn Engine>) {
             }
         }
         while workers.next().await.is_some(){}
+        while returns.next().await.is_some(){}
     });
 }
 
@@ -250,7 +293,7 @@ async fn execute(
             Some("timeout")
         } else if store::share(db, &row).await?.is_none() {
             Some("access_lost")
-        } else if state.shutdown.is_draining() && row.phase != "settled" {
+        } else if state.shutdown.is_draining() && (row.phase != "settled" || row.has_children) {
             Some("shutdown")
         } else if row.phase == "held"
             && elapsed >= chrono::TimeDelta::seconds(limits::CAPACITY_WAIT_SECONDS)
@@ -264,7 +307,22 @@ async fn execute(
         if reason.is_none() && row.phase == "settled" && row.response_started.is_some() {
             input::acknowledge(db, &row, &session).await?;
         }
-        if reason.is_some() || row.phase == "settled" {
+        if reason.is_none() && row.phase == "settled" && row.has_children {
+            match Box::pin(requester::resume(state, db, &row, engine)).await {
+                Ok(true) => {
+                    abandoned = false;
+                    continue;
+                }
+                Err(AppError::AssistantTurnRequired) => {
+                    turn::latch(db, &row, "child_unavailable").await?;
+                    continue;
+                }
+                _ => {}
+            }
+        } else if reason.is_some()
+            || (row.phase == "settled"
+                && (row.finish_attempt == 0 || remote::children_closed(db, &row, &session).await?))
+        {
             return remote::settle(state, db, &row, reason).await;
         }
         let step = async {
