@@ -4,6 +4,20 @@ import { MotionGlobalConfig } from "motion/react";
 // Tests assert final states; Motion still runs exits, at zero duration.
 MotionGlobalConfig.skipAnimations = true;
 
+// React Hook Form checks the native select size to distinguish the browser's
+// initial selection from an edit before mount. happy-dom omits this property.
+if (typeof HTMLSelectElement !== "undefined" && !("size" in HTMLSelectElement.prototype)) {
+  Object.defineProperty(HTMLSelectElement.prototype, "size", {
+    configurable: true,
+    get(this: HTMLSelectElement) {
+      return Number(this.getAttribute("size")) || 0;
+    },
+    set(this: HTMLSelectElement, value: number) {
+      this.setAttribute("size", String(value));
+    },
+  });
+}
+
 // happy-dom 20.x ships a stub `localStorage` without the Storage API
 // methods (it expects a `--localstorage-file` path to enable full
 // persistence). We back it with a plain in-memory map so the tests

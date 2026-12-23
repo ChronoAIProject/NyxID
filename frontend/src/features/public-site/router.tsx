@@ -182,6 +182,15 @@ function PublicPending() {
   useUiTranslation();
   return <p role="status">{translateUi("Loading NyxID…")}</p>;
 }
+// The router reuses a resolved location on mount, including a failed load.
+// Give a failed client-only entry its second attempt before showing Retry.
+export async function loadPublicEntry(router: ReturnType<typeof publicRouter>) {
+  await router.load();
+  if (!router.ssr && router.state.matches.some((match) => match.status === "error")) {
+    await router.invalidate({ sync: true });
+  }
+}
+
 export function publicRouter(
   path?: string,
   readDoc: ReadDoc = async (slug) => {

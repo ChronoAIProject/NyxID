@@ -189,10 +189,8 @@ function Root() {
       // `getMatchedRoutes` is a synchronous, pure matcher (no dependency
       // on the router having loaded yet), so `foundRoute === undefined`
       // is a reliable "this path matches no route" signal here.
-      const pathMatchesRoute = Boolean(
-        router.getMatchedRoutes(path).foundRoute,
-      );
-      if (pathMatchesRoute && !isPublicBrowserEntry(path)) {
+      const [, , foundRoute] = router.getMatchedRoutes(path);
+      if (foundRoute && !isPublicBrowserEntry(path)) {
         preserveTelegramClaimForLogin();
         router.navigate({
           to: "/login",

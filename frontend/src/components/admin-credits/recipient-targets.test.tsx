@@ -84,7 +84,7 @@ function Harness({
     resolver: zodResolver(scheduleFormSchema),
     defaultValues: {
       ...targets,
-      allow_org_transfer:false,
+      allow_org_transfer: false,
       amount_credits: 10,
       recurrence: "monthly",
       expiry: { kind: "never" },
@@ -168,7 +168,11 @@ describe.each([
       screen.getByRole("option", { name: "All billing owners" }),
     );
     if (benefit === "schedule") {
-      expect(screen.getByRole("button", { name: submitLabel })).toBeDisabled();
+      await waitFor(() =>
+        expect(
+          screen.getByRole("button", { name: submitLabel }),
+        ).toBeDisabled(),
+      );
       expect(onSubmit).not.toHaveBeenCalled();
       return;
     }
