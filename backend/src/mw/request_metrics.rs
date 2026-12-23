@@ -52,7 +52,7 @@ fn service(
             let guard = response.as_mut().take_value();
             // Record time to response headers once, even for an empty or streaming body.
             if let Some(guard) = &guard {
-                guard.response(started.elapsed(), result.status().is_server_error());
+                guard.response(started.elapsed(), result.status());
             }
             Ok(result.map(|body| MeasuredBody {
                 guard: guard.filter(|_| !body.is_end_stream()),

@@ -441,8 +441,10 @@ Alert on any exhaustion with
 For mean backoff per capacity refusal, divide the summed rate of wait seconds
 by the summed rate of refusals over the same window and origins.
 
-The listener exposes eight HTTP metrics for requests admitted to the public and
-API routers. Each observed `{route,service}` pair produces one sample per family.
+The listener exposes ten scalar HTTP metrics and one classic histogram for
+requests admitted to the public and API routers. Each observed `{route,service}`
+pair produces all ten scalar samples and 17 histogram samples, even before
+the first response.
 A process restart clears all pairs and counters.
 
 | Family | Type | Meaning |
@@ -453,8 +455,11 @@ A process restart clears all pairs and counters.
 | `nyxid_http_large_request_bodies_total` | Counter | Bodies for which the shared reader has read at least 1 MiB (1,048,576 bytes), counted once when they reach the threshold. |
 | `nyxid_http_requests_total` | Counter | Requests counted at admission, including requests still in flight. |
 | `nyxid_http_responses_total` | Counter | Responses counted once when headers are ready, including empty and streaming responses. |
+| `nyxid_http_client_errors_total` | Counter | Responses with HTTP status 400–499, including 429. |
+| `nyxid_http_too_many_requests_total` | Counter | HTTP 429 responses, including local limits and upstream 429s passed through to the caller. This is a subset of 4xx. |
 | `nyxid_http_server_errors_total` | Counter | Responses with HTTP status 500–599, including upstream errors returned to the caller. |
 | `nyxid_http_response_header_microseconds_total` | Counter | Cumulative time from admission to response headers, in microseconds. |
+| `nyxid_http_response_header_seconds` | Histogram | Time from admission to response headers in seconds, observed once per response alongside the cumulative microsecond counter. |
 
 `route` is the matched template (for example, `/api/v1/proxy/s/{slug}/{*path}`)
 or `<unmatched>`. `service` is the decoded slug or validated service UUID from
@@ -462,7 +467,17 @@ the HTTP request trace, or the empty string when the trace has no service.
 Each process keeps up to 900 exact pairs. Further pairs share
 `service="_other"` for their route, with room for 99 such pairs and one
 final `route="_other",service="_other"` pair. Existing pairs keep their counters.
-This bounds each HTTP family at 1,000 samples per process.
+Each scalar family has at most 1,000 samples per process.
+
+The histogram exports cumulative `_bucket` samples with inclusive `le` bounds
+of 0.005, 0.01, 0.025, 0.05, 0.1, 0.2, 0.3, 0.5, 1, 2, 5, 10, 30, 60 and
+`+Inf` seconds. The `+Inf` bucket equals `_count`. The `_sum` reuses the
+cumulative microsecond counter converted to seconds. Each response updates one
+bin and the scrape accumulates the bins. At the label cap, each process exports
+at most 27,000 HTTP samples per scrape. Check collector limits and scrape time
+before rollout. During a mixed-version rollout, only upgraded replicas export
+the histogram and both 4xx counters. Verify coverage before reporting fleet
+percentages or quantiles.
 
 These operational counters stay on the private listener. They require no
 client changes or analytics permission and send no events to PostHog.
@@ -483,6 +498,21 @@ sum by (route) (rate(nyxid_http_response_header_microseconds_total[5m]))
 ```promql
 100 * sum by (route) (rate(nyxid_http_server_errors_total[5m]))
   / sum by (route) (rate(nyxid_http_responses_total[5m]))
+```
+
+For the 4xx or 429 percentage, replace `nyxid_http_server_errors_total` in
+the numerator with `nyxid_http_client_errors_total` or
+`nyxid_http_too_many_requests_total` respectively. Do not add 429 to 4xx.
+
+Estimate p95 time to response headers in milliseconds by merging the bucket
+rates across replicas before computing the quantile. Keep `le` in the grouping.
+Use 0.50 or 0.99 for p50 or p99. No observations means no data. Quantiles in
+the overflow bucket report the highest finite bound (60 seconds).
+
+```promql
+1000 * histogram_quantile(0.95,
+  sum by (route, le) (rate(nyxid_http_response_header_seconds_bucket[5m]))
+)
 ```
 
 The shared reader accounts for data frames as they arrive, including a frame
