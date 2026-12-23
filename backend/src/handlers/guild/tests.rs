@@ -382,3 +382,52 @@ async fn failed_commit_is_unavailable_and_retry_stores_the_whole_batch() {
     check(&app, batch(&[event(1), event(2)]), StatusCode::ACCEPTED).await;
     assert_eq!(rows.count_documents(doc! {}).await.unwrap(), 2);
 }
+
+#[tokio::test]
+async fn only_new_signed_directory_events_invalidate_the_runtime_binding() {
+    let (db, app) = setup().await;
+    let runtime = guild::configured().runtime_id;
+    let mut changed = event(1);
+    changed["type"] = json!("connection.updated");
+    changed["dataschema"] = json!(format!("{SCHEMA_BASE}/connection.updated.json"));
+    changed["subject"] = json!(runtime);
+    changed["data"] = json!({"runtime_id":runtime,"revision":2,"connected":true,
+        "scopes":["work_perform"],"delivery_state":"healthy"});
+    let rows = db.collection::<Document>(crate::models::guild_share::COLLECTION_NAME);
+    let workspace = changed["workspaceid"].as_str().unwrap();
+    rows.insert_one(
+        doc! {"agent_id":"one","workspace_id":workspace,"runtime_id":&runtime,
+        "desired":true,"status":"active","sync_revision":1_i64},
+    )
+    .await
+    .unwrap();
+    rows.insert_one(
+        doc! {"agent_id":"two","workspace_id":workspace,"runtime_id":"other",
+        "desired":true,"status":"active","sync_revision":1_i64},
+    )
+    .await
+    .unwrap();
+    for _ in 0..2 {
+        check(
+            &app,
+            batch(std::slice::from_ref(&changed)),
+            StatusCode::ACCEPTED,
+        )
+        .await;
+    }
+    let row = rows
+        .find_one(doc! {"agent_id":"one"})
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.get_str("status"), Ok("pending"));
+    assert_eq!(row.get_i64("sync_revision"), Ok(2));
+    assert!(row.get_datetime("due_at").is_ok());
+    assert_eq!(
+        rows.count_documents(doc! {"status":"active"})
+            .await
+            .unwrap(),
+        1
+    );
+    db.drop().await.unwrap();
+}

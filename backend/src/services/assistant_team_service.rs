@@ -3084,6 +3084,8 @@ pub(crate) async fn retire_specialist_in_session(
         )
         .session(&mut *session)
         .await?;
+    super::guild::registration::revoke_in_session(db, session, &agent.user_id, Some(&agent.id))
+        .await?;
     super::assistant_agent_learning::destroyed_in_session(db, &agent.id, session).await?;
     for collection in [
         crate::models::assistant_notification::COLLECTION_NAME,

@@ -90,7 +90,11 @@ struct Envelope<'a> {
     data: &'a serde_json::value::RawValue,
 }
 
-fn validate(runtime: &str, push: guild_client::Push, bytes: &[u8]) -> Option<Vec<Identity>> {
+fn validate(
+    runtime: &str,
+    push: guild_client::Push,
+    bytes: &[u8],
+) -> Option<Vec<(Identity, bool)>> {
     DeliveryId::try_from(push.delivery_id).ok()?;
     if !(1..=MAX_BATCH_EVENTS).contains(&push.events.len()) {
         return None;
@@ -116,6 +120,18 @@ fn validate(runtime: &str, push: guild_client::Push, bytes: &[u8]) -> Option<Vec
         {
             return None;
         }
+        let reconcile = match &event {
+            Received::Known(event) => match &event.body {
+                EventBody::ConnectionUpdated(e) => e.runtime_id.as_str() == runtime,
+                EventBody::MemberUpdated(_) | EventBody::WorkspaceUpdated(_) => true,
+                EventBody::AgentUpdated(e) => {
+                    e.runtime_id.as_str() == runtime
+                        && e.change.fields.iter().any(|field| field == "enabled")
+                }
+                _ => false,
+            },
+            _ => false,
+        };
         let event_type = match event {
             Received::Known(event) if matches_subject(&event.body, &e.subject) => e.kind.as_str(),
             Received::Unknown(_) if !EVENT_TYPES.iter().any(|t| t.name == e.kind) => "unknown",
@@ -123,14 +139,17 @@ fn validate(runtime: &str, push: guild_client::Push, bytes: &[u8]) -> Option<Vec
         };
         last = e.sequence.get();
         let stable = serde_json::to_vec(&(&e.kind, &e.subject, e.time)).ok()?;
-        batch.push(Identity {
-            event_id: e.id.to_string(),
-            runtime_id: runtime.to_owned(),
-            workspace_id: workspace.to_string(),
-            sequence: i64::try_from(last).ok()?,
-            event_type: event_type.to_owned(),
-            envelope_hash: hex::encode(Sha256::digest(stable)),
-        });
+        batch.push((
+            Identity {
+                event_id: e.id.to_string(),
+                runtime_id: runtime.to_owned(),
+                workspace_id: workspace.to_string(),
+                sequence: i64::try_from(last).ok()?,
+                event_type: event_type.to_owned(),
+                envelope_hash: hex::encode(Sha256::digest(stable)),
+            },
+            reconcile,
+        ));
     }
     Some(batch)
 }

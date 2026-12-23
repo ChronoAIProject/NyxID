@@ -761,6 +761,13 @@ const ALLOWLIST: &[(&str, &str, &str, usize, &str)] = &[
     (
         "main.rs",
         "server_run",
+        "services::guild::spawn",
+        1,
+        "The shutdown runtime tracks the listener, local checks and registration worker. Drain stops new claims. A bounded in-flight sync settles or leaves its durable lease for recovery.",
+    ),
+    (
+        "main.rs",
+        "server_run",
         "services::machine_access_service::spawn",
         1,
         "Supervisor helper; its implementation enters the shutdown runtime and is independently scanned here.",

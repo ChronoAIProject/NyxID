@@ -2300,6 +2300,26 @@
       "updated_by": "fixture-value"
     }
   ],
+  "guild_shares": [
+    {
+      "_id": "fixture-value",
+      "user_id": "fixture-value",
+      "agent_id": "fixture-value",
+      "runtime_id": "fixture-value",
+      "workspace_id": "fixture-value",
+      "member_id": "fixture-value",
+      "remote_id": "fixture-value",
+      "desired": true,
+      "tools": "read",
+      "generation": 1,
+      "sync_revision": 1,
+      "observed_generation": 1,
+      "status": "active",
+      "may_be_live": true,
+      "created_at": {"$date": {"$numberLong": "1700000000000"}},
+      "updated_at": {"$date": {"$numberLong": "1700000090000"}}
+    }
+  ],
   "image_publications": [
     {
       "_id": "fixture-value",

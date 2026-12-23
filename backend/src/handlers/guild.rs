@@ -1,21 +1,50 @@
 use std::net::SocketAddr;
 
 use axum::{
-    Extension,
-    extract::{ConnectInfo, Request, State},
+    Extension, Json,
+    extract::{ConnectInfo, Path, Request, State},
     http::{HeaderMap, StatusCode, header},
     routing::{MethodRouter, post},
 };
 
 use crate::{
     AppState,
-    errors::AppError,
+    errors::{AppError, AppResult},
+    mw::auth::AuthUser,
     mw::rate_limit::{self, SharedPerIpRateLimiter},
     services::guild::{
         MAX_PUSH_BYTES, PUSH_TIMEOUT,
         ingress::{self, Rejection},
+        registration,
     },
 };
+
+pub(crate) async fn selection(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path(id): Path<String>,
+) -> AppResult<Json<registration::Selection>> {
+    registration::get(&state.db, &auth, &id).await.map(Json)
+}
+
+pub(crate) async fn share(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path(id): Path<String>,
+    Json(choice): Json<registration::Choice>,
+) -> AppResult<StatusCode> {
+    registration::update(&state, &auth, &id, Some(choice)).await?;
+    Ok(StatusCode::ACCEPTED)
+}
+
+pub(crate) async fn withdraw(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path(id): Path<String>,
+) -> AppResult<StatusCode> {
+    registration::update(&state, &auth, &id, None).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
 
 pub(crate) fn events(state: &AppState) -> MethodRouter<AppState> {
     let limiter = rate_limit::create_per_ip_rate_limiter(

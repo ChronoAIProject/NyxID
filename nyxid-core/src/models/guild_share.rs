@@ -1,0 +1,65 @@
+//! A person's independent choice for one durable agent. No remote credentials.
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+
+pub const COLLECTION_NAME: &str = "guild_shares";
+
+#[derive(Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Tools {
+    #[default]
+    Off,
+    Read,
+    ReadAndCreate,
+}
+
+#[derive(Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Status {
+    Pending,
+    Active,
+    Disabled,
+    Paused,
+    Blocked,
+    Retrying,
+    Archiving,
+    Archived,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct Share {
+    #[serde(rename = "_id")]
+    pub id: String,
+    pub user_id: String,
+    pub agent_id: String,
+    pub runtime_id: String,
+    pub workspace_id: String,
+    pub member_id: String,
+    #[serde(default)]
+    pub remote_id: Option<String>,
+    #[serde(default)]
+    pub desired: bool,
+    #[serde(default)]
+    pub tools: Tools,
+    pub generation: i64,
+    #[serde(default)]
+    pub sync_revision: i64,
+    #[serde(default)]
+    pub observed_generation: Option<i64>,
+    /// Last eligible handle, for local repair after a missed rename.
+    #[serde(default)]
+    pub handle_hash: Option<String>,
+    pub status: Status,
+    /// Set durably before a publish. Even a lost reply requires archive.
+    pub may_be_live: bool,
+    #[serde(default)]
+    pub lease_id: Option<String>,
+    #[serde(default, with = "super::bson_datetime::optional")]
+    pub lease_until: Option<DateTime<Utc>>,
+    #[serde(default, with = "super::bson_datetime::optional")]
+    pub due_at: Option<DateTime<Utc>>,
+    #[serde(with = "bson::serde_helpers::chrono_datetime_as_bson_datetime")]
+    pub created_at: DateTime<Utc>,
+    #[serde(with = "bson::serde_helpers::chrono_datetime_as_bson_datetime")]
+    pub updated_at: DateTime<Utc>,
+}
