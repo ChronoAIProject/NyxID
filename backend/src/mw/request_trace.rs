@@ -156,6 +156,23 @@ pub(crate) async fn proxy_phases<F: Future>(request: F) -> F::Output {
     PHASES.scope(Phases::default(), request).await
 }
 
+/// Keep missing phases out of distributions. The diagnostic log deliberately
+/// rounds to milliseconds and reports zero for skipped phases.
+pub(crate) fn observe_model_admission(metrics: &crate::services::job_health::assistant::Assistant) {
+    let _ = PHASES.try_with(|p| {
+        for (phase, timer) in [
+            (&p.assistant_admission, &metrics.assistant_check),
+            (&p.billing_admission, &metrics.billing_admission),
+            (&p.funding_transaction, &metrics.funding_transaction),
+            (&p.assistant_revalidation, &metrics.assistant_revalidation),
+        ] {
+            if let Some(elapsed) = phase.get() {
+                timer.observe(elapsed);
+            }
+        }
+    });
+}
+
 #[derive(Clone, Copy, Default)]
 pub(crate) struct ProxyTimings {
     pub total_ms: u64,

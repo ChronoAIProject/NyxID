@@ -1,5 +1,6 @@
 //! Human-only HTTP adapter. Detached execution owns the upstream stream and permit;
 //! a browser is only a subscriber. Stop is a durable, owner-scoped request.
+use crate::services::job_health::assistant::LiveReply;
 use axum::{
     Json,
     body::Body,
@@ -15,7 +16,6 @@ use futures::StreamExt;
 use mongodb::bson::doc;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-#[cfg(test)]
 use std::time::Instant;
 use std::{collections::HashMap, convert::Infallible, time::Duration};
 #[cfg(test)]
@@ -3320,6 +3320,7 @@ pub async fn turns(
     auth: AuthUser,
     request: Request<Body>,
 ) -> AppResult<Response> {
+    let started = Instant::now();
     let user_id = auth.user_id.to_string();
     use crate::services::assistant_model_policy as policies;
     let features = engine::require_enabled_features(&state.db, &user_id).await?;
@@ -3384,7 +3385,16 @@ pub async fn turns(
         start_turn(&state, auth, &start, policy, permit),
     )
     .await?;
-    let mut response = subscribe_events(receiver);
+    state
+        .jobs
+        .assistant
+        .turn_admission
+        .observe(started.elapsed());
+    let mut response = subscribe_events(
+        receiver,
+        LiveReply::new(state.jobs.assistant.clone()),
+        started,
+    );
     if first_party
         && let Some(id) = row
             .active_turn
@@ -3728,7 +3738,7 @@ pub(super) async fn restart_metadata(
 
 #[cfg(test)]
 pub(crate) fn subscribe_events_for_test(receiver: broadcast::Receiver<Value>) -> Response {
-    subscribe_events(receiver)
+    subscribe_events(receiver, LiveReply::new(Default::default()), Instant::now())
 }
 
 #[derive(Deserialize)]
@@ -3783,7 +3793,11 @@ pub async fn resume_events(
     })))
 }
 
-fn subscribe_events(mut receiver: broadcast::Receiver<Value>) -> Response {
+fn subscribe_events(
+    mut receiver: broadcast::Receiver<Value>,
+    mut timing: LiveReply,
+    started: Instant,
+) -> Response {
     let stream = async_stream::stream! {
         loop {
             let event = match receiver.recv().await {
@@ -3791,6 +3805,7 @@ fn subscribe_events(mut receiver: broadcast::Receiver<Value>) -> Response {
                 Err(broadcast::error::RecvError::Lagged(_)) => continue,
                 Err(broadcast::error::RecvError::Closed) => break,
             };
+            timing.event(&event, started.elapsed());
             let terminal = event["event"] == "turn.completed";
             yield Ok::<_, Infallible>(
                 Event::default()

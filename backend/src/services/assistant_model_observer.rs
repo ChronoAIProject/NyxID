@@ -439,7 +439,7 @@ impl ModelRequest {
         Ok(())
     }
 
-    pub(super) fn is_setup(&self) -> bool {
+    pub(crate) fn is_setup(&self) -> bool {
         self.setup
     }
 
@@ -938,6 +938,7 @@ pub fn protocol(path: &str) -> Protocol {
 pub struct StreamObserver {
     output: bool,
     output_taken: bool,
+    text: bool,
     protocol: Protocol,
     terminal: bool,
     failed: bool,
@@ -950,6 +951,7 @@ impl StreamObserver {
             protocol,
             output: false,
             output_taken: false,
+            text: false,
             terminal: false,
             failed: false,
             decoder: super::sse_parser::BoundedEventDecoder::with_max_bytes(
@@ -993,6 +995,25 @@ impl StreamObserver {
         {
             self.failed = true;
         }
+        // The existing semantic milestone includes tool calls and reasoning.
+        // Track actual text separately without parsing a second SSE stream.
+        if !self.text && !self.failed {
+            let nonblank = |v: &serde_json::Value| v.as_str().is_some_and(|s| !s.trim().is_empty());
+            self.text = match self.protocol {
+                Protocol::Responses => {
+                    kind == "response.output_text.delta" && nonblank(&value["delta"])
+                }
+                Protocol::ChatCompletions => value["choices"].as_array().is_some_and(|choices| {
+                    choices
+                        .iter()
+                        .any(|choice| nonblank(&choice["delta"]["content"]))
+                }),
+                Protocol::Anthropic => {
+                    kind == "content_block_delta" && nonblank(&value["delta"]["text"])
+                }
+                Protocol::Unknown => false,
+            };
+        }
         self.output |= match self.protocol {
             Protocol::Responses => {
                 matches!(
@@ -1030,6 +1051,10 @@ impl StreamObserver {
             Protocol::Unknown => false,
         };
     }
+    pub(crate) fn has_text(&self) -> bool {
+        self.text && !self.invalid_framing
+    }
+
     pub fn take_first_output(&mut self) -> bool {
         if !self.output || self.output_taken || self.invalid_framing {
             return false;

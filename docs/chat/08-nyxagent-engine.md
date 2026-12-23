@@ -17,6 +17,12 @@ model image round; legacy tool images preserve automatic inspection.
 
 ## Turn diagnostics and context continuity
 
+The private [phase histograms](../SERVICE_MONITORING.md#listener-and-metric-contract)
+measure the original live POST, shared engine execution and model callback
+separately. For perceived latency, compare the server's first nonblank
+`block.delta` with a client-side SSE measurement. A reasoning delta may precede
+text, and a response header alone does not indicate either milestone.
+
 For a direct slug proxy callback, `Proxy exchange phase diagnostics` reports
 integer milliseconds. `authentication_ms` measures the extractor before the
 handler starts `target_resolution_admission_ms`. That interval ends at the

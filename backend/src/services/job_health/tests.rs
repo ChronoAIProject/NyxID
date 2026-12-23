@@ -19,7 +19,7 @@ async fn scrape(jobs: &Arc<Jobs>, runtime: &Runtime) -> String {
         "text/plain; version=0.0.4; charset=utf-8"
     );
     String::from_utf8(
-        to_bytes(response.into_body(), 16384)
+        to_bytes(response.into_body(), 64 * 1024)
             .await
             .unwrap()
             .to_vec(),
@@ -56,7 +56,7 @@ async fn metrics_export_all_fixed_series_and_retain_failures_across_scrapes() {
     let jobs = Arc::new(Jobs::new(&config));
     let runtime = Runtime::default();
     let initial = scrape_samples(&jobs, &runtime).await;
-    assert_eq!(initial.len(), 58);
+    assert_eq!(initial.len(), 58 + 20 * 20);
     assert_eq!(initial["nyxid_draining"], 0.0);
     for job in [
         "turn_sweep",
@@ -203,13 +203,13 @@ async fn metrics_initialize_all_jobs_and_states_and_reset_on_restart() {
             .lines()
             .filter(|line| line.starts_with("# HELP "))
             .count(),
-        20
+        21
     );
     let types: Vec<_> = initial
         .lines()
         .filter(|line| line.starts_with("# TYPE "))
         .collect();
-    assert_eq!(types.len(), 20);
+    assert_eq!(types.len(), 21);
     assert_eq!(
         types.iter().filter(|line| line.ends_with(" gauge")).count(),
         8
@@ -233,7 +233,11 @@ async fn metrics_initialize_all_jobs_and_states_and_reset_on_restart() {
             for label in labels.strip_suffix('}').unwrap().split(',') {
                 let (name, _) = label.split_once('=').unwrap();
                 assert!(
-                    matches!(name, "worker" | "state" | "origin"),
+                    if identity.starts_with("nyxid_assistant_phase_seconds_") {
+                        matches!(name, "phase" | "le")
+                    } else {
+                        matches!(name, "worker" | "state" | "origin")
+                    },
                     "unexpected label {name}"
                 );
             }
@@ -246,7 +250,7 @@ async fn metrics_initialize_all_jobs_and_states_and_reset_on_restart() {
             .lines()
             .filter(|line| !line.starts_with('#'))
             .count(),
-        58
+        58 + 20 * 20
     );
     assert_eq!(sample(&initial, "nyxid_draining"), 0.0);
     for (job, status) in jobs.snapshot() {

@@ -1,5 +1,7 @@
 //! Process-local health of the scheduled workers on this replica.
+pub(crate) mod assistant;
 pub(crate) mod capacity;
+mod histogram;
 pub(crate) mod metrics;
 pub(crate) mod requests;
 
@@ -194,6 +196,7 @@ pub(crate) fn checkpoint(ok: bool) {
 pub(crate) struct Jobs {
     pub(crate) requests: Arc<requests::Requests>,
     pub(crate) capacity: capacity::Capacity,
+    pub(crate) assistant: Arc<assistant::Assistant>,
     pub(crate) turn_sweep: Job,
     pub(crate) schedules: Job,
     pub(crate) channel_polls: Job,
@@ -206,6 +209,7 @@ impl Jobs {
         Self {
             requests: Default::default(),
             capacity: Default::default(),
+            assistant: Default::default(),
             turn_sweep: Job::new(true),
             schedules: Job::new(true),
             channel_polls: Job::new(config.channel_poll_interval_secs > 0),
