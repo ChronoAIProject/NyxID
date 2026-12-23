@@ -60,10 +60,10 @@ async fn until_source_removed(state: &crate::AppState, owner: &str) {
 #[tokio::test]
 async fn prior_completed_jobs_reconcile_combined_inventory_once() {
     assert_eq!(super::local::LOCAL_INVENTORY_REVISION, 12);
-    assert_eq!(super::local::EFFECTIVE_LOCAL_INVENTORY_REVISION, 13);
+    assert_eq!(super::local::EFFECTIVE_LOCAL_INVENTORY_REVISION, 14);
     let (db, first_owner) = tests::fixture().await;
     let mut owners = vec![first_owner];
-    for _ in 0..6 {
+    for _ in 0..7 {
         let owner = uuid::Uuid::new_v4().to_string();
         db.collection::<User>(USERS)
             .insert_one(test_user(&owner, UserType::Person))
@@ -73,7 +73,7 @@ async fn prior_completed_jobs_reconcile_combined_inventory_once() {
     }
     let state = test_app_state(db.clone());
     let mut job_ids = Vec::new();
-    for (owner, prior_revision) in owners.iter().zip(6_i32..=12) {
+    for (owner, prior_revision) in owners.iter().zip(6_i32..=13) {
         let accepted = accept(&db, owner, owner, None).await.unwrap();
         let mut domains = accepted.domains;
         for domain in &mut domains {
@@ -111,6 +111,7 @@ async fn prior_completed_jobs_reconcile_combined_inventory_once() {
         "browser_sso_grants",
         "assistant_group_tasks",
         "zoho_lark_transfers",
+        crate::models::guild_share::COLLECTION_NAME,
     ];
     let mut bystanders = Vec::new();
     for collection in collections {
@@ -226,7 +227,7 @@ async fn prior_completed_jobs_reconcile_combined_inventory_once() {
     let mut snapshots = Vec::new();
     for (job_id, owner) in job_ids.iter().zip(&owners) {
         let repaired = jobs.find_one(doc! {"_id": job_id}).await.unwrap().unwrap();
-        assert_eq!(repaired.get_i32("local_inventory_revision"), Ok(13));
+        assert_eq!(repaired.get_i32("local_inventory_revision"), Ok(14));
         assert_eq!(repaired.get_str("status"), Ok("complete"));
         let fence = admission
             .find_one(doc! {"_id": owner})

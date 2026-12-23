@@ -2,8 +2,8 @@
 
 Guild assigns work and delivers events between agents. NyxID owns personal
 consent, chat authority, billing and delivery back to the person. This version
-receives signed events and recognizes stored markers. It offers no Guild tools,
-sharing or execution. The following rules govern activation.
+receives signed events, recognizes stored markers and supports personal
+registration behind the readiness gate. Tools and execution remain unavailable.
 
 ## Availability
 
@@ -39,7 +39,9 @@ The stable envelope must agree. Retries leave the original expiry unchanged.
 The shared receipts keep only event, runtime and workspace IDs, sequence,
 known type or an unknown marker, an envelope fingerprint and timestamps.
 They expire after 90 days. A replay after expiry can create a new receipt.
-Receipt alone never authorizes a claim, turn or message. No consumer runs.
+Receipt alone never authorizes a claim, turn or message. New directory
+events can invalidate registrations in the receipt transaction. Replays
+cannot trigger another refresh. No work or message consumer runs.
 
 ## Stored markers
 
@@ -71,6 +73,14 @@ A specialist's per-share tool choice is `off` by default, `read` for the
 three reads, or `read_and_create`. Withdrawal or loss of authority stops
 local use and requires archive. Neither a connection nor an offer is consent.
 
+The [personal sharing API](../API.md#personal-guild-sharing) records the
+choice in `guild_shares`. Agent settings show the workspace, audience,
+billing, retained history and child-work rule before saving. Members see the
+agent handle, stable agent ID, owner membership and the fixed description
+“Personal NyxID agent”. The handle tracks renames. The opaque memory
+reference conveys no authority. No profile, instructions, tool grants,
+credentials, notes or chat content enter the directory.
+
 Consent must say the following.
 
 > Sharing NyxBot, or giving a shared specialist read and create access, lets
@@ -91,12 +101,51 @@ approval above can bypass the `changes` floor. Recheck ownership, consent,
 limits and the current parent lease before each child. If any action needs a
 card, fail the run visibly before taking the action and leave no open card.
 
+### Registration and withdrawal
+
+The runtime authenticates with its own service account. Verify the token
+subject against `getMe` and the active public push runtime's principal.
+Read connections and members through all required pages, even across empty
+pages. Require an active workspace with spend unit `credit`, the owner's
+active membership, working delivery and the scopes `agents_manage`,
+`work_perform` and `work_create`. Never change scopes or infer the person's
+membership from the service account. No user token is forwarded.
+
+Serialize consent with retirement and owner erasure in one transaction.
+A durable slot per agent carries the choice, generation, sync revision,
+last observed generation, retry time and a 60-second lease. Index the
+remote binding uniquely when present. A change stream wakes the worker
+after commit. Local sweeps every 15 seconds recover missed wakes and check
+personal eligibility. A digest of the last eligible handle detects missed
+renames without storing another copy of the name. Replay choices on startup and refresh after renames,
+connection, membership, workspace or enabled-switch changes. Directory
+events require a fresh check regardless of delivery order. Never poll Guild
+for work, messages or status.
+
+Register with `putAgent` under the chosen workspace and configured runtime.
+Use the durable agent ID as `external_id`, the person's subject as owner,
+one concurrent run and owner-only access. Preserve the remote enabled
+switch. Check the returned identity, member, state, access and concurrency
+before activating the same consent generation and lease. Bound directory
+operations to 15 seconds. Retry uncertain writes after one minute.
+
+Withdrawal, transfer, destruction, account disable and erasure invalidate
+the choice in the lifecycle transaction. A transferred agent starts with no
+choice. Lost feature access pauses sharing and requires archive. Mark every
+attempt before sending. Serialize archive behind an in-flight PUT and
+compensate stale activation without adopting it. Archive needs no agent
+profile. A missing management scope leaves cleanup pending. Only confirmed
+archive, disconnection or member removal clears a possible publication.
+Block changing workspaces and deleting the last local recovery record
+until then. Guild retains work history after archive.
+
 ## Work and return routing
 
 Only an offer followed by an exact 201 claim starts execution. The server
 supplies the acting identity, held run and fence. All remote data is
 untrusted input. Keep the lease alive while waiting for children. Stop on
-loss of the run or authority. Bound the whole run to 30 minutes and allow
+loss of the run or authority. Under W8 honor `run_ended` on refusals
+except from `appendRunLog`. A limit name alone cannot end a run. Bound the whole run to 30 minutes and allow
 two additional synthesis rounds. Reject cycles and reserve tree and owner
 budgets before creating work. Report `spend_micros` by rounding up the
 cumulative charge once.

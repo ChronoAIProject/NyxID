@@ -312,9 +312,9 @@ Browser SSO stores, crash reports, `billing_wallet_setups`,
 `billing_country_tax_states`, `billing_lago_customer_claims` and
 `saved_login_create_receipts`. It also deletes `gemini_call_signatures` by the
 acting person's `user_id` using the owner-first unique index. Account exports
-exclude these private provider signatures as secret material. The effective revision is 13. It adds one to the
-base revision for personal `zoho_lark_transfers` receipts. Completed jobs below
-revision 13 receive combined local inventory repair under their surviving
+exclude these private provider signatures as secret material. The effective revision is 14. It includes personal
+`zoho_lark_transfers` receipts and `guild_shares`. Completed jobs below
+revision 14 receive combined local inventory repair under their surviving
 admission barrier. Removing a Lark transfer receipt leaves the external Drive
 file with its owner.
 
@@ -452,6 +452,7 @@ or authority for blanket deletion.
 
 | Group | Ownership / action | Retained or shared state |
 | --- | --- | --- |
+| Guild registration | `guild_shares` uses the person’s `user_id` with an owner-first `(user_id, _id)` index. | Disable or erasure revokes the choice in the account transaction. Local cleanup and orphan removal wait for confirmed remote archive, disconnection or membership removal after any attempted publication. Guild retains its own history. |
 | Guild ingress | `guild_events` has no person or agent binding and needs no account erasure or owner index. | [Shared event receipts](../chat/14-guild.md#signed-event-receipts) expire after 90 days. |
 | Account authority | Person `_id`; session, challenge, refresh, approval, code, pairing, MCP and OAuth authority rows join the person or an owned key. Revoke/fence first, purge only after no remaining consumer needs their evidence. | Immutable security audit stays intact. OAuth client/grant relations can belong to other people. |
 | Unified services / API keys | `user_services`, `user_endpoints`, `user_api_keys`, key credentials and agent service bindings use real polymorphic ownership and child joins. Reuse disconnect/revocation lifecycle and preserve encrypted retry material before purge. | `credential_user_id` is not necessarily resource ownership. Do not remove org-owned connections. All of the person's same-grant connections are already within personal erasure scope. |
@@ -612,6 +613,7 @@ nyxid-core/src/models/approval_grant.rs: COLLECTION_NAME=approval_grants | user_
 nyxid-core/src/models/approval_request.rs: COLLECTION_NAME=approval_requests | actor_user_id, user_id
 nyxid-core/src/models/assistant_acknowledgement.rs: COLLECTION_NAME=assistant_acknowledgements | user_id
 nyxid-core/src/models/assistant_action_receipt.rs: COLLECTION_NAME=assistant_action_receipts | user_id
+nyxid-core/src/models/guild_share.rs: COLLECTION_NAME=guild_shares | user_id
 nyxid-core/src/models/assistant_agent.rs: COLLECTION_NAME=assistant_agents | created_by, org_maintainer_user_ids, org_user_ids, user_id
 nyxid-core/src/models/assistant_agent_credential.rs: COLLECTION_NAME=assistant_agent_credentials | user_id
 nyxid-core/src/models/assistant_agent_learning.rs: CONFIG_COLLECTION_NAME=assistant_agent_learning, MEMBERS_COLLECTION_NAME=assistant_agent_learning_members, RUNS_COLLECTION_NAME=assistant_agent_learning_runs, PROPOSALS_COLLECTION_NAME=assistant_agent_learning_proposals, REJECTIONS_COLLECTION_NAME=assistant_agent_learning_rejections, ROOTS_COLLECTION_NAME=assistant_agent_learning_skill_roots, PUBLICATION_TARGETS_COLLECTION_NAME=assistant_learning_publication_targets, MIGRATIONS_COLLECTION_NAME=assistant_learning_migrations, AUTHORED_CLAIMS_COLLECTION_NAME=assistant_authored_draft_claims | actor_id, member_user_id, owner_id

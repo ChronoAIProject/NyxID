@@ -10296,6 +10296,27 @@ conversation cursors for ordinary history discovery and uses a guest ID with
 `nyxid nyxbot history <id>` to read the guest transcript. A server without
 guest discovery continues to serve ordinary conversations.
 
+## Personal Guild sharing
+
+`/api/v1/assistant/nyxagent/agents/{id}/guild` requires a first-party
+human credential for the person who owns the live agent. A foreign,
+organization-owned or retired agent returns 404. The
+[sharing contract](chat/14-guild.md#personal-sharing-and-consent) describes
+directory disclosure, authority, billing and the standing child-work approval.
+
+| Method | Request and result |
+| --- | --- |
+| GET | Returns 200 with `enabled` (the owner's choice), nullable `workspace_id`, `tools` and `status`. The initial choice is off. |
+| PUT | Requires a valid `workspace_id`. A specialist accepts optional `tools` of `off` (default), `read` or `read_and_create`. Omit it for NyxBot. No other fields are accepted. Returns 202 after recording the choice and scheduling registration. |
+| DELETE | Revokes the choice and schedules archive if necessary. Returns 204 even on repetition. GET and DELETE remain available when new sharing is unavailable. |
+
+PUT requires configuration, personal feature access and fleet readiness.
+A missing gate returns 404. An ineligible workspace returns 400. Verification
+failure, a conflicting change or a different workspace before archive returns
+409. Status is `pending`, `active`, `disabled` (Guild switch), `paused` (local
+gate), `blocked` (workspace or member), `retrying`, `archiving` or `archived`
+(including never shared). No status grants authority on its own.
+
 ## Assistant agent avatars
 
 `PATCH /api/v1/assistant/nyxagent/agents/{id}` (first-party human sessions,

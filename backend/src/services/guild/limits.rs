@@ -3,3 +3,17 @@ pub(crate) const MAX_PUSH_BYTES: usize = 1024 * 1024;
 pub(crate) const PUSH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(9);
 pub(super) const MAX_BATCH_EVENTS: usize = 100;
 pub(super) const RECEIPT_TTL: chrono::TimeDelta = chrono::TimeDelta::days(90);
+
+pub(super) const DIRECTORY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+pub(super) const SYNC_SWEEP: std::time::Duration = std::time::Duration::from_secs(15);
+pub(super) const SYNC_LEASE: chrono::TimeDelta = chrono::TimeDelta::seconds(60);
+pub(super) const SYNC_RETRY: chrono::TimeDelta = chrono::TimeDelta::minutes(1);
+pub(super) const MAX_DEPTH: u32 = 3;
+pub(super) const CHILDREN_PER_PARENT: u32 = 4;
+pub(super) const DESCENDANTS_PER_ROOT: u32 = 12;
+pub(super) const STARTS_PER_ROOT: u32 = 16;
+pub(super) const STARTS_PER_HOUR: u32 = 30;
+pub(super) const STARTS_PER_DAY: u32 = 300;
+pub(super) const ACTIVE_PER_OWNER: u32 = 3;
+pub(super) const ACTIVE_PER_AGENT: u32 = 1;
+pub(super) const RUN_MINUTES: u32 = 30;

@@ -27,6 +27,7 @@ import { useGroupedDraftGuard } from "@/lib/grouped-drafts";
 import { CollaborationGuestControls } from "./collaboration-guest-controls";
 import { GuestHandoff } from "./guest-handoff";
 import { GuestReadiness } from "./guest-readiness";
+import { GuildAgentDialog } from "./guild-agent-dialog";
 import { ShareAgentDialog, SharedAgentMemory, SharedAgentProfile, SharedConsentCards } from "./shared-agent-controls";
 import { AgentSkills } from "./agent-skills";
 import { AgentConnections } from "./agent-connections";
@@ -632,6 +633,7 @@ function AgentDetailsContent({
                         <OrgAgentMemberAccess orgId={agent.owner_id} agentId={agent.id} />
                       )}
                       <ShareAgentDialog agent={agent} />
+                      {!readOnly && !agent.share_role && agent.owner_kind !== "org" && <GuildAgentDialog key={agent.id} agent={agent} />}
                       {!agent.share_role && agent.can_use !== false ? (
                         <AgentAutomations agentId={agent.id} />
                       ) : null}

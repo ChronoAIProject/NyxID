@@ -1,0 +1,489 @@
+use super::*;
+use crate::{
+    errors::AppError,
+    models::{
+        assistant_agent::AssistantAgent,
+        guild_share::Tools,
+        user::{self, UserType},
+    },
+    mw::auth::AuthMethod,
+    services::{
+        assistant_team_service as team, feature_flag_service as flags, guild,
+        personal_erasure_service::local, service_account_service,
+    },
+    test_utils::{connect_transaction_test_database, test_app_state, test_auth_user, test_user},
+};
+use axum::{
+    Json, Router,
+    extract::{Request, State},
+};
+use serde_json::{Value, json};
+use std::sync::{
+    Mutex,
+    atomic::{AtomicBool, Ordering},
+};
+
+fn workspace() -> String {
+    format!("wsp_{:026}", 1)
+}
+fn choice() -> registration::Choice {
+    serde_json::from_value(json!({"workspace_id":workspace()})).unwrap()
+}
+
+async fn setup() -> (AppState, String, AssistantAgent) {
+    let db = connect_transaction_test_database("guild_registration").await;
+    guild::ensure_indexes(&db).await.unwrap();
+    let owner = Uuid::new_v4().to_string();
+    db.collection::<user::User>(user::COLLECTION_NAME)
+        .insert_one(test_user(&owner, UserType::Person))
+        .await
+        .unwrap();
+    let agent = team::ensure_nyxbot(&db, &owner).await.unwrap();
+    (test_app_state(db), owner, agent)
+}
+
+async fn flags_on(db: &Database) {
+    for key in [
+        flags::NYXAGENT_ENGINE_FLAG_KEY,
+        flags::ASSISTANT_GUILD_FLAG_KEY,
+    ] {
+        let now = bson::DateTime::now();
+        db.collection::<bson::Document>("feature_flag_overrides")
+            .insert_one(doc! {"_id":key,"flag_key":key,"target_kind":"global",
+            "enabled":true,"created_at":now,"updated_at":now,"updated_by":"test"})
+            .await
+            .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn personal_first_party_only_and_no_implicit_consent() {
+    let (mut state, owner, agent) = setup().await;
+    state.guild = Some(Arc::new(guild::configured()));
+    let auth = test_auth_user(&owner);
+    let db = &state.db;
+    let status = registration::get(db, &auth, &agent.id).await.unwrap();
+    assert!(!status.enabled && status.tools == Tools::Off && status.workspace_id.is_none());
+    let other = Uuid::new_v4().to_string();
+    db.collection::<user::User>(user::COLLECTION_NAME)
+        .insert_one(test_user(&other, UserType::Person))
+        .await
+        .unwrap();
+    assert!(matches!(
+        registration::get(db, &test_auth_user(&other), &agent.id).await,
+        Err(AppError::NotFound(_))
+    ));
+    assert!(matches!(
+        registration::update(&state, &test_auth_user(&other), &agent.id, Some(choice())).await,
+        Err(AppError::NotFound(_))
+    ));
+    for method in [AuthMethod::ApiKey, AuthMethod::Delegated] {
+        let mut caller = test_auth_user(&owner);
+        caller.auth_method = method;
+        assert!(
+            registration::update(&state, &caller, &agent.id, None)
+                .await
+                .is_err()
+        );
+    }
+    assert!(!registration::enabled(db, &owner).await.unwrap());
+    flags_on(db).await;
+    assert!(!registration::enabled(db, &owner).await.unwrap());
+    assert!(matches!(
+        registration::update(&state, &auth, &agent.id, Some(choice())).await,
+        Err(AppError::NotFound(_))
+    ));
+    db.collection::<bson::Document>(user::COLLECTION_NAME)
+        .update_one(doc! {"_id":&owner}, doc! {"$set":{"user_type":"org"}})
+        .await
+        .unwrap();
+    assert!(matches!(
+        registration::get(db, &auth, &agent.id).await,
+        Err(AppError::NotFound(_))
+    ));
+    assert_eq!(
+        db.collection::<Share>(COLLECTION_NAME)
+            .count_documents(doc! {})
+            .await
+            .unwrap(),
+        0
+    );
+    assert!(
+        serde_json::from_value::<registration::Choice>(
+            json!({"workspace_id":workspace(),"owner":"other"})
+        )
+        .is_err()
+    );
+    db.drop().await.unwrap();
+}
+
+#[derive(Default)]
+struct Stub {
+    owner: String,
+    principal: String,
+    runtime: String,
+    puts: Mutex<Vec<Value>>,
+    started: Notify,
+    resume: Notify,
+    hold: AtomicBool,
+    active: AtomicBool,
+    manage: AtomicBool,
+    enabled: AtomicBool,
+    wrong_identity: AtomicBool,
+}
+
+// Use the pinned kit over loopback. The stub accepts locally issued test
+// tokens, splits both directory scans across pages and can hold a PUT open.
+async fn respond(State(stub): State<Arc<Stub>>, req: Request) -> Json<Value> {
+    let wsp = workspace();
+    let runtime = &stub.runtime;
+    let member = format!("mem_{:026}", 1);
+    let now = "2026-12-22T10:00:00Z";
+    let path = req.uri().path().to_owned();
+    let next = req.uri().query().is_some_and(|q| q.contains("cursor=next"));
+    assert!(req.headers().get("authorization").is_some());
+    let result = if path == "/v1/me" {
+        json!({"subject":stub.principal,"person_present":false,"memberships":[],"runtimes":[runtime]})
+    } else if path == format!("/v1/runtimes/{runtime}") {
+        json!({"id":runtime,"principal":stub.principal,"owner_subject":stub.owner,"revision":1,"name":"Test",
+            "state":"active","visibility":"public","delivery":{"type":"push","url":"https://example.test/events"},
+            "created_at":now,"updated_at":now})
+    } else {
+        assert_eq!(req.headers()["acting-as"].to_str().unwrap(), runtime);
+        if path == format!("/v1/runtimes/{runtime}/connections") {
+            if !next {
+                return Json(json!({"items":[],"next_cursor":"next"}));
+            }
+            let mut scopes = vec!["work_perform", "work_create"];
+            if stub.manage.load(Ordering::SeqCst) {
+                scopes.push("agents_manage");
+            }
+            json!({"items":[{"workspace_id":wsp,"runtime_id":runtime,"revision":1,"scopes":scopes,
+                "delivery_state":"healthy","acknowledged":"0000000000000000000","created_at":now}]})
+        } else if path == format!("/v1/workspaces/{wsp}") {
+            json!({"id":wsp,"revision":1,"name":"Test","owner":{"type":"person","id":stub.owner},
+                "state":"active","key_prefix":"T","escalation_contact":member,"spend_unit":"credit",
+                "limits":{},"created_at":now,"updated_at":now})
+        } else if path == format!("/v1/workspaces/{wsp}/members") {
+            if !next {
+                return Json(json!({"items":[],"next_cursor":"next"}));
+            }
+            json!({"items":[{"id":member,"revision":1,"subject":stub.owner,"display_name":"Test",
+                "role":"member","active":stub.active.load(Ordering::SeqCst),"created_at":now}]})
+        } else {
+            assert_eq!(req.method(), "PUT");
+            let external = path
+                .strip_prefix(&format!("/v1/workspaces/{wsp}/runtimes/{runtime}/agents/"))
+                .unwrap();
+            let body: Value =
+                serde_json::from_slice(&axum::body::to_bytes(req.into_body(), 4096).await.unwrap())
+                    .unwrap();
+            stub.puts.lock().unwrap().push(body.clone());
+            if stub.hold.swap(false, Ordering::SeqCst) {
+                stub.started.notify_one();
+                stub.resume.notified().await;
+            }
+            json!({"id":format!("agt_{:026}",1),"revision":1,"runtime_id":runtime,
+                "external_id":if stub.wrong_identity.load(Ordering::SeqCst) {"other"} else {external},
+                "name":body["name"],"description":body["description"],"owner":{"type":"member","id":member},
+                "access":"owner","state":body["state"],"enabled":stub.enabled.load(Ordering::SeqCst),
+                "max_concurrent_runs":1,"active_runs":0,"capabilities":[],"skills":[],"created_at":now,"updated_at":now})
+        }
+    };
+    Json(result)
+}
+
+async fn serve(state: &mut AppState, owner: &str) -> (Arc<Stub>, tokio::task::JoinHandle<()>) {
+    let (sa, secret) = service_account_service::create_service_account(
+        &state.db,
+        "Guild test",
+        None,
+        "openid",
+        &[],
+        None,
+        owner,
+    )
+    .await
+    .unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let config = guild::config::tests::service_config(
+        sa.client_id,
+        secret,
+        format!("http://{}", listener.local_addr().unwrap())
+            .parse()
+            .unwrap(),
+    );
+    let stub = Arc::new(Stub {
+        owner: owner.into(),
+        principal: sa.id,
+        runtime: config.runtime_id.clone(),
+        active: AtomicBool::new(true),
+        enabled: AtomicBool::new(true),
+        manage: AtomicBool::new(true),
+        ..Default::default()
+    });
+    state.guild = Some(Arc::new(config));
+    let app = Router::new().fallback(respond).with_state(stub.clone());
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    flags_on(&state.db).await;
+    (stub, server)
+}
+
+async fn cleanup_clear(db: &Database, owner: &str) -> bool {
+    let mut tx = transaction_service::begin_journaled(db).await.unwrap();
+    let clear = local::remote_cleanup_clear(db, owner, &mut tx)
+        .await
+        .unwrap();
+    tx.abort_transaction().await.unwrap();
+    clear
+}
+
+#[tokio::test]
+async fn withdrawal_during_publish_serializes_archive_and_holds_erasure() {
+    registration::TEST_READY.scope((), held_publish()).await;
+}
+
+async fn held_publish() {
+    let (mut state, owner, agent) = setup().await;
+    let auth = test_auth_user(&owner);
+    let (stub, server) = serve(&mut state, &owner).await;
+    let runtime = &stub.runtime;
+    let id = &agent.id;
+    stub.active.store(false, Ordering::SeqCst);
+    assert!(matches!(
+        registration::update(&state, &auth, id, Some(choice())).await,
+        Err(AppError::BadRequest(_))
+    ));
+    stub.active.store(true, Ordering::SeqCst);
+    registration::update(&state, &auth, id, Some(choice()))
+        .await
+        .unwrap();
+    let consent = registration::get(&state.db, &auth, id).await.unwrap();
+    assert!(consent.enabled && consent.tools == Tools::ReadAndCreate);
+    assert!(stub.puts.lock().unwrap().is_empty());
+    assert_eq!(state.db.collection::<bson::Document>("security_effect_intents").count_documents(doc!{
+            "event.event_type":"assistant.guild.consent","event.event_data.same_owner_only":true,
+            "event.event_data.held_parent_only":true,"event.event_data.ask_every_time_wins":true,
+            "event.event_data.child_without_card":true,"event.event_data.creation_class":"change"
+        }).await.unwrap(),1);
+    stub.hold.store(true, Ordering::SeqCst);
+    let revoke = async {
+        tokio::time::timeout(Duration::from_secs(8), stub.started.notified())
+            .await
+            .unwrap();
+        assert!(!one(&state, runtime).await.unwrap());
+        let mut offline = state.clone();
+        offline.guild = None;
+        for _ in 0..2 {
+            registration::update(&offline, &auth, id, None)
+                .await
+                .unwrap();
+        }
+        assert!(
+            !registration::get(&state.db, &auth, id)
+                .await
+                .unwrap()
+                .enabled
+        );
+        let other =
+            serde_json::from_value(json!({"workspace_id":format!("wsp_{:026}",2)})).unwrap();
+        assert!(matches!(
+            registration::update(&state, &auth, id, Some(other)).await,
+            Err(AppError::Conflict(_))
+        ));
+        assert!(!one(&state, runtime).await.unwrap());
+        stub.resume.notify_one();
+    };
+    let (first, ()) = tokio::join!(one(&state, runtime), revoke);
+    assert!(first.unwrap());
+    assert!(!cleanup_clear(&state.db, &owner).await);
+    stub.manage.store(false, Ordering::SeqCst);
+    assert!(one(&state, runtime).await.unwrap());
+    assert!(!cleanup_clear(&state.db, &owner).await);
+    stub.manage.store(true, Ordering::SeqCst);
+    replay(&state.db, runtime).await.unwrap();
+    assert!(one(&state, runtime).await.unwrap());
+    assert!(cleanup_clear(&state.db, &owner).await);
+    let status = registration::get(&state.db, &auth, id).await.unwrap();
+    assert!(!status.enabled && status.status == Status::Archived);
+    {
+        let puts = stub.puts.lock().unwrap();
+        assert_eq!(puts.len(), 2);
+        assert_eq!(puts[0]["state"], "active");
+        assert_eq!(puts[0]["access"], "owner");
+        assert_eq!(puts[0]["owner"]["id"], owner);
+        assert_eq!(puts[0]["max_concurrent_runs"], 1);
+        assert!(
+            puts[0]["resources"][0]["uri"]
+                .as_str()
+                .unwrap()
+                .starts_with("urn:uuid:")
+        );
+        assert!(puts[0].get("enabled").is_none());
+        assert_eq!(puts[1]["state"], "archived");
+        assert_eq!(puts[1]["resources"], json!([]));
+    }
+    server.abort();
+    state.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn restart_rechecks_remote_switch_and_retirement_revokes_the_specialist() {
+    registration::TEST_READY
+        .scope((), async {
+            let (mut state, owner, mut agent) = setup().await;
+            let (stub, server) = serve(&mut state, &owner).await;
+            let db = &state.db;
+            let runtime = &stub.runtime;
+            let auth = test_auth_user(&owner);
+            agent.kind = assistant_agent::AgentKind::Specialist;
+            agent.id = Uuid::new_v4().to_string();
+            agent.name = "editor".into();
+            agent.description = "private".into();
+            db.collection::<AssistantAgent>(assistant_agent::COLLECTION_NAME)
+                .insert_one(&agent)
+                .await
+                .unwrap();
+            let id = &agent.id;
+            registration::update(&state, &auth, id, Some(choice()))
+                .await
+                .unwrap();
+            assert!(registration::get(db, &auth, id).await.unwrap().tools == Tools::Off);
+            let shares = db.collection::<Share>(COLLECTION_NAME);
+            let stale = claim(db, runtime).await.unwrap().unwrap();
+            shares
+                .update_one(
+                    fence(&stale),
+                    doc! {"$set":{"lease_until":bson::DateTime::from_millis(0),"may_be_live":true}},
+                )
+                .await
+                .unwrap();
+            stub.wrong_identity.store(true, Ordering::SeqCst);
+            replay(db, runtime).await.unwrap();
+            assert!(one(&state, runtime).await.unwrap());
+            assert!(registration::get(db, &auth, id).await.unwrap().status == Status::Retrying);
+            stub.wrong_identity.store(false, Ordering::SeqCst);
+            stub.enabled.store(false, Ordering::SeqCst);
+            replay(db, runtime).await.unwrap();
+            assert!(one(&state, runtime).await.unwrap());
+            assert!(registration::get(db, &auth, id).await.unwrap().status == Status::Disabled);
+            stub.enabled.store(true, Ordering::SeqCst);
+            let mut tx = transaction_service::begin_journaled(db).await.unwrap();
+            workspace_changed(db, &mut tx, runtime, &workspace())
+                .await
+                .unwrap();
+            tx.commit_transaction().await.unwrap();
+            assert!(one(&state, runtime).await.unwrap());
+            let live = shares.find_one(doc! {}).await.unwrap().unwrap();
+            assert!(
+                live.status == Status::Active && live.observed_generation == Some(live.generation)
+            );
+            assert!(
+                !stub
+                    .puts
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|body| body.to_string().contains("private"))
+            );
+            // No listener is running. Recover a missed rename locally.
+            db.collection::<AssistantAgent>(assistant_agent::COLLECTION_NAME)
+                .update_one(doc! {"_id":id}, doc! {"$set":{"name":"writer"}})
+                .await
+                .unwrap();
+            check_local(db, runtime).await.unwrap();
+            assert!(one(&state, runtime).await.unwrap());
+            assert_eq!(stub.puts.lock().unwrap().last().unwrap()["name"], "writer");
+            let flags = db.collection::<bson::Document>("feature_flag_overrides");
+            for enabled in [false, true] {
+                flags
+                    .update_one(
+                        doc! {"_id":flags::ASSISTANT_GUILD_FLAG_KEY},
+                        doc! {"$set":{"enabled":enabled}},
+                    )
+                    .await
+                    .unwrap();
+                check_local(db, runtime).await.unwrap();
+                assert!(one(&state, runtime).await.unwrap());
+                let current = registration::get(db, &auth, id).await.unwrap();
+                assert!(current.enabled);
+                assert!(
+                    current.status
+                        == if enabled {
+                            Status::Active
+                        } else {
+                            Status::Paused
+                        }
+                );
+                check_local(db, runtime).await.unwrap();
+                assert!(!one(&state, runtime).await.unwrap());
+            }
+            let mut tx = transaction_service::begin_journaled(db).await.unwrap();
+            Box::pin(team::retire_specialist_in_session(db, &mut tx, &agent))
+                .await
+                .unwrap();
+            tx.abort_transaction().await.unwrap();
+            assert!(registration::get(db, &auth, id).await.unwrap().enabled);
+            let mut tx = transaction_service::begin_journaled(db).await.unwrap();
+            Box::pin(team::retire_specialist_in_session(db, &mut tx, &agent))
+                .await
+                .unwrap();
+            tx.commit_transaction().await.unwrap();
+            assert!(matches!(
+                registration::get(db, &auth, id).await,
+                Err(AppError::NotFound(_))
+            ));
+            let retired = shares.find_one(doc! {}).await.unwrap().unwrap();
+            assert!(!retired.desired && retired.generation > live.generation);
+            assert!(one(&state, runtime).await.unwrap());
+            assert!(cleanup_clear(db, &owner).await);
+            server.abort();
+            db.drop().await.unwrap();
+        })
+        .await
+}
+
+#[tokio::test]
+async fn account_disable_revokes_the_choice_in_the_security_transaction() {
+    let (state, owner, agent) = setup().await;
+    let db = &state.db;
+    let rows = db.collection::<bson::Document>(COLLECTION_NAME);
+    rows.insert_one(
+        doc! {"_id":Uuid::new_v4().to_string(), "agent_id":agent.id, "user_id":&owner,
+        "desired":true, "may_be_live":true, "tools":"read_and_create", "generation":1_i64},
+    )
+    .await
+    .unwrap();
+    let mut tx = transaction_service::begin_journaled(db).await.unwrap();
+    Box::pin(
+        crate::services::admin_user_service::apply_user_security_state_in_session(
+            db,
+            &mut tx,
+            &owner,
+            false,
+            None,
+            None,
+            Some(true),
+        ),
+    )
+    .await
+    .unwrap();
+    let row = rows
+        .find_one(doc! {})
+        .session(&mut tx)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.get_bool("desired"), Ok(false));
+    assert_eq!(row.get_bool("may_be_live"), Ok(true));
+    assert_eq!(row.get_i64("generation"), Ok(2));
+    assert_eq!(row.get_str("tools"), Ok("off"));
+    assert!(row.get_datetime("due_at").is_ok());
+    tx.abort_transaction().await.unwrap();
+    let original = rows.find_one(doc! {}).await.unwrap().unwrap();
+    assert_eq!(original.get_bool("desired"), Ok(true));
+    assert_eq!(original.get_i64("generation"), Ok(1));
+    db.drop().await.unwrap();
+}

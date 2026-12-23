@@ -79,6 +79,7 @@ pub mod feature_flag_metadata;
 pub mod feature_flag_override;
 pub mod group;
 pub mod guild_event;
+pub mod guild_share;
 pub mod guild_turn;
 pub mod hmac_keyset;
 pub mod invite_code;

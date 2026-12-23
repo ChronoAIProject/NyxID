@@ -1,0 +1,358 @@
+//! One durable slot per agent. A MongoDB change stream wakes the worker.
+//! The local sweep also recovers abandoned leases. No Guild status polling.
+#[cfg(test)]
+mod tests;
+
+use std::{sync::Arc, time::Duration};
+
+use chrono::Utc;
+use futures::{StreamExt, TryStreamExt};
+use guild_client::contract::ids::WorkspaceId;
+use mongodb::{
+    ClientSession, Database,
+    bson::{self, doc},
+    options::ReturnDocument,
+};
+use sha2::{Digest, Sha256};
+use tokio::sync::Notify;
+use uuid::Uuid;
+
+use crate::{
+    AppState,
+    errors::AppResult,
+    models::{
+        assistant_agent,
+        guild_share::{COLLECTION_NAME, Share, Status},
+    },
+    services::transaction_service,
+};
+
+use super::{
+    directory::{Directory, Unavailable},
+    limits, registration,
+};
+
+fn dirty() -> bson::Document {
+    doc! {"$inc":{"sync_revision":1_i64}, "$set":{"status":"pending"},
+    "$currentDate":{"due_at":true,"updated_at":true}}
+}
+
+/// Invalidate in the receipt transaction. A delayed event can only request
+/// a fresh directory check, never restore authority from its payload.
+pub(super) async fn workspace_changed(
+    db: &Database,
+    tx: &mut ClientSession,
+    runtime: &str,
+    workspace: &str,
+) -> AppResult<()> {
+    db.collection::<Share>(COLLECTION_NAME)
+        .update_many(
+            doc! {"runtime_id":runtime,"workspace_id":workspace,
+            "$or":[{"desired":true},{"may_be_live":true}]},
+            dirty(),
+        )
+        .session(tx)
+        .await?;
+    Ok(())
+}
+
+async fn replay(db: &Database, runtime: &str) -> AppResult<()> {
+    db.collection::<Share>(COLLECTION_NAME)
+        .update_many(
+            doc! {"runtime_id":runtime,"$or":[{"desired":true},{"may_be_live":true}]},
+            doc! {"$currentDate":{"due_at":true}, "$inc":{"sync_revision":1_i64}},
+        )
+        .await?;
+    Ok(())
+}
+
+async fn claim(db: &Database, runtime: &str) -> AppResult<Option<Share>> {
+    let time = bson::DateTime::now();
+    Ok(db
+        .collection(COLLECTION_NAME)
+        .find_one_and_update(
+            doc! {"runtime_id":runtime,"due_at":{"$lte":time},
+            "$expr":{"$lte":[{"$ifNull":["$lease_until",null]},"$$NOW"]}},
+            vec![doc! {"$set":{"lease_id":Uuid::new_v4().to_string(),
+            "lease_until":{"$add":["$$NOW",limits::SYNC_LEASE.num_milliseconds()]}}}],
+        )
+        .sort(doc! {"due_at":1})
+        .return_document(ReturnDocument::After)
+        .await?)
+}
+
+fn fence(row: &Share) -> bson::Document {
+    doc! {"_id":&row.id,"lease_id":&row.lease_id,"generation":row.generation,
+    "sync_revision":row.sync_revision,"$expr":{"$gt":["$lease_until","$$NOW"]}}
+}
+
+struct Outcome {
+    status: Status,
+    remote_id: Option<String>,
+    handle_hash: Option<String>,
+    live: bool,
+}
+
+fn handle_hash(name: Option<&str>) -> Option<String> {
+    name.map(|name| hex::encode(Sha256::digest(name.as_bytes())))
+}
+
+async fn local_name(db: &Database, row: &Share) -> AppResult<Option<String>> {
+    if !row.desired || !registration::enabled(db, &row.user_id).await? {
+        return Ok(None);
+    }
+    Ok(registration::agent(db, &row.user_id, &row.agent_id)
+        .await?
+        .map(|a| a.name))
+}
+
+async fn reconcile(state: &AppState, row: &Share) -> Result<Outcome, Unavailable> {
+    let db = transaction_service::durable_database(&state.db);
+    let name = local_name(&db, row).await.map_err(|_| Unavailable)?;
+    let mut inactive = Outcome {
+        status: if row.desired {
+            Status::Paused
+        } else {
+            Status::Archived
+        },
+        remote_id: row.remote_id.clone(),
+        handle_hash: handle_hash(name.as_deref()),
+        live: false,
+    };
+    if name.is_none() && !row.may_be_live {
+        return Ok(inactive);
+    }
+    let directory = Directory::connect(state).await?;
+    let workspace = WorkspaceId::try_from(row.workspace_id.clone()).map_err(|_| Unavailable)?;
+    let binding = directory.binding(workspace, &row.user_id).await?;
+    if name.is_some() {
+        inactive.status = Status::Blocked;
+    }
+    let Some(binding) = binding else {
+        return Ok(inactive);
+    };
+    if binding.member.as_str() != row.member_id {
+        return Err(Unavailable);
+    }
+    let publish = name.is_some() && binding.publish;
+    if !publish && !row.may_be_live {
+        return Ok(inactive);
+    }
+    if !binding.manage {
+        return Err(Unavailable);
+    }
+
+    // Mark even the first attempt before sending. A timeout, crash or
+    // revocation between this write and the reply leaves a cleanup duty.
+    if publish && local_name(&db, row).await.map_err(|_| Unavailable)? != name {
+        return Err(Unavailable);
+    }
+    if db
+        .collection::<Share>(COLLECTION_NAME)
+        .update_one(fence(row), doc! {"$set":{"may_be_live":true}})
+        .await
+        .map_err(|_| Unavailable)?
+        .matched_count
+        != 1
+    {
+        return Err(Unavailable);
+    }
+    let (remote, enabled) = directory
+        .put(row, &binding, if publish { name.as_deref() } else { None })
+        .await?;
+    if !publish {
+        inactive.remote_id = Some(remote);
+        return Ok(inactive);
+    }
+    Ok(Outcome {
+        status: if local_name(&db, row).await.map_err(|_| Unavailable)? != name {
+            Status::Pending
+        } else if enabled {
+            Status::Active
+        } else {
+            Status::Disabled
+        },
+        remote_id: Some(remote),
+        handle_hash: inactive.handle_hash,
+        live: true,
+    })
+}
+
+async fn settle(db: &Database, row: &Share, result: Result<Outcome, Unavailable>) -> AppResult<()> {
+    let mut set = doc! {"lease_id":null, "lease_until":null, "due_at":null};
+    match result {
+        Ok(outcome) => {
+            set.insert(
+                "status",
+                bson::to_bson(&outcome.status).expect("unit variant"),
+            );
+            set.insert("may_be_live", outcome.live);
+            set.insert("remote_id", outcome.remote_id);
+            set.insert("handle_hash", outcome.handle_hash);
+            if outcome.status == Status::Pending {
+                set.insert("due_at", bson::DateTime::now());
+            } else {
+                set.insert("observed_generation", row.generation);
+            }
+        }
+        Err(_) => {
+            set.insert("status", "retrying");
+            set.insert(
+                "due_at",
+                bson::DateTime::from_chrono(Utc::now() + limits::SYNC_RETRY),
+            );
+        }
+    }
+    let shares = db.collection::<Share>(COLLECTION_NAME);
+    let written = shares
+        .update_one(
+            fence(row),
+            doc! {"$set":set,"$currentDate":{"updated_at":true}},
+        )
+        .await?;
+    if written.matched_count == 0 {
+        // A newer choice won. Release only our own slot and keep the
+        // pre-send obligation. The next claim compensates immediately.
+        shares
+            .update_one(
+                doc! {"_id":&row.id,"lease_id":&row.lease_id},
+                doc! {"$set":{"lease_id":null,"lease_until":null},"$currentDate":{"due_at":true}},
+            )
+            .await?;
+    }
+    Ok(())
+}
+
+async fn one(state: &AppState, runtime: &str) -> AppResult<bool> {
+    let db = transaction_service::durable_database(&state.db);
+    let Some(row) = claim(&db, runtime).await? else {
+        return Ok(false);
+    };
+    let result = tokio::time::timeout(limits::DIRECTORY_TIMEOUT, reconcile(state, &row))
+        .await
+        .unwrap_or(Err(Unavailable));
+    if result.is_err() {
+        tracing::warn!("Guild registration deferred");
+    }
+    settle(&db, &row, result).await?;
+    Ok(true)
+}
+
+// Re-evaluate personal overrides and membership locally, including changes
+// made while a stream was unavailable. A stable decision sends nothing.
+async fn check_local(db: &Database, runtime: &str) -> AppResult<()> {
+    let shares = db.collection::<Share>(COLLECTION_NAME);
+    let mut cursor = shares
+        .find(doc! {"runtime_id":runtime, "desired":true, "due_at":null})
+        .await?;
+    while let Some(row) = cursor.try_next().await? {
+        let name = local_name(db, &row).await?;
+        if row.handle_hash != handle_hash(name.as_deref()) {
+            shares
+                .update_one(
+                    doc! {"_id":row.id,"generation":row.generation,"due_at":null},
+                    dirty(),
+                )
+                .await?;
+        }
+    }
+    Ok(())
+}
+
+async fn listen(db: &Database, wake: &Notify) -> AppResult<()> {
+    let mut stream = db.watch().pipeline([
+        doc! {"$match":{"$or":[
+            {"ns.coll":COLLECTION_NAME, "operationType":{"$in":["replace","insert"]}},
+            {"ns.coll":COLLECTION_NAME, "updateDescription.updatedFields.due_at":{"$type":"date"}},
+            {"ns.coll":assistant_agent::COLLECTION_NAME, "updateDescription.updatedFields.name":{"$exists":true}}
+        ]}},
+        doc! {"$project":{"ns":1,"operationType":1,"documentKey":1}},
+    ]).await?;
+    while let Some(change) = stream.next().await {
+        let change = change?;
+        if change.ns.as_ref().and_then(|ns| ns.coll.as_deref())
+            == Some(assistant_agent::COLLECTION_NAME)
+            && let Some(id) = change
+                .document_key
+                .as_ref()
+                .and_then(|key| key.get_str("_id").ok())
+        {
+            db.collection::<Share>(COLLECTION_NAME)
+                .update_one(doc! {"agent_id":id,"desired":true}, dirty())
+                .await?;
+        }
+        wake.notify_one();
+    }
+    Ok(())
+}
+
+pub(crate) fn spawn(state: AppState) {
+    let Some(config) = &state.guild else { return };
+    let runtime = config.runtime_id.clone();
+    let wake = Arc::new(Notify::new());
+    let listener = wake.clone();
+    let db = state.db.clone();
+    let shutdown = state.shutdown.clone();
+    state.shutdown.spawn_worker(async move {
+        loop {
+            tokio::select! {
+                () = shutdown.intake_stopped() => return,
+                _ = listen(&db,&listener) => tracing::warn!("Guild registration listener restarting"),
+            }
+            tokio::select! {
+                () = shutdown.intake_stopped() => return,
+                () = tokio::time::sleep(Duration::from_secs(5)) => {}
+            }
+        }
+    });
+    // Never let eligibility scans or a startup diagnostic delay revocation.
+    let checks = state.clone();
+    state.shutdown.spawn_worker(async move {
+        if !matches!(
+            tokio::time::timeout(limits::DIRECTORY_TIMEOUT, Directory::connect(&checks)).await,
+            Ok(Ok(_))
+        ) {
+            tracing::warn!("Guild runtime identity check unavailable");
+        }
+        loop {
+            tokio::select! {
+                () = checks.shutdown.intake_stopped() => return,
+                () = tokio::time::sleep(limits::SYNC_SWEEP) => {}
+            }
+            let Some(config) = &checks.guild else { return };
+            tokio::select! {
+                () = checks.shutdown.intake_stopped() => return,
+                result = check_local(&checks.db, &config.runtime_id) => if result.is_err() {
+                    tracing::warn!("Guild registration eligibility check deferred");
+                }
+            }
+        }
+    });
+    state.shutdown.clone().spawn_worker(async move {
+        let mut sweep = tokio::time::interval(limits::SYNC_SWEEP);
+        sweep.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut startup = true;
+        loop {
+            tokio::select! {
+                () = state.shutdown.intake_stopped() => return,
+                _ = sweep.tick() => {
+                    if startup {
+                        startup = replay(&state.db,&runtime).await.is_err();
+                        if startup {tracing::warn!("Guild registration replay deferred");}
+                    }
+                }
+                () = wake.notified() => {}
+            }
+            while !state.shutdown.is_draining() {
+                match Box::pin(one(&state, &runtime)).await {
+                    Ok(true) => continue,
+                    Ok(false) => break,
+                    Err(_) => {
+                        tracing::warn!("Guild registration sync deferred");
+                        break;
+                    }
+                }
+            }
+        }
+    });
+}

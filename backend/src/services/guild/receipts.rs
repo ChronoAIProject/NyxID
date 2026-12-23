@@ -36,6 +36,8 @@ pub(crate) async fn ensure_indexes(db: &Database) -> mongodb::error::Result<()> 
 struct Batch {
     collection: Collection<Receipt>,
     rows: Vec<Receipt>,
+    db: Database,
+    refresh: std::collections::HashSet<String>,
 }
 
 /// Only a definite write race can restart the body. The transaction helper
@@ -50,13 +52,19 @@ fn raced(error: &AppError) -> bool {
                 !errors.is_empty() && errors.iter().all(|e| e.code == 11000)))
 }
 
-pub(super) async fn store(db: &Database, events: Vec<Identity>) -> AppResult<()> {
+pub(super) async fn store(db: &Database, events: Vec<(Identity, bool)>) -> AppResult<()> {
     let now = Utc::now();
     let batch = Batch {
         collection: db.collection(COLLECTION_NAME),
+        db: db.clone(),
+        refresh: events
+            .iter()
+            .filter(|(_, dirty)| *dirty)
+            .map(|(id, _)| id.event_id.clone())
+            .collect(),
         rows: events
             .into_iter()
-            .map(|identity| Receipt {
+            .map(|(identity, _)| Receipt {
                 id: uuid::Uuid::new_v4().to_string(),
                 identity,
                 received_at: now,
@@ -98,7 +106,20 @@ pub(super) async fn store(db: &Database, events: Vec<Identity>) -> AppResult<()>
                         .rows
                         .iter()
                         .filter(|row| pending.contains_key(row.identity.event_id.as_str()));
-                    batch.collection.insert_many(new).session(session).await?;
+                    batch
+                        .collection
+                        .insert_many(new)
+                        .session(&mut *session)
+                        .await?;
+                    if pending.keys().any(|id| batch.refresh.contains(*id)) {
+                        super::sync::workspace_changed(
+                            &batch.db,
+                            session,
+                            &first.runtime_id,
+                            &first.workspace_id,
+                        )
+                        .await?;
+                    }
                 }
                 Ok(())
             })

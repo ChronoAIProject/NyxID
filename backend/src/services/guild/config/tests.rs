@@ -20,6 +20,14 @@ fn load(bytes: &[u8]) -> Result<Config, &'static str> {
     Config::load(file.path())
 }
 
+pub(crate) fn service_config(client: String, secret: String, url: url::Url) -> Config {
+    let mut config = configured();
+    config.url = url;
+    config.service_account_id = client;
+    config.service_account_secret = Secret(Zeroizing::new(secret));
+    config
+}
+
 pub(crate) fn configured() -> Config {
     load(settings().to_string().as_bytes()).unwrap()
 }

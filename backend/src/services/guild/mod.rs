@@ -1,13 +1,21 @@
 mod config;
+mod directory;
 pub(crate) mod ingress;
 mod limits;
 mod receipts;
+pub(crate) mod registration;
+mod sync;
 
 pub use config::Config;
 #[cfg(test)]
 pub(crate) use config::tests::configured;
 pub(crate) use limits::{MAX_PUSH_BYTES, PUSH_TIMEOUT};
-pub(crate) use receipts::ensure_indexes;
+pub(crate) use sync::spawn;
+
+pub(crate) async fn ensure_indexes(db: &mongodb::Database) -> mongodb::error::Result<()> {
+    receipts::ensure_indexes(db).await?;
+    registration::ensure_indexes(db).await
+}
 
 use crate::models::assistant_conversation::AssistantConversation;
 

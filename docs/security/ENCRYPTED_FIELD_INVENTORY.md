@@ -77,7 +77,10 @@ A collection may use separate adapters for different fields.
 
 The shared `guild_events` [receipts](../chat/14-guild.md#signed-event-receipts)
 have no encrypted fields. They retain no webhook bodies, signatures, signing
-keys, actor IDs, creator references or message content.
+keys, actor IDs, creator references or message content. Personal
+`guild_shares` stores identifiers, consent, sync state (including a handle
+digest) and timestamps only.
+It contains no encrypted fields or service account credentials.
 
 [Combined handovers](../ADMIN_OWNERSHIP_TRANSFERS.md#handovers) stage
 the same credential, channel, specialist and automation writes within one

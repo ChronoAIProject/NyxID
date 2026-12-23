@@ -377,6 +377,7 @@ pub(crate) fn inventory(owner: &str) -> Vec<(&'static str, Document)> {
             doc! {"user_id":owner},
         ),
         (m::assistant_voice::REQUESTS, doc! {"user_id":owner}),
+        (m::guild_share::COLLECTION_NAME, doc! {"user_id":owner}),
         (m::assistant_settings::COLLECTION_NAME, doc! {"_id":owner}),
         (
             m::assistant_model_policy::COLLECTION_NAME,
@@ -561,8 +562,8 @@ pub(crate) fn inventory(owner: &str) -> Vec<(&'static str, Document)> {
     rows
 }
 
-// Transfer receipts require repair independently of additions to the base inventory.
-pub(crate) const EFFECTIVE_LOCAL_INVENTORY_REVISION: u32 = LOCAL_INVENTORY_REVISION + 1;
+// Transfer receipts and Guild registration each require an inventory repair.
+pub(crate) const EFFECTIVE_LOCAL_INVENTORY_REVISION: u32 = LOCAL_INVENTORY_REVISION + 2;
 
 /// Return the owner field paths used by the inventory filters. This is kept
 /// next to the filters so registry drift cannot silently change the orphan
@@ -841,6 +842,10 @@ pub(crate) async fn remote_cleanup_clear(
     tx: &mut ClientSession,
 ) -> AppResult<bool> {
     for (collection, filter) in [
+        (
+            crate::models::guild_share::COLLECTION_NAME,
+            doc! {"user_id": owner, "may_be_live": true},
+        ),
         (
             "platform_bot_cleanup",
             doc! {"owner_user_id": owner, "completed": {"$ne": true}},

@@ -3281,6 +3281,12 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
             axum::routing::post(handlers::assistant_sharing::decide_consent),
         )
         .route(
+            "/nyxagent/agents/{id}/guild",
+            get(handlers::guild::selection)
+                .put(handlers::guild::share)
+                .delete(handlers::guild::withdraw),
+        )
+        .route(
             "/nyxagent/agents/{id}/sharing",
             get(handlers::assistant_sharing::get).put(handlers::assistant_sharing::update),
         )

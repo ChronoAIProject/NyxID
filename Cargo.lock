@@ -2853,7 +2853,7 @@ dependencies = [
 [[package]]
 name = "guild-client"
 version = "0.1.0"
-source = "git+https://github.com/ChronoAIProject/chrono-guild.git?rev=128a58ec435885a06b8fdbcef1bdba09e05db328#128a58ec435885a06b8fdbcef1bdba09e05db328"
+source = "git+https://github.com/ChronoAIProject/chrono-guild.git?rev=35b7780d86b89034500faadedd220e3ece3a90ec#35b7780d86b89034500faadedd220e3ece3a90ec"
 dependencies = [
  "futures-util",
  "guild-contract",
@@ -2867,7 +2867,7 @@ dependencies = [
 [[package]]
 name = "guild-contract"
 version = "0.1.0"
-source = "git+https://github.com/ChronoAIProject/chrono-guild.git?rev=128a58ec435885a06b8fdbcef1bdba09e05db328#128a58ec435885a06b8fdbcef1bdba09e05db328"
+source = "git+https://github.com/ChronoAIProject/chrono-guild.git?rev=35b7780d86b89034500faadedd220e3ece3a90ec#35b7780d86b89034500faadedd220e3ece3a90ec"
 dependencies = [
  "base64 0.23.1",
  "hmac 0.13.0",
