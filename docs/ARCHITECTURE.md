@@ -415,12 +415,12 @@ frontend/src/
 ### SDK Packages (Top-Level)
 
 ```
-sdk/oauth-core/   npm package @nyxid/oauth-core
-sdk/oauth-react/  npm package @nyxid/oauth-react
+sdk/oauth-core/   npm package @nyxids/oauth-core
+sdk/oauth-react/  npm package @nyxids/oauth-react
 ```
 
 - `oauth-core`: protocol and PKCE logic, callback exchange, token/session helpers.
-- `oauth-react`: React provider/context/hooks built on top of `@nyxid/oauth-core`.
+- `oauth-react`: React provider/context/hooks built on top of `@nyxids/oauth-core`.
 
 ---
 
