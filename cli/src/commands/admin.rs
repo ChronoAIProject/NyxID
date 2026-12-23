@@ -1,6 +1,7 @@
-use anyhow::Result;
+use anyhow::{Context, Result};
 use comfy_table::{Table, presets::UTF8_FULL_CONDENSED};
 use serde_json::{Value, json};
+use std::io::Write;
 
 use crate::api::ApiClient;
 use crate::cli::{AdminCommands, AdminUserCommands, InviteCodeCommands, OutputFormat};
@@ -11,6 +12,7 @@ pub async fn run(command: AdminCommands) -> Result<()> {
             id,
             organization_directory_enabled,
             identity_event_url,
+            identity_event_secret_file,
             clear_identity_event_url,
             auth,
         } => {
@@ -29,31 +31,56 @@ pub async fn run(command: AdminCommands) -> Result<()> {
                 body["identity_event_url"] = json!(url);
             }
             let mut api = ApiClient::from_auth_checked(&auth).await?;
-            let result: Value = api
+            let mut secret_file = identity_event_secret_file
+                .as_deref()
+                .map(super::channel_bot::open_webhook_secret_file)
+                .transpose()?;
+            let response: Result<Value> = api
                 .patch(
                     &format!("/admin/oauth-clients/{}", urlencoding::encode(&id)),
                     &body,
                 )
-                .await?;
-            anyhow::ensure!(
-                result["organization_directory_enabled"].is_boolean()
-                    && (identity_event_url.is_none()
-                        || result["identity_event_secret"].is_string()),
-                "Server did not confirm OAuth client settings"
-            );
+                .await;
+            let result = match response {
+                Ok(result) => result,
+                Err(error) => {
+                    drop(secret_file);
+                    if let Some(path) = &identity_event_secret_file {
+                        let _ = std::fs::remove_file(path);
+                    }
+                    return Err(error);
+                }
+            };
+            if let Some(file) = &mut secret_file {
+                let secret = result["identity_event_secret"]
+                    .as_str()
+                    .filter(|value| !value.is_empty())
+                    .context("The server did not return a signing secret")?;
+                file.write_all(secret.as_bytes())
+                    .and_then(|()| file.sync_all())
+                    .context(
+                        "Could not save the signing secret; set the receiver URL again to issue a new one",
+                    )?;
+            }
+            let enabled = result["organization_directory_enabled"]
+                .as_bool()
+                .context("Server did not confirm OAuth client settings")?;
+            let url = result["identity_event_url"].as_str();
             match auth.output {
-                OutputFormat::Json => println!("{}", serde_json::to_string_pretty(&result)?),
+                OutputFormat::Json => println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "id": id,
+                        "organization_directory_enabled": enabled,
+                        "identity_event_url": url,
+                        "identity_event_secret_file": identity_event_secret_file,
+                    }))?
+                ),
                 OutputFormat::Table => {
-                    println!(
-                        "Organization directory  {}",
-                        result["organization_directory_enabled"]
-                    );
-                    println!(
-                        "Identity event URL      {}",
-                        result["identity_event_url"].as_str().unwrap_or("disabled")
-                    );
-                    if let Some(secret) = result["identity_event_secret"].as_str() {
-                        println!("Signing secret (shown once)  {secret}");
+                    println!("Organization directory  {enabled}");
+                    println!("Identity event URL      {}", url.unwrap_or("disabled"));
+                    if let Some(path) = &identity_event_secret_file {
+                        println!("Signing secret saved to {}", path.display());
                     }
                 }
             }

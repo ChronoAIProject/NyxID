@@ -7601,7 +7601,9 @@ Only a successful receiver configuration returns `identity_event_secret`.
 Save it on the receiving server. The CLI exposes these options through
 `nyxid admin oauth-client <id> --organization-directory-enabled true` and
 `--identity-event-url https://app.example.com/v1/identity/events` or
-`--clear-identity-event-url`.
+`--clear-identity-event-url`. Setting a URL also requires
+`--identity-event-secret-file <new-path>`: the CLI creates the file with mode
+`0600` on Unix, saves the secret there and never prints it.
 
 **Errors:**
 - `1002 forbidden` -- User is not an admin

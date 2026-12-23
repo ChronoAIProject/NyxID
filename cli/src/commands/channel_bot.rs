@@ -33,7 +33,7 @@ where
     Option::<String>::deserialize(deserializer).map(|value| value.map(Zeroizing::new))
 }
 
-fn open_webhook_secret_file(path: &Path) -> Result<std::fs::File> {
+pub(super) fn open_webhook_secret_file(path: &Path) -> Result<std::fs::File> {
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
