@@ -18,13 +18,17 @@ async fn scrape(jobs: &Arc<Jobs>, runtime: &Runtime) -> String {
         response.headers()["content-type"],
         "text/plain; version=0.0.4; charset=utf-8"
     );
-    String::from_utf8(
+    let text = String::from_utf8(
         to_bytes(response.into_body(), 16384)
             .await
             .unwrap()
             .to_vec(),
     )
-    .unwrap()
+    .unwrap();
+    // Only some platforms report the allocator, and its values never repeat.
+    text.split_inclusive('\n')
+        .filter(|line| !line.contains("nyxid_allocator_"))
+        .collect()
 }
 
 fn sample(text: &str, name: &str) -> f64 {
