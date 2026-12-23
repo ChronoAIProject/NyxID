@@ -2480,6 +2480,7 @@ pub(crate) fn test_app_state_with_config(db: mongodb::Database, config: AppConfi
         shutdown: crate::services::shutdown::Runtime::default(),
         crash_reports: Arc::new(Default::default()),
         guild: None,
+        workspaces: None,
         db: db.clone(),
         config: config.clone(),
         jwt_keys,

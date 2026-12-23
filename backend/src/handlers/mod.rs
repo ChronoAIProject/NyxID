@@ -192,6 +192,7 @@ pub mod assistant_nyxagent;
 pub mod assistant_onboarding;
 pub mod assistant_platform_models;
 pub mod assistant_team;
+pub mod assistant_workspaces;
 pub mod channel_platforms;
 #[cfg(test)]
 mod curation_tests;

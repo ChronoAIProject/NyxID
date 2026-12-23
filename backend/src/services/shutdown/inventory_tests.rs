@@ -437,6 +437,20 @@ const ALLOWLIST: &[(&str, &str, &str, usize, &str)] = &[
         "Subscription (b): dedicated remote observer, durable cursor; existing Reconnect action resumes without executing work.",
     ),
     (
+        "handlers/assistant_workspaces.rs",
+        "events",
+        "sse",
+        1,
+        "Subscription (b). The browser resumes from its last cursor and rereads the snapshot on gaps. The shutdown middleware closes the observer.",
+    ),
+    (
+        "services/assistant_workspaces/stream.rs",
+        "start",
+        "tokio::spawn",
+        1,
+        "The subscription guard spans the upstream observer. Dropping the HTTP body or stopping intake cancels it, including idle reads and renewals. It owns no durable work.",
+    ),
+    (
         "handlers/assistant_direct.rs",
         "attach_in_flight_permit",
         "body_stream",

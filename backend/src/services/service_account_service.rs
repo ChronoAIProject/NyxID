@@ -642,6 +642,7 @@ pub async fn authenticate_client_credentials(
     client_secret: &str,
     requested_scope: Option<&str>,
 ) -> AppResult<ClientCredentialsResponse> {
+    super::assistant_workspaces::ordinary_client(client_id)?;
     let sa = authenticate_client(db, client_id, client_secret).await?;
 
     #[cfg(test)]

@@ -865,6 +865,31 @@ request with an automatic callback keeps the return notice instead. A manual
 return button remains available alongside recovery. Preview errors replace
 loading placeholders. Transient failures retain **Try again**.
 
+## Workspaces
+
+The assistant sidebar and collapsed rail show **Workspaces** beside Machines
+when the [personal feature](14-guild.md#assistant-workspaces) is available.
+`/assistant/workspaces` lists memberships with role and ownership. The
+`workspace` search parameter opens a board by status with agents and connection
+health. The optional `item` opens the goal, result, runs, messages, comments,
+child work (plan parts) and questions. Links work at phone widths. This page
+is separate from Sandbox storage.
+
+The directory also offers personal creation and organization creation for the
+organizations returned by the receiver. Effective role and state guide the
+controls. Viewers have read-only access. Only admins and owners see People
+and Settings. An open question or review offers a response to its recipient.
+The receiver enforces each action. A refusal explains the reason and refreshes
+the view. Before assigning an agent the
+form identifies the payer. The organization pays for its own agents, and an
+agent's personal owner pays for theirs. The page never displays platform
+administrator controls. Text is plain, including results and comments. Each
+account and login has its own queries. A single stream invalidates views
+without polling. Work events coalesce for 200 ms. A directory refresh triggered
+by those events waits until the last directory snapshot is ten seconds old.
+A gap requests both immediately. Changes keep one key across identical retries and refresh
+the board on success or a stale revision.
+
 ## Sidebar and history
 
 The assistant **Approvals** page combines service requests with the person's

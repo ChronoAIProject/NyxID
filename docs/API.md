@@ -10020,6 +10020,9 @@ rejected. Every read and preview uses the acting person's live source access.
 
 | Method and path | Behavior |
 | --- | --- |
+| `GET /api/v1/assistant/nyxagent/workspaces` | [Workspaces](chat/14-guild.md#assistant-workspaces) read by `view` (mine, workspace, identity, work, members, agents, connections, item, parts, runs, messages, comments, questions), with `workspace`, `item` and opaque `cursor` as applicable. Lists use pages of 30 except the membership snapshot. |
+| `POST /api/v1/assistant/nyxagent/workspaces` | JSON with UUID `key`, `workspace` (except new workspace) and `action` (kind new_workspace, settings, create, comment, answer, review or cancel). Each user action keeps its idempotency key across retries. Settings require the workspace revision for `If-Match`. Body limit 96 KiB, upstream replies 2 MiB and 10 seconds. |
+| `GET /api/v1/assistant/nyxagent/workspaces/events` | Workspaces SSE with `workspace` and optional 19-digit `after`. Only live, changed, gap, refused and retry signals reach the page. Resume after the last sequence. |
 | `GET /api/v1/assistant/nyxagent/notifications` | Cursor-paged list, `limit` 1–50, `unread_only`, `pending_only`, comma-separated `kind` filter; returns previews, canonical links, `next_cursor` and server `as_of` fence |
 | `GET /api/v1/assistant/nyxagent/notifications/summary` | Unread and pending-decision counts plus bounded per-source markers |
 | `POST /api/v1/assistant/nyxagent/notifications/read` | Exactly one of `ids` (at most 100), `source: {type,id}`, or `all: true` with server `before` fence; idempotent |

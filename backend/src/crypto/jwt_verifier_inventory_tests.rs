@@ -556,6 +556,26 @@ const ALLOWLIST: &[Verifier] = &[
         "see verify_consent_request_with_expiry decoding_key entry",
     ),
     v(
+        "services/assistant_workspaces.rs",
+        "introspect",
+        "decoding_key",
+        1,
+        "first-party Workspaces person token (nyxid-workspaces+jwt)",
+        "RS256 by kid, issuer, audience, purpose and reserved client pinned, zero leeway, \
+         300s maximum. Only the configured active confidential receiver may introspect. \
+         Live active person, exact authenticated session, expiry, revocation, MFA and \
+         personal flag checked on each use. Authority failures give 503. No OAuth grant \
+         or protected consent. No roles in the answer. Ordinary tokens require scope.",
+    ),
+    v(
+        "services/assistant_workspaces.rs",
+        "introspect",
+        "jsonwebtoken::decode",
+        1,
+        "first-party Workspaces person token",
+        "see assistant_workspaces introspect decoding_key entry",
+    ),
+    v(
         "services/resource_request_proof.rs",
         "introspect",
         "decoding_key",

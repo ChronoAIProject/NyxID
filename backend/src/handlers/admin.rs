@@ -4537,6 +4537,7 @@ mod operator_route_tests {
         let response = crate::handlers::oauth::register_client(
             State(state.clone()),
             Ok(Json(crate::handlers::oauth::RegisterClientRequest {
+                client_id: None,
                 client_name: Some("Allowed Before Override".to_string()),
                 redirect_uris: Some(vec!["http://localhost:8080/callback".to_string()]),
                 grant_types: None,
@@ -4563,6 +4564,7 @@ mod operator_route_tests {
         let response = crate::handlers::oauth::register_client(
             State(state),
             Ok(Json(crate::handlers::oauth::RegisterClientRequest {
+                client_id: None,
                 client_name: Some("Rejected After Override".to_string()),
                 redirect_uris: Some(vec!["http://localhost:8081/callback".to_string()]),
                 grant_types: None,
