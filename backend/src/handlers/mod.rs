@@ -87,6 +87,7 @@ pub(crate) mod email_verification;
 pub mod endpoints;
 pub mod exact_service_approvals;
 pub mod guest_handoff;
+pub mod guild;
 pub mod health;
 pub mod invite_codes;
 #[cfg(test)]

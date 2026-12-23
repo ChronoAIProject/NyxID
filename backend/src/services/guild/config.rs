@@ -1,6 +1,6 @@
 use std::{fs::File, io::Read, path::Path};
 
-use base64::{Engine, engine::general_purpose::STANDARD};
+use guild_client::contract::{ids::RuntimeId, signing::Secret as SigningSecret};
 use serde::Deserialize;
 use url::Url;
 use zeroize::Zeroizing;
@@ -28,8 +28,7 @@ pub struct Config {
     pub runtime_id: String,
     pub service_account_id: String,
     pub service_account_secret: Secret,
-    pub signing_secret: Secret,
-    pub previous_signing_secret: Option<Secret>,
+    pub signing_secrets: Vec<SigningSecret>,
 }
 
 impl std::fmt::Debug for Config {
@@ -67,6 +66,13 @@ impl<'de> Deserialize<'de> for Field {
 }
 
 impl Field {
+    fn signing_key(self, name: &'static str) -> Result<SigningSecret, &'static str> {
+        let Self::Value(value) = self else {
+            return Err(name);
+        };
+        SigningSecret::parse(&value).map_err(|_| name)
+    }
+
     fn required(
         self,
         name: &'static str,
@@ -121,6 +127,14 @@ impl Config {
         {
             return Err("url");
         }
+        let mut signing_secrets = vec![settings.signing_secret.signing_key("signing_secret")?];
+        if !matches!(settings.previous_signing_secret, Field::Missing) {
+            signing_secrets.push(
+                settings
+                    .previous_signing_secret
+                    .signing_key("previous_signing_secret")?,
+            );
+        }
         Ok(Self {
             url,
             runtime_id: settings
@@ -136,17 +150,7 @@ impl Config {
                     .service_account_secret
                     .required("service_account_secret", |s| hex_id(s, "sas_", 64))?,
             ),
-            signing_secret: Secret(
-                settings
-                    .signing_secret
-                    .required("signing_secret", signing_secret)?,
-            ),
-            previous_signing_secret: match settings.previous_signing_secret {
-                Field::Missing => None,
-                field => Some(Secret(
-                    field.required("previous_signing_secret", signing_secret)?,
-                )),
-            },
+            signing_secrets,
         })
     }
 }
@@ -157,20 +161,9 @@ fn hex_id(value: &str, prefix: &str, len: usize) -> bool {
     })
 }
 
-// Match the Guild runtime ID and push key formats before constructing a client.
 fn runtime_id(value: &str) -> bool {
-    value.strip_prefix("rtm_").is_some_and(|id| {
-        id.len() == 26 && id.as_bytes()[0] <= b'7'
-            && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'h' | b'j' | b'k' | b'm' | b'n' | b'p'..=b't' | b'v'..=b'z'))
-    })
-}
-
-fn signing_secret(value: &str) -> bool {
-    let mut decoded = Zeroizing::new([0_u8; 64]);
-    value
-        .strip_prefix("whsec_")
-        .is_some_and(|s| matches!(STANDARD.decode_slice(s, &mut *decoded), Ok(24..=64)))
+    RuntimeId::try_from(value.to_owned()).is_ok()
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

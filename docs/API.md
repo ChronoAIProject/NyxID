@@ -9635,6 +9635,23 @@ status; completion still requires proof from the originating Telegram account.
 
 ## Webhooks
 
+### Guild events
+
+`POST /guild/events` accepts a signed `application/cloudevents-batch+json`
+array of 1–100 events from one workspace. It uses a runtime signature without
+a user token. With [Guild](ENV.md#guild) unavailable the path is unregistered.
+The receiver limits requests by source IP, checks the declared length and
+caps the raw body at 1 MiB. Send one each of `webhook-id`, `webhook-timestamp`
+and `webhook-signature`. The current or configured previous secret must verify
+the exact bytes within 300 seconds of the timestamp.
+
+The receiver returns 202 after the entire batch has durable
+[receipts](chat/14-guild.md#signed-event-receipts), including on replay by
+event ID. Invalid batches return 400, failed authentication 401, oversized
+bodies 413, unsupported media 415 and throttled requests 429. A timeout or
+unconfirmed write returns 503. Retry with a fresh timestamp and signature.
+The server logs each refused signed batch by stage, without its content.
+
 ### Aurinko email channel
 
 The existing channel APIs accept `platform: "aurinko"`. The platform descriptor is available through `GET /api/v1/channel-platforms`, including account-token and signing-secret fields, setup instructions, and capabilities. Registration uses `POST /api/v1/channel-bots` with `label`, `bot_token`, `app_secret`, and optional `target_org_id`. Credential rotation uses the existing PATCH endpoint; `POST /api/v1/channel-bots/{id}/verify` repairs the bound subscription without changing its mailbox.

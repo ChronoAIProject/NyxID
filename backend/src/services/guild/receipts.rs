@@ -1,0 +1,109 @@
+use std::{collections::HashMap, time::Duration};
+
+use chrono::Utc;
+use mongodb::{
+    Collection, Database, IndexModel, bson::doc, error::ErrorKind, options::IndexOptions,
+};
+
+use crate::{
+    errors::{AppError, AppResult},
+    models::guild_event::{COLLECTION_NAME, Identity, Receipt},
+    services::transaction_service,
+};
+
+use super::limits::RECEIPT_TTL;
+
+pub(crate) async fn ensure_indexes(db: &Database) -> mongodb::error::Result<()> {
+    let unique = |keys| {
+        IndexModel::builder()
+            .keys(keys)
+            .options(IndexOptions::builder().unique(true).build())
+            .build()
+    };
+    db.collection::<Receipt>(COLLECTION_NAME)
+        .create_indexes([
+            unique(doc! { "event_id": 1 }),
+            unique(doc! { "runtime_id": 1, "workspace_id": 1, "sequence": 1 }),
+            IndexModel::builder()
+                .keys(doc! { "expires_at": 1 })
+                .options(IndexOptions::builder().expire_after(Duration::ZERO).build())
+                .build(),
+        ])
+        .await?;
+    Ok(())
+}
+
+struct Batch {
+    collection: Collection<Receipt>,
+    rows: Vec<Receipt>,
+}
+
+/// Only a definite write race can restart the body. The transaction helper
+/// retries an uncertain commit on the same session.
+fn raced(error: &AppError) -> bool {
+    let AppError::DatabaseError(error) = error else {
+        return false;
+    };
+    error.contains_label("TransientTransactionError")
+        || matches!(error.kind.as_ref(), ErrorKind::InsertMany(failure)
+            if failure.write_errors.as_ref().is_some_and(|errors|
+                !errors.is_empty() && errors.iter().all(|e| e.code == 11000)))
+}
+
+pub(super) async fn store(db: &Database, events: Vec<Identity>) -> AppResult<()> {
+    let now = Utc::now();
+    let batch = Batch {
+        collection: db.collection(COLLECTION_NAME),
+        rows: events
+            .into_iter()
+            .map(|identity| Receipt {
+                id: uuid::Uuid::new_v4().to_string(),
+                identity,
+                received_at: now,
+                expires_at: now + RECEIPT_TTL,
+            })
+            .collect(),
+    };
+    transaction_service::run_journaled(
+        db,
+        &batch,
+        |session, batch| {
+            Box::pin(async move {
+                let first = &batch.rows[0].identity;
+                let mut pending: HashMap<_, _> = batch
+                    .rows
+                    .iter()
+                    .map(|row| (row.identity.event_id.as_str(), row))
+                    .collect();
+                let positions: Vec<_> =
+                    batch.rows.iter().map(|row| row.identity.sequence).collect();
+                let filter = doc! { "$or": [
+                    { "event_id": { "$in": pending.keys().copied().collect::<Vec<_>>() } },
+                    { "runtime_id": &first.runtime_id, "workspace_id": &first.workspace_id,
+                      "sequence": { "$in": positions } }
+                ] };
+                let mut cursor = batch.collection.find(filter).session(&mut *session).await?;
+                while let Some(row) = cursor.next(&mut *session).await.transpose()? {
+                    if pending
+                        .remove(row.identity.event_id.as_str())
+                        .is_none_or(|new| new.identity != row.identity)
+                    {
+                        return Err(AppError::BadRequest(
+                            "Inconsistent Guild event identity".into(),
+                        ));
+                    }
+                }
+                if !pending.is_empty() {
+                    let new = batch
+                        .rows
+                        .iter()
+                        .filter(|row| pending.contains_key(row.identity.event_id.as_str()));
+                    batch.collection.insert_many(new).session(session).await?;
+                }
+                Ok(())
+            })
+        },
+        raced,
+    )
+    .await
+}
