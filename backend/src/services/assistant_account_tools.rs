@@ -1912,6 +1912,7 @@ mod search_tests {
                 execution_permission: None,
                 business_system_success: false,
                 collaboration_thread: false,
+                guild: None,
                 channel_adapter_origin: None,
                 invocation_controlled: false,
                 invocation_id: None,

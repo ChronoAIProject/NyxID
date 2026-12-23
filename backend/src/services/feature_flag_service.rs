@@ -450,7 +450,7 @@ const AGENT_LEARNING_FLAG: FeatureFlagDef = FeatureFlagDef {
 pub const ASSISTANT_GUILD_FLAG_KEY: &str = "assistant:guild";
 const ASSISTANT_GUILD_FLAG: FeatureFlagDef = FeatureFlagDef {
     key: ASSISTANT_GUILD_FLAG_KEY,
-    description: "Guild work for personal NyxBot and specialist agents shared by their owner. Requires Guild readiness.",
+    description: "Let personal NyxBot and specialist agents receive work in a workspace when their owner shares them.",
     default_enabled: false,
 };
 
@@ -1415,6 +1415,64 @@ pub(crate) async fn personal_feature_snapshot(
         enabled,
         memberships,
     })
+}
+
+/// Resolve built-in flags for one bounded page, sharing the same membership
+/// and override reads. Apply precisely the personal precedence rules.
+pub(crate) async fn personal_batch(
+    db: &mongodb::Database,
+    owners: &[&str],
+    keys: &[&str],
+) -> AppResult<HashSet<String>> {
+    use crate::models::org_membership::{self, OrgMembership};
+    let definitions = keys
+        .iter()
+        .map(|k| {
+            find_flag(k)
+                .map(|d| (d.key, d.default_enabled, None))
+                .ok_or_else(|| AppError::Internal("Unknown built-in flag".into()))
+        })
+        .collect::<AppResult<Vec<_>>>()?;
+    let memberships: Vec<OrgMembership> = db
+        .collection(org_membership::COLLECTION_NAME)
+        .find(doc! {"member_user_id":{"$in":owners},"revoked_at":null})
+        .await?
+        .try_collect()
+        .await?;
+    let mut scopes = vec![bson::Bson::Null];
+    let mut roles: HashMap<String, Vec<_>> = HashMap::new();
+    for m in memberships {
+        scopes.push(m.org_user_id.clone().into());
+        roles
+            .entry(m.member_user_id)
+            .or_default()
+            .push((m.org_user_id, m.role));
+    }
+    let rows: Vec<FeatureFlagOverride> = db
+        .collection(COLLECTION_NAME)
+        .find(doc! {
+            "org_user_id":{"$in":scopes},"definition_id":null,"flag_key":{"$in":keys},
+            "$or":[{"target_kind":{"$ne":"user"}},{"target_key":{"$in":owners}}]
+        })
+        .await?
+        .try_collect()
+        .await?;
+    let (org, platform): (Vec<_>, Vec<_>) = rows.into_iter().partition(|r| r.org_user_id.is_some());
+    Ok(owners
+        .iter()
+        .filter(|&&id| {
+            resolve_personal_definitions(
+                definitions.iter().copied(),
+                &platform,
+                &org,
+                roles.get(id).map_or(&[], Vec::as_slice),
+                id,
+            )
+            .len()
+                == keys.len()
+        })
+        .map(|&id| id.to_owned())
+        .collect())
 }
 
 /// Resolve just the built-in diagnostics flag, sharing its override snapshot

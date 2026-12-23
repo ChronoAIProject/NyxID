@@ -119,6 +119,7 @@ async fn personal_first_party_only_and_no_implicit_consent() {
 
 #[derive(Default)]
 struct Stub {
+    worker: Arc<guild::worker::tests::Remote>,
     owner: String,
     principal: String,
     runtime: String,
@@ -223,12 +224,66 @@ async fn serve(state: &mut AppState, owner: &str) -> (Arc<Stub>, tokio::task::Jo
         ..Default::default()
     });
     state.guild = Some(Arc::new(config));
-    let app = Router::new().fallback(respond).with_state(stub.clone());
+    let app = Router::new().fallback(dispatch).with_state(stub.clone());
     let server = tokio::spawn(async move {
         axum::serve(listener, app).await.unwrap();
     });
     flags_on(&state.db).await;
     (stub, server)
+}
+
+async fn dispatch(State(stub): State<Arc<Stub>>, req: Request) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    if stub.worker.handles(&req) {
+        return stub.worker.respond(req, &stub.runtime).await;
+    }
+    respond(State(stub), req).await.into_response()
+}
+
+pub(in crate::services::guild) async fn fixture() -> (
+    AppState,
+    String,
+    Arc<guild::worker::tests::Remote>,
+    tokio::task::JoinHandle<()>,
+) {
+    let (mut state, owner, agent) = setup().await;
+    let (stub, server) = serve(&mut state, &owner).await;
+    registration::update(&state, &test_auth_user(&owner), &agent.id, Some(choice()))
+        .await
+        .unwrap();
+    assert!(one(&state, &stub.runtime).await.unwrap());
+    let remote = stub.worker.clone();
+    *remote.agent.lock().unwrap() = agent.id;
+    (state, owner, remote, server)
+}
+
+#[tokio::test]
+async fn token_single_flight_and_late_unauthorized_reply() {
+    let (mut state, owner, _) = setup().await;
+    let (_, server) = serve(&mut state, &owner).await;
+    let tokens = state
+        .db
+        .collection::<bson::Document>(crate::models::service_account_token::COLLECTION_NAME);
+    let (a, b) = tokio::join!(Directory::connect(&state), Directory::connect(&state));
+    let old = a.ok().unwrap();
+    assert!(b.is_ok());
+    assert_eq!(tokens.count_documents(doc! {}).await.unwrap(), 1);
+    let error = guild_client::Error::Status {
+        status: reqwest::StatusCode::UNAUTHORIZED,
+        retry_after: None,
+        request_id: None,
+        run_ended: false,
+    };
+    old.rejected(&error);
+    assert!(Directory::connect(&state).await.is_ok());
+    old.rejected(&error);
+    assert!(Directory::connect(&state).await.is_ok());
+    assert_eq!(tokens.count_documents(doc! {}).await.unwrap(), 2);
+    let config = Arc::get_mut(state.guild.as_mut().unwrap()).unwrap();
+    config.service_account_id.push('x');
+    assert!(Directory::connect(&state).await.is_err());
+    server.abort();
+    state.db.drop().await.unwrap();
 }
 
 async fn cleanup_clear(db: &Database, owner: &str) -> bool {
@@ -485,5 +540,92 @@ async fn account_disable_revokes_the_choice_in_the_security_transaction() {
     let original = rows.find_one(doc! {}).await.unwrap().unwrap();
     assert_eq!(original.get_bool("desired"), Ok(true));
     assert_eq!(original.get_i64("generation"), Ok(1));
+    db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn eligibility_reads_each_collection_once_per_bounded_page() {
+    use mongodb::event::{EventHandler, command::CommandEvent};
+    use std::collections::HashMap;
+    let reads = Arc::new(Mutex::new(HashMap::<String, usize>::new()));
+    let counts = reads.clone();
+    let db = crate::test_utils::connect_transaction_test_database_with_command_handler(
+        "guild_eligibility",
+        EventHandler::callback(move |event| {
+            if let CommandEvent::Started(e) = event
+                && let Ok(collection) = e.command.get_str("find")
+            {
+                *counts
+                    .lock()
+                    .unwrap()
+                    .entry(collection.to_owned())
+                    .or_default() += 1;
+            }
+        }),
+    )
+    .await;
+    flags_on(&db).await;
+    let now = bson::DateTime::now();
+    let pages = 0..=limits::ELIGIBILITY_BATCH;
+    db.collection::<bson::Document>(user::COLLECTION_NAME)
+        .insert_many(
+            pages
+                .clone()
+                .map(|i| doc! {"_id":format!("user-{i}"),"user_type":"person","is_active":i!=2}),
+        )
+        .await
+        .unwrap();
+    db.collection::<bson::Document>(assistant_agent::COLLECTION_NAME)
+        .insert_many(pages.clone().map(|i| {
+            doc! {"_id":format!("agent-{i}"),"user_id":format!("user-{i}"),"kind":"specialist",
+            "name":if i==3 {"renamed"} else {"worker"}}
+        }))
+        .await
+        .unwrap();
+    db.collection::<bson::Document>("feature_flag_overrides").insert_one(doc!{
+        "_id":"off","flag_key":flags::ASSISTANT_GUILD_FLAG_KEY,"target_kind":"user","target_key":"user-1",
+        "enabled":false,"created_at":now,"updated_at":now,"updated_by":"test"
+    }).await.unwrap();
+    let shares = db.collection::<bson::Document>(COLLECTION_NAME);
+    let digest = handle_hash(Some("worker"));
+    shares.insert_many(pages.map(|i| doc!{
+        "_id":format!("{i:04}"),"user_id":format!("user-{i}"),"agent_id":format!("agent-{i}"),
+        "workspace_id":workspace(),"runtime_id":"r","member_id":format!("member-{i}"),
+        "desired":true,"generation":1_i64,"sync_revision":0_i64,"status":"active","may_be_live":true,
+        "created_at":now,"updated_at":now,"handle_hash":&digest
+    })).await.unwrap();
+    reads.lock().unwrap().clear();
+    registration::TEST_READY
+        .scope((), check_local(&db, "r"))
+        .await
+        .unwrap();
+    for collection in [
+        COLLECTION_NAME,
+        user::COLLECTION_NAME,
+        assistant_agent::COLLECTION_NAME,
+        crate::models::org_membership::COLLECTION_NAME,
+        "feature_flag_overrides",
+    ] {
+        assert_eq!(
+            reads.lock().unwrap().get(collection),
+            Some(&2),
+            "{collection}"
+        );
+    }
+    let mut pending: Vec<_> = shares
+        .find(doc! {"status":"pending"})
+        .await
+        .unwrap()
+        .try_collect()
+        .await
+        .unwrap();
+    pending.sort_by_key(|s| s.get_str("_id").unwrap().to_owned());
+    assert_eq!(
+        pending
+            .iter()
+            .map(|s| s.get_str("_id").unwrap())
+            .collect::<Vec<_>>(),
+        ["0001", "0002", "0003"]
+    );
     db.drop().await.unwrap();
 }

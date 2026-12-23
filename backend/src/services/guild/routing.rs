@@ -1,0 +1,168 @@
+//! Project verified events in the receipt transaction. The remote item/run
+//! references also cover pushes which beat the response binding that run.
+use crate::{
+    errors::AppResult,
+    models::{
+        guild_event::{Receipt, Route},
+        guild_run,
+        guild_share::{self, Share},
+    },
+    services::erasure_admission,
+};
+use guild_client::contract::{
+    common::Party,
+    event::{EventBody, WorkState},
+    work::RunState,
+};
+use mongodb::{
+    ClientSession, Database,
+    bson::{self, doc},
+};
+
+#[derive(Default)]
+pub(super) struct Effect {
+    pub refresh: bool,
+    pub route: Option<Route>,
+    offer: Option<(i64, String, Vec<String>)>,
+    pub escalate: bool,
+}
+
+// The creating link will match these digests. Never persist user-supplied
+// creator references or actor identities in shared receipts.
+fn digest(value: &str) -> String {
+    use sha2::{Digest, Sha256};
+    hex::encode(Sha256::digest(value.as_bytes()))
+}
+
+fn work(w: &WorkState) -> Route {
+    Route {
+        item: w.id.to_string(),
+        creator_hash: w.creator_ref.as_deref().map(digest),
+        revision: i64::try_from(w.revision.0).ok(),
+        status: serde_json::to_value(w.status)
+            .ok()
+            .and_then(|v| v.as_str().map(str::to_owned)),
+        ..Default::default()
+    }
+}
+
+impl Effect {
+    pub fn new(body: &EventBody, refresh: bool) -> Self {
+        use EventBody::*;
+        let mut effect = Self {
+            refresh,
+            ..Default::default()
+        };
+        effect.route = match body {
+            WorkItemOffered(e) => {
+                let candidates = e
+                    .candidates
+                    .iter()
+                    .filter_map(|p| match p {
+                        Party::Agent(a) => Some(a.to_string()),
+                        Party::Member(_) => None,
+                    })
+                    .collect();
+                effect.offer = i64::try_from(e.offer)
+                    .ok()
+                    .map(|number| (number, e.work_item.root_id.to_string(), candidates));
+                Some(work(&e.work_item))
+            }
+            WorkItemMoved(e) => {
+                let mut r = work(&e.work_item);
+                if let Some(run) = &e.run {
+                    r.run = Some(run.id.to_string());
+                    r.fence = i64::try_from(run.fence.0).ok();
+                    r.lost = matches!(run.state, RunState::Revoked | RunState::Expired);
+                }
+                Some(r)
+            }
+            WorkItemUpdated(e) => Some(Route {
+                assignee_changed: e.fields.iter().any(|field| field == "assignee"),
+                ..work(&e.work_item)
+            }),
+            GuidanceSent(e) => Some(Route {
+                item: e.work_item_id.to_string(),
+                run: e.run_id.as_ref().map(ToString::to_string),
+                guidance: Some(e.id.to_string()),
+                requester: e.to.is_some(),
+                creator_hash: e.creator_ref.as_deref().map(digest),
+                recipient_hash: e.to.as_ref().map(|a| digest(a.as_str())),
+                ..Default::default()
+            }),
+            AskCreated(e) | AskAnswered(e) | AskEscalated(e) | AskCanceled(e) => {
+                effect.escalate = matches!(body, AskCreated(_) | AskEscalated(_))
+                    && matches!(e.to, Party::Agent(_));
+                Some(Route {
+                    item: e.work_item_id.to_string(),
+                    ask: Some(e.id.to_string()),
+                    revision: i64::try_from(e.revision.0).ok(),
+                    ..Default::default()
+                })
+            }
+            _ => None,
+        };
+        effect
+    }
+
+    pub async fn project(
+        &self,
+        db: &Database,
+        tx: &mut ClientSession,
+        row: &Receipt,
+    ) -> AppResult<()> {
+        let Some(route) = &row.route else {
+            return Ok(());
+        };
+        let id = &row.identity;
+        let runs = db.collection::<bson::Document>(guild_run::COLLECTION_NAME);
+        if route.lost {
+            runs.update_one(
+                doc! {"workspace_id":&id.workspace_id,"runtime_id":&id.runtime_id,
+                "item":&route.item,"run_id":&route.run,"fence":&route.fence,"active":true},
+                doc! {"$set":{"revoked":true}},
+            )
+            .session(&mut *tx)
+            .await?;
+        }
+        let Some((offer, root, candidates)) = &self.offer else {
+            return Ok(());
+        };
+        if candidates.is_empty() {
+            return Ok(());
+        }
+        let mut shares = db
+            .collection::<Share>(guild_share::COLLECTION_NAME)
+            .find(doc! {
+                "workspace_id":&id.workspace_id,"runtime_id":&id.runtime_id,"desired":true,
+                "remote_id":{"$in":candidates}
+            })
+            .session(&mut *tx)
+            .await?;
+        while let Some(share) = shares.next(&mut *tx).await.transpose()? {
+            let Some(remote) = share.remote_id else {
+                continue;
+            };
+            let key = doc! {"workspace_id":&id.workspace_id,"item":&route.item,"offer":offer,"remote_id":&remote};
+            if runs
+                .find_one(key.clone())
+                .session(&mut *tx)
+                .await?
+                .is_some()
+            {
+                continue;
+            }
+            match erasure_admission::fence_in_session(db, &share.user_id, tx).await {
+                Err(crate::errors::AppError::Conflict(_)) => continue,
+                result => result?,
+            }
+            runs.update_one(key,doc!{"$setOnInsert":{
+                "_id":uuid::Uuid::new_v4().to_string(),"user_id":&share.user_id,"agent_id":&share.agent_id,
+                "runtime_id":&id.runtime_id,"generation":share.generation,"event_id":&id.event_id,
+                "sequence":id.sequence,"root":root,"epoch":0_i64,"phase":"offered","active":false,
+                "created_at":bson::DateTime::from_chrono(row.received_at),"due_at":bson::DateTime::now(),
+            }}).upsert(true).session(&mut *tx).await?;
+        }
+        Ok(())
+    }
+}

@@ -1,0 +1,302 @@
+//! A push creates a durable candidate. MongoDB leases serialize recovery,
+//! while only a confirmed Guild lease can authorize a model turn.
+mod input;
+mod remote;
+mod store;
+#[cfg(test)]
+pub(super) mod tests;
+mod turn;
+mod usage;
+
+use super::{directory::Directory, limits, registration};
+use crate::{
+    AppState,
+    errors::{AppError, AppResult},
+    models::{
+        assistant_conversation::{self, AssistantConversation},
+        guild_event,
+        guild_run::{COLLECTION_NAME, Run},
+        guild_share::{self, Share},
+        guild_turn::Execution,
+    },
+    services::{assistant_nyxagent as engine, transaction_service},
+};
+use chrono::{Timelike, Utc};
+use futures::{StreamExt, stream::FuturesUnordered};
+use guild_client::{
+    Client, Held,
+    contract::{
+        common::{Fence, Party, Usage},
+        ids::{AgentId, RunId, WorkItemId, WorkspaceId},
+        work::*,
+    },
+};
+pub(crate) use input::ClaimInput;
+use mongodb::{
+    Database,
+    bson::{self, DateTime, Document, doc},
+};
+use std::{sync::Arc, time::Duration};
+pub(crate) use store::ensure_indexes;
+use store::{change, defer, end, jobs};
+use tokio::sync::broadcast;
+pub(crate) use turn::{admit, authorize, check_turn, confirmation, response_started, settled};
+
+#[async_trait::async_trait]
+pub(crate) trait Engine: Send + Sync {
+    async fn start(
+        &self,
+        state: &AppState,
+        row: &Run,
+        claim: ClaimInput,
+        text: String,
+    ) -> AppResult<bool>;
+    async fn steer(
+        &self,
+        state: &AppState,
+        row: &Run,
+        input: crate::models::guild_turn::Input,
+        text: String,
+    ) -> AppResult<bool>;
+}
+
+fn invalid() -> AppError {
+    AppError::AssistantTurnRequired
+}
+
+type Wake = broadcast::Sender<()>;
+
+/// Only watch metadata. Subscriptions are hints; no cursor or in-memory
+/// message is needed to reconstruct the work after a process exits.
+async fn listen(db: &Database, wake: &Wake) -> AppResult<()> {
+    let mut stream=db.watch().pipeline([
+        doc!{"$match":{"$or":[
+            {"ns.coll":guild_event::COLLECTION_NAME,"operationType":"insert","fullDocument.route":{"$exists":true}},
+            {"ns.coll":COLLECTION_NAME,"operationType":"insert"},
+            {"ns.coll":COLLECTION_NAME,"updateDescription.updatedFields.reason":{"$type":"string"}},
+            {"ns.coll":COLLECTION_NAME,"updateDescription.updatedFields.phase":"settled"},
+            {"ns.coll":guild_share::COLLECTION_NAME,"updateDescription.updatedFields.status":{"$exists":true}},
+            {"ns.coll":COLLECTION_NAME,"updateDescription.updatedFields.response_started":{"$type":"date"}}
+        ]}},
+        doc!{"$project":{"ns":1,"operationType":1,"documentKey":1}}
+    ]).await?;
+    while let Some(event) = stream.next().await {
+        event?;
+        let _ = wake.send(());
+    }
+    Ok(())
+}
+
+pub(super) fn spawn(state: AppState, engine: Arc<dyn Engine>) {
+    let Some(config) = &state.guild else { return };
+    let runtime = config.runtime_id.clone();
+    let db = transaction_service::durable_database(&state.db);
+    let wake = config.wake.clone();
+    let listener = wake.clone();
+    let shutdown = state.shutdown.clone();
+    let watch_db = db.clone();
+    state.shutdown.spawn_worker(async move {
+        loop {
+            tokio::select! {
+                ()=shutdown.intake_stopped()=>return,
+                _=listen(&watch_db,&listener)=>tracing::warn!("Guild work listener restarting"),
+            }
+            tokio::select! {
+                ()=shutdown.intake_stopped()=>return,
+                ()=tokio::time::sleep(Duration::from_secs(5))=>{}
+            }
+        }
+    });
+    state.shutdown.clone().spawn_worker(async move{
+        let mut receiver=wake.subscribe();
+        let mut sweep=tokio::time::interval(limits::SYNC_SWEEP);
+        sweep.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut workers=FuturesUnordered::new();
+        let mut more=false;
+        loop {
+            tokio::select! {
+                biased;
+                ()=state.shutdown.intake_stopped()=>break,
+                Some(_)=workers.next(), if !workers.is_empty()=>more=true,
+                _=receiver.recv()=>more=true,
+                _=sweep.tick()=>more=true,
+                result=store::acquire(&db,&runtime),if more && workers.len()<limits::MAX_WORKERS=>{
+                    match result {
+                        Ok(Some(row))=>workers.push(Box::pin(process(&state,&db,row,engine.as_ref(),wake.subscribe()))),
+                        Ok(None)=>more=false,
+                        Err(_)=>{more=false; tracing::warn!("Guild work acquisition deferred");}
+                    }
+                }
+            }
+        }
+        while workers.next().await.is_some(){}
+    });
+}
+
+async fn process(
+    state: &AppState,
+    db: &Database,
+    row: Run,
+    engine: &dyn Engine,
+    mut wake: broadcast::Receiver<()>,
+) {
+    let renewal = async {
+        loop {
+            tokio::time::sleep(Duration::from_secs(limits::LOCAL_RENEW_SECONDS)).await;
+            if !matches!(
+                tokio::time::timeout(
+                    Duration::from_secs(limits::LOCAL_RENEW_SECONDS),
+                    store::renew(db, &row)
+                )
+                .await,
+                Ok(Ok(()))
+            ) {
+                return;
+            }
+        }
+    };
+    tokio::select! {
+        biased;
+        ()=renewal=>tracing::warn!("Guild worker lease lost"),
+        result=Box::pin(drive(state,db,row.clone(),engine,&mut wake))=>{
+            if result.is_err(){
+                tracing::warn!("Guild operation deferred");
+                let _=defer(db,&row,Duration::from_secs(5)).await;
+            }
+        }
+    }
+}
+
+async fn drive(
+    state: &AppState,
+    db: &Database,
+    mut row: Run,
+    engine: &dyn Engine,
+    wake: &mut broadcast::Receiver<()>,
+) -> AppResult<()> {
+    if row.phase == "finishing" {
+        return remote::finish(state, db, &row).await;
+    }
+    if row.run_id.is_none() {
+        if row.phase == "offered" && store::superseded(db, &row).await? {
+            return end(db, &row, "superseded").await;
+        }
+        if store::refreshing(db, &row).await? {
+            return defer(db, &row, limits::SYNC_SWEEP).await;
+        }
+        if !state.encryption_keys.contextual_record_writes()
+            || store::share(db, &row).await?.is_none()
+        {
+            return end(db, &row, "ineligible").await;
+        }
+        let directory = Directory::connect(state).await.map_err(|_| invalid())?;
+        if !remote::eligible(db, &row, &directory).await? {
+            return end(db, &row, "ineligible").await;
+        }
+        if row.phase == "offered" {
+            let Some(reserved) = store::reserve(db, &row).await? else {
+                return defer(db, &row, Duration::from_secs(60)).await;
+            };
+            row = reserved;
+        }
+        if state.shutdown.is_draining() {
+            return defer(db, &row, Duration::ZERO).await;
+        }
+        let Some(claim) = remote::claim(state, db, &row, &directory).await? else {
+            return Ok(());
+        };
+        row = claim;
+    }
+    // Re-establish W9 after every acquisition. A previous model dispatch
+    // is never repeated, even after a process dies before its first frame.
+    if store::revoked(db, &row).await? {
+        return turn::lost(db, &row).await;
+    }
+    if row.phase == "held" && store::interrupted(db, &row).await? {
+        turn::latch(db, &row, "turn_lost").await?;
+    }
+    let Some(session) = remote::Session::resume(state, db, &row).await? else {
+        return Ok(());
+    };
+    let (renew, session) = tokio::sync::watch::channel(session);
+    tokio::select! {
+        biased;
+        result=Box::pin(remote::Session::maintain(state,db,&row,renew))=>result,
+        result=Box::pin(execute(state,db,row.clone(),engine,wake,session))=>result,
+    }
+}
+
+async fn execute(
+    state: &AppState,
+    db: &Database,
+    mut row: Run,
+    engine: &dyn Engine,
+    wake: &mut broadcast::Receiver<()>,
+    current: tokio::sync::watch::Receiver<remote::Session>,
+) -> AppResult<()> {
+    let mut abandoned = row.phase == "running";
+    let mut boundary = tokio::time::interval(limits::SYNC_SWEEP);
+    boundary.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        row = store::owned(db, &row).await?;
+        let session = current.borrow().clone();
+        if store::revoked(db, &row).await? {
+            return turn::lost(db, &row).await;
+        }
+        let elapsed = Utc::now() - row.sent_at.ok_or_else(invalid)?.to_chrono();
+        let reason = if row.reason.is_some() {
+            row.reason.as_deref()
+        } else if elapsed >= chrono::TimeDelta::minutes(limits::RUN_MINUTES.into()) {
+            Some("timeout")
+        } else if store::share(db, &row).await?.is_none() {
+            Some("access_lost")
+        } else if state.shutdown.is_draining() && row.phase != "settled" {
+            Some("shutdown")
+        } else if row.phase == "held"
+            && elapsed >= chrono::TimeDelta::seconds(limits::CAPACITY_WAIT_SECONDS)
+        {
+            Some("capacity")
+        } else if abandoned {
+            Some("turn_lost")
+        } else {
+            None
+        };
+        if reason.is_none() && row.phase == "settled" && row.response_started.is_some() {
+            input::acknowledge(db, &row, &session).await?;
+        }
+        if reason.is_some() || row.phase == "settled" {
+            return remote::settle(state, db, &row, reason).await;
+        }
+        let step = async {
+            if row.phase == "held" {
+                if !input::start(state, db, &row, &session, engine).await? {
+                    return Ok(false);
+                }
+            } else if row.phase == "running" {
+                input::deliver(state, db, &row, &session, engine).await?;
+            }
+            Ok::<_, AppError>(true)
+        };
+        match Box::pin(step).await {
+            Err(AppError::AssistantTurnRequired) => {
+                turn::latch(db, &row, "input_unavailable").await?;
+                continue;
+            }
+            Err(AppError::Internal(_)) => {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                continue;
+            }
+            Err(e) => return Err(e),
+            Ok(true) if row.phase == "held" => {
+                abandoned = false;
+                continue;
+            }
+            _ => {}
+        }
+        tokio::select! {
+            _=wake.recv()=>{},
+            _=boundary.tick()=>{},
+            ()=state.shutdown.intake_stopped()=>{},
+        }
+    }
+}

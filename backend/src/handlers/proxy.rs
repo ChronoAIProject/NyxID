@@ -19476,6 +19476,7 @@ mod nyxagent_admission_tests {
                     let mut auth = test_auth_user(&owner);
                     auth.api_key_id = Some(row.credential_api_key_id.clone());
                     auth.assistant_turn_fence = Some(Box::new(AssistantTurnFence {
+                        guild: None,
                         channel_adapter_origin: None,
                         invocation_id: None,
                         invocation_controlled: false,

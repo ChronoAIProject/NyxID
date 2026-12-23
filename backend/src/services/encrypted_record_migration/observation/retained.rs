@@ -52,6 +52,7 @@ pub(super) fn source_companions(entry: &Entry) -> Option<&'static [&'static str]
             "state",
             "secret_context_versions",
         ],
+        Adapter::GuildRun => &["user_id", "phase", "generation"],
         Adapter::GeminiCallSignature => &[
             "user_id",
             "public_model",
@@ -196,6 +197,23 @@ impl Source<'_> {
                     marked(identity.version),
                     &identity.ciphertext,
                     |p| assistant::validate_attachment_plain(&identity, p),
+                )
+                .await
+            }
+            Adapter::GuildRun => {
+                use crate::services::guild::record;
+                let Some(data) = record::material(self.row)? else {
+                    out.instances.push((field, Storage::Absent));
+                    return Ok(());
+                };
+                self.record(
+                    out,
+                    field,
+                    data.owner,
+                    &record::path(data.purpose, &data.generation),
+                    marked(Some(3)),
+                    data.bytes,
+                    |plain| require(serde_json::from_slice::<serde::de::IgnoredAny>(plain).is_ok()),
                 )
                 .await
             }

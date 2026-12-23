@@ -1015,6 +1015,7 @@ pub struct TurnStart {
     /// Already-bound uploads from the group transcript (server-authored only).
     pub group_attachments: Vec<crate::models::assistant_conversation::TurnAttachment>,
     pub group_request_id: Option<String>,
+    pub(crate) guild: Option<super::guild::worker::ClaimInput>,
     pub trigger: Option<super::trigger_schedule::TurnClaim>,
     pub conversation_id: Option<String>,
     pub text: String,
@@ -1214,6 +1215,7 @@ impl From<&TurnRequest> for TurnStart {
             attachment_ids: request.attachment_ids.clone(),
             group_request_id: None,
             group_attachments: Vec::new(),
+            guild: None,
             trigger: None,
             conversation_id: request.conversation_id.clone(),
             text: request.text.clone(),
@@ -2250,7 +2252,11 @@ pub(crate) async fn get_public_authorized(
     Option<std::sync::Arc<super::org_agent_service::RequestAccess>>,
 )> {
     require_public_conversation(id)?;
-    get_authorized(db, user_id, id).await
+    let result = get_authorized(db, user_id, id).await?;
+    if super::guild::execution_thread(&result.0) {
+        return Err(not_found());
+    }
+    Ok(result)
 }
 
 pub(crate) async fn get_authorized(
@@ -2270,6 +2276,12 @@ pub(crate) async fn get_authorized(
         query
     };
     let row = query.await?.ok_or_else(not_found)?;
+    if super::guild::execution_thread(&row) {
+        Box::pin(super::guild::worker::check_turn(db, &row))
+            .await
+            .map_err(|_| not_found())?;
+        return Ok((row, None));
+    }
     let access = authorize_thread_read(db, &row).await?;
     Ok((row, access))
 }
@@ -3438,6 +3450,27 @@ async fn begin_owner_turn_with_handoff(
             return Err(AppError::NotFound("Queued group request not found".into()));
         }
     }
+    if let Some(claim) = &start.guild {
+        if start.origin != TurnOrigin::Trigger
+            || start.trigger.is_some()
+            || start.guest
+            || start.conversation_id.is_some()
+            || start.report_to.is_some()
+            || start.automation_work.is_some()
+            || row.agent_owner_id.is_some()
+            || row.channel.is_some()
+            || row.group_id.is_some()
+            || platform.is_some()
+        {
+            return Err(AppError::AssistantTurnRequired);
+        }
+        Box::pin(super::guild::worker::admit(
+            db, session, user_id, &agent.id, claim, &id, &turn_id,
+        ))
+        .await?;
+        row.guild_run_id = Some(claim.marker.run_id.clone());
+        row.automation_thread = true;
+    }
     let mut automation_work = start.automation_work.clone();
     if let Some(claim) = &start.trigger {
         if start.origin != TurnOrigin::Trigger || start.guest {
@@ -4463,7 +4496,7 @@ async fn begin_owner_turn_with_handoff(
         queue_deadline: None,
         heartbeat_at: Some(now),
         trigger_run_id: start.trigger.as_ref().map(|c| c.run_id.clone()),
-        guild: None,
+        guild: start.guild.as_ref().map(|c| Box::new(c.marker.clone())),
         trigger_continuation: start.trigger.as_ref().is_some_and(|c| c.continuation),
         notifications_enabled,
         report_to,
@@ -6521,7 +6554,8 @@ artifact_recovery_target: None,
                     .ok_or_else(not_found)?;
                 let meta_grants = current.active_turn.as_ref().map(turn_meta_grants).unwrap_or_default();
                 for grant in &meta_grants {super::channel_meta_service::scopes::fence_reference(&db,session,grant,false).await?;}
-                let mut use_revoked = false;
+                let mut use_revoked = current.guild_run_id.is_some()
+                    && !Box::pin(super::guild::worker::settled(&db,session,&current)).await?;
                 if let Some(org) = super::org_agent_service::ordinary_member_org(&current) {
                     use_revoked = !Box::pin(super::org_agent_service::settlement_use_is_live(
                         &db,session,&current.user_id,org,current.agent_id.as_deref().ok_or_else(not_found)?,current.member_use

@@ -4198,6 +4198,7 @@ async fn start_chat_turn(
         .map(|upload| upload.id().to_owned())
         .collect();
     let start = TurnStart {
+        guild: None,
         title_language: None,
         automation_work: None,
         automation_parent: None,

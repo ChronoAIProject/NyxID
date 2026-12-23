@@ -9669,11 +9669,11 @@ status; completion still requires proof from the originating Telegram account.
 
 ## Webhooks
 
-### Guild events
+### Workspace events
 
 `POST /guild/events` accepts a signed `application/cloudevents-batch+json`
 array of 1–100 events from one workspace. It uses a runtime signature without
-a user token. With [Guild](ENV.md#guild) unavailable the path is unregistered.
+a user token. With [Workspaces](ENV.md#workspaces) unavailable the path is unregistered.
 The receiver limits requests by source IP, checks the declared length and
 caps the raw body at 1 MiB. Send one each of `webhook-id`, `webhook-timestamp`
 and `webhook-signature`. The current or configured previous secret must verify
@@ -10330,7 +10330,7 @@ conversation cursors for ordinary history discovery and uses a guest ID with
 `nyxid nyxbot history <id>` to read the guest transcript. A server without
 guest discovery continues to serve ordinary conversations.
 
-## Personal Guild sharing
+## Personal workspace sharing
 
 `/api/v1/assistant/nyxagent/agents/{id}/guild` requires a first-party
 human credential for the person who owns the live agent. A foreign,
@@ -10347,7 +10347,7 @@ directory disclosure, authority, billing and the standing child-work approval.
 PUT requires configuration, personal feature access and fleet readiness.
 A missing gate returns 404. An ineligible workspace returns 400. Verification
 failure, a conflicting change or a different workspace before archive returns
-409. Status is `pending`, `active`, `disabled` (Guild switch), `paused` (local
+409. Status is `pending`, `active`, `disabled` (workspace switch), `paused` (local
 gate), `blocked` (workspace or member), `retrying`, `archiving` or `archived`
 (including never shared). No status grants authority on its own.
 

@@ -196,6 +196,51 @@ async fn steer_exact(
     let owner = auth.user_id.to_string();
     engine::require_enabled(&state.db, &owner).await?;
     let row = engine::get_public(&state.db, &owner, id).await?;
+    dispatch(state, auth, row, body, policy, desktop, None).await
+}
+
+pub(in crate::handlers) async fn guild_input(
+    state: &AppState,
+    run: &crate::models::guild_run::Run,
+    input: crate::models::guild_turn::Input,
+    text: String,
+) -> AppResult<bool> {
+    let id = run
+        .conversation_id
+        .as_deref()
+        .ok_or(AppError::AssistantTurnRequired)?;
+    let row = engine::get(&state.db, &run.user_id, id).await?;
+    crate::services::guild::worker::check_turn(&state.db, &row).await?;
+    let auth = super::super::assistant_team::owner_auth(&run.user_id)?;
+    let body = SteerRequest {
+        text,
+        turn_id: run.turn_id.clone().ok_or(AppError::AssistantTurnRequired)?,
+        client_request_id: format!("guild-{}", input.receipt_id),
+    };
+    let response = dispatch(
+        state,
+        &auth,
+        row,
+        body,
+        Some(super::SERVER_TURN_POLICY),
+        None,
+        Some(input),
+    )
+    .await?;
+    Ok(response.status() == StatusCode::OK)
+}
+
+async fn dispatch(
+    state: &AppState,
+    auth: &AuthUser,
+    row: AssistantConversation,
+    body: SteerRequest,
+    policy: Option<BillingRoutePolicy>,
+    desktop: Option<crate::services::machine_desktop_service::handoff::Continuation>,
+    guild: Option<crate::models::guild_turn::Input>,
+) -> AppResult<Response> {
+    let owner = auth.user_id.to_string();
+    let id = row.id.as_str();
     if body.text.trim().is_empty()
         || body.text.chars().count() > steering::MAX_CHARS
         || body.client_request_id.is_empty()
@@ -224,7 +269,7 @@ async fn steer_exact(
         return Ok(refusal("invalid_request"));
     }
     // Reserve rechecks Stop/liveness in the same transaction that appends the row.
-    let message = match Box::pin(steering::reserve_with_desktop(
+    let message = match Box::pin(steering::reserve_input(
         &state.db,
         &owner,
         id,
@@ -232,6 +277,7 @@ async fn steer_exact(
         &body.client_request_id,
         &body.text,
         desktop,
+        guild.map(|input| (input, cap.max_per_turn)),
     ))
     .await?
     {
