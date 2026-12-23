@@ -132,11 +132,12 @@ class WorkflowTests(unittest.TestCase):
 
     def test_matrix_uses_buildless_extraction_with_test_cfg_disabled(self):
         steps = self.workflow["jobs"]["codeql"]["steps"]
-        init = next(step for step in steps if step.get(USES_WITH_TAG) == "github/codeql-action/init@v3")
+        init = next(step for step in steps if step.get(USES_WITH_TAG) == "github/codeql-action/init@v4.39.6")
         self.assertEqual(init["with"]["build-mode"], "none")
         self.assertNotIn("if", init)
         # Rust extraction runs in Analyze with its own Cargo configuration.
-        analyze = next(step for step in steps if step.get(USES_WITH_TAG) == "github/codeql-action/analyze@v3")
+        analyze = next(step for step in steps if step.get(USES_WITH_TAG) == "github/codeql-action/analyze@v4.39.6")
+        self.assertEqual(init["uses"].split("@")[1], analyze["uses"].split("@")[1])
         self.assertEqual(analyze["env"]["CODEQL_EXTRACTOR_RUST_OPTION_CARGO_CFG_OVERRIDES"], "-test")
         self.assertNotIn("continue-on-error", analyze)
 
@@ -176,10 +177,10 @@ class WorkflowTests(unittest.TestCase):
     def test_default_categories_single_upload_and_no_install_or_duplicate_tests(self):
         job = self.workflow["jobs"]["codeql"]
         steps = job["steps"]
-        init = next(step for step in steps if step.get(USES_WITH_TAG) == "github/codeql-action/init@v3")
+        init = next(step for step in steps if step.get(USES_WITH_TAG) == "github/codeql-action/init@v4.39.6")
         self.assertEqual(init["with"]["config-file"],
                          "${{ matrix.language == 'rust' && './target/codeql-rust.yml' || './.github/codeql/codeql-config.yml' }}")
-        analyze = next(step for step in steps if step.get(USES_WITH_TAG) == "github/codeql-action/analyze@v3")
+        analyze = next(step for step in steps if step.get(USES_WITH_TAG) == "github/codeql-action/analyze@v4.39.6")
         self.assertNotIn("category", analyze.get("with", {}))
         self.assertFalse(any(step.get("uses", "").startswith(("github/codeql-action/upload-sarif", "actions/setup-python"))
                              for step in steps))
@@ -190,7 +191,7 @@ class WorkflowTests(unittest.TestCase):
         self.assertNotIn('pip', prepare["run"])
         self.assertNotIn('unittest', prepare["run"])
         upload = next(step for step in steps if step.get("name") == "Upload analysis scope")
-        self.assertEqual(upload.get(USES_WITH_TAG), "actions/upload-artifact@v4")
+        self.assertEqual(upload.get(USES_WITH_TAG), "actions/upload-artifact@v7.0.2")
         self.assertIn("matrix.language == 'rust'", upload["if"])
 
     def test_filters_cover_rust_inputs_and_leave_docs_and_other_languages(self):

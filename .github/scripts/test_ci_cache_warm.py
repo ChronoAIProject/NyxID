@@ -171,14 +171,15 @@ class CacheWarmTests(unittest.TestCase):
             key_expression,
         )
         restore = next(step for step in self.action["runs"]["steps"]
-                       if step.get(USES_WITH_TAG) == "actions/cache/restore@v4")
+                       if step.get(USES_WITH_TAG) == "actions/cache/restore@v6.1.0")
         self.assertEqual(restore["with"], {
             "path": "${{ steps.incremental-contract.outputs.path }}",
             "key": "${{ steps.incremental-contract.outputs.key }}",
             "restore-keys": "${{ steps.incremental-contract.outputs.restore-keys }}",
         })
         save = next(step for step in self.save["runs"]["steps"]
-                    if step.get(USES_WITH_TAG) == "actions/cache/save@v4")
+                    if step.get(USES_WITH_TAG) == "actions/cache/save@v6.1.0")
+        self.assertEqual(restore["uses"].split("@")[1], save["uses"].split("@")[1])
         self.assertEqual(save["with"], {"path": "${{ inputs.path }}", "key": "${{ inputs.key }}"})
         sample = (
             "v1-rust-graph-backend-build-Linux-X64-"
@@ -306,6 +307,36 @@ class CacheWarmTests(unittest.TestCase):
                 self.assertEqual(args[args.index('--require-identities') + 1:args.index('--record')],
                                  ['build-identity.json'] + [f'results/shard-{i}/identity.json' for i in shards])
 
+    def test_single_shard_download_preserves_diagnostics_for_its_shard(self):
+        jobs = self.backend['jobs']
+        stage = next(s for s in jobs['run']['steps'] if s.get('name') == 'Stage shard evidence')
+        normalize = next(s for s in jobs['report']['steps'] if s.get('name') == 'Normalize shard evidence directories')
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            report = root / 'target/nextest/ci/junit.xml'
+            report.parent.mkdir(parents=True)
+            report.write_text('<testsuites/>')
+            script = render(stage['run'], {'matrix.shard': 7, 'inputs.coverage': 'false'})
+            subprocess.run(['bash', '-ec', script], cwd=tmp, check=True,
+                           env=dict(os.environ, TEST_OUTCOME='failure'))
+            # download-artifact extracts a single pattern match directly into results.
+            results = root / 'results'
+            (root / 'shard-evidence').rename(results)
+            env = dict(os.environ, PREFIX='backend-test', SHARD_COUNT=str(self.backend['env']['SHARD_COUNT']))
+            subprocess.run(['bash', '-ec', normalize['run']], cwd=tmp, env=env, check=True)
+            self.assertEqual(list(results.glob('*/junit.xml')), [results / 'shard-7/junit.xml'])
+
+    def test_failed_shard_download_cannot_authorize_coverage(self):
+        steps = self.backend['jobs']['report']['steps']
+        download = next(s for s in steps if 'pattern' in s.get('with', {}))
+        gate = next(s for s in steps if s.get('name') == 'Require every execution job to pass')
+        self.assertEqual(gate['env']['DOWNLOAD_RESULT'], '${{ steps.' + download['id'] + '.outcome }}')
+        for run, transfer in [('success', 'success'), ('success', 'failure'), ('failure', 'success')]:
+            with self.subTest(run=run, transfer=transfer):
+                env = dict(os.environ, SHARD_RESULT=run, DOWNLOAD_RESULT=transfer)
+                result = subprocess.run(['bash', '-ec', gate['run']], env=env)
+                self.assertEqual(result.returncode == 0, run == transfer == 'success')
+
     def test_reserve_input_controls_sdk_reclamation_and_disk_budget(self):
         self.assertEqual(self.action['inputs']['backend-reserve']['default'], 'false')
         prepare = next(s for s in self.action['runs']['steps']
@@ -382,7 +413,7 @@ class CacheWarmTests(unittest.TestCase):
                 if caches and reserves:
                     self.assertLess(caches[0], reserves[0])
         steps = self.action['runs']['steps']
-        restore = next(s for s in steps if s.get(USES_WITH_TAG) == 'actions/cache/restore@v4')
+        restore = next(s for s in steps if s.get(USES_WITH_TAG) == 'actions/cache/restore@v6.1.0')
         self.assertIn("steps.incremental-space.outputs.allowed == 'true'", restore['if'])
         guard = next(s for s in steps if s.get('id') == 'incremental-space')
         self.assertIn('backend_disk.py before-incremental', guard['run'])
@@ -399,7 +430,7 @@ class CacheWarmTests(unittest.TestCase):
             'RESTORE_ALLOWED': '${{ steps.incremental-space.outputs.allowed }}',
         })
         restore = next(s for s in self.action['runs']['steps'] if s.get('id') == 'incremental-restore')
-        self.assertEqual(restore.get(USES_WITH_TAG), 'actions/cache/restore@v4')
+        self.assertEqual(restore.get(USES_WITH_TAG), 'actions/cache/restore@v6.1.0')
         for requested, producer, allowed, matched in itertools.product(
                 ('true', 'false'), ('true', 'false'), ('true', 'false', ''), ('', 'fallback-key')):
             with self.subTest(requested=requested, producer=producer, allowed=allowed, matched=matched), \
@@ -566,7 +597,7 @@ class CacheWarmTests(unittest.TestCase):
                     self.assertIn("python3 .github/scripts/ci_resources.py ", run, job_id)
             self.assertTrue(saw_compile, job_id)
             upload = next(step for step in job["steps"]
-                          if step.get(USES_WITH_TAG) == "actions/upload-artifact@v4"
+                          if step.get(USES_WITH_TAG) == "actions/upload-artifact@v7.0.2"
                           and step.get("with", {}).get("path") == "${{ runner.temp }}/nyxid-ci-resources")
             self.assertEqual(upload["if"], "always()")
             self.assertTrue(upload.get("continue-on-error"))
@@ -594,9 +625,9 @@ class CacheWarmTests(unittest.TestCase):
         self.assertIn("cargo llvm-cov --package nyxid-cli --no-report", measure["run"])
         summary = jobs["coverage-cli-summary"]
         downloads = [s["with"]["name"] for s in summary["steps"]
-                     if s.get(USES_WITH_TAG) == "actions/download-artifact@v4"]
+                     if s.get(USES_WITH_TAG) == "actions/download-artifact@v8.0.2"]
         self.assertEqual(downloads, ["cli-coverage-head", "cli-base-report"])
-        upload = next(s for s in summary["steps"] if s.get(USES_WITH_TAG) == "actions/upload-artifact@v4")
+        upload = next(s for s in summary["steps"] if s.get(USES_WITH_TAG) == "actions/upload-artifact@v7.0.2")
         self.assertEqual(upload["with"]["name"], "coverage-cli")
         self.assertEqual(set(upload["with"]["path"].split()), {"coverage-cli.json", "coverage-cli.lcov"})
         self.assertIn("coverage-cli-summary", jobs["coverage-comment"]["needs"])
