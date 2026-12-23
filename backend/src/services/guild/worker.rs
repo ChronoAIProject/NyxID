@@ -141,10 +141,25 @@ pub(super) fn spawn(state: AppState, engine: Arc<dyn Engine>) {
         let mut more=false;
         let mut returns=FuturesUnordered::new();
         let mut pending=false;
+        // Taking a row commits its local lease in the database. Neither call
+        // may be dropped halfway: the row would then wait, with no worker,
+        // until that lease expires. Poll them to the end, one of each.
+        let mut taking=FuturesUnordered::new();
+        let mut collecting=FuturesUnordered::new();
         // A push can precede response.created. Retry only due local work
         // after activity. The regular sweep also covers a missed change.
         let mut retry=None;
         loop {
+            // Clear the flag before the call, so that a wake during the call
+            // asks for another one.
+            if more && taking.is_empty() && workers.len()<limits::MAX_WORKERS {
+                more=false;
+                taking.push(store::acquire(&db,&runtime));
+            }
+            if pending && collecting.is_empty() && returns.len()<limits::MAX_WORKERS {
+                pending=false;
+                collecting.push(requester::acquire(&db,&runtime));
+            }
             tokio::select! {
                 biased;
                 ()=state.shutdown.intake_stopped()=>break,
@@ -159,27 +174,38 @@ pub(super) fn spawn(state: AppState, engine: Arc<dyn Engine>) {
                 }
                 _=receiver.recv()=>{more=true;pending=true;},
                 _=sweep.tick()=>{more=true;pending=true;},
-                result=requester::acquire(&db,&runtime),if pending && returns.len()<limits::MAX_WORKERS=>{
+                Some(result)=collecting.next(), if !collecting.is_empty()=>{
                     match result {
-                        Ok(Some(link))=>returns.push(Box::pin(requester::drive(&state,&db,link,engine.as_ref()))),
-                        Ok(None)=>pending=false,
-                        Err(_)=>{pending=false; tracing::warn!("Workspace delivery acquisition deferred");}
+                        Ok(Some(link))=>{
+                            pending=true;
+                            returns.push(Box::pin(requester::drive(&state,&db,link,engine.as_ref())));
+                        }
+                        Ok(None)=>{}
+                        Err(_)=>tracing::warn!("Workspace delivery acquisition deferred"),
                     }
                 }
-                result=store::acquire(&db,&runtime),if more && workers.len()<limits::MAX_WORKERS=>{
+                Some(result)=taking.next(), if !taking.is_empty()=>{
                     match result {
                         Ok(Some(row))=>{
+                            more=true;
                             // Infrastructure alone does not hold the drain open.
                             // Account for the whole pass through finish/release.
                             let work=state.shutdown.work();
                             let pass=process(&state,&db,row,engine.as_ref(),wake.subscribe());
                             workers.push(Box::pin(async move {let _work=work; pass.await}));
                         }
-                        Ok(None)=>more=false,
-                        Err(_)=>{more=false; tracing::warn!("Guild work acquisition deferred");}
+                        Ok(None)=>{}
+                        Err(_)=>tracing::warn!("Guild work acquisition deferred"),
                     }
                 }
             }
+        }
+        // Hand back a row taken as the drain began, for another replica.
+        if let Some(Ok(Some(row)))=taking.next().await {
+            let _=defer(&db,&row,Duration::ZERO).await;
+        }
+        if let Some(Ok(Some(link)))=collecting.next().await {
+            let _=requester::release(&db,&link,Some(Duration::ZERO)).await;
         }
         while workers.next().await.is_some(){}
         while returns.next().await.is_some(){}
