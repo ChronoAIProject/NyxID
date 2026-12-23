@@ -167,7 +167,7 @@ pub async fn enroll(
     let requested_label = label.map(str::to_string);
     let candidate_label = requested_label
         .clone()
-        .unwrap_or_else(|| format!("worker-{}", hex::encode(rand::random::<[u8; 8]>())));
+        .unwrap_or_else(|| format!("worker-{}", hex::encode(crate::crypto::random_bytes::<8>())));
     let credential_hash = hash_token(credential);
     let mut session = db.client().start_session().await?;
     session.start_transaction().and_run2(async move |session| {

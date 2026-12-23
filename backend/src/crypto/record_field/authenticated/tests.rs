@@ -10,7 +10,7 @@ use crate::{
     test_utils::{test_app_config, test_encryption_keys},
 };
 use aes_gcm::{
-    Aes256Gcm, Nonce,
+    Aes256Gcm,
     aead::{Aead, KeyInit, Payload},
 };
 use std::sync::Arc;
@@ -24,7 +24,7 @@ fn context() -> RecordContext<'static> {
 fn direct(key: &[u8; 32], nonce: [u8; 12], aad: &[u8]) -> Vec<u8> {
     let body = Aes256Gcm::new_from_slice(key)
         .unwrap()
-        .encrypt(Nonce::from_slice(&nonce), Payload { msg: CLEAR, aad })
+        .encrypt((&nonce).into(), Payload { msg: CLEAR, aad })
         .unwrap();
     [nonce.as_slice(), &body].concat()
 }

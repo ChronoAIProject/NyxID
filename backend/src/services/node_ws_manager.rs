@@ -1313,6 +1313,7 @@ pub fn compute_hmac_signature(
     query: Option<&str>,
     body: Option<&[u8]>,
 ) -> String {
+    use crate::crypto::hmac_keys::HmacKeyInit;
     use hmac::{Hmac, Mac};
     use sha2::Sha256;
 
@@ -1356,6 +1357,7 @@ fn compute_http_destination_signature(
     request: &NodeProxyRequest,
     domain: &str,
 ) -> String {
+    use crate::crypto::hmac_keys::HmacKeyInit;
     use base64::Engine;
     use hmac::{Hmac, Mac};
     use sha2::Sha256;
@@ -1427,6 +1429,7 @@ pub fn compute_ssh_tunnel_hmac_signature(
     host: &str,
     port: u16,
 ) -> String {
+    use crate::crypto::hmac_keys::HmacKeyInit;
     use hmac::{Hmac, Mac};
     use sha2::Sha256;
 
@@ -1479,6 +1482,7 @@ pub struct SshExecHmacEnvelope<'a> {
 }
 
 pub fn compute_ssh_exec_hmac_signature(secret: &[u8], envelope: SshExecHmacEnvelope<'_>) -> String {
+    use crate::crypto::hmac_keys::HmacKeyInit;
     use hmac::{Hmac, Mac};
     use sha2::{Digest, Sha256};
 
@@ -1544,6 +1548,7 @@ pub fn compute_ssh_node_exec_hmac_signature(
     secret: &[u8],
     envelope: SshNodeExecHmacEnvelope<'_>,
 ) -> String {
+    use crate::crypto::hmac_keys::HmacKeyInit;
     use hmac::{Hmac, Mac};
     use sha2::{Digest, Sha256};
 
@@ -1622,6 +1627,7 @@ pub fn compute_web_terminal_hmac_signature(
     secret: &[u8],
     envelope: WebTerminalHmacEnvelope<'_>,
 ) -> String {
+    use crate::crypto::hmac_keys::HmacKeyInit;
     use hmac::{Hmac, Mac};
     use sha2::{Digest, Sha256};
 
@@ -4788,6 +4794,7 @@ pub fn compute_ws_proxy_hmac_signature(
     path: &str,
     query: Option<&str>,
 ) -> String {
+    use crate::crypto::hmac_keys::HmacKeyInit;
     use hmac::{Hmac, Mac};
     use sha2::Sha256;
 

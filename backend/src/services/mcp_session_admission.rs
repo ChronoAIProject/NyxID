@@ -4,7 +4,7 @@ use std::time::Duration;
 use chrono::Utc;
 use mongodb::bson::{self, doc};
 use mongodb::error::{Error, ErrorKind, WriteFailure};
-use rand::{Rng, seq::IteratorRandom};
+use rand::{RngExt, seq::IteratorRandom};
 use tokio::time::Instant;
 
 use crate::errors::AppError;
@@ -95,7 +95,7 @@ impl McpSessionStore {
                             || is_claim_race(&error)) =>
                 {
                     let ceiling = 4_u64 << attempt.min(4);
-                    let delay = Duration::from_millis(rand::thread_rng().gen_range(0..=ceiling));
+                    let delay = Duration::from_millis(rand::rng().random_range(0..=ceiling));
                     if attempt + 1 == SESSION_CREATE_ATTEMPTS || Instant::now() + delay >= deadline
                     {
                         return Err(if is_claim_race(&error) || is_write_conflict(&error) {
@@ -135,7 +135,7 @@ impl McpSessionStore {
         .await?;
         let slot = (0..MAX_PER_USER_SESSIONS as i32)
             .filter(|n| !occupied.contains(n))
-            .choose(&mut rand::thread_rng());
+            .choose(&mut rand::rng());
         let Some(slot) = slot else {
             transaction.abort_transaction().await?;
             return self

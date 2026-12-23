@@ -40,7 +40,7 @@ fn reference_effect_digest(mut fields: serde_json::Value, body: &[u8]) -> String
 
 #[tokio::test]
 async fn effect_digest_matches_canonical_byte_array() {
-    use rand::{Rng, RngCore, SeedableRng};
+    use rand::{Rng, RngExt, SeedableRng};
 
     let fields = json!({
         "method":"POST", "path":"a\"b", "query":null, "endpoint":null,
@@ -58,13 +58,13 @@ async fn effect_digest_matches_canonical_byte_array() {
         threshold - 1,
         threshold,
         threshold + 1,
-        rng.gen_range(2 * threshold..3 * threshold),
+        rng.random_range(2 * threshold..3 * threshold),
     ] {
         bodies.push(vec![0; len]);
         rng.fill_bytes(bodies.last_mut().unwrap());
     }
     for _ in 0..32 {
-        let mut body = vec![0; rng.gen_range(0..32768)];
+        let mut body = vec![0; rng.random_range(0..32768)];
         rng.fill_bytes(&mut body);
         bodies.push(body);
     }

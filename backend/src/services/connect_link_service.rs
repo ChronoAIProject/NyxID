@@ -209,6 +209,7 @@ pub(crate) fn chat_reference(id: &str) -> String {
 }
 
 fn chat_token(owner: &str, id: &str, signing_key: &[u8]) -> String {
+    use crate::crypto::hmac_keys::HmacKeyInit;
     use hmac::{Hmac, Mac};
     let mut mac =
         Hmac::<sha2::Sha256>::new_from_slice(signing_key).expect("HMAC accepts any key length");
@@ -416,6 +417,7 @@ pub async fn create_custom(
     agent_key_id: Option<&str>,
     signing_key: &[u8],
 ) -> AppResult<CreatedLink> {
+    use crate::crypto::hmac_keys::HmacKeyInit;
     use hmac::{Hmac, Mac};
     let request_digest = idempotency_key.map(|_| custom.request_digest);
     let raw_token = if let Some(key) = idempotency_key {

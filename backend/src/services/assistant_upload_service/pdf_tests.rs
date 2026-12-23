@@ -157,7 +157,7 @@ async fn scanned_pdf_web_and_channel_share_images_authority_proofs_and_retention
             .unwrap();
         assert_eq!(mime, "image/jpeg");
         assert_eq!(image::load_from_memory(&bytes).unwrap().width(), 2048); // rotation is applied
-        let digests = std::collections::HashSet::from([format!("{:x}", Sha256::digest(&bytes))]);
+        let digests = std::collections::HashSet::from([hex::encode(Sha256::digest(&bytes))]);
         super::super::assistant_platform_model::check_images(
             &state.db,
             &chat,

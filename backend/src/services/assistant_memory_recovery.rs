@@ -1,4 +1,5 @@
 //! Correlate native remember calls using the live turn's own activity rows.
+use crate::crypto::hmac_keys::HmacKeyInit;
 use hmac::{Hmac, Mac};
 use mongodb::bson::{self, Bson, Document, doc};
 use serde_json::{Value, json};
@@ -52,9 +53,8 @@ fn write_target(state: &crate::AppState, chat: &ChatAuthority, args: &Value) -> 
                 .filter(|id| (1..=64).contains(&id.chars().count()))?;
             // A malformed replacement selector could contain sensitive text.
             // Store only its domain-separated keyed digest, never the input.
-            let mut mac =
-                <Hmac<Sha256> as Mac>::new_from_slice(state.audit_chain_hmac_key.as_slice())
-                    .expect("HMAC accepts arbitrary key lengths");
+            let mut mac = Hmac::<Sha256>::new_from_slice(state.audit_chain_hmac_key.as_slice())
+                .expect("HMAC accepts arbitrary key lengths");
             mac.update(b"assistant-memory-replacement\0");
             mac.update(id.as_bytes());
             Bson::String(hex::encode(mac.finalize().into_bytes()))

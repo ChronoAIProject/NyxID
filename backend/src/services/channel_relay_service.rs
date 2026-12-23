@@ -5,6 +5,7 @@
 //! messages to agent callback URLs with RS256 callback JWTs plus transitional
 //! HMAC signatures, and recording callback delivery status.
 
+use crate::crypto::hmac_keys::HmacKeyInit;
 use chrono::Utc;
 use futures::TryStreamExt;
 use hmac::{Hmac, Mac};

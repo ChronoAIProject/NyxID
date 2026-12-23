@@ -2378,7 +2378,7 @@ fn generate_test_jwt_material() -> (JwtKeys, serde_json::Value) {
     use rsa::traits::PublicKeyParts;
     use sha2::{Digest, Sha256};
 
-    let mut rng = rand::thread_rng();
+    let mut rng = rsa::rand_core::OsRng;
     let private_key =
         rsa::RsaPrivateKey::new(&mut rng, 2048).expect("generate test RSA private key");
     let public_key = private_key.to_public_key();

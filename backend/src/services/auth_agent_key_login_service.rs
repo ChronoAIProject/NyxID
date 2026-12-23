@@ -7,7 +7,7 @@ use mongodb::{
     bson::{self, doc},
     options::ReturnDocument,
 };
-use rand::{RngCore, rngs::OsRng};
+use rand::Rng;
 use serde::Serialize;
 use utoipa::ToSchema;
 use uuid::Uuid;
@@ -168,7 +168,7 @@ pub async fn request(
         sanitize_optional(requested_profile.or(context.requested_profile), 64);
     for attempt in 0..5 {
         let mut random = Zeroizing::new([0u8; 32]);
-        OsRng.fill_bytes(random.as_mut());
+        crate::crypto::os_rng().fill_bytes(random.as_mut());
         let device_code = format!("nyx_akl_{}", hex::encode(random.as_slice()));
         let user_code = auth_device_service::generate_user_code();
         let now = Utc::now();

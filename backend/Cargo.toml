@@ -46,13 +46,14 @@ tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 jsonwebtoken = { version = "10.3", default-features = false, features = ["use_pem", "aws_lc_rs"] }
 argon2 = "0.5.3"
-aes-gcm = { version = "0.10.3", features = ["zeroize"] }
-aes = { version = "0.8.4", features = ["zeroize"] }
-cbc = "0.1.2"
-sha2 = "0.10.9"
-sha1 = "0.10"
+aes-gcm = { version = "0.11.1", features = ["zeroize"] }
+aes = { version = "0.9.4", features = ["zeroize"] }
+cbc = "0.2.1"
+sha2 = "0.11"
+digest-io = "0.1"
+sha1 = "0.11"
 siphasher = "1"
-rand = "0.8.5"
+rand = "0.10.4"
 hex = "0.4.3"
 base64 = "0.23.1"
 rsa = { version = "0.9.10", features = ["pem"] }
@@ -85,7 +86,7 @@ serde-saphyr = { version = "1.3", default-features = false, features = ["deseria
 tokio-stream = "0.1"
 tokio-util = { version = "0.7", features = ["rt"] }
 dashmap = "6"
-hmac = "0.12"
+hmac = "0.13"
 async-stream = "0.3"
 ed25519-dalek = { version = "2", features = ["alloc"] }
 ssh-key = { version = "0.6.7", features = ["ed25519", "getrandom"] }

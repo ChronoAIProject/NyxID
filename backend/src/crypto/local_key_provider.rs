@@ -1,9 +1,9 @@
 use aes_gcm::{
-    Aes256Gcm, Nonce,
+    Aes256Gcm,
     aead::{Aead, KeyInit},
 };
 use async_trait::async_trait;
-use rand::RngCore;
+use rand::Rng;
 use zeroize::Zeroizing;
 
 use crate::config::AppConfig;
@@ -105,8 +105,8 @@ impl KeyProvider for LocalKeyProvider {
             .map_err(|e| AppError::Internal(format!("Failed to create KEK cipher: {e}")))?;
 
         let mut nonce_bytes = [0u8; NONCE_SIZE];
-        rand::thread_rng().fill_bytes(&mut nonce_bytes);
-        let nonce = Nonce::from_slice(&nonce_bytes);
+        crate::crypto::os_rng().fill_bytes(&mut nonce_bytes);
+        let nonce = (&nonce_bytes).into();
 
         let encrypted = cipher
             .encrypt(nonce, plaintext_dek)
@@ -137,14 +137,13 @@ impl KeyProvider for LocalKeyProvider {
             ));
         };
 
-        if wrapped.ciphertext.len() < NONCE_SIZE {
+        let Some((nonce_bytes, encrypted)) = wrapped.ciphertext.split_first_chunk::<NONCE_SIZE>()
+        else {
             return Err(AppError::Internal(
                 "Wrapped DEK ciphertext too short".to_string(),
             ));
-        }
-
-        let (nonce_bytes, encrypted) = wrapped.ciphertext.split_at(NONCE_SIZE);
-        let nonce = Nonce::from_slice(nonce_bytes);
+        };
+        let nonce = nonce_bytes.into();
 
         let cipher = Aes256Gcm::new_from_slice(key.as_ref())
             .map_err(|e| AppError::Internal(format!("Failed to create KEK cipher: {e}")))?;

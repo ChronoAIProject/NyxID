@@ -1,4 +1,5 @@
 use super::*;
+use crate::crypto::hmac_keys::HmacKeyInit;
 use crate::services::{
     channel_adapters::x::PUBLIC_SCOPES, channel_platform::PlatformAdapter, channel_x_tests,
 };

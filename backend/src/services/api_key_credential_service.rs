@@ -5,7 +5,7 @@ use mongodb::{
     bson::{self, doc},
     options::ReturnDocument,
 };
-use rand::{RngCore, rngs::OsRng};
+use rand::Rng;
 use zeroize::Zeroizing;
 
 use crate::crypto::token::{AGENT_KEY_PREFIX, agent_key_display_prefix, hash_token};
@@ -60,7 +60,7 @@ pub fn validate_stored_credential_expiry(
 
 pub fn generate_secret() -> Zeroizing<String> {
     let mut random = Zeroizing::new([0u8; 32]);
-    OsRng.fill_bytes(random.as_mut());
+    crate::crypto::os_rng().fill_bytes(random.as_mut());
     Zeroizing::new(format!(
         "{AGENT_KEY_PREFIX}{}",
         hex::encode(random.as_slice())

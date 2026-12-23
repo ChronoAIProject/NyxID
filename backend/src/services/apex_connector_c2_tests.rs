@@ -212,7 +212,7 @@ async fn apex_import_rejections_noop_rotation_and_private_canary() {
     let db = crate::test_utils::connect_transaction_test_database("apex_import_c2").await;
     let keys = crate::test_utils::test_encryption_keys();
     let provider = ordinary(&db).await;
-    let key = SecretKey::random(&mut rand::rngs::OsRng);
+    let key = SecretKey::random(&mut p256::elliptic_curve::rand_core::OsRng);
     let pem = key.to_pkcs8_pem(LineEnding::LF).unwrap();
     let kid = client_assertion_service::public_jwk(&key)["kid"]
         .as_str()
@@ -256,13 +256,13 @@ async fn apex_import_rejections_noop_rotation_and_private_canary() {
         before,
         "same-key import is byte-for-byte no-op"
     );
-    let second = SecretKey::random(&mut rand::rngs::OsRng);
+    let second = SecretKey::random(&mut p256::elliptic_curve::rand_core::OsRng);
     let second_pem = second.to_pkcs8_pem(LineEnding::LF).unwrap();
     let second_kid = client_assertion_service::public_jwk(&second)["kid"]
         .as_str()
         .unwrap()
         .to_owned();
-    let rsa = rsa::RsaPrivateKey::new(&mut rand::rngs::OsRng, 1024)
+    let rsa = rsa::RsaPrivateKey::new(&mut rsa::rand_core::OsRng, 1024)
         .unwrap()
         .to_pkcs8_pem(LineEnding::LF)
         .unwrap();

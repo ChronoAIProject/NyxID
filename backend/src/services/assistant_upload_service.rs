@@ -267,7 +267,7 @@ async fn store_authorized(
     use sha2::{Digest, Sha256};
     // Legacy rows may lack a digest; attachment-write egress can hash their
     // decrypted bytes under its byte reservation. Every new upload has one.
-    let content_sha256 = Some(format!("{:x}", Sha256::digest(&bytes)));
+    let content_sha256 = Some(hex::encode(Sha256::digest(&bytes)));
     let label = safe_name(name);
     let extension = label
         .rsplit_once('.')
@@ -415,9 +415,9 @@ fn transient_write_conflict(error: &mongodb::error::Error) -> bool {
 
 /// 20, 40, 80, 160 and 320 ms ceilings, each jittered down to three quarters.
 fn retry_pause(attempt: u32) -> std::time::Duration {
-    use rand::Rng;
+    use rand::RngExt;
     let ceiling = 20_u64 << attempt.saturating_sub(1).min(4);
-    std::time::Duration::from_millis(rand::thread_rng().gen_range(ceiling * 3 / 4..=ceiling))
+    std::time::Duration::from_millis(rand::rng().random_range(ceiling * 3 / 4..=ceiling))
 }
 
 async fn commit_attempt(
@@ -534,7 +534,7 @@ pub(crate) async fn prepare_channel_upload(
         filename_is_original: None,
         pdf: extracted.pdf.clone(),
         source: None,
-        content_sha256: Some(format!("{:x}", Sha256::digest(&bytes))),
+        content_sha256: Some(hex::encode(Sha256::digest(&bytes))),
         secret_context_versions: Default::default(),
         id: Uuid::new_v4().to_string(),
         origin: "user_upload".into(),

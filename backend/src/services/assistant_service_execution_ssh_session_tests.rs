@@ -63,7 +63,7 @@ fn auth(f: &Fixture) -> crate::mw::auth::AuthUser {
     auth
 }
 fn public_key() -> String {
-    ssh_key::PrivateKey::random(&mut rand::rngs::OsRng, ssh_key::Algorithm::Ed25519)
+    ssh_key::PrivateKey::random(&mut ssh_key::rand_core::OsRng, ssh_key::Algorithm::Ed25519)
         .unwrap()
         .public_key()
         .to_openssh()

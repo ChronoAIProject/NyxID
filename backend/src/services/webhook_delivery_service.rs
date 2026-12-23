@@ -1,5 +1,6 @@
 //! Shared outbound webhook signing and bounded delivery.
 
+use crate::crypto::hmac_keys::HmacKeyInit;
 use hmac::{Hmac, Mac};
 #[cfg(test)]
 use reqwest::Client;

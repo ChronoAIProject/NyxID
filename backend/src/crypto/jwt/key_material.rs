@@ -64,7 +64,7 @@ pub(super) fn create_pair(private_path: &Path, public_path: &Path) -> Result<(),
                 .map_err(|_| AppError::Internal("Failed to create RSA key directory".into()))?;
         }
     }
-    let private = RsaPrivateKey::new(&mut rand::thread_rng(), 4096)
+    let private = RsaPrivateKey::new(&mut rsa::rand_core::OsRng, 4096)
         .map_err(|_| AppError::Internal("RSA key generation failed".into()))?;
     let private_pem = private
         .to_pkcs1_pem(rsa::pkcs1::LineEnding::LF)
@@ -105,7 +105,7 @@ fn create_restricted(path: &Path) -> Result<fs::File, AppError> {
 mod tests {
     use super::*;
     fn write_pair(dir: &Path, bits: usize) -> (std::path::PathBuf, std::path::PathBuf) {
-        let private = RsaPrivateKey::new(&mut rand::thread_rng(), bits).unwrap();
+        let private = RsaPrivateKey::new(&mut rsa::rand_core::OsRng, bits).unwrap();
         let private_path = dir.join("private.pem");
         let public_path = dir.join("public.pem");
         fs::write(

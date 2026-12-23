@@ -494,7 +494,7 @@ pub async fn create_registration_token_with_id_for_actor_with_audit(
     }
 
     // Generate token
-    let raw_token = format!("nyx_nreg_{}", hex::encode(rand::random::<[u8; 32]>()));
+    let raw_token = format!("nyx_nreg_{}", crate::crypto::token::generate_random_token());
     let token_hash = hash_token(&raw_token);
     let now = Utc::now();
     let expires_at = now + Duration::seconds(ttl_secs);
@@ -631,11 +631,14 @@ pub async fn register_node(
     }
 
     // Generate auth token for the node
-    let raw_auth_token = format!("nyx_nauth_{}", hex::encode(rand::random::<[u8; 32]>()));
+    let raw_auth_token = format!(
+        "nyx_nauth_{}",
+        crate::crypto::token::generate_random_token()
+    );
     let auth_token_hash = hash_token(&raw_auth_token);
 
     // Generate HMAC signing secret
-    let raw_signing_secret = hex::encode(rand::random::<[u8; 32]>());
+    let raw_signing_secret = crate::crypto::token::generate_random_token();
     let signing_secret_encrypted = Some(
         encrypt_signing_secret(
             encryption_keys,
@@ -737,10 +740,10 @@ pub async fn create_for_device(
     });
     let raw_auth_token = Zeroizing::new(format!(
         "nyx_nauth_{}",
-        hex::encode(rand::random::<[u8; 32]>())
+        crate::crypto::token::generate_random_token()
     ));
     let auth_token_hash = hash_token(raw_auth_token.as_str());
-    let raw_signing_secret = Zeroizing::new(hex::encode(rand::random::<[u8; 32]>()));
+    let raw_signing_secret = Zeroizing::new(crate::crypto::token::generate_random_token());
     let signing_secret_encrypted = encrypt_signing_secret(
         encryption_keys,
         &node_id,
@@ -925,8 +928,11 @@ pub async fn prepare_test_node_credentials(
     node_id: &str,
     user_id: &str,
 ) -> AppResult<TestNodeCredentialMaterial> {
-    let auth_token = format!("nyx_nauth_{}", hex::encode(rand::random::<[u8; 32]>()));
-    let signing_secret = hex::encode(rand::random::<[u8; 32]>());
+    let auth_token = format!(
+        "nyx_nauth_{}",
+        crate::crypto::token::generate_random_token()
+    );
+    let signing_secret = crate::crypto::token::generate_random_token();
     let signing_secret_encrypted =
         encrypt_signing_secret(encryption_keys, node_id, user_id, signing_secret.as_bytes())
             .await?;
@@ -1666,9 +1672,12 @@ pub async fn rotate_auth_token_with_audit(
     guard_retired_hosted_node_mutation(db, node_id, "rotate").await?;
     let node = ensure_node_writable_by_actor(db, user_id, node_id).await?;
 
-    let raw_token = format!("nyx_nauth_{}", hex::encode(rand::random::<[u8; 32]>()));
+    let raw_token = format!(
+        "nyx_nauth_{}",
+        crate::crypto::token::generate_random_token()
+    );
     let token_hash = hash_token(&raw_token);
-    let raw_signing_secret = hex::encode(rand::random::<[u8; 32]>());
+    let raw_signing_secret = crate::crypto::token::generate_random_token();
     let signing_secret_encrypted = encrypt_signing_secret(
         encryption_keys,
         node_id,

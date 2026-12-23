@@ -460,7 +460,7 @@ pub(crate) async fn persist_verified_bot(
 
     // Generate webhook secret: raw (hex-encoded random bytes) + SHA-256 hash
     let raw_secret = if descriptor.webhook_ingestion && connection.is_none() {
-        hex::encode(rand::random::<[u8; 32]>())
+        crate::crypto::token::generate_random_token()
     } else {
         String::new()
     };
@@ -1377,7 +1377,7 @@ pub async fn repair_managed_bot(
     // Earlier managed rows held only the hash. Atomically install a reusable
     // encrypted token before Meta can perform the callback handshake.
     if bot.webhook_secret_encrypted.is_none() {
-        let secret = zeroize::Zeroizing::new(hex::encode(rand::random::<[u8; 32]>()));
+        let secret = zeroize::Zeroizing::new(crate::crypto::token::generate_random_token());
         let encrypted = super::channel_bot_record::encrypt(
             keys,
             &bot.id,
@@ -2130,7 +2130,7 @@ pub(crate) async fn verify_telegram_bot(
             let secret = if bot.credential_source == "telegram_manager" {
                 String::new()
             } else {
-                hex::encode(rand::random::<[u8; 32]>())
+                crate::crypto::token::generate_random_token()
             };
             if let Err(error) = register_telegram_webhook_locked(
                 db, telegram_api, adapter, &bot, &token, &webhook_url(&config.base_url, &bot), &secret, config,
@@ -4073,7 +4073,7 @@ mod tests {
 
     #[test]
     fn webhook_secret_hash_is_64_hex_chars() {
-        let raw = hex::encode(rand::random::<[u8; 32]>());
+        let raw = crate::crypto::token::generate_random_token();
         let hash = hex::encode(Sha256::digest(raw.as_bytes()));
         assert_eq!(hash.len(), 64);
         // all chars are hex

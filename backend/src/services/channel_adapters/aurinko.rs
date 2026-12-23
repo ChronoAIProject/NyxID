@@ -1,6 +1,7 @@
 //! Aurinko's documented account-token email and signed notification contracts.
 //! Production requests have one fixed origin and never follow redirects.
 
+use crate::crypto::hmac_keys::HmacKeyInit;
 use crate::models::channel_thread::{ChannelThreadFacts, ThreadKind, ThreadSenderKind};
 use crate::services::{
     channel_platform::*,

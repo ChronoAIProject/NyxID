@@ -1026,14 +1026,15 @@ fn execution_digest(target: &super::proxy_service::ProxyTarget) -> String {
 /// binds credential equality without producing a reusable unkeyed fingerprint.
 /// Persisted consent and connection bindings use their separate versioned inputs.
 fn held_credential_fingerprint(credential: &[u8]) -> String {
+    use crate::crypto::hmac_keys::HmacKeyInit;
     use hmac::{Hmac, Mac};
-    use rand::{RngCore, rngs::OsRng};
+    use rand::Rng;
     use std::sync::LazyLock;
     use zeroize::Zeroizing;
 
     static KEY: LazyLock<Zeroizing<[u8; 32]>> = LazyLock::new(|| {
         let mut key = Zeroizing::new([0; 32]);
-        OsRng.fill_bytes(key.as_mut());
+        crate::crypto::os_rng().fill_bytes(key.as_mut());
         key
     });
     let mut mac = Hmac::<sha2::Sha256>::new_from_slice(KEY.as_ref())

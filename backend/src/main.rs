@@ -3197,7 +3197,7 @@ mod tests {
             .await
             .expect("isolated MongoDB required");
         let dir = tempfile::tempdir().unwrap();
-        let private = RsaPrivateKey::new(&mut rand::rngs::OsRng, 2048).unwrap();
+        let private = RsaPrivateKey::new(&mut rsa::rand_core::OsRng, 2048).unwrap();
         let pem = private.to_pkcs8_pem(LineEnding::LF).unwrap();
         let private_path = dir.path().join("legacy-private.pem");
         let public_path = dir.path().join("legacy-public.pem");
