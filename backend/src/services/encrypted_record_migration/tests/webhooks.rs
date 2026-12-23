@@ -1,5 +1,5 @@
 use super::*;
-use crate::services::oauth_client_webhook_record::{self, CONNECTION, REVOCATION};
+use crate::services::oauth_client_webhook_record::{self, CONNECTION, IDENTITY, REVOCATION};
 
 use super::swaps::assert_registry_swaps;
 
@@ -53,11 +53,23 @@ async fn webhook_rewrap_fences_ownership_rotation_disable_and_removal() {
     let mut config = crate::test_utils::test_app_config();
     config.encryption_key = Some("22".repeat(32));
     let old = EncryptionKeys::from_config(&config);
+    let mut compatible = EncryptionKeys::from_config(&config);
+    compatible.set_contextual_record_writes(false);
+    let identity = oauth_client_webhook_record::encrypt(
+        &compatible,
+        "row",
+        "owner",
+        IDENTITY,
+        &crate::crypto::token::generate_random_token(),
+    )
+    .await
+    .unwrap();
     config.encryption_key_previous = config.encryption_key.replace("11".repeat(32));
     let keys = EncryptionKeys::from_config(&config);
     let mut source = doc! {"_id":"row", "created_by":"owner", "updated_at":bson::DateTime::now(),
     "connection_webhook_enabled":true, "connection_webhook_url":"https://example.test/",
     "connection_webhook_key_id":"key-1", "other_authority": 9,
+    IDENTITY: bytes(identity),
     REVOCATION: bson::to_bson(&hex::decode(OLD_REVOCATION).unwrap()).unwrap(),
     CONNECTION: bytes(hex::decode(OLD_CONNECTION).unwrap())};
     rows.insert_one(&source).await.unwrap();
@@ -66,6 +78,7 @@ async fn webhook_rewrap_fences_ownership_rotation_disable_and_removal() {
     // representation alone is an exact-source conflict.
     for update in [
         doc! {"$set":{"created_by":"org"}},
+        doc! {"$unset":{IDENTITY:""}},
         doc! {"$set":{CONNECTION:bytes(hex::decode(OLD_ROTATED_CONNECTION).unwrap()),"connection_webhook_key_id":"key-2"}},
         doc! {"$set":{"connection_webhook_enabled":false},"$unset":{CONNECTION:""}},
         doc! {"$set":{REVOCATION:bytes(crate::services::record_field_service::stored_bytes(source.get(REVOCATION).unwrap()).unwrap())}},

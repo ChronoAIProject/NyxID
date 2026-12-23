@@ -415,7 +415,7 @@ the [ordinary and incremental consent rules](#oauth-consent-disclosure).
 Incremental requests retain previously granted scopes. Adding the scope to a
 grant does not expand existing tokens.
 
-The client may see its owning organization (`created_by` when it identifies an
+By default, the client may see its owning organization (`created_by` when it identifies an
 organization) and the organizations in its platform-admin-managed `org_ids`.
 Use [PATCH on the client](API.md#patch-apiv1adminoauth-clientsclient_id) to set
 both fields, including all other scopes the app needs.
@@ -441,6 +441,12 @@ and the membership role (`admin`, `member`, or `viewer`).
   ]
 }
 ```
+
+With `organization_directory_enabled` set by a platform admin, the same
+consent and scope cover all active organizations the person belongs to.
+Each entry adds `name`, the organization display name (an empty string
+when unset). Disabling approval restores the ordinary list and omits
+`name` on the next call. See also [server-to-server checks](API.md#post-oauthorganization-memberships).
 
 An empty match returns `[]`. UserInfo omits the field without the scope or
 when the registration no longer allows it. Only direct human OAuth tokens

@@ -7,6 +7,58 @@ use crate::cli::{AdminCommands, AdminUserCommands, InviteCodeCommands, OutputFor
 
 pub async fn run(command: AdminCommands) -> Result<()> {
     match command {
+        AdminCommands::OAuthClient {
+            id,
+            organization_directory_enabled,
+            identity_event_url,
+            clear_identity_event_url,
+            auth,
+        } => {
+            anyhow::ensure!(!matches!(id.as_str(), "" | "." | ".."), "Invalid client ID");
+            let mut body = json!({});
+            if let Some(enabled) = organization_directory_enabled {
+                body["organization_directory_enabled"] = json!(enabled);
+            }
+            if clear_identity_event_url {
+                body["identity_event_url"] = json!("");
+            } else if let Some(url) = &identity_event_url {
+                anyhow::ensure!(
+                    !url.trim().is_empty(),
+                    "Use --clear-identity-event-url to remove a receiver"
+                );
+                body["identity_event_url"] = json!(url);
+            }
+            let mut api = ApiClient::from_auth_checked(&auth).await?;
+            let result: Value = api
+                .patch(
+                    &format!("/admin/oauth-clients/{}", urlencoding::encode(&id)),
+                    &body,
+                )
+                .await?;
+            anyhow::ensure!(
+                result["organization_directory_enabled"].is_boolean()
+                    && (identity_event_url.is_none()
+                        || result["identity_event_secret"].is_string()),
+                "Server did not confirm OAuth client settings"
+            );
+            match auth.output {
+                OutputFormat::Json => println!("{}", serde_json::to_string_pretty(&result)?),
+                OutputFormat::Table => {
+                    println!(
+                        "Organization directory  {}",
+                        result["organization_directory_enabled"]
+                    );
+                    println!(
+                        "Identity event URL      {}",
+                        result["identity_event_url"].as_str().unwrap_or("disabled")
+                    );
+                    if let Some(secret) = result["identity_event_secret"].as_str() {
+                        println!("Signing secret (shown once)  {secret}");
+                    }
+                }
+            }
+            Ok(())
+        }
         AdminCommands::Models { command } => super::models::run_admin(command).await,
         AdminCommands::Assistant { command } => super::admin_assistant::run(command).await,
         AdminCommands::Billing { command } => super::admin_billing::run(command).await,

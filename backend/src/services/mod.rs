@@ -175,6 +175,7 @@ pub mod google_workspace;
 pub mod group_service;
 pub mod guild;
 pub(crate) mod hmac_lifecycle_service;
+pub mod identity_event_service;
 pub mod identity_service;
 pub mod ifttt_oauth_service;
 pub mod incremental_consent_service;
@@ -249,6 +250,7 @@ pub mod org_role_scope_service;
 pub mod org_service;
 pub(crate) mod org_service_approvers;
 pub mod org_slug;
+pub mod organization_directory;
 pub mod ownership_transfer_access;
 pub mod ownership_transfer_service;
 #[cfg(test)]

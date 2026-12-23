@@ -546,6 +546,7 @@ async fn ensure_core_indexes(db: &Database) -> Result<(), mongodb::error::Error>
     crate::services::guild::ensure_indexes(db).await?;
     crate::services::service_history::relay::ensure_indexes(db).await?;
     crate::services::security_effect_service::ensure_indexes(db).await?;
+    crate::services::identity_event_service::ensure_indexes(db).await?;
     crate::services::node_credential_delivery::ensure_indexes(db).await?;
     crate::services::catalog_skill_service::ensure_indexes(db).await?;
     crate::services::skill_template_catalog_service::ensure_indexes(db).await?;

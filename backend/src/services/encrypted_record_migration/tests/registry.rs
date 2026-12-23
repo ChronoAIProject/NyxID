@@ -99,10 +99,11 @@ async fn status_selects_the_generations_labels_and_keeps_the_live_digest_fence()
     let live = registry_digest();
     assert_eq!(
         live,
-        "3e52e42149349fe4f6963bbff6e37496a114eace77b0d8cb2da78d12cae5069a"
+        "20af054cee07713d2adfb4cf2bb6666bd56eccbea9b5a21ade9691b1edf3e3fa"
     );
     // Checkpoints read from earlier draft registries. Keep these input bytes
     // independent of the production lookup so a mistyped digest fails here.
+    let before_identity = "3e52e42149349fe4f6963bbff6e37496a114eace77b0d8cb2da78d12cae5069a";
     let historical_meta = [
         "8d3f9c267aa1346a94a79c061d35cbf8c0e844fba6a1d9144869116dcab42369",
         "4c651a86c5f4450b911a8052544564ca6659040d1cc429064a5fea1d2f0cb016",
@@ -130,6 +131,7 @@ async fn status_selects_the_generations_labels_and_keeps_the_live_digest_fence()
     let before_channel_guest = "c526844b3d17aa7a1211f84b3e167ffa92c1e7fae23853506517fc966a0a8dae";
     let before_client_signing = "1df363937ded7ca109215e65e91c148cec0bafc8778f65b4b5c0d2f82821f1bd";
     for digest in [
+        Some(before_identity),
         Some(previous_labels::BEFORE_GEMINI_SIGNATURES_DIGEST),
         Some(before_client_signing),
         Some(before_channel_guest),
@@ -192,6 +194,7 @@ async fn status_selects_the_generations_labels_and_keeps_the_live_digest_fence()
         );
         let includes_meta = digest.is_some_and(|v| {
             v == live
+                || v == before_identity
                 || v == previous_labels::BEFORE_GEMINI_SIGNATURES_DIGEST
                 || v == before_client_signing
                 || v == before_channel_guest
@@ -220,6 +223,7 @@ async fn status_selects_the_generations_labels_and_keeps_the_live_digest_fence()
                     && field.field == "response_reply.ciphertext"
                     && field.authenticated_current == 11),
             digest == Some(live.as_str())
+                || digest == Some(before_identity)
                 || digest == Some(previous_labels::BEFORE_GEMINI_SIGNATURES_DIGEST)
                 || digest == Some(before_client_signing)
                 || digest == Some(before_channel_guest)
@@ -237,6 +241,7 @@ async fn status_selects_the_generations_labels_and_keeps_the_live_digest_fence()
                 field.collection == "nyxbot_events" && field.field == "channel_guest_setup_payload"
             }),
             digest == Some(live.as_str())
+                || digest == Some(before_identity)
                 || digest == Some(previous_labels::BEFORE_GEMINI_SIGNATURES_DIGEST)
                 || digest == Some(before_client_signing),
         );
@@ -245,8 +250,16 @@ async fn status_selects_the_generations_labels_and_keeps_the_live_digest_fence()
                 field.collection == "channel_messages" && field.field == "thread_id"
             }),
             digest == Some(live.as_str())
+                || digest == Some(before_identity)
                 || digest == Some(previous_labels::BEFORE_GEMINI_SIGNATURES_DIGEST)
                 || digest == Some(before_client_signing),
+        );
+        assert_eq!(
+            report.field_outcomes.iter().any(|field| {
+                field.collection == "oauth_clients"
+                    && field.field == "identity_event_secret_encrypted"
+            }),
+            digest == Some(live.as_str()),
         );
         let expected = match digest {
             Some(previous_labels::DIGEST) => Some((

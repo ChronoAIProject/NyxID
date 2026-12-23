@@ -2007,6 +2007,7 @@ pub(crate) async fn ensure_service_pool_test_indexes(db: &Database) -> mongodb::
     crate::services::assistant_nyxagent::ensure_authority_indexes(db).await?;
     super::ensure_feature_flag_indexes(db).await?;
     crate::services::security_effect_service::ensure_indexes(db).await?;
+    crate::services::identity_event_service::ensure_indexes(db).await?;
     crate::services::coordination_service::ensure_indexes(db).await?;
     crate::services::service_concurrency_service::ensure_indexes(db).await?;
     Ok(())

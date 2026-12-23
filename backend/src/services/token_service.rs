@@ -1,3 +1,4 @@
+use crate::services::identity_event_service::{self as identity, Event as IdentityEvent};
 use chrono::{Duration, Utc};
 use mongodb::bson::{self, doc};
 use uuid::Uuid;
@@ -1462,13 +1463,25 @@ pub(crate) async fn revoke_session_in_transaction(
     id: &str,
     tx: &mut mongodb::ClientSession,
 ) -> AppResult<()> {
-    db.collection::<Session>(SESSIONS)
-        .update_one(
-            doc! {"_id": id},
+    if let Some(session) = db
+        .collection::<Session>(SESSIONS)
+        .find_one_and_update(
+            doc! {"_id": id,"revoked":false},
             doc! {"$set": {"revoked": true, "last_active_at": bson::DateTime::now()}},
         )
         .session(&mut *tx)
+        .await?
+    {
+        identity::emit(
+            db,
+            tx,
+            IdentityEvent::SessionRevoked {
+                user_id: &session.user_id,
+                session_id: id,
+            },
+        )
         .await?;
+    }
     db.collection::<RefreshToken>(REFRESH_TOKENS)
         .update_many(
             doc! {"session_id": id, "revoked": false},
@@ -1494,41 +1507,46 @@ pub async fn revoke_session(
     reason: RevocationReason,
     mcp_sessions: Option<&McpSessionStore>,
 ) -> AppResult<()> {
-    let sessions = db.collection::<Session>(SESSIONS);
-    let refresh = db.collection::<RefreshToken>(REFRESH_TOKENS);
-    let session_doc = sessions.find_one(doc! {"_id": session_id}).await?;
-    if reason == RevocationReason::Logout {
-        sessions
-            .update_one(doc! {"_id": session_id}, doc! {"$set": {"revoked": true}})
-            .write_concern(mongodb::options::WriteConcern::majority())
-            .await?;
-        refresh
-            .update_many(
-                doc! {"session_id": session_id, "revoked": false},
-                doc! {"$set": {"revoked": true}},
-            )
-            .write_concern(mongodb::options::WriteConcern::majority())
-            .await?;
-    } else {
-        let mut tx = db.client().start_session().await?;
-        tx.start_transaction()
-            .write_concern(mongodb::options::WriteConcern::majority())
-            .await?;
-        let result: AppResult<()> = async {
-            sessions.update_one(doc! {"_id": session_id},
-                doc! {"$set": {"revoked": true}, "$inc": {"browser_sso_security_generation": 1_i64}})
-                .session(&mut tx).await?;
-            refresh.update_many(doc! {"session_id": session_id, "revoked": false},
-                doc! {"$set": {"revoked": true}}).session(&mut tx).await?;
-            super::browser_sso_provider::revoke_source(db, &mut tx, session_id).await?;
-            Ok(())
-        }.await;
-        if let Err(error) = result {
-            tx.abort_transaction().await?;
-            return Err(error);
-        }
-        super::transaction_service::commit(&mut tx).await?;
-    }
+    let session_doc =
+        super::transaction_service::run_db_only(db, &(db, session_id, reason), |tx, context| {
+            Box::pin(async move {
+                let (db, session_id, reason) = *context;
+                let mut change = doc! {"$set":{"revoked":true}};
+                if reason != RevocationReason::Logout {
+                    change.insert("$inc", doc! {"browser_sso_security_generation":1_i64});
+                }
+                let previous = db
+                    .collection::<Session>(SESSIONS)
+                    .find_one_and_update(doc! {"_id":session_id}, change)
+                    .session(&mut *tx)
+                    .await?;
+                db.collection::<RefreshToken>(REFRESH_TOKENS)
+                    .update_many(
+                        doc! {"session_id":session_id,"revoked":false},
+                        doc! {"$set":{"revoked":true}},
+                    )
+                    .session(&mut *tx)
+                    .await?;
+                if reason != RevocationReason::Logout {
+                    super::browser_sso_provider::revoke_source(db, tx, session_id).await?;
+                }
+                if let Some(session) = &previous
+                    && !session.revoked
+                {
+                    identity::emit(
+                        db,
+                        tx,
+                        IdentityEvent::SessionRevoked {
+                            user_id: &session.user_id,
+                            session_id,
+                        },
+                    )
+                    .await?;
+                }
+                Ok(previous)
+            })
+        })
+        .await?;
 
     // Cascade: end the user's MCP sessions that authenticate without a bearer
     if let (Some(mcp), Some(session)) = (mcp_sessions, &session_doc) {
@@ -2091,6 +2109,10 @@ mod tests {
                 default_service_catalog_slugs: Vec::new(),
                 broker_capability_enabled: false,
                 first_party_management: false,
+                organization_directory_enabled: false,
+                identity_event_url: None,
+                identity_event_secret_encrypted: None,
+                identity_event_generation: None,
                 org_ids: Vec::new(),
                 revocation_webhook_url: None,
                 revocation_webhook_secret_encrypted: None,
@@ -2296,6 +2318,10 @@ mod tests {
                 delegation_scopes: String::new(),
                 broker_capability_enabled: false,
                 first_party_management: false,
+                organization_directory_enabled: false,
+                identity_event_url: None,
+                identity_event_secret_encrypted: None,
+                identity_event_generation: None,
                 org_ids: Vec::new(),
                 revocation_webhook_url: None,
                 revocation_webhook_secret_encrypted: None,

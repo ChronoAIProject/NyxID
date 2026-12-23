@@ -1,5 +1,6 @@
 #![allow(dead_code)]
 
+use crate::services::identity_event_service::{self as identity, Event as IdentityEvent};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use chrono::{DateTime, Duration, Utc};
 use hmac::{Hmac, Mac};
@@ -447,6 +448,7 @@ pub async fn poll_for_browser(
                 doc! {"$set": {"revoked": true}}).session(&mut *session).await?;
             db.collection::<RefreshToken>(REFRESH_TOKENS).update_many(doc! {"session_id": &original_id},
                 doc! {"$set": {"revoked": true}}).session(&mut *session).await?;
+            identity::emit(db,session,IdentityEvent::SessionRevoked{user_id:&browser.user_id,session_id:&original_id}).await?;
             db.collection::<Session>(SESSIONS).insert_one(&browser).session(&mut *session).await?;
             Ok(())
         }.await;

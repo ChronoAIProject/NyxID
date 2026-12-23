@@ -2893,7 +2893,7 @@ async fn source_outbox_actual_client_security_update_preserves_unrelated_client_
         &client,
         AdminUpdateClient {
             org_ids: None,
-            management_designation: None,
+            settings: None,
             client_name: Some("Display only"),
             redirect_uris: None,
             allowed_scopes: None,
@@ -2911,7 +2911,7 @@ async fn source_outbox_actual_client_security_update_preserves_unrelated_client_
         &client,
         AdminUpdateClient {
             org_ids: None,
-            management_designation: None,
+            settings: None,
             client_name: None,
             redirect_uris: None,
             allowed_scopes: None,

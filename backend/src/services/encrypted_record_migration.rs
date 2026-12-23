@@ -298,6 +298,7 @@ const REGISTRY: &[Entry] = &[
         fields: &[
             "revocation_webhook_secret_encrypted",
             "connection_webhook_secret_encrypted",
+            "identity_event_secret_encrypted",
         ],
     },
     Entry {
@@ -600,11 +601,18 @@ pub async fn status(db: &Database, keys: &EncryptionKeys) -> AppResult<Option<Re
     }
     let mode: Mode =
         bson::from_bson(row.get("mode").cloned().ok_or_else(invalid)?).map_err(|_| invalid())?;
+    let before_identity_events = |entry: &Entry| {
+        if entry.collection == "oauth_clients" {
+            &entry.fields[..2]
+        } else {
+            entry.fields
+        }
+    };
     let previous_fields = |entry: &Entry| {
         if entry.collection == "channel_bots" {
             &super::channel_bot_record::FIELDS[..6]
         } else {
-            entry.fields
+            before_identity_events(entry)
         }
     };
     let (collection, field_outcomes) = match row.get_str("registry_digest").ok() {
@@ -613,6 +621,12 @@ pub async fn status(db: &Database, keys: &EncryptionKeys) -> AppResult<Option<Re
             REGISTRY
                 .iter()
                 .map(|entry| (entry.collection, entry.fields)),
+        )?,
+        Some("3e52e42149349fe4f6963bbff6e37496a114eace77b0d8cb2da78d12cae5069a") => project_labels(
+            &row,
+            REGISTRY
+                .iter()
+                .map(|entry| (entry.collection, before_identity_events(entry))),
         )?,
         Some("804fae8a9107b7d2eaf7b37cbe34768ad53775c2cfba23874cfee39aff817fcb") => project_labels(
             &row,

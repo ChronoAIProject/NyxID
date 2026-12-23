@@ -2,7 +2,6 @@
 //! Permission snapshots never survive a majority-acknowledged revoke/regrant.
 use bson::doc;
 use chrono::Utc;
-use futures::TryStreamExt;
 use mongodb::{
     Database,
     options::{CollectionOptions, ReadConcern, ReadPreference, SelectionCriteria, WriteConcern},
@@ -253,45 +252,23 @@ pub async fn userinfo_org_memberships(
     db: &Database,
     client_id: &str,
     user_id: &str,
-) -> AppResult<Option<Vec<(String, crate::models::org_membership::OrgRole)>>> {
-    use crate::models::{org_membership, user};
-
+) -> AppResult<Option<Vec<super::organization_directory::Membership>>> {
     let client = active_client(&mut AuthorityReads::new(db), client_id).await?;
     if !super::oauth_client_service::requests_org_memberships(&client.allowed_scopes) {
         return Ok(None);
     }
-    let mut ids = client.org_ids;
-    ids.extend(client.created_by);
-    let pipeline = [
-        doc! {"$match": {
-            "member_user_id": user_id, "revoked_at": null, "org_user_id": {"$in": ids}
-        }},
-        doc! {"$lookup": {
-            "from": user::COLLECTION_NAME, "localField": "org_user_id", "foreignField": "_id",
-            "pipeline": [
-                {"$match": {"user_type": "org", "is_active": true}},
-                {"$project": {"_id": 1}}
-            ],
-            "as": "org"
-        }},
-        doc! {"$match": {"org.0": {"$exists": true}}},
-        doc! {"$sort": {"org_user_id": 1}},
-    ];
-    let memberships = tokio::time::timeout(AUTHORITY_READ_BUDGET, async {
-        db.collection::<org_membership::OrgMembership>(org_membership::COLLECTION_NAME)
-            .aggregate(pipeline)
-            .selection_criteria(SelectionCriteria::ReadPreference(ReadPreference::Primary))
-            .max_time(AUTHORITY_READ_BUDGET)
-            .with_type::<org_membership::OrgMembership>()
-            .await?
-            .map_ok(|m| (m.org_user_id, m.role))
-            .try_collect::<Vec<_>>()
-            .await
-    })
-    .await
-    .map_err(|_| AppError::OAuthAuthorityUnavailable)?
-    .map_err(|_| AppError::OAuthAuthorityUnavailable)?;
-    Ok(Some(memberships))
+    let mut filter = doc! {"member_user_id":user_id};
+    if !client.organization_directory_enabled {
+        let mut ids = client.org_ids;
+        ids.extend(client.created_by);
+        filter.insert("org_user_id", doc! {"$in":ids});
+    }
+    let audience = super::organization_directory::Audience::Userinfo {
+        names: client.organization_directory_enabled,
+    };
+    super::organization_directory::lookup(db, filter, audience)
+        .await
+        .map(Some)
 }
 
 async fn source_session(

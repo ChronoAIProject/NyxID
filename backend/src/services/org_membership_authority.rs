@@ -1,5 +1,6 @@
 //! Shared transaction fences for membership mutations and personal departure.
 //! The HTTP preflight is advisory; only these guards decide at commit time.
+use crate::services::identity_event_service::{self as identity, Event as IdentityEvent};
 use crate::{
     errors::{AppError, AppResult},
     models::{
@@ -223,6 +224,14 @@ pub(crate) async fn fence_person_authority_loss(
             "Remove organization memberships in batches before deleting this account".into(),
         ));
     }
+    let removals: Vec<_> = memberships
+        .iter()
+        .map(|membership| IdentityEvent::MemberRemoved {
+            user_id: person,
+            organization_id: &membership.org_user_id,
+        })
+        .collect();
+    identity::emit_many(db, tx, &removals).await?;
     for membership in memberships {
         // Stale memberships in an already-removed org confer no authority.
         if db

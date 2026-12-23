@@ -2155,6 +2155,11 @@ async fn server_run(cli: Cli) {
 
     services::service_history::relay::start(state.db.clone());
     services::security_effect_service::start(state.db.clone(), state.encryption_keys.clone());
+    services::identity_event_service::start(
+        state.db.clone(),
+        state.encryption_keys.clone(),
+        services::identity_event_service::fingerprint(state.jwt_keys.public_keys(&state.jwk_json)),
+    );
     let notices = state.clone();
     services::shutdown::process().spawn_worker(async move {
         let mut interval = tokio::time::interval(std::time::Duration::from_secs(5));

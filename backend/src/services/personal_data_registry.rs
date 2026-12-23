@@ -3227,6 +3227,14 @@ pub static ENTRIES: &[Entry] = &[
         why: "security_replicas is shared or coordination record and has no person-owned erasure path, so account deletion leaves it unchanged.",
     },
     Entry {
+        collection: "identity_event_outbox",
+        owner: OwnerSelector::Fields(&["user_id"]),
+        erasure: Erasure::Retained(RetainedCategory::Audit),
+        export: Export::Excluded(ExclusionReason::TransientCoordination),
+        export_selector: ExportSelector::None,
+        why: "identity_event_outbox retains access invalidations through erasure, including a subject's own disablement. Internal delivery metadata is excluded from export. Delete acknowledged events immediately and expire all rows 48 hours after creation.",
+    },
+    Entry {
         collection: "security_effect_intents",
         owner: OwnerSelector::Fields(&["event.user_id"]),
         erasure: Erasure::Retained(RetainedCategory::Audit),
