@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { createRequire } from "node:module";
 import test from "node:test";
+import type { Token } from "markdown-it";
 import {
   assistantMarkdownOptions,
   configureAssistantMarkdown,
@@ -15,13 +16,6 @@ const rendererRequire = createRequire(
 const MarkdownIt = rendererRequire("markdown-it");
 const parser = configureAssistantMarkdown(MarkdownIt(assistantMarkdownOptions));
 
-type Token = {
-  type: string;
-  attrGet: (name: string) => string | null;
-  children?: Token[] | null;
-  content: string;
-};
-
 function tokens(markdown: string): Token[] {
   return parser
     .parse(markdown, {})
@@ -31,7 +25,11 @@ function tokens(markdown: string): Token[] {
 function links(markdown: string): (string | null)[] {
   return tokens(markdown)
     .filter((token) => token.type === "link_open")
-    .map((token) => token.attrGet("href"));
+    .map((token) => {
+      const href = token.attrGet("href");
+      assert.ok(href === null || typeof href === "string");
+      return href;
+    });
 }
 
 test("a bare setup URL in a Chinese response becomes a link with its full query", () => {

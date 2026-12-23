@@ -53,7 +53,11 @@ test("explicit Markdown and angle URLs preserve authored punctuation", () => {
   assert.deepEqual(
     tokens
       .filter((token) => token.type === "link_open")
-      .map((token) => decodeURI(token.attrGet("href")!)),
+      .map((token) => {
+        const href = token.attrGet("href");
+        assert.ok(typeof href === "string");
+        return decodeURI(href);
+      }),
     ["https://x.y/z。", "https://x.y/z。"],
   );
 });
