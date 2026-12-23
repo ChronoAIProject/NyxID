@@ -2,8 +2,8 @@
 
 Guild assigns work and delivers events between agents. NyxID owns personal
 consent, chat authority, billing and delivery back to the person. This version
-reads configuration and recognizes stored markers. It offers no Guild tools,
-sharing, event receiver or execution. The following rules govern activation.
+receives signed events and recognizes stored markers. It offers no Guild tools,
+sharing or execution. The following rules govern activation.
 
 ## Availability
 
@@ -21,6 +21,25 @@ run before all executing readers enforce the contract and durable wakes are
 ready. Keep the flag off until live messaging and end-to-end delivery work.
 Before reverting to readers that ignore these fields, stop producers, drain
 runs and receipts, retire dedicated threads and revoke their keys.
+
+## Signed event receipts
+
+Valid [configuration](../ENV.md#guild) enables [POST /guild/events](../API.md#guild-events)
+for the runtime, independently of personal flags. With no valid configuration
+the route is absent. The receiver verifies the original bytes with the Guild
+kit before decoding. A batch contains 1–100 events in increasing sequence
+order from one workspace. Gaps are normal. Reject inconsistent subjects,
+malformed known events and invalid envelopes. A future type with a valid
+envelope receives a receipt only.
+
+One journaled majority transaction records the batch in `guild_events`.
+Each event ID is unique, as is each runtime, workspace and sequence position.
+Redelivery can change the delivery ID or the visible fields in the payload.
+The stable envelope must agree. Retries leave the original expiry unchanged.
+The shared receipts keep only event, runtime and workspace IDs, sequence,
+known type or an unknown marker, an envelope fingerprint and timestamps.
+They expire after 90 days. A replay after expiry can create a new receipt.
+Receipt alone never authorizes a claim, turn or message. No consumer runs.
 
 ## Stored markers
 

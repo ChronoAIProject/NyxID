@@ -1915,6 +1915,14 @@ pub static ENTRIES: &[Entry] = &[
         why: "groups is shared or coordination record and has no person-owned erasure path, so account deletion leaves it unchanged.",
     },
     Entry {
+        collection: "guild_events",
+        owner: OwnerSelector::NotPersonal,
+        erasure: Erasure::NotPersonal("shared runtime event receipts"),
+        export: Export::Excluded(ExclusionReason::NotPersonal),
+        export_selector: ExportSelector::None,
+        why: "guild_events deduplicates runtime deliveries without a person binding or payload. Shared receipts expire independently of account deletion.",
+    },
+    Entry {
         collection: "image_publications",
         owner: OwnerSelector::Fields(&["user_id"]),
         erasure: Erasure::LocalInventory,

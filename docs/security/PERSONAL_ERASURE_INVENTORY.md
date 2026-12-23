@@ -452,6 +452,7 @@ or authority for blanket deletion.
 
 | Group | Ownership / action | Retained or shared state |
 | --- | --- | --- |
+| Guild ingress | `guild_events` has no person or agent binding and needs no account erasure or owner index. | [Shared event receipts](../chat/14-guild.md#signed-event-receipts) expire after 90 days. |
 | Account authority | Person `_id`; session, challenge, refresh, approval, code, pairing, MCP and OAuth authority rows join the person or an owned key. Revoke/fence first, purge only after no remaining consumer needs their evidence. | Immutable security audit stays intact. OAuth client/grant relations can belong to other people. |
 | Unified services / API keys | `user_services`, `user_endpoints`, `user_api_keys`, key credentials and agent service bindings use real polymorphic ownership and child joins. Reuse disconnect/revocation lifecycle and preserve encrypted retry material before purge. | `credential_user_id` is not necessarily resource ownership. Do not remove org-owned connections. All of the person's same-grant connections are already within personal erasure scope. |
 | Provider credentials | Person-owned `user_provider_credentials` and provider tokens plus states bound to actual credential/target owner. Revoke token or grant according to supported provider semantics, with durable outcomes. | `provider_configs` and `platform_credentials` are shared configuration; creator/updater attribution is not ownership. |

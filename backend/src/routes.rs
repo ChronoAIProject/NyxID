@@ -4497,6 +4497,11 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
     let public_mcp_routes = public_mcp_billing_routes!(register_billing_routes, Router::new())
         .layer(DefaultBodyLimit::disable());
     let private = private.merge(mcp_transport_routes).merge(public_mcp_routes);
+    let private = if let Some(state) = router_state.as_ref().filter(|s| s.guild.is_some()) {
+        private.route("/guild/events", handlers::guild::events(state))
+    } else {
+        private
+    };
     let private = if let Some(state) = router_state.as_ref() {
         private.layer(axum::Extension(
             crate::services::platform_manager_transport::compose(

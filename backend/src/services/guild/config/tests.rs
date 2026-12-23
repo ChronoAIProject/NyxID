@@ -1,4 +1,5 @@
 use super::*;
+use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
 use tempfile::NamedTempFile;
 
@@ -17,6 +18,10 @@ fn load(bytes: &[u8]) -> Result<Config, &'static str> {
     let file = NamedTempFile::new().unwrap();
     std::fs::write(file.path(), bytes).unwrap();
     Config::load(file.path())
+}
+
+pub(crate) fn configured() -> Config {
+    load(settings().to_string().as_bytes()).unwrap()
 }
 
 #[test]
@@ -46,22 +51,24 @@ fn signing_rotation_is_optional_and_debug_is_redacted() {
     let config = load(valid.to_string().as_bytes()).unwrap();
     assert_eq!(format!("{config:?}"), "GuildConfig([REDACTED])");
     assert_eq!(format!("{:?}", config.service_account_secret), "[REDACTED]");
-    assert_eq!(format!("{:?}", config.signing_secret), "[REDACTED]");
+    assert_eq!(
+        format!("{:?}", config.signing_secrets),
+        "[Secret(..), Secret(..)]"
+    );
     assert_eq!(config.url.as_str(), valid["url"]);
     assert_eq!(config.runtime_id, valid["runtime_id"]);
     assert_eq!(config.service_account_id, valid["service_account_id"]);
     assert!(config.service_account_secret.expose() == valid["service_account_secret"]);
-    assert!(config.signing_secret.expose() == valid["signing_secret"]);
-    assert!(config.previous_signing_secret.unwrap().expose() == valid["previous_signing_secret"]);
     valid
         .as_object_mut()
         .unwrap()
         .remove("previous_signing_secret");
-    assert!(
+    assert_eq!(
         load(valid.to_string().as_bytes())
             .unwrap()
-            .previous_signing_secret
-            .is_none()
+            .signing_secrets
+            .len(),
+        1
     );
 }
 
@@ -94,7 +101,10 @@ fn invalid_settings_report_only_the_field_name() {
     }
     for length in [23, 24, 64, 65] {
         let value = format!("whsec_{}", STANDARD.encode(vec![3; length]));
-        assert_eq!(signing_secret(&value), (24..=64).contains(&length));
+        assert_eq!(
+            SigningSecret::parse(&value).is_ok(),
+            (24..=64).contains(&length)
+        );
     }
     for invalid in ['8', 'i', 'u', 'A'] {
         assert!(!runtime_id(&format!("rtm_{invalid}{}", "0".repeat(25))));

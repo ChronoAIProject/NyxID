@@ -543,6 +543,7 @@ async fn ensure_core_indexes(db: &Database) -> Result<(), mongodb::error::Error>
     .await
     .map_err(|_| mongodb::error::Error::custom("Attachment retention index migration failed"))?;
     crate::services::assistant_channel_media::ensure_indexes(db).await?;
+    crate::services::guild::ensure_indexes(db).await?;
     crate::services::service_history::relay::ensure_indexes(db).await?;
     crate::services::security_effect_service::ensure_indexes(db).await?;
     crate::services::node_credential_delivery::ensure_indexes(db).await?;

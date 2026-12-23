@@ -1,7 +1,13 @@
 mod config;
+pub(crate) mod ingress;
 mod limits;
+mod receipts;
 
 pub use config::Config;
+#[cfg(test)]
+pub(crate) use config::tests::configured;
+pub(crate) use limits::{MAX_PUSH_BYTES, PUSH_TIMEOUT};
+pub(crate) use receipts::ensure_indexes;
 
 use crate::models::assistant_conversation::AssistantConversation;
 

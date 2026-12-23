@@ -342,6 +342,8 @@ file contents, transient lease/coordination/deduplication records, erasure
 bookkeeping, and retained financial or integrity content. The retained raw
 Sandbox usage collections follow the
 [financial retention rules](security/PERSONAL_ERASURE_INVENTORY.md#ownership-and-lifecycle-rules).
+The shared `guild_events` [receipts](chat/14-guild.md#signed-event-receipts)
+are runtime deduplication metadata and have no account export section.
 Saved-login create receipts are transient coordination records and their request
 identifiers and keyed fingerprints are excluded. The account section includes
 only the existing safe saved-login metadata. MCP session IDs and their storage hashes are excluded, along with the session's
