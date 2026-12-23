@@ -14,11 +14,21 @@ and consent are independent requirements. Ordinary turns use the existing
 personal feature snapshot. Reading a conversation without workspace markers adds
 no database commands.
 
-[Readiness](../SECURITY_ROLLOUT_READINESS.md) reserves `assistant:guild-v1`.
-This reader does not advertise it. Direct enables and clearing a deny that
-would restore an enable require serving readiness. No marker writer may
-run before all executing readers enforce the contract and durable wakes are
-ready. Keep the flag off until live messaging and end-to-end delivery work.
+[Readiness](../SECURITY_ROLLOUT_READINESS.md) advertises `assistant:guild-v1`
+for personal registration and doing assigned work, including receiving input
+for the assigned worker. Every supporting replica enforces the stored markers
+and advertises this capability. The normal fleet heartbeat records activation
+after all live generations support it. Direct enables and clearing a deny that
+restores access require serving readiness. Activation leaves the flag off by
+default. Requester delivery, scoped tools and sending need separate capabilities
+when older replicas cannot handle them safely. Keep production off until live
+messaging and end-to-end delivery are verified.
+
+Readiness describes the software on each replica. Without valid configuration
+a replica serves no push route, refuses new shares and starts no registration
+or work processor. Owners can still inspect and withdraw existing choices.
+Route pushes and new shares to configured replicas. Workers also require
+[contextual record writes](../ENV.md#reader-first-procedure) before claiming.
 Before reverting to readers that ignore these fields, stop producers, drain
 runs and receipts, retire dedicated threads and revoke their keys.
 

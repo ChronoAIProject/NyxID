@@ -258,6 +258,37 @@ pub(in crate::services::guild) async fn fixture() -> (
 }
 
 #[tokio::test]
+async fn fleet_support_does_not_replace_local_configuration_or_consent() {
+    use crate::services::security_readiness_service as readiness;
+
+    let (mut configured, owner, agent) = setup().await;
+    let mut offline = configured.clone();
+    offline.guild = None;
+    let (stub, server) = serve(&mut configured, &owner).await;
+    let db = &configured.db;
+    let auth = test_auth_user(&owner);
+    readiness::ready_test_replica(db).await;
+    readiness::overlapping_test_replica(db).await;
+    assert!(registration::enabled(db, &owner).await.unwrap());
+    assert!(matches!(
+        registration::update(&offline, &auth, &agent.id, Some(choice())).await,
+        Err(AppError::NotFound(_))
+    ));
+    let initial = registration::get(db, &auth, &agent.id).await.unwrap();
+    assert!(!initial.enabled);
+    assert!(!one(&configured, &stub.runtime).await.unwrap());
+    registration::update(&configured, &auth, &agent.id, Some(choice()))
+        .await
+        .unwrap();
+    assert!(one(&configured, &stub.runtime).await.unwrap());
+    let shared = registration::get(db, &auth, &agent.id).await.unwrap();
+    assert!(shared.enabled && shared.status == Status::Active);
+    server.abort();
+    readiness::stop_test_replica(db).await;
+    db.drop().await.unwrap();
+}
+
+#[tokio::test]
 async fn token_single_flight_and_late_unauthorized_reply() {
     let (mut state, owner, _) = setup().await;
     let (_, server) = serve(&mut state, &owner).await;

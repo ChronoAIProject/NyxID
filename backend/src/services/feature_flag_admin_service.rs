@@ -700,48 +700,6 @@ mod tests {
         }
         assert_eq!(normalize_tags(&vec!["a".into(); 13]).unwrap(), vec!["a"]);
     }
-    #[tokio::test]
-    async fn guild_enable_and_inherited_enable_require_unadvertised_readiness() {
-        let (db, actor) = setup("guild_flag").await;
-        let key = "assistant:guild";
-        let capability = "assistant:guild-v1";
-        assert!(!security_readiness_service::CAPABILITIES.contains(&capability));
-        security_readiness_service::ready_test_replica(&db).await;
-        assert!(matches!(
-            security_readiness_service::require_flag_enable(&db, key).await,
-            Err(AppError::SecurityReadinessUnavailable)
-        ));
-        let write = |enabled| Mutation::Override {
-            kind: FlagTargetKind::User,
-            target_id: Some(actor.user_id.clone()),
-            enabled,
-        };
-        assert!(matches!(
-            mutate(&db, key, write(Some(true)), &actor).await,
-            Err(AppError::SecurityReadinessUnavailable)
-        ));
-        mutate(&db, key, write(Some(false)), &actor).await.unwrap();
-        // Simulate an inherited grant written by another generation.
-        let now = bson::DateTime::now();
-        db.collection::<Document>(crate::models::feature_flag_override::COLLECTION_NAME)
-            .insert_one(doc! {"_id":Uuid::new_v4().to_string(), "org_user_id":null,
-            "flag_key":key,"target_kind":"global","enabled":true,"target_key":null,
-            "created_at":now,"updated_at":now,"updated_by":&actor.user_id})
-            .await
-            .unwrap();
-        assert!(matches!(
-            mutate(&db, key, write(None), &actor).await,
-            Err(AppError::SecurityReadinessUnavailable)
-        ));
-        assert!(
-            !flags::resolve_personal_features(&db, &actor.user_id)
-                .await
-                .unwrap()
-                .iter()
-                .any(|k| k == key)
-        );
-        db.drop().await.unwrap();
-    }
 
     #[tokio::test]
     async fn global_only_flags_reject_scoped_overrides() {
