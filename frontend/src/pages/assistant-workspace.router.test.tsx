@@ -635,7 +635,7 @@ it.each([true, false])("waits for loading auth before resolving NyxAgent enabled
 it.each(["/assistant/settings", "/assistant/settings/nyxbot", "/assistant/billing"])("returns unknown-path 404 for removed %s", async (path) => {
   const router = await open(path);
   expect(router.state.location.pathname).toBe(path);
-  expect(router.state.matches.some((match) => match.globalNotFound)).toBe(true);
+  expect(router.state.matches.some((match) => match._notFound)).toBe(true);
   expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
 });
 
