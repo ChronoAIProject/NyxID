@@ -66,7 +66,7 @@ expiration of the HttpOnly session. Failed revocation is reported as an error.
 | Vite SPA chunks, prerendered legal theme | Self scripts; legal theme is a hashed external asset. Script inline handlers and eval are forbidden. Zod's interpreter is initialized through an exact Vite alias before any schema executes, including split chunks and standalone/wizard builds. |
 | Styles / fonts | Self styles and existing React/Radix inline styles; Google Fonts CSS and `fonts.gstatic.com` font bytes. Font loading uses an ordinary stylesheet without inline `onload`. Style `unsafe-inline` does not admit scripts. |
 | Images and previews | Self and HTTPS images plus data/blob previews; self/blob media. No executable blob worker/script source. |
-| Landing hero | Exact UnicornStudio 2.1.4 CDN path, SHA-384 SRI, anonymous CORS; scene data from `assets.unicorn.studio` or the precise Google storage path. |
+| Landing hero | Website A loads the hero, GSAP and Lenis from same-origin bundles. WebGL renders the mark with a CSS fallback. |
 | Managed WhatsApp signup | Facebook SDK at `connect.facebook.net`, Facebook frame origins and graph connection. Existing origin-checked SDK messaging and backend exchange remain. |
 | Telegram provider login | Exact Telegram widget loader path and `oauth.telegram.org` frame/connect origin. No string callback/eval: bounded JSON, schema, exact owned frame WindowProxy and exact origin, one accepted callback, cleanup on close. Backend Telegram hash verification remains authoritative. |
 | Telegram bot setup | Browser `api.telegram.org/bot…/getMe` validation. Bearer bot tokens are not logged by this policy harness. |
@@ -129,8 +129,9 @@ module and WebSocket handshake. Successful MFA verification is one-shot: a faile
 session refresh retries only the session check, a 401 restarts login with a new
 challenge, and uncertain network/server POST results check the session before
 any challenge reuse. Successful and failed MFA refreshes, real
-Telegram loader/frame messages, actual Unicorn scene, OAuth popup, managed
-Meta flow, packaged credential page and legal theme all run under enforcement.
+Telegram loader/frame messages, the local WebGL hero and scroll effects, OAuth
+popup, managed Meta flow, packaged credential page and legal theme all run
+under enforcement.
 The font transport serves the authenticated real TTF fixture, with its actual
 content type and CORS response; it does not claim to be a WOFF2 file.
 

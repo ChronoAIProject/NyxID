@@ -14,6 +14,7 @@ const event = { name: "ui.assistant_feedback_submitted", props: { message_id: me
 async function feedbackFixture(page: Page) {
   await mockDashboard(page);
   await page.route("**/api/v1/users/me", (route) => route.fulfill({ json: {
+    profile_config: { analytics: { prompt_seen: true } },
     id: accountId, email: "policy@example.test", display_name: "Policy fixture",
     is_admin: false, is_active: true, email_verified: true, created_at: date,
     capabilities: { enabled_features: ["experimental:ai-assistant", "assistant:nyxagent-engine"] },
@@ -107,9 +108,13 @@ for (const scenario of cases) {
       await expect.poll(() => deliveries.length).toBe(1);
       expect(deliveries).toEqual([{ account_id: accountId, revision: admissions[0], event }]);
       expect(admissions).toHaveLength(1);
-      // A fresh read must observe withdrawal rather than reusing the positive.
+      const details = page.getByRole("dialog", { name: "Give positive feedback" });
+      await details.getByRole("button", { name: "Cancel", exact: true }).click();
+      await expect(details).toBeHidden();
+      // The second vote must check consent again after withdrawal.
       accountEnabled = false;
       await page.getByRole("button", { name: "Not helpful", exact: true }).click();
+      await expect.poll(() => feedback.length).toBe(2);
       await expect.poll(() => admissions.length).toBe(2);
     } else if (scenario.device && !scenario.account) {
       await expect.poll(() => admissions.length).toBe(1);
