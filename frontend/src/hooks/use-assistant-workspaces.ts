@@ -150,7 +150,7 @@ export function useWorkspaceStream({ user, revision, workspace }: Board, initial
                 delay = 1000;
                 if (!after) { refreshBoard(); refreshDirectory(true); }
               } else if (frame.event === "changed" || frame.event === "gap") {
-                after = frame.data ? position.parse(frame.data) : undefined;
+                after = frame.data === "none" ? undefined : position.parse(frame.data);
                 refreshDirectory(frame.event === "gap");
                 refreshBoard();
               }

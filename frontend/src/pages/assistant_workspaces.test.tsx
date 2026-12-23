@@ -49,7 +49,7 @@ function show() {
   return render(<QueryClientProvider client={client}><WorkspacesPage /></QueryClientProvider>);
 }
 
-function event(name: string, data = "") {
+function event(name: string, data = "none") {
   stream.enqueue(new TextEncoder().encode(`event: ${name}\ndata: ${data}\n\n`));
 }
 

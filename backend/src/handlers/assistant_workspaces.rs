@@ -74,16 +74,30 @@ pub async fn change(
     reply(operations::change(&state, person, change).await)
 }
 
+/// Browsers drop an event without data, so one without a position says `none`.
+fn frame(
+    notice: crate::services::assistant_workspaces::stream::Notice,
+) -> axum::response::sse::Event {
+    use crate::services::assistant_workspaces::stream::Notice;
+    let (name, position) = match notice {
+        Notice::Live => ("live", None),
+        Notice::Changed(seq) => ("changed", Some(seq)),
+        Notice::Gap(seq) => ("gap", seq),
+        Notice::Refused => ("refused", None),
+        Notice::Retry => ("retry", None),
+    };
+    axum::response::sse::Event::default()
+        .event(name)
+        .data(position.map_or_else(|| "none".to_owned(), String::from))
+}
+
 pub async fn events(
     State(state): State<AppState>,
     auth: AuthUser,
     params: Result<Query<crate::services::assistant_workspaces::stream::Query>, QueryRejection>,
 ) -> Response {
-    use crate::services::assistant_workspaces::stream::{Notice, subscribe};
-    use axum::response::{
-        Sse,
-        sse::{Event, KeepAlive},
-    };
+    use crate::services::assistant_workspaces::stream::subscribe;
+    use axum::response::{Sse, sse::KeepAlive};
     use tokio_stream::{StreamExt, wrappers::ReceiverStream};
     let Ok(person) = Person::authenticated(&auth) else {
         return reply(Err(Error::Refused));
@@ -95,19 +109,8 @@ pub async fn events(
         Ok(receiver) => receiver,
         Err(error) => return reply(Err(error)),
     };
-    let events = ReceiverStream::new(receiver).map(|notice| {
-        let (name, position) = match notice {
-            Notice::Live => ("live", None),
-            Notice::Changed(seq) => ("changed", Some(seq)),
-            Notice::Gap(seq) => ("gap", seq),
-            Notice::Refused => ("refused", None),
-            Notice::Retry => ("retry", None),
-        };
-        let event = Event::default()
-            .event(name)
-            .data(position.map(String::from).unwrap_or_default());
-        Ok::<_, std::convert::Infallible>(event)
-    });
+    let events = ReceiverStream::new(receiver)
+        .map(|notice| Ok::<_, std::convert::Infallible>(frame(notice)));
     let mut response = Sse::new(events)
         .keep_alive(KeepAlive::default())
         .into_response();
@@ -118,4 +121,36 @@ pub async fn events(
         .headers_mut()
         .insert("x-accel-buffering", "no".parse().unwrap());
     private(response)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::services::assistant_workspaces::stream::Notice;
+    use guild_client::contract::common::Sequence;
+
+    #[tokio::test]
+    async fn every_notice_has_data_so_browsers_deliver_it() {
+        let notices = [
+            Notice::Live,
+            Notice::Changed(Sequence::new(5).unwrap()),
+            Notice::Gap(Sequence::new(8)),
+            Notice::Gap(None),
+            Notice::Refused,
+            Notice::Retry,
+        ];
+        let frames =
+            futures::stream::iter(notices.map(|n| Ok::<_, std::convert::Infallible>(frame(n))));
+        let body = axum::response::Sse::new(frames).into_response().into_body();
+        let bytes = axum::body::to_bytes(body, 4096).await.unwrap();
+        assert_eq!(
+            std::str::from_utf8(&bytes).unwrap(),
+            "event: live\ndata: none\n\n\
+             event: changed\ndata: 0000000000000000005\n\n\
+             event: gap\ndata: 0000000000000000008\n\n\
+             event: gap\ndata: none\n\n\
+             event: refused\ndata: none\n\n\
+             event: retry\ndata: none\n\n"
+        );
+    }
 }
