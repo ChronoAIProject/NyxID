@@ -1273,6 +1273,9 @@ envelope:
 include a supported `locale` such as `"en"`; app routes omit it. The
 `session` is a proof from a preference response for that browser login,
 account and revision. NyxID determines the vendor event, URL and timestamp.
+The signed UUIDv7 timestamp may be up to 30 seconds ahead of the receiving
+replica and must be less than 24 hours old. The exported pageview timestamp is
+at least the signed session start.
 Unknown routes, extra properties and malformed or invalid proofs are rejected.
 A 204 means the relay processed the request. Consent denial, saturation and
 vendor failure can all result in no delivery. Existing custom events use the

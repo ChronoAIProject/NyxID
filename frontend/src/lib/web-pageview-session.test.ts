@@ -20,18 +20,19 @@ beforeEach(() => {
 describe("web pageview sessions", () => {
   it("persists across reload and uses server time instead of the browser clock", async () => {
     const first = offer(at);
-    expect(pageviewSession(first, "a", "device", 100)).toBe(first.token);
+    expect(pageviewSession(first, "a", "device", 99)).toBe(first.token);
+    expect(pageviewSession(offer(at + minute), "a", "device", 100)).toBe(first.token);
     vi.resetModules();
     const { pageviewSession: reloaded } = await import("./web-pageview-session");
     const date = vi.spyOn(Date, "now").mockReturnValue(at - 5 * 24 * 60 * minute);
     try {
-      expect(reloaded(offer(at + minute), "a", "device", 1)).toBe(first.token);
+      expect(reloaded(offer(at + minute - 30_000), "a", "device", 1)).toBe(first.token);
     } finally {
       date.mockRestore();
     }
   });
 
-  it("rotates at 30 minutes idle, 24 hours total, and on backward server time", () => {
+  it("rotates at 30 minutes idle, 24 hours total, and on a large backward clock change", () => {
     const first = offer(at);
     expect(pageviewSession(first, "a", "device", 101)).toBe(first.token);
     const afterIdle = offer(at + 30 * minute);
@@ -44,6 +45,16 @@ describe("web pageview sessions", () => {
     expect(pageviewSession(afterMax, "a", "device", 152)).toBe(afterMax.token);
     const earlier = offer(at + 2 * minute);
     expect(pageviewSession(earlier, "a", "device", 153)).toBe(earlier.token);
+  });
+
+  it("keeps a session through replica drift and measures rollback from the latest observed time", () => {
+    const first = offer(at);
+    expect(pageviewSession(first, "a", "device", 160)).toBe(first.token);
+    expect(pageviewSession(offer(at + minute), "a", "device", 161)).toBe(first.token);
+    expect(pageviewSession(offer(at + minute - 30_000), "a", "device", 162)).toBe(first.token);
+
+    const pastTolerance = offer(at + minute - 30_001);
+    expect(pageviewSession(pastTolerance, "a", "device", 163)).toBe(pastTolerance.token);
   });
 
   it("isolates accounts, login/consent epochs and device permissions", () => {

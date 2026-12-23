@@ -194,15 +194,15 @@ impl TelemetryClient {
             return;
         }
         let event_name = event.name();
-        let timestamp = chrono::Utc::now();
-        let mut props = match &event {
+        let admitted_at = chrono::Utc::now();
+        let (mut props, timestamp) = match &event {
             TelemetryEvent::WebPageview { pageview, .. } => {
-                let Some(props) = pageview.properties(timestamp) else {
+                let Some(capture) = pageview.properties(admitted_at) else {
                     return;
                 };
-                props
+                capture
             }
-            _ => event.properties(),
+            _ => (event.properties(), admitted_at),
         };
 
         // Merge common props (surface, app_version, environment, optional
@@ -480,6 +480,7 @@ mod tests {
         };
         let api_key_id = "4b9d8f21-9b9d-41f4-9963-3c822f4fbbed";
 
+        let before = chrono::Utc::now();
         client
             .track(
                 "11111111-2222-4333-8444-555555555555",
@@ -496,6 +497,7 @@ mod tests {
         let job = rx.try_recv().expect("capture job should be queued");
         assert_eq!(job.distinct_id, "11111111-2222-4333-8444-555555555555");
         assert_eq!(job.event_name, "key.created");
+        assert!((before..=chrono::Utc::now()).contains(&job.timestamp));
         assert_eq!(job.properties["source"], "catalog");
         assert_eq!(job.properties["catalog_slug"], "openai");
         assert_eq!(job.properties["has_node_binding"], true);
@@ -507,6 +509,59 @@ mod tests {
             job.properties["api_key_id"],
             sampling::hash_short_id(api_key_id)
         );
+    }
+
+    #[tokio::test]
+    async fn track_queues_a_pageview_at_the_analytics_session_start_when_the_replica_is_behind() {
+        use super::web_pageview::SessionAuthority;
+        use crate::services::analytics_consent_service;
+
+        let (tx, mut rx) = mpsc::channel(1);
+        let client = test_client_with_sender(tx).await;
+        let db = client.db.as_ref().unwrap();
+        let actor = "11111111-2222-4333-8444-555555555555";
+        let revision = analytics_consent_service::read(db, actor)
+            .await
+            .unwrap()
+            .revision;
+        let ctx = TelemetryContext {
+            surface: "ui",
+            analytics_allowed: true,
+            analytics_account: Some(actor.into()),
+            ..Default::default()
+        };
+        let mut auth = crate::test_utils::test_auth_user(actor);
+        auth.session_id = Some(uuid::Uuid::new_v4());
+        let authority =
+            || SessionAuthority::for_request(&auth, &ctx, actor, &revision, &[7; 32]).unwrap();
+        let at = chrono::Utc::now();
+        let started_at =
+            chrono::DateTime::from_timestamp_millis(at.timestamp_millis() + 20_000).unwrap();
+        let offer = json!(authority().offer(started_at));
+        let input =
+            serde_json::from_value(json!({"route": "assistant", "session": offer["token"]}))
+                .unwrap();
+        let pageview = authority()
+            .verify(&input, "https://studio.example.test", at)
+            .unwrap()
+            .unwrap();
+        track_until_enqueued(
+            &client,
+            db,
+            actor,
+            || TelemetryEvent::WebPageview {
+                pageview: pageview.clone(),
+                revision: revision.clone(),
+            },
+            &ctx,
+            "skewed pageview must export",
+        )
+        .await;
+
+        let job = rx.try_recv().unwrap();
+        assert_eq!(job.event_name, "$pageview");
+        assert_eq!(job.timestamp, started_at);
+        assert_eq!(job.properties["$pathname"], "/assistant");
     }
 
     #[tokio::test]

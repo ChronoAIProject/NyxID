@@ -1,5 +1,5 @@
 //! Closed web pageview input and server-issued analytics session proofs.
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, TimeDelta, Utc};
 use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -11,7 +11,8 @@ use crate::mw::auth::{AuthMethod, AuthUser};
 
 use super::{TelemetryContext, scrub};
 
-const MAX_SESSION_MS: u64 = 24 * 60 * 60 * 1_000;
+const MAX_SESSION_AGE: TimeDelta = TimeDelta::hours(24);
+const MAX_FUTURE_SKEW: TimeDelta = TimeDelta::seconds(30);
 
 #[derive(Clone, Copy, Debug, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -281,13 +282,16 @@ impl SessionAuthority {
         at: DateTime<Utc>,
     ) -> AppResult<Option<VerifiedPageview>> {
         let (id, tag) = split_session(&input.session).ok_or_else(invalid_pageview)?;
+        let (seconds, nanos) = id.get_timestamp().ok_or_else(invalid_pageview)?.to_unix();
+        let started_at =
+            DateTime::from_timestamp(seconds as i64, nanos).ok_or_else(invalid_pageview)?;
         let mut mac = self.0;
         mac.update(b"\0");
         mac.update(id.as_bytes());
-        if !valid_at(id, at) || mac.verify_slice(&tag).is_err() {
+        if !valid_at(started_at, at) || mac.verify_slice(&tag).is_err() {
             return Err(invalid_pageview());
         }
-        Ok(VerifiedPageview::new(input, origin, id))
+        Ok(VerifiedPageview::new(input, origin, id, started_at))
     }
 }
 
@@ -309,16 +313,8 @@ fn split_session(token: &str) -> Option<(Uuid, [u8; 32])> {
     Some((id, tag))
 }
 
-fn valid_at(id: Uuid, at: DateTime<Utc>) -> bool {
-    let Some(start) = id.get_timestamp() else {
-        return false;
-    };
-    let (seconds, nanos) = start.to_unix();
-    let start_ms = seconds * 1_000 + u64::from(nanos / 1_000_000);
-    u64::try_from(at.timestamp_millis())
-        .ok()
-        .and_then(|now| now.checked_sub(start_ms))
-        .is_some_and(|age| age < MAX_SESSION_MS)
+fn valid_at(started_at: DateTime<Utc>, at: DateTime<Utc>) -> bool {
+    (-MAX_FUTURE_SKEW..MAX_SESSION_AGE).contains(&(at - started_at))
 }
 
 #[derive(Clone, Debug)]
@@ -327,10 +323,16 @@ pub struct VerifiedPageview {
     host: String,
     path: String,
     session_id: Uuid,
+    started_at: DateTime<Utc>,
 }
 
 impl VerifiedPageview {
-    fn new(input: &WebPageviewInput, origin: &str, session_id: Uuid) -> Option<Self> {
+    fn new(
+        input: &WebPageviewInput,
+        origin: &str,
+        session_id: Uuid,
+        started_at: DateTime<Utc>,
+    ) -> Option<Self> {
         let origin = url::Url::parse(origin).ok()?;
         if !matches!(origin.scheme(), "http" | "https")
             || !origin.username().is_empty()
@@ -353,11 +355,12 @@ impl VerifiedPageview {
             host,
             path,
             session_id,
+            started_at,
         })
     }
 
-    pub(super) fn properties(&self, at: DateTime<Utc>) -> Option<Value> {
-        if !valid_at(self.session_id, at) {
+    pub(super) fn properties(&self, at: DateTime<Utc>) -> Option<(Value, DateTime<Utc>)> {
+        if !valid_at(self.started_at, at) {
             return None;
         }
         let mut properties = json!({
@@ -375,14 +378,15 @@ impl VerifiedPageview {
         // The generic scrubber removes UUIDs. Only this server-minted and
         // verified UUIDv7 can be added after that pass.
         properties["$session_id"] = json!(self.session_id);
-        Some(properties)
+        // PostHog requires the event to be at or after the UUIDv7 timestamp,
+        // including when another replica issued the session slightly ahead.
+        Some((properties, at.max(self.started_at)))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::TimeDelta;
 
     fn input(route: &str, locale: Option<&str>, token: &str) -> WebPageviewInput {
         serde_json::from_value(json!({ "route": route, "locale": locale, "session": token }))
@@ -414,9 +418,9 @@ mod tests {
             .unwrap()
             .unwrap();
 
-        let props = pageview.properties(now).unwrap();
+        let (props, timestamp) = pageview.properties(now).unwrap();
         let (id, _) = split_session(&offered.token).unwrap();
-        assert!(valid_at(id, now));
+        assert_eq!(timestamp, now);
         assert_ne!(Some(id), auth.session_id);
         assert_eq!(
             props,
@@ -427,28 +431,6 @@ mod tests {
                 "$pathname": "/assistant/sandboxes/:id"
             })
         );
-        let just_before = now - TimeDelta::milliseconds(1);
-        let just_expired = now + TimeDelta::hours(24);
-        assert!(pageview.properties(just_before).is_none());
-        assert!(pageview.properties(just_expired).is_none());
-        assert!(
-            pageview
-                .properties(just_expired - TimeDelta::milliseconds(1))
-                .is_some()
-        );
-        assert!(
-            authority(&auth, &context, "epoch")
-                .unwrap()
-                .verify(&event, origin, just_before)
-                .is_err()
-        );
-        assert!(
-            authority(&auth, &context, "epoch")
-                .unwrap()
-                .verify(&event, origin, just_expired)
-                .is_err()
-        );
-
         let forged = input(
             "assistant",
             None,
@@ -499,6 +481,37 @@ mod tests {
     }
 
     #[test]
+    fn signed_sessions_have_the_same_clock_skew_and_age_bounds_at_verify_and_capture() {
+        let started_at = DateTime::from_timestamp_millis(1_800_000_000_000).unwrap();
+        let authority = || SessionAuthority(HmacSha256::new_from_slice(&[7; 32]).unwrap());
+        let offer = authority().offer(started_at);
+        let input = input("assistant", None, &offer.token);
+        let verify = |at| authority().verify(&input, "https://studio.example.test", at);
+        let pageview = verify(started_at).unwrap().unwrap();
+        let one_ms = TimeDelta::milliseconds(1);
+
+        for at in [
+            started_at - TimeDelta::seconds(30),
+            started_at - one_ms,
+            started_at,
+            started_at + one_ms,
+            started_at + TimeDelta::hours(24) - one_ms,
+        ] {
+            assert!(verify(at).unwrap().is_some(), "verify at {at}");
+            let (_, timestamp) = pageview.properties(at).expect("capture in range");
+            assert_eq!(timestamp, started_at.max(at));
+        }
+        for at in [
+            started_at - TimeDelta::seconds(30) - one_ms,
+            started_at + TimeDelta::hours(24),
+            started_at + TimeDelta::hours(24) + one_ms,
+        ] {
+            assert!(verify(at).is_err(), "verify at {at}");
+            assert!(pageview.properties(at).is_none(), "capture at {at}");
+        }
+    }
+
+    #[test]
     fn trusted_origin_and_finite_public_paths_stay_intact_after_scrubbing() {
         let now = Utc::now();
         let mut mac = HmacSha256::new_from_slice(&[7; 32]).unwrap();
@@ -510,7 +523,7 @@ mod tests {
                 .verify(&event, origin, now)
                 .unwrap()
         };
-        let props = verify("https://studio.example.test")
+        let (props, _) = verify("https://studio.example.test")
             .unwrap()
             .properties(now)
             .unwrap();

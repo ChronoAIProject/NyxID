@@ -1,6 +1,7 @@
 const STORAGE_KEY = "nyxid.web_pageview_session.v1";
 const MAX_IDLE_MS = 30 * 60 * 1000;
 const MAX_AGE_MS = 24 * 60 * 60 * 1000;
+const MAX_CLOCK_SKEW_MS = 30 * 1000;
 const SESSION_TOKEN = /^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\.[0-9a-f]{64}$/;
 
 export interface WebPageviewSessionOffer {
@@ -56,8 +57,8 @@ export function pageviewSession(
     return undefined;
   }
 
-  // The UUIDv7 just issued by NyxID gives us server time. Browser clock
-  // changes cannot age a session. A server clock rollback starts a new one.
+  // The UUIDv7 just issued by NyxID gives us server time. Keep the latest
+  // observed pageview time across small clock differences between replicas.
   const now = issuedAt(offer.token);
   const previous = readSession();
   const sameEpoch = previous && previous.accountId === accountId && previous.epoch === offer.epoch
@@ -66,13 +67,14 @@ export function pageviewSession(
   // session for the same authority, and never replace a successor epoch.
   if (order < latestOrder) return sameEpoch ? previous.token : undefined;
   latestOrder = order;
-  const token = sameEpoch && previous.lastPageview >= issuedAt(previous.token)
-    && now >= previous.lastPageview && now - previous.lastPageview < MAX_IDLE_MS
-    && now - issuedAt(previous.token) < MAX_AGE_MS
-    ? previous.token
-    : offer.token;
+  const idle = sameEpoch ? now - previous.lastPageview : 0;
+  const reuse = sameEpoch && previous.lastPageview >= issuedAt(previous.token)
+    && idle >= -MAX_CLOCK_SKEW_MS && idle < MAX_IDLE_MS
+    && now - issuedAt(previous.token) < MAX_AGE_MS;
+  const token = reuse ? previous.token : offer.token;
+  const lastPageview = reuse ? Math.max(previous.lastPageview, now) : now;
 
-  memorySession = { token, epoch: offer.epoch, accountId, deviceEpoch, lastPageview: now };
+  memorySession = { token, epoch: offer.epoch, accountId, deviceEpoch, lastPageview };
   try {
     sessionStorage.setItem(STORAGE_KEY, JSON.stringify(memorySession));
   } catch {
