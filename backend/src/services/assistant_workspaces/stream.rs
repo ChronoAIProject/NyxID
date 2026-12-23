@@ -99,7 +99,7 @@ impl Query {
         state: &AppState,
         person: Person,
     ) -> Result<Option<reqwest::Response>, Error> {
-        let call = call(state, "streamEvents", Some(&self.workspace), None, None)?;
+        let call = call(state, "streamEvents", Some(&self.workspace), None)?;
         let request = call
             .request
             .query(&EventQuery {

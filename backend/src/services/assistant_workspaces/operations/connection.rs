@@ -2,18 +2,17 @@
 use guild_client::contract::{
     common::Page,
     ids::{RuntimeId, WorkspaceId},
-    operation::{Method, OPERATIONS, Repeat},
     runtime::{PutConnection, Scope},
 };
 use serde_json::{Value, json};
 
 use super::{
-    AppState, Call, Connection, Error, Lifecycle, PAGE_SIZE, Person, Result, Workspace, call, parse,
+    AppState, Connection, Error, Lifecycle, PAGE_SIZE, Person, Resource, Result, Workspace, call,
+    parse,
 };
 use crate::services::{feature_flag_service as flags, guild, security_readiness_service};
 
 pub(super) async fn connect(state: &AppState, person: Person, ws: &WorkspaceId) -> Result<Value> {
-    let config = state.workspaces.as_ref().ok_or(Error::Refused)?;
     let runtime = RuntimeId::try_from(
         state
             .guild
@@ -31,11 +30,14 @@ pub(super) async fn connect(state: &AppState, person: Person, ws: &WorkspaceId) 
     .iter()
     .all(|key| features.enabled.iter().any(|f| f == key))
     {
-        return Err(Error::Refused);
+        return Err(Error::Reason(
+            reqwest::StatusCode::FORBIDDEN,
+            "agents_disabled",
+        ));
     }
     security_readiness_service::require_serving(&state.db, guild::READINESS).await?;
     let place: Workspace = parse(
-        &call(state, "getWorkspace", Some(ws), None, None)?
+        &call(state, "getWorkspace", Some(ws), None)?
             .send(state, person)
             .await?,
     )?;
@@ -49,7 +51,7 @@ pub(super) async fn connect(state: &AppState, person: Person, ws: &WorkspaceId) 
     // before writing. A truncated or looping listing cannot prove absence.
     let mut cursor: Option<String> = None;
     for _ in 0..100 {
-        let mut list = call(state, "listConnections", Some(ws), None, None)?;
+        let mut list = call(state, "listConnections", Some(ws), None)?;
         list.request = list.request.query(&[("limit", PAGE_SIZE)]);
         if let Some(after) = cursor.as_ref() {
             list.request = list.request.query(&[("cursor", after)]);
@@ -68,29 +70,16 @@ pub(super) async fn connect(state: &AppState, person: Person, ws: &WorkspaceId) 
             cursor = Some(next);
             continue;
         }
-        let op = OPERATIONS
-            .iter()
-            .find(|op| {
-                op.id == "putConnection"
-                    && matches!((op.method, op.repeat), (Method::Put, Repeat::Natural))
-            })
-            .ok_or(Error::Unavailable)?;
-        let path = op
-            .path
-            .replace("{workspace_id}", ws.as_str())
-            .replace("{runtime_id}", runtime.as_str());
-        let request = config
-            .http
-            .put(format!("{}{path}", config.base))
-            .json(&PutConnection {
-                scopes: vec![Scope::AgentsManage, Scope::WorkPerform, Scope::WorkCreate],
-            });
-        let response = Call {
-            request,
-            success: op.success(),
-        }
-        .send(state, person)
-        .await?;
+        let mut put = call(
+            state,
+            "putConnection",
+            Some(ws),
+            Some(Resource::Runtime(&runtime)),
+        )?;
+        put.request = put.request.json(&PutConnection {
+            scopes: vec![Scope::AgentsManage, Scope::WorkPerform, Scope::WorkCreate],
+        });
+        let response = put.send(state, person).await?;
         let connected: Connection = parse(&response)?;
         if connected.runtime_id != runtime {
             return Err(Error::Unavailable);

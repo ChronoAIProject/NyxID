@@ -10,7 +10,7 @@ import { FEATURE_FLAG, userHasFeature } from "@/lib/feature-flags";
 import { page, position, itemId, workspaceId, type Action } from "@/schemas/assistant_workspaces";
 
 const path = "/assistant/nyxagent/workspaces";
-type View = "invitations" | "identity" | "mine" | "workspace" | "item" | "work" | "parts" | "runs" | "messages" | "comments" | "questions" | "members" | "agents" | "connections";
+type View = "departments" | "invitations" | "identity" | "mine" | "workspace" | "item" | "work" | "parts" | "runs" | "messages" | "comments" | "questions" | "members" | "agents" | "connections";
 export type Session = { user: string; revision: number };
 export type Board = Session & { workspace: string };
 type Request = Session & { workspace?: string; item?: string; view: View };
@@ -57,6 +57,10 @@ export function useWorkspacePages<T>(request: Request, row: z.ZodType<T>) {
   });
   return { ...query, rows: query.data?.pages.flatMap((p) => p.items) ?? [] };
 }
+
+export type WorkspacePages = Pick<ReturnType<typeof useWorkspacePages>,
+  "isPending" | "isError" | "error" | "refetch" | "hasNextPage" |
+  "isFetchingNextPage" | "isFetchNextPageError" | "fetchNextPage">;
 
 // Invitation secrets stay out of query keys, mutation variables, retries
 // and cached results. Only non-secret projections may enter the list cache.
@@ -150,23 +154,30 @@ export function useWorkspaceStream({ user, revision, workspace }: Board, initial
     async function connect() {
       const params = new URLSearchParams({ workspace });
       if (after) params.set("after", after);
+      // Limit only the handshake. An established workspace may be quiet indefinitely.
+      const attempt = new AbortController();
+      const stream = AbortSignal.any([signal, attempt.signal]);
+      const deadline = window.setTimeout(() => attempt.abort(), 15_000);
       try {
         const response = await assistantHttp(`${path}/events?${params}`, {
-          headers: { Accept: "text/event-stream" }, signal, authorityGuard, reportErrors: false,
+          headers: { Accept: "text/event-stream" }, signal: stream, authorityGuard, reportErrors: false,
         });
         const reader = response.body?.getReader();
         if (!reader) throw new Error();
+        const cancel = () => { void reader.cancel().catch(() => undefined); };
+        stream.addEventListener("abort", cancel, { once: true });
         const decoder = new TextDecoder();
         const frames = new CmaSseDecoder();
         try {
-          while (!signal.aborted) {
+          while (!stream.aborted) {
             const chunk = await reader.read();
-            if (chunk.done || signal.aborted) break;
+            if (chunk.done || stream.aborted) break;
             authorityGuard();
             for (const frame of frames.push(decoder.decode(chunk.value, { stream: true }))) {
               if (frame.event === "refused") { setState("refused"); return; }
               if (frame.event === "retry") throw new Error();
               if (frame.event === "live") {
+                window.clearTimeout(deadline);
                 setState("live");
                 delay = 1000;
                 if (!after) { refreshBoard(); refreshDirectory(true); }
@@ -178,7 +189,8 @@ export function useWorkspaceStream({ user, revision, workspace }: Board, initial
             }
           }
         } finally {
-          await reader.cancel().catch(() => undefined);
+          stream.removeEventListener("abort", cancel);
+          cancel();
         }
       } catch (error) {
         if (signal.aborted) return;
@@ -187,6 +199,8 @@ export function useWorkspaceStream({ user, revision, workspace }: Board, initial
           return;
         }
         if (error instanceof ApiError && error.retryAfter) delay = Math.max(delay, error.retryAfter * 1000);
+      } finally {
+        window.clearTimeout(deadline);
       }
       if (!signal.aborted) {
         setState("reconnecting");

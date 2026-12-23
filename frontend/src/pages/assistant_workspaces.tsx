@@ -1,5 +1,6 @@
 import { useState, type ReactNode } from "react";
 import { InvitationLanding, InvitationManager } from "@/components/assistant/workspace-invitations";
+import { DepartmentRouting, Departments, DirectoryStatus } from "@/components/assistant/workspace-departments";
 import { PersonalWorkspaceAgents } from "@/components/assistant/workspace-agents";
 import { toast } from "sonner";
 import { Link, useNavigate, useSearch } from "@tanstack/react-router";
@@ -14,7 +15,7 @@ import { useAppForm } from "@/components/ui/form";
 import { useFeature } from "@/hooks/use-feature-flag";
 import {
   useWorkspaceChange, useWorkspacePages, useWorkspaceRead, useWorkspaceStream,
-  type Board, type Session,
+  type Board, type Session, type WorkspacePages as Pages,
 } from "@/hooks/use-assistant-workspaces";
 import { translateUi, useUiTranslation } from "@/i18n/use-ui-translation";
 import { ApiError } from "@/lib/api-error";
@@ -24,7 +25,7 @@ import { FEATURE_FLAG } from "@/lib/feature-flags";
 import { getFormattingLocale } from "@/lib/formatting-locale";
 import { useAuthStore } from "@/stores/auth-store";
 import * as schema from "@/schemas/assistant_workspaces";
-import type { Access, Action, Actor, Agent, Decision, Item, Membership, Question } from "@/schemas/assistant_workspaces";
+import type { Access, Action, Actor, Agent, Decision, Department, Item, Membership, Question } from "@/schemas/assistant_workspaces";
 
 const route = "/assistant/workspaces";
 const secondary = "type-secondary text-text-tertiary";
@@ -85,7 +86,6 @@ function problem(error: unknown, command?: Command) {
 }
 
 type Load = { isPending: boolean; isError: boolean; error: unknown; refetch: () => Promise<unknown> };
-type Pages = Load & { hasNextPage: boolean; isFetchingNextPage: boolean; fetchNextPage: () => Promise<unknown> };
 function Feedback({ query }: { query: Load }) {
   if (query.isPending) return <p role="status" className={secondary}>{translateUi("Loading…")}</p>;
   if (!query.isError) return null;
@@ -136,36 +136,48 @@ export function WorkspacesPage() {
 
 function Directory({ session }: { session: Session }) {
   const places = useWorkspaceRead({ ...session, view: "mine" }, schema.directory);
-  const [limit, setLimit] = useState(30);
+  const active = places.data?.workspaces.filter((p) => p.state !== "archived") ?? [];
+  const archived = places.data?.workspaces.filter((p) => p.state === "archived") ?? [];
   return <>
     <header>
       <div className="flex flex-wrap items-center justify-between gap-3">
         <h1 className={heading}>{translateUi("Workspaces")}</h1>
         {places.isSuccess && <WorkspaceForm session={session} organizations={places.data.can_create_for} />}
       </div>
-      <p className={`mt-2 ${secondary}`}>{translateUi("Follow work, answer questions and review results with your team and agents.")}</p>
+      <p className={`mt-2 ${secondary}`}>{translateUi("Follow work, answer questions and review results with your agents.")}</p>
     </header>
     <InvitationLanding session={session} />
     <Feedback query={places} />
-    {places.isSuccess && (places.data.workspaces.length ? <div>
-      {places.data.workspaces.slice(0, limit).map((place: Membership) => {
-        const Icon = place.owner.type === "organization" ? Building2 : UserRound;
-        return <Link key={place.id} to={route} search={{ workspace: place.id }} className={`${row} group hover:bg-overlay`}>
-          <span className="flex size-10 shrink-0 items-center justify-center rounded-lg bg-overlay text-primary-text"><Icon className="size-5" /></span>
-          <span className="min-w-0 flex-1"><span className="block type-card-title">{place.name}</span>
-            <span className={secondary}>{ownerLabel(place.owner)}
-              {place.owner.id && places.data.organizations[place.owner.id] && ` · ${places.data.organizations[place.owner.id]}`}
-              {!place.entered && ` · ${translateUi("Open to members")}`}{place.state !== "active" && ` · ${label(place.state)}`}</span></span>
-          <span className="type-secondary">{label(place.role)}</span><ChevronRight className="size-4 shrink-0 text-text-tertiary group-hover:text-foreground" />
-        </Link>;
-      })}
-      {limit < places.data.workspaces.length && <Button className="mt-4" onClick={() => setLimit(limit + 30)}>{translateUi("Load more")}</Button>}
-    </div> : <div className="py-16 text-center">
+    {places.isSuccess && (places.data.workspaces.length ? <>
+      {!!active.length && <WorkspaceList places={active} organizations={places.data.organizations} />}
+      {!!archived.length && <details className="border-t border-hairline">
+        <summary className="cursor-pointer py-3 type-section-heading">{translateUi("Archived")} ({archived.length})</summary>
+        <WorkspaceList places={archived} organizations={places.data.organizations} />
+      </details>}
+    </> : <div className="py-16 text-center">
       <Layers3 className="mx-auto mb-3 size-7 text-text-tertiary" />
       <h2 className="type-section-heading">{translateUi("No workspaces yet")}</h2>
       <p className={secondary}>{translateUi("Workspaces you join will appear here.")}</p>
     </div>)}
   </>;
+}
+
+function WorkspaceList({ places, organizations }: { places: Membership[]; organizations: Record<string, string> }) {
+  const [limit, setLimit] = useState(30);
+  return <div>
+    {places.slice(0, limit).map((place) => {
+      const Icon = place.owner.type === "organization" ? Building2 : UserRound;
+      return <Link key={place.id} to={route} search={{ workspace: place.id }} className={`${row} group hover:bg-overlay`}>
+        <span className="flex size-10 shrink-0 items-center justify-center rounded-lg bg-overlay text-primary-text"><Icon className="size-5" /></span>
+        <span className="min-w-0 flex-1"><span className="block type-card-title">{place.name}</span>
+          <span className={secondary}>{ownerLabel(place.owner)}
+            {place.owner.id && organizations[place.owner.id] && ` · ${organizations[place.owner.id]}`}
+            {!place.entered && ` · ${translateUi("Open to members")}`}{place.state !== "active" && ` · ${label(place.state)}`}</span></span>
+        <span className="type-secondary">{label(place.role)}</span><ChevronRight className="size-4 shrink-0 text-text-tertiary group-hover:text-foreground" />
+      </Link>;
+    })}
+    {limit < places.length && <Button className="mt-4" onClick={() => setLimit(limit + 30)}>{translateUi("Load more")}</Button>}
+  </div>;
 }
 
 function Workspace({ board, item }: { board: Board; item?: string }) {
@@ -196,14 +208,30 @@ function BoardView({ board, work, item, initial, workspace, role }: {
   const identity = useWorkspaceRead({ ...board, view: "identity" }, schema.memberId.nullable());
   const agents = useWorkspacePages({ ...board, view: "agents" }, schema.agent);
   const members = useWorkspacePages({ ...board, view: "members" }, schema.member);
+  const departments = useWorkspacePages({ ...board, view: "departments" }, schema.department);
   const connections = useWorkspacePages({ ...board, view: "connections" }, schema.connection);
+  const connect = useWorkspaceChange(board);
+  const noAgents = agents.isSuccess && !agents.hasNextPage && !agents.rows.length;
+  const empty = noAgents && !work.rows.length && !work.hasNextPage;
+  const setup = (emptyPicker: boolean) => writable && <PersonalWorkspaceAgents board={board} workspace={workspace}
+    manage={manage} connections={connections.rows} complete={connections.isSuccess && !connections.hasNextPage}
+    connect={connect} empty={noAgents || emptyPicker} />;
+  const names = new Map([
+    ...agents.rows.map((a) => [a.id, a.name] as const),
+    ...members.rows.map((m) => [m.id, m.display_name] as const),
+  ]);
   const who: Names = (actor) => {
     if (!actor) return translateUi("Unassigned");
-    const found = agents.rows.find((a) => a.id === actor.id)?.name ?? members.rows.find((m) => m.id === actor.id)?.display_name;
+    if (actor.type === "department") {
+      const department = departments.rows.find((d) => d.id === actor.id);
+      if (department) return translateUi("Department · {{name}}", { name: department.name });
+    }
+    const found = names.get(actor.id ?? "");
+    if (!found && actor.type === "member") return translateUi("A person");
     return found || [label(actor.type), actor.id?.slice(-6)].filter(Boolean).join(" · ");
   };
   const picker: Picker = {
-    agents, who, runtime: workspace.nyxid_runtime, manage,
+    agents, departments, who, setup: setup(true), connections, runtime: workspace.nyxid_runtime, manage,
     member: identity.isSuccess ? identity.data : null,
   };
   if (live === "refused") return <><Back>{translateUi("Workspaces")}</Back><p role="alert">{translateUi("You don’t have access to this workspace or action.")}</p></>;
@@ -220,13 +248,30 @@ function BoardView({ board, work, item, initial, workspace, role }: {
       <header className="flex flex-wrap items-center justify-between gap-3">
         <div className="min-w-0"><div className={secondary}>{ownerLabel(owner)}{role && ` · ${label(role)}`}{workspace.state !== "active" && ` · ${label(workspace.state)}`}</div><h1 className={heading}>{name}</h1></div>
         <div className="flex flex-wrap gap-2">
-          {writable && manage && <WorkspaceForm session={board} workspace={workspace} />}
+          {manage && <WorkspaceForm session={board} workspace={workspace}>
+            <section className="border-t border-hairline pb-4 pt-4 [overflow-wrap:anywhere] md:pb-0">
+              <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+                <h3 className="type-section-heading">{translateUi("People with access")}</h3>
+                {writable && <InvitationManager board={board} owner={role === "owner"} />}
+              </div>
+              <Feedback query={members} />
+              {members.rows.some((m) => m.active === undefined) && <p className={secondary}>{translateUi("Some entries couldn’t be loaded.")}</p>}
+              {members.rows.filter((m) => m.active).map((person) => <div key={person.id} className={row}>
+                <UserRound className="size-4 shrink-0 text-text-tertiary" />{person.display_name}
+              </div>)}
+              <More query={members} />
+            </section>
+          </WorkspaceForm>}
           {writable && <Change board={board} kind="create" picker={picker} />}
         </div>
       </header>
       <div className="grid items-start gap-8 lg:grid-cols-[minmax(0,1fr)_16rem]">
         <div className="min-w-0 space-y-6">
           {work.rows.length === 0 && <p className={secondary}>{translateUi("No work items yet.")}</p>}
+          {empty && setup(false)}
+          {noAgents && role === "viewer" && workspace.state === "active" && <p className={secondary}>
+            {translateUi("Ask a workspace administrator about adding agents.")}
+          </p>}
           {Array.from(new Set(work.rows.map((w) => w.status))).map((status) => {
             const rows = work.rows.filter((w) => w.status === status);
             const Icon = status === "completed" ? CheckCircle2 : status === "working" ? CircleDot : status === "waiting" ? Clock3 : status === "queued" ? CircleDashed : Circle;
@@ -240,11 +285,12 @@ function BoardView({ board, work, item, initial, workspace, role }: {
           <More query={work} />
         </div>
         <aside className="min-w-0 lg:border-l lg:border-hairline lg:pl-6">
+          <Departments board={board} editable={writable && manage} departments={departments}
+            agents={agents} who={who} />
           <h2 className="mb-2 type-section-heading">{translateUi("Agents")}</h2>
-          {writable && <PersonalWorkspaceAgents board={board} workspace={workspace} manage={manage}
-            connections={connections.rows} complete={connections.isSuccess && !connections.hasNextPage} />}
+          {!empty && setup(false)}
           <Feedback query={agents} /><Feedback query={connections} />
-          {agents.isSuccess && !agents.rows.length && <p className={secondary}>{translateUi("No agents in this workspace.")}</p>}
+          {noAgents && <p className={secondary}>{translateUi("No agents in this workspace.")}</p>}
           {agents.rows.map((a) => {
             const connection = connections.rows.find((c) => c.runtime_id === a.runtime_id);
             return <div key={a.id} className={row}>
@@ -255,15 +301,6 @@ function BoardView({ board, work, item, initial, workspace, role }: {
             </div>;
           })}
           <More query={agents} /><More query={connections} />
-          {manage && <>
-          <div className="mb-2 mt-6 flex flex-wrap items-center justify-between gap-2">
-            <h2 className="type-section-heading">{translateUi("People")}</h2>
-            {writable && <InvitationManager board={board} owner={role === "owner"} />}
-          </div>
-          <Feedback query={members} />
-          {members.rows.map((person) => <div key={person.id} className={row}><UserRound className="size-4 shrink-0 text-text-tertiary" />{person.display_name}</div>)}
-          <More query={members} />
-          </>}
         </aside>
       </div>
     </>}
@@ -338,7 +375,10 @@ function ResumeWork({ board, item, run }: { board: Board; item: string; run: str
 }
 
 type Picker = {
+  setup: ReactNode;
+  connections: Pages;
   agents: Pages & { rows: Agent[] };
+  departments: Pages & { rows: Department[] };
   who: Names;
   member: string | null;
   manage: boolean;
@@ -365,6 +405,7 @@ function Detail({ board, id, picker, writable }: { board: Board; id: string; pic
   return <>
     <header>
       <p className={secondary}>{item.key} · {label(item.status)} · {who(item.assignee)}</p>
+      {item.assignee?.type === "department" && <DirectoryStatus query={picker.departments} kind="departments" />}
       <h1 className={`mt-1 ${heading}`}>{item.title}</h1>
       {waitFor(item) && <p className="mt-2 type-secondary text-primary-text">{waitFor(item)}</p>}
       {canPlan && <div className="mt-3 flex flex-wrap gap-2">
@@ -475,7 +516,7 @@ function Change({ board, kind, target = "", picker, choices = [], options = [], 
   const navigate = useNavigate();
   const [open, setOpen] = useState(false);
   const submit = useWorkspaceChange(board);
-  const form = useAppForm({ defaultValues: { title: "", text: "", agent: "", choice: "" } });
+  const form = useAppForm({ defaultValues: { title: "", text: "", assignee: "", choice: "" } });
   const requested = form.watch("choice");
   const choice = options.find((v) => v === requested);
   const pick = kind === "create" || kind === "assign" || kind === "route" || choice === "reassign";
@@ -488,10 +529,18 @@ function Change({ board, kind, target = "", picker, choices = [], options = [], 
   }
   const startingAgent = kind === "start" && current?.type === "agent";
   const needsText = ["create","comment","answer","cancel","accept","revise"].includes(kind);
-  const agent = form.watch("agent");
-  const selected = startingAgent ? picker?.agents.rows.find((a) => a.id === current.id) : agents.find((a) => a.id === agent);
-  const missingAgent = pick && !!agent && !selected;
-  const blocked = missingAgent || (pick && kind !== "create" && !selected) || (kind === "decide" && !choice) || (startingAgent && !selected);
+  const assignee = form.watch("assignee");
+  const startingDepartment = kind === "start" && current?.type === "department";
+  const allowDepartments = pick && kind !== "route";
+  const departments = picker && allowDepartments
+    ? picker.departments.rows.filter((d) => d.state === "active" && d.routing !== "unknown" && current?.id !== d.id) : [];
+  const department = startingDepartment ? picker?.departments.rows.find((d) => d.id === current.id)
+    : departments.find((d) => d.id === assignee);
+  const agent = startingAgent ? picker?.agents.rows.find((a) => a.id === current.id) : agents.find((a) => a.id === assignee);
+  const selected = agent ?? department;
+  const missing = pick && !!assignee && !selected;
+  const blocked = missing || (pick && kind !== "create" && !selected) || (kind === "decide" && !choice)
+    || (startingAgent && !agent);
   const title = {
     start: restart ? translateUi("Start again") : translateUi("Start work"),
     assign: current ? translateUi("Reassign work") : translateUi("Assign work"),
@@ -539,6 +588,11 @@ function Change({ board, kind, target = "", picker, choices = [], options = [], 
             working ? translateUi("Reassigning stops the current run.") :
             restart ? translateUi("Check what the agent already did. Starting again may repeat those actions.") : translateUi("Review the details before sending.")}</DialogDescription>
         </DialogHeader>
+        {pick && picker && !agents.length && !departments.length && !picker.agents.hasNextPage &&
+          !picker.agents.isPending && !picker.agents.isError && <div className="space-y-2 rounded-lg bg-overlay p-3">
+            {picker.setup}
+            <Feedback query={picker.connections} /><More query={picker.connections} />
+          </div>}
         <form onSubmit={(event) => void confirm(event)} className="space-y-4">
           {kind === "decide" && <Label className="block space-y-2"><span>{translateUi("Decision")}</span>
             <NativeSelect required {...form.register("choice")}>
@@ -551,26 +605,40 @@ function Change({ board, kind, target = "", picker, choices = [], options = [], 
               <Input required maxLength={200} {...form.register("title")} /></Label>}
           {pick && picker && <>
             <Label className="block space-y-2"><span>{translateUi("Assign to")}</span>
-              <NativeSelect className="truncate" required={kind !== "create"} {...form.register("agent")}>
-                <option value="">{kind === "create" ? translateUi("Unassigned") : translateUi("Choose an agent")}</option>
-                {agents.map((a) => <option key={a.id} value={a.id}>{agentLabel(a, picker, duplicates.has(a.name))}</option>)}
+              <NativeSelect className="truncate" required={kind !== "create"} {...form.register("assignee")}>
+                <option value="">{kind === "create" ? translateUi("Unassigned") : allowDepartments
+                  ? translateUi("Choose an agent or department") : translateUi("Choose an agent")}</option>
+                {departments.length > 0 && <optgroup label={translateUi("Departments")}>
+                  {departments.map((d) => <option key={d.id} value={d.id}>{d.name}</option>)}
+                </optgroup>}
+                {agents.length > 0 && <optgroup label={translateUi("Agents")}>
+                  {agents.map((a) => <option key={a.id} value={a.id}>{agentLabel(a, picker, duplicates.has(a.name))}</option>)}
+                </optgroup>}
               </NativeSelect>
             </Label>
-            {missingAgent && <p role="alert" className={secondary}>{translateUi("This agent is no longer available. Choose another assignee.")}</p>}
-            {!agents.length && !picker.agents.isPending && <p className={secondary}>{translateUi("No available agents on this page.")}</p>}
+            {missing && <p role="alert" className={secondary}>{translateUi("The assignee is no longer available.")}</p>}
+            {!agents.length && picker.agents.hasNextPage && <p className={secondary}>{translateUi("No available agents on this page.")}</p>}
+          </>}
+          {(allowDepartments || startingDepartment) && picker && <>
+            <DirectoryStatus query={picker.departments} kind="departments" />
+            {(department || startingDepartment) && <div role="status" className="space-y-1 type-secondary text-text-secondary">
+              {startingDepartment && <p>{picker.who(current)}</p>}
+              {department && <DepartmentRouting routing={department.routing} />}
+              <p>{translateUi("The organization pays for its agents. Each personal agent’s owner pays for its work.")}</p>
+            </div>}
           </>}
           {(pick || startingAgent) && picker && <>
-            <Feedback query={picker.agents} /><More query={picker.agents} />
+            <DirectoryStatus query={picker.agents} kind="agents" />
             {startingAgent && <p className={secondary}>{picker.who(current)}</p>}
             {startingAgent && !selected && picker.agents.hasNextPage && <p className={secondary}>
               {translateUi("Load more agents to check who pays before starting.")}
             </p>}
             {startingAgent && !selected && !picker.agents.hasNextPage && !picker.agents.isPending && !picker.agents.isError &&
               <p role="alert" className={secondary}>{translateUi("The assignee is no longer available.")}</p>}
-            {selected && <p role="status" className={secondary}>
-              {selected.owner.type === "workspace"
+            {agent && <p role="status" className={secondary}>
+              {agent.owner.type === "workspace"
                 ? translateUi("The organization pays for this agent’s work.")
-                : selected.owner.id === picker.member
+                : agent.owner.id === picker.member
                   ? translateUi("You pay for this agent’s work.")
                   : translateUi("The agent’s owner pays for this work.")}
             </p>}
@@ -592,8 +660,8 @@ function Change({ board, kind, target = "", picker, choices = [], options = [], 
   </>;
 }
 
-function WorkspaceForm({ session, organizations = [], workspace }: {
-  session: Session; organizations?: { id: string; name: string }[]; workspace?: WorkspaceInfo;
+function WorkspaceForm({ session, organizations = [], workspace, children }: {
+  session: Session; organizations?: { id: string; name: string }[]; workspace?: WorkspaceInfo; children?: ReactNode;
 }) {
   const navigate = useNavigate();
   const [open, setOpen] = useState(false);
@@ -630,9 +698,10 @@ function WorkspaceForm({ session, organizations = [], workspace }: {
       <DialogContent>
         <DialogHeader>
           <DialogTitle>{title}</DialogTitle>
-          <DialogDescription>{translateUi("Review the details before sending.")}</DialogDescription>
+          <DialogDescription>{workspace && workspace.state !== "active" ? label(workspace.state) : translateUi("Review the details before sending.")}</DialogDescription>
         </DialogHeader>
-        <form onSubmit={(event) => void confirm(event)} className="space-y-4">
+        {(!workspace || workspace.state === "active") && <form onSubmit={(event) => void confirm(event)}
+          className={workspace ? "flex-none! space-y-4" : "space-y-4"}>
           {!workspace && <Label className="block space-y-2"><span>{translateUi("Owner")}</span>
             <NativeSelect {...form.register("organization")}>
               <option value="">{translateUi("Personal")}</option>
@@ -658,7 +727,8 @@ function WorkspaceForm({ session, organizations = [], workspace }: {
             <Button type="button" variant="ghost" disabled={submit.isPending} onClick={() => setOpen(false)}>{translateUi("Back")}</Button>
             <Button variant="primary" type="submit" disabled={submit.isPending || changed}>{workspace ? translateUi("Save") : title}</Button>
           </DialogFooter>
-        </form>
+        </form>}
+        {children}
       </DialogContent>
     </Dialog>
   </>;

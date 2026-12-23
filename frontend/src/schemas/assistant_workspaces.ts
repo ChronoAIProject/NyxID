@@ -11,7 +11,11 @@ export const membership = z.object({
   id: workspaceId, name: z.string(), role: z.string(), owner: actor, state: z.string(), entered: z.boolean(),
 });
 export const directory = z.object({
-  workspaces: membership.array(),
+  // Workspace IDs are time-ordered ULIDs. Entry is a flag, not a timestamp.
+  workspaces: membership.array().transform((rows) => rows.sort((a, b) =>
+    Number(b.state === "active") - Number(a.state === "active") ||
+    Number(b.entered) - Number(a.entered) ||
+    (a.id < b.id ? 1 : a.id > b.id ? -1 : 0))),
   can_create_for: z.array(z.object({ id: z.string(), name: z.string() })),
   organizations: z.record(z.string(), z.string()),
 });
@@ -23,7 +27,26 @@ export const agent = z.object({
   id: id("agt"), name: z.string(), runtime_id: id("rtm"), owner: actor,
   state: z.string(), enabled: z.boolean(), access: z.string().optional(),
 });
-export const member = z.object({ id: memberId, display_name: z.string() });
+export const member = z.object({
+  id: memberId, display_name: z.string(), active: z.boolean().optional(),
+});
+const party = z.discriminatedUnion("type", [
+  z.object({ type: z.literal("member"), id: memberId }),
+  z.object({ type: z.literal("agent"), id: id("agt") }),
+]);
+export const department = z.object({
+  id: id("dep"), name: z.string(), description: z.string(), revision: z.number().int().positive(),
+  leader: party, members: z.array(party), routing: z.enum(["leader", "open", "unknown"]),
+  state: z.string(),
+});
+export type Department = z.infer<typeof department>;
+type DepartmentFields = {
+  name: string;
+  description: string;
+  leader: string;
+  members: string[];
+  routing: "leader" | "open";
+};
 export const connection = z.object({ runtime_id: id("rtm"), delivery_state: z.string(), scopes: z.array(z.string()).default([]) });
 const result = z.object({ summary: z.string() }).nullish();
 const failure = z.object({ message: z.string() }).nullish();
@@ -77,6 +100,9 @@ export type Item = z.infer<typeof workItem>;
 export type Question = z.infer<typeof question>;
 export type Action =
   | { kind: "new_workspace"; name: string; key_prefix: string; organization?: string; access?: Access }
+  | { kind: "create_department"; fields: DepartmentFields }
+  | { kind: "edit_department"; department: string; revision: number; fields: Partial<DepartmentFields> }
+  | { kind: "archive_department"; department: string; revision: number }
   | { kind: "settings"; name: string; revision: number; access?: Access }
   | { kind: "create"; title: string; goal: string; assignee?: string }
   | { kind: "comment"; item: string; text: string }

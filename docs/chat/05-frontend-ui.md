@@ -875,10 +875,14 @@ health. The optional `item` opens the goal, result, runs, messages, comments,
 child work (plan parts) and questions. Links work at phone widths. This page
 is separate from Sandbox storage.
 
-The directory also offers personal creation and organization creation for the
-organizations returned by the receiver. Effective role and state guide the
-controls. Viewers have read-only access. Only admins and owners see People
-and Settings. An open question or review offers a response to its recipient.
+The directory shows active workspaces first. Within this list, entered
+workspaces precede those open to the organization. Each group sorts by
+descending workspace ID, which carries creation time. `entered` is a boolean.
+Archived workspaces have a separate, initially collapsed list with its own
+page size. The directory offers personal creation and organization creation
+for the organizations returned by the receiver. Effective role and state guide the
+controls. Viewers have read-only access. Only admins and owners see workspace
+settings, which include **People with access** and invitations. An open question or review offers a response to its recipient.
 A [restart pause](14-guild.md#assistant-workspaces) offers **Resume work**
 with a warning that earlier actions can repeat. A new pause requires a new
 confirmation. The receiver enforces each action. A refusal explains the reason and refreshes
@@ -889,15 +893,40 @@ administrator controls. Text is plain, including results and comments. Each
 account and login has its own queries. A single stream invalidates views
 without polling. Work events coalesce for 200 ms. A directory refresh triggered
 by those events waits until the last directory snapshot is ten seconds old.
-A gap requests both immediately. Changes keep one key across identical retries and refresh
+A gap requests both immediately. Each connection has 15 seconds to receive
+its first live notice. A silent stream closes and shows Reconnecting while
+the browser retries from the last position. A live stream can stay idle.
+Changes keep one key across identical retries and refresh
 the board on success or a stale revision.
+
+### Departments
+
+The board lists [departments](14-guild.md#departments) with their lead,
+agents and who chooses the worker. Additional directory pages load on
+request. Owners and admins in active workspaces can create, edit and
+confirm an archive. Live updates leave the draft and its original revision
+intact. A conflicting change blocks submission until the person reviews
+the latest version. Only workspace agents appear in the lead and agent
+pickers. Changing the lead keeps a former agent lead unless removed.
+Historical person leads remain readable outside the agent list. Replacing
+people with agents requires confirmation and preserves workspace access.
+An unrelated edit leaves the roster intact.
+
+**Assign to** offers agents and active departments for new work, assignment and
+decision reassignment. It explains how the department finds a worker
+and who pays for organization and personal agents. Routing questions
+offer individual agents only. Historical assignments to people stay readable.
 
 ### Assigning work and inviting people
 
 Create, assign, routing and decision dialogs share the workspace agent
 picker. It shows the payer before submission and loads additional pages
 on request. Agent settings use the same directory as the page for personal
-sharing. The workspace offers the same consent and withdrawal controls for
+sharing. An empty board and an empty assignment picker offer the next
+step. An administrator or owner can [turn on agents](14-guild.md#turning-on-agents)
+before anyone shares their own agent. The page directs others to a workspace
+administrator and explains when personal access to the feature is disabled.
+The workspace offers the same consent and withdrawal controls for
 the person's own NyxBot and personal specialists. Organization agents on
 the board are available for assignment under the receiver's access rules.
 
