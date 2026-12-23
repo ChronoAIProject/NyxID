@@ -54,7 +54,7 @@ sha1 = "0.10"
 siphasher = "1"
 rand = "0.8.5"
 hex = "0.4.3"
-base64 = "0.22.1"
+base64 = "0.23.1"
 rsa = { version = "0.9.10", features = ["pem"] }
 p256 = "0.13"
 totp-rs = { version = "5.7.1", features = ["qr", "gen_secret", "zeroize"] }
@@ -69,7 +69,7 @@ anyhow = "1.0.101"
 thiserror = "2.0.18"
 dotenvy = "0.15.7"
 clap = { version = "4.6", features = ["derive"] }
-dirs = "6"
+dirs = "7"
 open = "5"
 rpassword = "7.5.1"
 subtle = "2"
