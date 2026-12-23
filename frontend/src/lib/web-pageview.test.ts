@@ -6,7 +6,7 @@ import { appPageviewRoute, publicPageviewRoute } from "./web-pageview-routes";
 const mocked = vi.hoisted(() => ({
   active: false,
   capture: vi.fn(),
-  device: { accountId: "a", revision: 0 },
+  device: { accountId: "a", revision: 0, pendingWebPageviewChoice: null, webPageviewGeneration: 0 },
 }));
 vi.mock("./telemetry", () => ({
   capturePageview: mocked.capture,
@@ -57,7 +57,7 @@ function routerHarness(path = "/assistant") {
 beforeEach(() => {
   mocked.active = false;
   mocked.capture.mockClear();
-  mocked.device = { accountId: "a", revision: 0 };
+  mocked.device = { accountId: "a", revision: 0, pendingWebPageviewChoice: null, webPageviewGeneration: 0 };
 });
 
 afterEach(() => window.history.replaceState(null, "", "/"));

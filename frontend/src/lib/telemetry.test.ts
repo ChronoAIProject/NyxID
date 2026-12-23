@@ -2,7 +2,10 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 
 const state = vi.hoisted(() => ({
   actor: 'account-a' as string | null,
-  device: { accountId: 'account-a', enabled: true, revision: 0 },
+  device: {
+    accountId: 'account-a', enabled: true, revision: 0,
+    pendingWebPageviewChoice: null as boolean | null, webPageviewGeneration: 0,
+  },
   api: vi.fn(),
 }));
 vi.mock('./api-client', () => ({ apiClient: state.api }));
@@ -17,7 +20,10 @@ function boot() { identify('account-a'); initTelemetry(config); }
 
 beforeEach(() => {
   reset(); state.api.mockReset(); state.actor = 'account-a';
-  state.device = { accountId: 'account-a', enabled: true, revision: 0 };
+  state.device = {
+    accountId: 'account-a', enabled: true, revision: 0,
+    pendingWebPageviewChoice: null, webPageviewGeneration: 0,
+  };
   Object.defineProperty(navigator, 'doNotTrack', { value: '0', configurable: true });
   window.history.replaceState(null, '', '/');
   state.api.mockImplementation(async (path: string, options?: { authorityGuard?: () => void }) => {
@@ -71,7 +77,7 @@ describe('authenticated relay analytics', () => {
     state.api.mockImplementationOnce(() => new Promise((resolve) => { release = resolve; }));
     const pending = capture(event);
     await vi.waitFor(() => expect(release).toBeTypeOf('function'));
-    state.actor = 'account-b'; state.device = { accountId: 'account-b', enabled: true, revision: 1 };
+    state.actor = 'account-b'; state.device = { ...state.device, accountId: 'account-b', revision: 1 };
     identify('account-b');
     release(permission); await pending;
     expect(state.api.mock.calls.filter(([path]) => path.endsWith('/events'))).toHaveLength(0);
@@ -96,6 +102,29 @@ describe('authenticated relay analytics', () => {
     state.device.enabled = true; state.device.revision++;
     release(permission); await pending;
     expect(state.api.mock.calls).toHaveLength(1);
+  });
+
+  it('pauses pageview admission and invalidates pending pageviews without pausing other usage events', async () => {
+    boot();
+    const granted = {
+      ...permission,
+      web_pageview_session: { token: `019481ff-3c00-7000-8000-000000000001.${'a'.repeat(64)}`, epoch: 'b'.repeat(64) },
+      web_pageviews: { enabled: true, revision: 'web-revision' },
+    };
+    let release!: (value: typeof granted) => void;
+    state.api.mockImplementationOnce(() => new Promise((resolve) => { release = resolve; }));
+    const pending = capturePageview({ route: 'assistant' });
+    state.device.pendingWebPageviewChoice = false;
+    state.device.webPageviewGeneration++;
+    await capturePageview({ route: 'key' });
+    await capture(event);
+    state.device.pendingWebPageviewChoice = null;
+    state.device.webPageviewGeneration++;
+    release(granted);
+    await pending;
+    const posts = state.api.mock.calls.filter(([path]) => path.endsWith('/events'));
+    expect(posts.map(([, options]) => options.body.event)).toEqual([event]);
+    expect(state.api).toHaveBeenCalledTimes(3);
   });
 
   it('bounds concurrent admissions and drops overflow without queueing', async () => {
