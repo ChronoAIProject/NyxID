@@ -371,3 +371,81 @@ async fn app_management_designation_requires_a_platform_admin_session_and_record
     assert_eq!(f.designate(false, &f.human).await.0, StatusCode::FORBIDDEN);
     f.db.drop().await.unwrap();
 }
+
+#[tokio::test]
+async fn directory_admin_only_audit_and_one_time_receiver_secret() {
+    let f = Fixture::new("directory_settings").await;
+    let path = format!("/api/v1/admin/oauth-clients/{}", f.client);
+    for change in [
+        json!({"organization_directory_enabled":true}),
+        json!({"identity_event_url":""}),
+    ] {
+        assert_eq!(
+            f.request("PATCH", &path, &f.oauth, change).await.0,
+            StatusCode::FORBIDDEN
+        );
+    }
+    let url = "https://93.184.216.34/v1/identity/events";
+    let (status, updated) = f
+        .request(
+            "PATCH",
+            &path,
+            &f.human,
+            json!({"organization_directory_enabled":true,"identity_event_url":url}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(updated["organization_directory_enabled"], true);
+    let secret = updated["identity_event_secret"].as_str().unwrap();
+    let clients = f.db.collection::<Document>(CLIENTS);
+    let row = clients
+        .find_one(doc! {"_id":&f.client})
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!row.to_string().contains(secret));
+    assert!(
+        row.get_binary_generic("identity_event_secret_encrypted")
+            .is_ok()
+    );
+    let audit=f.db.collection::<Document>(crate::models::security_effect_intent::COLLECTION_NAME)
+        .find_one(doc!{"event.event_type":"admin_oauth_client_updated","event.event_data.client_id":&f.client,
+            "event.event_data.organization_directory_enabled":true,"event.event_data.identity_events_enabled":true}).await.unwrap().unwrap();
+    assert!(!audit.to_string().contains(secret) && !audit.to_string().contains(url));
+    let (status, updated) = f
+        .request(
+            "PATCH",
+            &path,
+            &f.human,
+            json!({"organization_directory_enabled":false}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(updated.get("identity_event_secret").is_none());
+    assert_eq!(updated["identity_event_url"], url);
+    assert_eq!(
+        f.request(
+            "PATCH",
+            &path,
+            &f.human,
+            json!({"identity_event_url":"https://127.0.0.1/hook"})
+        )
+        .await
+        .0,
+        StatusCode::BAD_REQUEST
+    );
+    let (status, updated) = f
+        .request("PATCH", &path, &f.human, json!({"identity_event_url":""}))
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(updated["identity_event_url"].is_null());
+    assert!(
+        !clients
+            .find_one(doc! {"_id":&f.client})
+            .await
+            .unwrap()
+            .unwrap()
+            .contains_key("identity_event_secret_encrypted")
+    );
+    f.db.drop().await.unwrap();
+}

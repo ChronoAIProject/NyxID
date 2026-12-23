@@ -771,6 +771,12 @@ async fn delete_inactive_org_oauth_client(
                     session,
                 )
                 .await?;
+                super::identity_event_service::revoke_consents(
+                    &db,
+                    session,
+                    doc! {"client_id":&client_id},
+                )
+                .await?;
                 for collection in [
                     crate::models::refresh_token::COLLECTION_NAME,
                     crate::models::consent::COLLECTION_NAME,

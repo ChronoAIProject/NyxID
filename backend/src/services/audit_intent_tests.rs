@@ -293,7 +293,8 @@ async fn revocation_request_command_counts() {
             match path {
                 "client" => 5,
                 "user" => 4,
-                "consent" => 11,
+                // Consent withdrawal also probes the partial receiver index.
+                "consent" => 12,
                 _ => unreachable!(),
             }
         );

@@ -1903,6 +1903,11 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
             get(handlers::oauth::userinfo).post(handlers::oauth::userinfo),
         )
         .route("/register", post(handlers::oauth::register_client))
+        .route(
+            "/organization-memberships",
+            post(handlers::oauth::organization_memberships)
+                .layer(axum::extract::DefaultBodyLimit::max(256 * 1024)),
+        )
         .route("/introspect", post(handlers::oauth::introspect))
         .route("/revoke", post(handlers::oauth::revoke));
 

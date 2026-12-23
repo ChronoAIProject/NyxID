@@ -1,3 +1,4 @@
+use crate::services::identity_event_service::{self as identity, Event as IdentityEvent};
 use chrono::Utc;
 use futures::TryStreamExt;
 use mongodb::bson::{self, doc};
@@ -398,6 +399,14 @@ async fn write_consent_in_session(
             .await?;
     }
     if !pure_broadening {
+        if existing.is_some() {
+            identity::emit(
+                db,
+                session,
+                IdentityEvent::ConsentRevoked { user_id, client_id },
+            )
+            .await?;
+        }
         super::machine_external_grant_service::invalidate_oauth_in_session(
             db,
             user_id,
@@ -884,6 +893,12 @@ async fn revoke_consent_in_session(
     if deleted.deleted_count == 0 {
         return Err(AppError::ConsentNotFound);
     }
+    identity::emit(
+        db,
+        session,
+        IdentityEvent::ConsentRevoked { user_id, client_id },
+    )
+    .await?;
     super::machine_external_grant_service::invalidate_oauth_in_session(
         db,
         user_id,
@@ -1808,6 +1823,10 @@ mod tests {
                 delegation_scopes: String::new(),
                 broker_capability_enabled: false,
                 first_party_management: false,
+                organization_directory_enabled: false,
+                identity_event_url: None,
+                identity_event_secret_encrypted: None,
+                identity_event_generation: None,
                 org_ids: Vec::new(),
                 revocation_webhook_url: None,
                 revocation_webhook_secret_encrypted: None,

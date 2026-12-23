@@ -54,7 +54,7 @@ A collection may use separate adapters for different fields.
 | `nyxbot_events` | `delivery.target_ciphertext`, `event_context_ciphertext`, `guest_setup_payload`, `response_reply.ciphertext`, `channel_guest_setup_payload` | [Event storage](../../backend/src/services/nyxbot_event_record.rs) | Implemented |
 | `mobile_social_deliveries` | `ciphertext` | [Mobile sign-in delivery](../../backend/src/services/mobile_social_service/record.rs) | Implemented |
 | `oauth_broker_bindings` | `refresh_token_encrypted` | [oauth_broker_record_service.rs](../../backend/src/services/oauth_broker_record_service.rs) | Implemented |
-| `oauth_clients` | `revocation_webhook_secret_encrypted`, `connection_webhook_secret_encrypted` | [OAuth client webhooks](../../backend/src/services/oauth_client_webhook_record.rs) | Implemented |
+| `oauth_clients` | `revocation_webhook_secret_encrypted`, `connection_webhook_secret_encrypted`, `identity_event_secret_encrypted` | [OAuth client webhooks](../../backend/src/services/oauth_client_webhook_record.rs) | Implemented |
 | `oracle_login_profiles` | `encrypted_envelope` | [oracle_login_record_service.rs](../../backend/src/services/oracle_login_record_service.rs) | Implemented |
 | `oracle_login_snapshots` | `encrypted_envelope` | [oracle_login_record_service.rs](../../backend/src/services/oracle_login_record_service.rs) | Implemented |
 | `platform_entry_gateway_transports` | `request_ciphertext` | [platform_entry_gateway_service.rs](../../backend/src/services/platform_entry_gateway_service.rs) | Implemented |
@@ -109,7 +109,7 @@ OAuth client webhook signing keys use the registration ID, the persisted creator
 and a separate field path for each webhook. System, dynamic and ownerless
 registrations have distinct scopes. Compatible writers preserve legacy binary
 storage. Contextual writers set the replaced field’s version atomically, and
-disabling the connection webhook clears its material and marker. The migration
+disabling a connection or identity webhook clears its material and marker. The migration
 compares the exact observed client document before replacing stored material.
 
 Channel bot writers bind each local credential to its bot ID, owner and field when

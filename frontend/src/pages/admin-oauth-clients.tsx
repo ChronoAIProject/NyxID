@@ -59,6 +59,9 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
+import { useAppForm } from "@/components/ui/form";
+import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
 import { Switch } from "@/components/ui/switch";
 import {
   Table,
@@ -251,6 +254,7 @@ export function AdminOAuthClientsPage() {
   const previousSearchRouteRef = useRef(
     `${routeSearch.search ?? ""}\u0000${routeSearch.search_filters ?? ""}`,
   );
+  const [directoryClient, setDirectoryClient] = useState<AdminOAuthClient | null>(null);
   const [pendingClientAction, setPendingClientAction] =
     useState<ClientAction | null>(null);
   const [pendingSettingAction, setPendingSettingAction] =
@@ -655,6 +659,16 @@ export function AdminOAuthClientsPage() {
             >
               {client.id}
             </p>
+            {canWrite && (
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                onClick={() => setDirectoryClient(client)}
+              >
+                {translateUi("Directory and events")}
+              </Button>
+            )}
           </div>
         );
       case "client_type":
@@ -1053,6 +1067,9 @@ export function AdminOAuthClientsPage() {
         )}
       </section>
 
+      {canWrite && directoryClient && (
+        <DirectoryDialog client={directoryClient} onClose={() => setDirectoryClient(null)} />
+      )}
       <Dialog
         open={canWrite && pendingClientAction !== null}
         onOpenChange={(open) => {
@@ -1350,4 +1367,107 @@ function settingAdminCapabilityCopy(value: boolean | null): string {
     return "This requires platform-admin provisioning before an OAuth client can receive durable act-as-user broker capability.";
   }
   return "This disables the runtime admin-capability requirement and allows self-service broker-scope clients under this override.";
+}
+
+function DirectoryDialog({
+  client,
+  onClose,
+}: {
+  readonly client: AdminOAuthClient;
+  readonly onClose: () => void;
+}) {
+  useUiTranslation();
+  const update = useUpdateAdminOAuthClient();
+  const [secret, setSecret] = useState<string>();
+  const initialUrl = client.identity_event_url ?? "";
+  const form = useAppForm({
+    defaultValues: {
+      directory: client.organization_directory_enabled ?? false,
+      url: initialUrl,
+      rotate: false,
+    },
+  });
+  const url = form.watch("url").trim();
+  const directory = form.watch("directory");
+  const canRotate = !!url && url === initialUrl;
+  const directoryChanged = directory !== (client.organization_directory_enabled ?? false);
+  const receiverChanged = url !== initialUrl || (canRotate && form.watch("rotate"));
+
+  const save = form.handleSubmit(async () => {
+    try {
+      const result = await update.mutateAsync({
+        clientId: client.id,
+        data: {
+          ...(directoryChanged && { organization_directory_enabled: directory }),
+          ...(receiverChanged && { identity_event_url: url }),
+        },
+      });
+      if (
+        typeof result.organization_directory_enabled !== "boolean" ||
+        (receiverChanged && url && !result.identity_event_secret)
+      ) {
+        toast.error(translateUi("The server did not confirm the change."));
+        return;
+      }
+      if (result.identity_event_secret) setSecret(result.identity_event_secret);
+      else onClose();
+    } catch (error) {
+      toast.error(translateErrorMessage(error instanceof ApiError ? error.message : "Failed to update OAuth client"));
+    }
+  });
+
+  return (
+    <Dialog open onOpenChange={(open) => { if (!open && !update.isPending) onClose(); }}>
+      <DialogContent>
+        <DialogHeader>
+          <DialogTitle>{translateUi("Directory and events")}</DialogTitle>
+          <DialogDescription className="break-all">
+            {client.client_name} ({client.id})
+          </DialogDescription>
+        </DialogHeader>
+        {secret ? (
+          <>
+            <p className="text-14">{translateUi("Save this signing secret on the receiver. It appears only once.")}</p>
+            <code className="select-all break-all rounded-md bg-muted p-3">{secret}</code>
+            <DialogFooter>
+              <Button onClick={onClose}>{translateUi("Done")}</Button>
+            </DialogFooter>
+          </>
+        ) : (
+          <form className="space-y-4" onSubmit={save}>
+            <div className="flex items-center justify-between gap-3">
+              <Label htmlFor="directory-enabled">{translateUi("Organization directory")}</Label>
+              <Switch id="directory-enabled" checked={directory}
+                onCheckedChange={(value) => form.setValue("directory", value)} />
+            </div>
+            <p className="text-13 text-muted-foreground">
+              {translateUi("Shares all organization names and roles with consent. Confidential clients can also check anyone’s membership.")}
+            </p>
+            <div className="space-y-2">
+              <Label htmlFor="event-url">{translateUi("Identity event URL")}</Label>
+              <Input id="event-url" type="url" maxLength={2048} {...form.register("url")} />
+              <p className="text-13 text-muted-foreground">
+                {translateUi("This HTTPS receiver gets platform-wide access changes. A new URL replaces the signing secret. Clear the URL to stop delivery.")}
+              </p>
+            </div>
+            {canRotate && (
+              <div className="flex items-center justify-between gap-3">
+                <Label htmlFor="rotate-secret">{translateUi("Replace signing secret")}</Label>
+                <Switch id="rotate-secret" checked={form.watch("rotate")}
+                  onCheckedChange={(value) => form.setValue("rotate", value)} />
+              </div>
+            )}
+            <DialogFooter>
+              <Button type="button" variant="outline" disabled={update.isPending} onClick={onClose}>
+                {translateUi("Cancel")}
+              </Button>
+              <Button type="submit" disabled={update.isPending || (!directoryChanged && !receiverChanged)}>
+                {translateUi("Save changes")}
+              </Button>
+            </DialogFooter>
+          </form>
+        )}
+      </DialogContent>
+    </Dialog>
+  );
 }

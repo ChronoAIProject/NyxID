@@ -371,6 +371,25 @@ pub struct RepoArgs {
 
 #[derive(Subcommand)]
 pub enum AdminCommands {
+    /// Configure organization access and identity events for an OAuth client
+    #[command(name = "oauth-client")]
+    OAuthClient {
+        id: String,
+        /// Approve or withdraw directory access
+        #[arg(long, required_unless_present_any = ["identity_event_url", "clear_identity_event_url"])]
+        organization_directory_enabled: Option<bool>,
+        /// Set the full HTTPS receiver URL and issue a new signing secret
+        #[arg(long, requires = "identity_event_secret_file", conflicts_with = "clear_identity_event_url", value_parser = clap::builder::NonEmptyStringValueParser::new())]
+        identity_event_url: Option<String>,
+        /// New file for the signing secret, created with mode 0600 on Unix
+        #[arg(long, requires = "identity_event_url")]
+        identity_event_secret_file: Option<std::path::PathBuf>,
+        /// Stop sending identity events and remove the signing secret
+        #[arg(long)]
+        clear_identity_event_url: bool,
+        #[command(flatten)]
+        auth: AuthArgs,
+    },
     /// Manage public models, private routes, access and exact price revisions
     Models {
         #[command(subcommand)]
@@ -3663,6 +3682,34 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn admin_oauth_client_settings_are_explicit() {
+        let parse = |args: &[&str]| {
+            Cli::try_parse_from(
+                ["nyxid", "admin", "oauth-client", "client"]
+                    .iter()
+                    .copied()
+                    .chain(args.iter().copied()),
+            )
+        };
+        assert!(parse(&[]).is_err());
+        assert!(parse(&["--organization-directory-enabled", "false"]).is_ok());
+        assert!(parse(&["--clear-identity-event-url"]).is_ok());
+        assert!(
+            parse(&[
+                "--identity-event-url",
+                "https://example.org/events",
+                "--clear-identity-event-url"
+            ])
+            .is_err()
+        );
+        let url = ["--identity-event-url", "https://example.org/events"];
+        let file = ["--identity-event-secret-file", "events.key"];
+        assert!(parse(&url).is_err());
+        assert!(parse(&file).is_err());
+        assert!(parse(&[url, file].concat()).is_ok());
     }
 
     #[test]

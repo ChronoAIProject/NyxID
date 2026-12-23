@@ -1,3 +1,4 @@
+use crate::services::identity_event_service::{self as identity, Event as IdentityEvent};
 use chrono::Utc;
 use mongodb::bson::{self, doc};
 use uuid::Uuid;
@@ -806,6 +807,12 @@ pub(crate) async fn apply_user_security_state_in_session(
     )
     .await?;
     if !active {
+        if current.get_bool("is_active").unwrap_or(false) || deleting {
+            identity::emit(db, session, IdentityEvent::Disabled { user_id }).await?;
+        }
+        if deleting {
+            identity::erasure(db, session, user_id).await?;
+        }
         super::machine_external_grant_service::user_security_changed_in_session(
             db,
             user_id,

@@ -1,12 +1,91 @@
-use anyhow::Result;
+use anyhow::{Context, Result};
 use comfy_table::{Table, presets::UTF8_FULL_CONDENSED};
 use serde_json::{Value, json};
+use std::io::Write;
 
 use crate::api::ApiClient;
 use crate::cli::{AdminCommands, AdminUserCommands, InviteCodeCommands, OutputFormat};
 
 pub async fn run(command: AdminCommands) -> Result<()> {
     match command {
+        AdminCommands::OAuthClient {
+            id,
+            organization_directory_enabled,
+            identity_event_url,
+            identity_event_secret_file,
+            clear_identity_event_url,
+            auth,
+        } => {
+            anyhow::ensure!(!matches!(id.as_str(), "" | "." | ".."), "Invalid client ID");
+            let mut body = json!({});
+            if let Some(enabled) = organization_directory_enabled {
+                body["organization_directory_enabled"] = json!(enabled);
+            }
+            if clear_identity_event_url {
+                body["identity_event_url"] = json!("");
+            } else if let Some(url) = &identity_event_url {
+                anyhow::ensure!(
+                    !url.trim().is_empty(),
+                    "Use --clear-identity-event-url to remove a receiver"
+                );
+                body["identity_event_url"] = json!(url);
+            }
+            let mut api = ApiClient::from_auth_checked(&auth).await?;
+            let mut secret_file = identity_event_secret_file
+                .as_deref()
+                .map(super::channel_bot::open_webhook_secret_file)
+                .transpose()?;
+            let response: Result<Value> = api
+                .patch(
+                    &format!("/admin/oauth-clients/{}", urlencoding::encode(&id)),
+                    &body,
+                )
+                .await;
+            let result = match response {
+                Ok(result) => result,
+                Err(error) => {
+                    drop(secret_file);
+                    if let Some(path) = &identity_event_secret_file {
+                        let _ = std::fs::remove_file(path);
+                    }
+                    return Err(error);
+                }
+            };
+            if let Some(file) = &mut secret_file {
+                let secret = result["identity_event_secret"]
+                    .as_str()
+                    .filter(|value| !value.is_empty())
+                    .context("The server did not return a signing secret")?;
+                file.write_all(secret.as_bytes())
+                    .and_then(|()| file.sync_all())
+                    .context(
+                        "Could not save the signing secret; set the receiver URL again to issue a new one",
+                    )?;
+            }
+            let enabled = result["organization_directory_enabled"]
+                .as_bool()
+                .context("Server did not confirm OAuth client settings")?;
+            let url = result["identity_event_url"].as_str();
+            match auth.output {
+                OutputFormat::Json => println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "id": id,
+                        "organization_directory_enabled": enabled,
+                        "identity_event_url": url,
+                        "identity_event_secret_file": identity_event_secret_file,
+                    }))?
+                ),
+                OutputFormat::Table => {
+                    println!("Organization directory  {enabled}");
+                    println!("Identity event URL      {}", url.unwrap_or("disabled"));
+                    if let Some(path) = &identity_event_secret_file {
+                        println!("Signing secret saved to {}", path.display());
+                    }
+                }
+            }
+            Ok(())
+        }
         AdminCommands::Models { command } => super::models::run_admin(command).await,
         AdminCommands::Assistant { command } => super::admin_assistant::run(command).await,
         AdminCommands::Billing { command } => super::admin_billing::run(command).await,

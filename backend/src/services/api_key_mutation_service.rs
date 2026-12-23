@@ -1,3 +1,4 @@
+use crate::services::identity_event_service::{self as identity, Event as IdentityEvent};
 use chrono::{DateTime, Utc};
 use futures::TryStreamExt;
 use mongodb::{
@@ -253,8 +254,9 @@ async fn security_update(
     many: bool,
     session: Option<&mut ClientSession>,
 ) -> AppResult<UpdateResult> {
+    let mutation = if many { Mutation::Many } else { Mutation::One };
     if let Some(session) = session {
-        return security_update_in_session(db, filter, update, many, session).await;
+        return security_update_in_session(db, filter, update, mutation, session).await;
     }
     let db = db.clone();
     let mut session = db.client().start_session().await?;
@@ -263,12 +265,35 @@ async fn security_update(
         .write_concern(mongodb::options::WriteConcern::majority())
         .and_run2(async move |session| {
             transaction_result(
-                security_update_in_session(&db, filter.clone(), update.clone(), many, session)
+                security_update_in_session(&db, filter.clone(), update.clone(), mutation, session)
                     .await,
             )
         })
         .await
         .map_err(map_transaction_error)
+}
+
+#[derive(Clone, Copy)]
+enum Mutation {
+    One,
+    Many,
+    Rotation,
+    Removal,
+}
+
+pub(crate) async fn deactivate_predecessor(
+    db: &Database,
+    filter: Document,
+    session: &mut ClientSession,
+) -> AppResult<UpdateResult> {
+    security_update_in_session(
+        db,
+        filter,
+        doc! {"$set":{"is_active":false}},
+        Mutation::Rotation,
+        session,
+    )
+    .await
 }
 
 /// Source mutation, monotonic source fence and grant revocation commit together.
@@ -278,12 +303,20 @@ async fn security_update_in_session(
     db: &Database,
     filter: Document,
     update: Document,
-    many: bool,
+    mutation: Mutation,
     session: &mut ClientSession,
 ) -> AppResult<UpdateResult> {
+    let many = matches!(mutation, Mutation::Many);
+    let set = update.get_document("$set").ok();
+    // A stopped assistant thread rotates the secret in place. Ordinary
+    // rotation deactivates the predecessor and inserts a new key.
+    let rotating = matches!(mutation, Mutation::Rotation)
+        || set.is_some_and(|fields| fields.contains_key("key_hash"));
+    let revoking = matches!(mutation, Mutation::Removal)
+        || set.and_then(|fields| fields.get_bool("is_active").ok()) == Some(false);
     let collection = db.collection::<Document>(API_KEYS);
     let mut query = collection.find(filter.clone()).projection(doc! {
-        "_id": 1, "user_id": 1, "machine_external_fence": 1,
+        "_id": 1, "user_id": 1, "is_active":1, "machine_external_fence": 1,
         "machine_external_grants_present": 1,
     });
     if !many {
@@ -314,6 +347,23 @@ async fn security_update_in_session(
         return Err(AppError::Conflict(
             "API key changed during source fencing".into(),
         ));
+    }
+    if revoking || rotating {
+        let mut events = Vec::new();
+        for row in &rows {
+            if row.get_bool("is_active") != Ok(true) {
+                continue;
+            }
+            let invalid = || AppError::Internal("Missing Agent Key owner or identifier".into());
+            let user_id = row.get_str("user_id").map_err(|_| invalid())?;
+            let key_id = row.get_str("_id").map_err(|_| invalid())?;
+            events.push(if rotating {
+                IdentityEvent::KeyRotated { user_id, key_id }
+            } else {
+                IdentityEvent::KeyRevoked { user_id, key_id }
+            });
+        }
+        identity::emit_many(db, session, &events).await?;
     }
     for row in rows {
         super::machine_external_source_service::api_key_security_changed_in_session(
@@ -360,7 +410,14 @@ async fn delete_in_session(
     session: &mut ClientSession,
 ) -> AppResult<DeleteResult> {
     let filter = doc! {"_id": key_id, "user_id": user_id};
-    security_update_in_session(db, filter.clone(), doc! {}, false, &mut *session).await?;
+    security_update_in_session(
+        db,
+        filter.clone(),
+        doc! {},
+        Mutation::Removal,
+        &mut *session,
+    )
+    .await?;
     Ok(db
         .collection::<ApiKey>(API_KEYS)
         .delete_one(filter)

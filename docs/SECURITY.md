@@ -511,6 +511,44 @@ and pin destination addresses. An ambiguous dispatch stays uncertain, and
 terminal CAE rows expire 30 days after completion. Integrity exposes bounded
 queue health.
 
+#### Identity events
+
+A first-party platform admin [configures a receiver](API.md#patch-apiv1adminoauth-clientsclient_id)
+independently of directory approval. Both changes commit an audit intent.
+A receiver gets platform-wide invalidations containing identifiers only.
+Deploy supporting writers and readers across the fleet before enabling either
+setting. Older writers omit these events and older readers apply the ordinary
+UserInfo allowlist.
+
+The source transaction records a UUID `event_id`, RFC 3339 `occurred_at`,
+`event_type` and `data` for each active receiver. The server observes its
+configured public signing key set on startup and commits changes with the
+receiver's last observed fingerprint.
+
+| Event | Data fields |
+| --- | --- |
+| `session.revoked` | `user_id`, `session_id` |
+| `user.tokens_revoked`, `user.disabled` | `user_id` |
+| `oauth_consent.revoked` | `user_id`, `client_id` |
+| `agent_key.revoked`, `agent_key.rotated` | `user_id`, `key_id` of the old key |
+| `organization_member.removed`, `organization_member.role_changed` | `user_id`, `organization_id` |
+| `organization.deleted` | `organization_id` |
+| `signing_keys.changed` | Empty object |
+
+The leased sender validates and pins the destination and posts JSON with
+`X-NyxID-Delivery-Id` equal to the event ID, `X-NyxID-Timestamp` in Unix
+seconds and `X-NyxID-Signature` equal to `sha256=` followed by the hex
+HMAC-SHA256 of the timestamp, a period and the exact body using the issued
+secret as UTF-8. Verify within five minutes and deduplicate by event ID.
+Return 204 after recording the invalidation. Failed and uncertain attempts
+retry with the same ID and bytes and a fresh signature. Delivery stops on
+success, receiver withdrawal or replacement, or after 24 hours. Integrity
+reports `identity_events.oldest_pending_age_seconds` (null for an empty queue)
+and `failed` for retained failures. `failed_at_least` is true when the count
+exceeds the display limit of 1,000. See [retention](security/PERSONAL_ERASURE_INVENTORY.md#ownership-and-retained-lifecycle-evidence).
+
+#### Admin user actions
+
 All admin user management actions are recorded in the audit log with:
 
 - **Actor:** The admin performing the action (`user_id`)

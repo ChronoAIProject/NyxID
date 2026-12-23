@@ -5280,6 +5280,31 @@ curl http://localhost:3001/oauth/userinfo \
 
 ### Token Introspection
 
+#### POST /oauth/organization-memberships
+
+An active confidential client with platform approval authenticates with HTTP
+Basic and sends JSON. This server-to-server check requires no user token.
+Send 1–100 pairs of nonblank identifiers (up to 128 bytes each).
+
+```json
+{"checks":[{"organization_id":"org-id","subject":"user-id"}]}
+```
+
+The response preserves order and duplicates. Each role is `admin`, `member`,
+`viewer` or `null`. Unknown or inactive people and organizations, missing
+memberships and revoked memberships all return the same null role. NyxID
+reads the primary in one batch and returns `Cache-Control: no-store`.
+
+```json
+{"memberships":[{"organization_id":"org-id","subject":"user-id","role":"member"}]}
+```
+
+Invalid requests return 400, invalid credentials or inactive or public
+clients return 401 `invalid_client`, and unapproved clients return 403.
+The shared limit is 60 requests per client per second. A 429 includes
+`Retry-After`. A 503 means the check could not complete. Retry errors and
+deny access until an authoritative check succeeds.
+
 #### POST /oauth/introspect
 
 Token introspection endpoint per [RFC 7662](https://tools.ietf.org/html/rfc7662). Validates a token and returns its active status with associated claims. The request body is `application/x-www-form-urlencoded`.
@@ -7555,6 +7580,8 @@ Update an OAuth client by `_id` as a platform admin, including ownerless Dynamic
 
 | Field                       | Type     | Description                                                  |
 |-----------------------------|----------|--------------------------------------------------------------|
+| `organization_directory_enabled` | boolean | First-party platform-admin approval for [membership checks](#post-oauthorganization-memberships) and [extended UserInfo](OIDC.md#organization-memberships). Defaults to false. |
+| `identity_event_url` | string | A first-party platform admin sets the full public HTTPS [identity event](SECURITY.md#identity-events) endpoint (up to 2,048 bytes, without credentials, query or fragment). Setting it generates a fresh signing secret, including for the same address. Send an empty string to disable and erase the secret. Omit to preserve. |
 | `first_party_management`    | boolean  | A first-party platform-admin session can designate the client for management access. Defaults to false. |
 | `broker_capability_enabled` | boolean  | Grants or removes admin-provisioned OAuth broker capability  |
 | `is_active`                 | boolean  | Activates or deactivates the client                          |
@@ -7570,6 +7597,13 @@ Update an OAuth client by `_id` as a platform admin, including ownerless Dynamic
 ```
 
 **Response (200):** updated OAuth client metadata. `client_secret` is always `null`.
+Only a successful receiver configuration returns `identity_event_secret`.
+Save it on the receiving server. The CLI exposes these options through
+`nyxid admin oauth-client <id> --organization-directory-enabled true` and
+`--identity-event-url https://app.example.com/v1/identity/events` or
+`--clear-identity-event-url`. Setting a URL also requires
+`--identity-event-secret-file <new-path>`: the CLI creates the file with mode
+`0600` on Unix, saves the secret there and never prints it.
 
 **Errors:**
 - `1002 forbidden` -- User is not an admin

@@ -584,11 +584,12 @@ async fn key_authority_request_command_counts() {
             commands.len()
         );
         let expected = match case {
-            Case::Child => 7,
+            // Child withdrawal, rotation and deletion probe receivers once.
+            Case::Child => 8,
             // The successor insert passes the personal erasure fence (#2859)
             // and looks up personal approval-rule memberships once.
-            Case::Rotate => 30,
-            Case::Delete => 23,
+            Case::Rotate => 31,
+            Case::Delete => 24,
             Case::Operations => 17,
             // Both scoped catalogs cover every allowed ID in one pass.
             // The personal erasure fence still precedes the key insert.
@@ -599,7 +600,7 @@ async fn key_authority_request_command_counts() {
             // Header defaults, frame defaults and policy share the catalog row.
             Case::Create => 17,
             Case::Pause => 3,
-            Case::Revoke => 13,
+            Case::Revoke => 14,
         };
         assert_eq!(commands.len(), expected, "{case:?}: command budget");
         if matches!(case, Case::Rotate) {

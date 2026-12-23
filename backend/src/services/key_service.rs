@@ -1310,17 +1310,11 @@ async fn rotate_api_key_with_scope_authorization_and_id_inner(
                     scheduled_write_enabled: old_key.scheduled_write_enabled,
                 };
 
-                let deactivated = key_mutations::update_one(
+                let deactivated = key_mutations::deactivate_predecessor(
                     &db,
-                    doc! {
-                        "_id": &old_key.id,
-                        "user_id": &user_id,
-                        "is_active": true,
-                    },
-                    doc! { "$set": { "is_active": false } },
-                    Some(&mut *session),
-                )
-                .await?;
+                    doc! {"_id":&old_key.id, "user_id":&user_id, "is_active":true},
+                    session,
+                ).await?;
                 if deactivated.matched_count != 1 {
                     return Err(AppError::Conflict(
                         "rotation predecessor changed concurrently".to_string(),

@@ -642,11 +642,10 @@ impl PublicNyxAgentRuntime for PublicRuntime {
                             policy::verified_context_in_session(db, session, context).await?;
                             budget::fence_context(db, session, context, old).await?;
                             tx::insert_one(db, key, Some(&mut *session)).await?;
-                            let revoked = tx::update_one(
+                            let revoked = tx::deactivate_predecessor(
                                 db,
                                 doc! {"_id": &*old, "purpose": "public_nyxbot", "is_active": true},
-                                doc! {"$set": {"is_active": false}},
-                                Some(&mut *session),
+                                session,
                             ).await?;
                             if revoked.matched_count != 1 {
                                 return Err(denied());

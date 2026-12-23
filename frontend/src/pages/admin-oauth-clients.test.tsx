@@ -273,6 +273,30 @@ beforeEach(() => {
 });
 
 describe("AdminOAuthClientsPage", () => {
+  it("patches directory approval separately and only shows the issued secret once", async () => {
+    const user = userEvent.setup();
+    render(<AdminOAuthClientsPage />);
+    await user.click(screen.getByRole("button", { name: /Directory and events/ }));
+    await user.click(screen.getByRole("switch", { name: "Organization directory" }));
+    mockUpdateClient.mockResolvedValueOnce({ organization_directory_enabled: true });
+    await user.click(screen.getByRole("button", { name: "Save changes" }));
+    expect(mockUpdateClient).toHaveBeenCalledWith({
+      clientId: "dcr-aevatar",
+      data: { organization_directory_enabled: true },
+    });
+    await user.click(screen.getByRole("button", { name: /Directory and events/ }));
+    await user.type(screen.getByLabelText("Identity event URL"), "https://example.org/events");
+    mockUpdateClient.mockResolvedValueOnce({ organization_directory_enabled: false, identity_event_secret: "issued-once" });
+    await user.click(screen.getByRole("button", { name: "Save changes" }));
+    expect(mockUpdateClient).toHaveBeenLastCalledWith({
+      clientId: "dcr-aevatar",
+      data: { identity_event_url: "https://example.org/events" },
+    });
+    expect(await screen.findByText("issued-once")).toBeVisible();
+    await user.click(screen.getByRole("button", { name: "Done" }));
+    expect(screen.queryByText("issued-once")).toBeNull();
+  });
+
   it("renders all clients including dynamic-registration clients", () => {
     render(<AdminOAuthClientsPage />);
 

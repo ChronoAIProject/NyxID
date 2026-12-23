@@ -361,6 +361,12 @@ pub async fn commit_deactivation(
                     )
                     .session(&mut *session)
                     .await?;
+                super::identity_event_service::revoke_consents(
+                    db,
+                    session,
+                    doc! {"client_id":client_id},
+                )
+                .await?;
             }
             if tool {
                 super::audit_service::log_actor_event_in_session(

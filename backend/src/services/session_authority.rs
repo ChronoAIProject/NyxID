@@ -6,6 +6,7 @@ use crate::models::refresh_token::COLLECTION_NAME as REFRESH_TOKENS;
 use crate::models::session::COLLECTION_NAME as SESSIONS;
 use crate::models::session::{MfaAssurance, MfaExemption, Session};
 use crate::models::user::COLLECTION_NAME as USERS;
+use crate::services::identity_event_service::{self as identity, Event as IdentityEvent};
 use bson::{Document, doc};
 use futures::TryStreamExt;
 
@@ -229,6 +230,15 @@ pub async fn reject_unassured(
             if changed.modified_count == 0 {
                 return Ok(());
             }
+            identity::emit(
+                db,
+                tx,
+                IdentityEvent::SessionRevoked {
+                    user_id: user,
+                    session_id: id,
+                },
+            )
+            .await?;
             super::browser_sso_provider::revoke_source(db, tx, id).await?;
             db.collection::<Document>(REFRESH_TOKENS)
                 .update_many(
@@ -331,6 +341,7 @@ pub(crate) async fn revoke_all_in_transaction(
         )
         .session(&mut *transaction)
         .await?;
+    identity::emit(db, transaction, IdentityEvent::TokensRevoked { user_id }).await?;
     revoke_pending(db, user_id, transaction).await?;
     db.collection::<Document>(REFRESH_TOKENS)
         .update_many(
@@ -391,6 +402,14 @@ pub(crate) async fn revoke_other_sessions_in_transaction(
         .session(&mut *transaction)
         .await?;
 
+    let events: Vec<_> = ids
+        .iter()
+        .map(|id| IdentityEvent::SessionRevoked {
+            user_id,
+            session_id: id,
+        })
+        .collect();
+    identity::emit_many(db, transaction, &events).await?;
     let refresh_filter = if ids.is_empty() {
         doc! {"user_id": user_id, "revoked": false, "session_id": null}
     } else {

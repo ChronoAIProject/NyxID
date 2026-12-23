@@ -767,6 +767,7 @@ and checks target, bystander and retained rows through job completion.
 
 | Records | Ownership and disposition |
 | --- | --- |
+| `identity_event_outbox` | Indexed `user_id` names the affected subject when present. Retain invalidations through account erasure so receivers can drop stale authority. Exclude internal delivery state from export. Delete on acknowledgement. A TTL removes pending and failed receipts 48 hours after creation. |
 | Public deployment proofs and activations, Discord control installation/current history | Shared deployment provenance retains opaque sponsor/activator/requester identifiers. The sponsor is an organization; an actor identifier confers no resource ownership or export access. |
 | Public probe consents | `actor_user_id` is personal consent; the local inventory erases it. Probe financial evidence retains the organization's sponsor and metering references. |
 | Manager ingress/delivery and public sessions | Restricted replay, admission and recovery bookkeeping retains external platform identifiers. Public-session bindings clear after the fixed lifetime and confirmed remote cleanup; public turns separately expire through their `expires_at` TTL. |
