@@ -10,7 +10,7 @@ import { FEATURE_FLAG, userHasFeature } from "@/lib/feature-flags";
 import { page, position, itemId, workspaceId, type Action } from "@/schemas/assistant_workspaces";
 
 const path = "/assistant/nyxagent/workspaces";
-type View = "identity" | "mine" | "workspace" | "item" | "work" | "parts" | "runs" | "messages" | "comments" | "questions" | "members" | "agents" | "connections";
+type View = "invitations" | "identity" | "mine" | "workspace" | "item" | "work" | "parts" | "runs" | "messages" | "comments" | "questions" | "members" | "agents" | "connections";
 export type Session = { user: string; revision: number };
 export type Board = Session & { workspace: string };
 type Request = Session & { workspace?: string; item?: string; view: View };
@@ -19,7 +19,7 @@ export function accountKey({ user, revision }: Session) {
   return ["assistant-workspaces", user, revision] as const;
 }
 
-function guard(session: Session) {
+export function guard(session: Session) {
   return () => {
     const user = useAuthStore.getState().user;
     if (session.revision !== getAssistantIdentityRevision() || session.user !== user?.id ||
@@ -56,6 +56,27 @@ export function useWorkspacePages<T>(request: Request, row: z.ZodType<T>) {
     getNextPageParam: (last) => last.next_cursor ?? undefined,
   });
   return { ...query, rows: query.data?.pages.flatMap((p) => p.items) ?? [] };
+}
+
+// Invitation secrets stay out of query keys, mutation variables, retries
+// and cached results. Only non-secret projections may enter the list cache.
+type InvitationAction =
+  | { kind: "create_invitation"; role: string }
+  | { kind: "revoke_invitation"; invitation: string }
+  | { kind: "preview_invitation" | "accept_invitation"; invitation: string; token: string };
+
+export async function sendInvitation<T>(
+  board: Board, key: string, action: InvitationAction, schema: z.ZodType<T>, signal?: AbortSignal,
+): Promise<T> {
+  const authorityGuard = guard(board);
+  const raw = await assistantJson(path, {
+    method: "POST", body: { workspace: board.workspace, key, action },
+    authorityGuard, signal, reportErrors: false,
+  });
+  authorityGuard();
+  const parsed = schema.safeParse(raw);
+  if (!parsed.success) throw new Error("Invalid invitation response");
+  return parsed.data;
 }
 
 export function useWorkspaceChange(board: Session & { workspace?: string }) {
