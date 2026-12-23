@@ -908,6 +908,8 @@ async fn successful_echo_and_error_detail_never_reach_the_page_logs_or_audit() {
     }
 }
 
+const DEP: &str = "dep_00000000000000000000000000";
+const MEMBER: &str = "mem_00000000000000000000000000";
 const AGENT: &str = "agt_00000000000000000000000000";
 const LINK: &str = "inv_00000000000000000000000000";
 
@@ -921,8 +923,19 @@ async fn planning_and_ask_answers_use_the_person_and_exact_wire_shape() {
     let (state, auth) = fixture(&server.uri()).await;
     let person = Person::authenticated(&auth).unwrap();
     let agent = json!({"type":"agent","id":AGENT});
+    let department = json!({"type":"department","id":DEP});
     let answer = format!("asks/{ASK}/answer");
     for (action, suffix, expected) in [
+        (
+            json!({"kind":"assign","item":ITEM,"assignee":DEP}),
+            format!("work-items/{ITEM}/assign"),
+            json!({"assignee":department,"note":""}),
+        ),
+        (
+            json!({"kind":"decide","ask":ASK,"choice":"reassign","assignee":DEP}),
+            answer.clone(),
+            json!({"answer":{"kind":"decision","choice":"reassign","assignee":department,"note":""}}),
+        ),
         (
             json!({"kind":"assign","item":ITEM,"assignee":AGENT}),
             format!("work-items/{ITEM}/assign"),
@@ -1108,9 +1121,7 @@ async fn invitation_lifecycle_keeps_secrets_out_of_paths_and_projects_only_publi
 
 #[tokio::test]
 async fn planning_facts_are_loaded_from_the_item_not_from_user_input_or_extra_fields() {
-    const DEP: &str = "dep_00000000000000000000000000";
     const PARENT: &str = "wrk_00000000000000000000000001";
-    const MEMBER: &str = "mem_00000000000000000000000000";
     let server = MockServer::start().await;
     let (state, auth) = fixture(&server.uri()).await;
     let person = Person::authenticated(&auth).unwrap();
@@ -1162,10 +1173,14 @@ async fn connecting_requires_worker_support_and_never_edits_a_listed_runtime() {
     assert!(serde_json::from_value::<operations::Change>(json!({
         "workspace":WS,"key":Uuid::new_v4(),"action":{"kind":"connect_nyxid","scopes":["workspace_read"]}
     })).is_err());
-    assert_eq!(
-        operations::change(&state, person, connect()).await,
-        Err(Error::Refused)
-    );
+    let response = crate::handlers::assistant_workspaces::change(
+        axum::extract::State(state.clone()),
+        auth.clone(),
+        Ok(axum::Json(connect())),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    assert_eq!(body(response).await, json!({"error":"agents_disabled"}));
     assert!(server.received_requests().await.unwrap().is_empty());
     let user = auth.user_id.to_string();
     readiness::ready_test_replica(&state.db).await;
@@ -1309,4 +1324,236 @@ async fn resume_requires_the_exact_interrupted_assignment_and_uses_the_person() 
         json!({"run_id":run,"note":""})
     );
     state.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn departments_page_is_bounded_and_only_projects_team_facts() {
+    let server = MockServer::start().await;
+    let (state, auth) = fixture(&format!("{}/api/", server.uri())).await;
+    let person = Person::authenticated(&auth).unwrap();
+    let fields = json!({
+        "id":DEP,"name":"Editorial","description":"<b>Copy</b>","revision":4,
+        "leader":{"type":"member","id":MEMBER},"members":[{"type":"agent","id":AGENT}],
+        "routing":"leader","state":"active"
+    });
+    let mut row = fields.clone();
+    row["instructions"] = json!("private");
+    row["extensions"] = json!({"private":true});
+    let cursor = "?//example.test/%2F&limit=200";
+    let read = || {
+        serde_json::from_value(json!({"workspace":WS,"view":"departments","cursor":cursor}))
+            .unwrap()
+    };
+    for (count, status) in [(1, 200), (31, 200), (1, 403)] {
+        server.reset().await;
+        Mock::given(method("GET"))
+            .and(path(format!("/api/v1/workspaces/{WS}/departments")))
+            .and(wiremock::matchers::query_param("cursor", cursor))
+            .and(wiremock::matchers::query_param("limit", "30"))
+            .respond_with(
+                ResponseTemplate::new(status)
+                    .set_body_json(json!({"items":vec![row.clone(); count],"next_cursor":"next"})),
+            )
+            .mount(&server)
+            .await;
+        let result = operations::read(&state, person, read()).await;
+        if status == 403 {
+            assert_eq!(result, Err(operations::Error::Refused));
+        } else if count > 30 {
+            assert_eq!(result, Err(operations::Error::Unavailable));
+        } else {
+            assert_eq!(
+                result.unwrap(),
+                json!({"items":[fields],"next_cursor":"next"})
+            );
+        }
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 1);
+        assert!(is_profile(
+            &requests[0].headers["authorization"].to_str().unwrap()[7..]
+        ));
+    }
+}
+
+#[tokio::test]
+async fn historical_names_include_access_state_without_subjects_or_roles() {
+    let server = MockServer::start().await;
+    let (state, auth) = fixture(&server.uri()).await;
+    let person = Person::authenticated(&auth).unwrap();
+    Mock::given(path(format!("/v1/workspaces/{WS}/members")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"items":[
+          {"id":MEMBER,"display_name":"Taylor","active":false,"role":"admin","subject":"private"}
+        ]})))
+        .mount(&server)
+        .await;
+    let members = serde_json::from_value(json!({"workspace":WS,"view":"members"})).unwrap();
+    assert_eq!(
+        operations::read(&state, person, members).await.unwrap(),
+        json!({"items":[{"id":MEMBER,"display_name":"Taylor","active":false}]})
+    );
+}
+
+#[tokio::test]
+async fn department_changes_keep_the_original_revision_and_the_person_on_retries() {
+    let server = MockServer::start().await;
+    let (state, auth) = fixture(&server.uri()).await;
+    let person = Person::authenticated(&auth).unwrap();
+    let other = "agt_00000000000000000000000001";
+    let fields = json!({"name":"Editorial","description":"Copy","leader":AGENT,
+          "members":[other],"routing":"open"});
+    let mut update = fields.clone();
+    update["leader"] = json!({"type":"agent","id":AGENT});
+    update["members"] = json!([{"type":"agent","id":other}]);
+    let mut create = update.clone();
+    create["instructions"] = json!("");
+    create["limits"] = json!({});
+    create["extensions"] = json!({});
+    let path_base = format!("/v1/workspaces/{WS}/departments");
+    let single = format!("{path_base}/{DEP}");
+    for (action, endpoint, expected, status) in [
+        (
+            json!({"kind":"create_department","fields":fields}),
+            path_base.as_str(),
+            create,
+            201,
+        ),
+        (
+            json!({"kind":"edit_department","department":DEP,"revision":7,"fields":fields}),
+            single.as_str(),
+            update.clone(),
+            200,
+        ),
+        (
+            json!({"kind":"edit_department","department":DEP,"revision":7,"fields":{"description":""}}),
+            single.as_str(),
+            json!({"description":""}),
+            200,
+        ),
+        (
+            json!({"kind":"archive_department","department":DEP,"revision":7}),
+            single.as_str(),
+            json!({"state":"archived"}),
+            200,
+        ),
+        (
+            json!({"kind":"archive_department","department":DEP,"revision":7}),
+            single.as_str(),
+            json!({"state":"archived"}),
+            412,
+        ),
+        (
+            json!({"kind":"edit_department","department":DEP,"revision":7,"fields":fields}),
+            single.as_str(),
+            update.clone(),
+            412,
+        ),
+    ] {
+        server.reset().await;
+        let key = Uuid::new_v4();
+        Mock::given(method(if status == 201 { "POST" } else { "PATCH" }))
+            .and(path(endpoint))
+            .respond_with(
+                ResponseTemplate::new(status)
+                    .set_body_json(json!({"id":DEP,"instructions":"private"})),
+            )
+            .mount(&server)
+            .await;
+        for _ in 0..2 {
+            let response = crate::handlers::assistant_workspaces::change(
+                axum::extract::State(state.clone()),
+                auth.clone(),
+                Ok(axum::Json(request_change(action.clone(), key))),
+            )
+            .await;
+            if status == 412 {
+                assert_eq!(response.status(), StatusCode::PRECONDITION_FAILED);
+                assert_eq!(body(response).await, json!({"error":"changed"}));
+            } else {
+                assert_eq!(body(response).await, json!({"ok":true}));
+            }
+        }
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 2);
+        for sent in requests {
+            assert_eq!(sent.headers["idempotency-key"], key.to_string());
+            assert!(is_profile(
+                &sent.headers["authorization"].to_str().unwrap()[7..]
+            ));
+            assert_eq!(
+                sent.headers.get("if-match").map(|x| x.to_str().unwrap()),
+                (status != 201).then_some("\"7\"")
+            );
+            assert_eq!(sent.body_json::<Value>().unwrap(), expected);
+        }
+    }
+    server.reset().await;
+    Mock::given(method("POST"))
+        .and(path(format!("/v1/workspaces/{WS}/work-items")))
+        .respond_with(ResponseTemplate::new(201).set_body_json(json!({"id":ITEM})))
+        .mount(&server)
+        .await;
+    let action = json!({"kind":"create","title":"Copy","goal":"Publish","assignee":DEP});
+    operations::change(&state, person, request_change(action, Uuid::new_v4()))
+        .await
+        .unwrap();
+    let sent = server.received_requests().await.unwrap();
+    assert_eq!(
+        sent[0].body_json::<Value>().unwrap()["assignee"],
+        json!({"type":"department","id":DEP})
+    );
+}
+
+#[tokio::test]
+async fn invalid_department_fields_ids_and_routing_targets_never_reach_the_receiver() {
+    let server = MockServer::start().await;
+    let (state, auth) = fixture(&server.uri()).await;
+    let person = Person::authenticated(&auth).unwrap();
+    for action in [
+        json!({"kind":"archive_department","department":format!("{DEP}/../x"),"revision":1}),
+        json!({"kind":"archive_department","department":AGENT,"revision":1}),
+        json!({"kind":"archive_department","department":DEP}),
+        json!({"kind":"archive_department","department":DEP,"revision":1,"state":"active"}),
+        json!({"kind":"route","ask":ASK,"assignee":MEMBER}),
+        json!({"kind":"assign","item":ITEM,"assignee":MEMBER}),
+        json!({"kind":"decide","ask":ASK,"choice":"reassign","assignee":MEMBER}),
+        json!({"kind":"create","title":"Title","goal":"Goal","assignee":MEMBER}),
+        json!({"kind":"create_department","fields":{"name":"Design","leader":MEMBER,"routing":"open"}}),
+        json!({"kind":"create_department","fields":{"name":"Design","leader":AGENT,"members":[MEMBER],"routing":"leader"}}),
+        json!({"kind":"edit_department","department":DEP,"revision":1,"fields":{"leader":MEMBER}}),
+        json!({"kind":"edit_department","department":DEP,"revision":1,"fields":{"members":[MEMBER]}}),
+        json!({"kind":"route","ask":ASK,"assignee":DEP}),
+        json!({"kind":"assign","item":ITEM,"assignee":format!("{DEP}?x")}),
+        json!({"kind":"edit_department","department":DEP,"revision":1,"fields":{"instructions":"no"}}),
+        json!({"kind":"edit_department","department":DEP,"revision":1,"fields":{"leader":{"type":"member","id":AGENT}}}),
+    ] {
+        assert!(
+            serde_json::from_value::<operations::Change>(
+                json!({"workspace":WS,"key":Uuid::new_v4(),"action":action})
+            )
+            .is_err()
+        );
+    }
+    for fields in [
+        json!({}),
+        json!({"name":"  "}),
+        json!({"name":"文".repeat(101)}),
+        json!({"description":"x".repeat(2001)}),
+        json!({"routing":"future"}),
+        json!({"members":vec![AGENT;201]}),
+    ] {
+        let action =
+            json!({"kind":"edit_department","department":DEP,"revision":1,"fields":fields});
+        assert_eq!(
+            operations::change(&state, person, request_change(action, Uuid::new_v4())).await,
+            Err(operations::Error::Invalid)
+        );
+    }
+    for revision in [0_u64, 9_007_199_254_740_992] {
+        let action = json!({"kind":"archive_department","department":DEP,"revision":revision});
+        assert_eq!(
+            operations::change(&state, person, request_change(action, Uuid::new_v4())).await,
+            Err(operations::Error::Invalid)
+        );
+    }
+    assert!(server.received_requests().await.unwrap().is_empty());
 }

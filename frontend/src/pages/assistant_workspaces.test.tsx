@@ -29,6 +29,17 @@ const seen: string[] = [];
 const keys: string[] = [];
 let role: string;
 const member = "mem_00000000000000000000000000";
+const pixel = { ...agent, name: "Pixel", id: agent.id.slice(0, -1) + "3" };
+const lead = { type: "agent", id: pixel.id };
+const person = { type: "member", id: member };
+const editor = { type: "agent", id: agent.id };
+const department = {
+  id: "dep_00000000000000000000000000", name: "Editorial", description: "<img src='https://example.invalid/art'>",
+  revision: 7, state: "active", routing: "leader", leader: lead, members: [lead, editor],
+};
+const second = { ...department, name: "Design", id: department.id.slice(0, -1) + "1", routing: "open" };
+const archived = { ...department, name: "Archives", id: department.id.slice(0, -1) + "2", state: "archived" };
+let departments: (typeof department)[];
 let status: string;
 let pausedRun: string | undefined;
 let actions: unknown[];
@@ -67,6 +78,7 @@ beforeEach(() => {
   login("first");
   seen.length = 0;
   keys.length = 0;
+  departments = [];
   role = "member";
   status = "queued";
   pausedRun = undefined;
@@ -112,6 +124,11 @@ beforeEach(() => {
       workspaces: [{ ...place, name: useAuthStore.getState().user?.id, role }],
       can_create_for: [{ id: "org", name: "North" }], organizations: { org: "North" },
     });
+    if (view === "departments") return Response.json({ items: departments });
+    if (view === "members") return Response.json({ items: [
+      { id: member, display_name: "Taylor", active: true },
+      { id: member.slice(0, -1) + "1", display_name: "Former", active: false },
+    ] });
     if (view === "identity") return Response.json(member);
     if (view === "invitations") return Response.json({items:[link]});
     if (view === "connections" && worker) return Response.json({items:[{runtime_id:agent.runtime_id, delivery_state:"healthy", scopes:["work_create","work_perform","agents_manage"]}]});
@@ -122,7 +139,7 @@ beforeEach(() => {
       id: "ask_00000000000000000000000000", state: "open", from: agent.owner, to: { type: "member", id: recipient },
       body: { kind: askKind, options, text: askKind === "question" ? "Ready?" : undefined },
     }] });
-    return Response.json({ items: view === "work" ? [entry] : view === "agents" ? [agent] : [], as_of: position });
+    return Response.json({ items: view === "work" ? [entry] : view === "agents" ? [agent, pixel] : [], as_of: position });
   };
 });
 
@@ -144,6 +161,34 @@ it("does not fetch for a disabled feature or an invalid path", () => {
   show();
   expect(screen.getByRole("alert")).toBeVisible();
   expect(seen).toEqual([]);
+});
+
+it("orders entered workspaces newest first before slicing and collapses archived workspaces separately", async () => {
+  delete location.workspace;
+  const row = (n: number, entered = true, state = "active") => ({
+    ...place, id: "wsp_" + String(n).padStart(26, "0"), name: "Studio " + n, state, entered,
+  });
+  const all = [
+    ...Array.from({ length: 31 }, (_, i) => row(i + 50, true, "archived")),
+    ...Array.from({ length: 30 }, (_, i) => row(i + 1)), row(49, false), row(42), row(41),
+  ];
+  globalThis.__nyxidAssistantHttpMock = () => Response.json({ workspaces: all, can_create_for: [], organizations: {} });
+  const user = userEvent.setup();
+  show();
+  expect(await screen.findByText("Studio 42")).toBeVisible();
+  expect(screen.getAllByText(/^Studio /).slice(0, 3).map((node) => node.textContent))
+    .toEqual(["Studio 42", "Studio 41", "Studio 30"]);
+  expect(screen.queryByText("Studio 49")).toBeNull();
+  const archive = screen.getByText("Archived (31)");
+  expect(archive.closest("details")).not.toHaveAttribute("open");
+  expect(screen.getByText("Studio 80")).not.toBeVisible();
+  await user.click(screen.getAllByRole("button", { name: "Load more" })[0]!);
+  expect(screen.getByText("Studio 49")).toBeVisible();
+  expect(screen.queryByText("Studio 50")).toBeNull();
+  await user.click(archive);
+  expect(screen.getByText("Studio 80")).toBeVisible();
+  await user.click(within(archive.closest("details")!).getByRole("button", { name: "Load more" }));
+  expect(screen.getByText("Studio 50")).toBeVisible();
 });
 
 it("separates directory answers when the account changes", async () => {
@@ -206,6 +251,51 @@ it("shows the organization payer and keeps a single action key on retry", async 
   await waitFor(() => expect(keys).toHaveLength(2));
   expect(keys[0]).toBeTruthy();
   expect(keys[1]).toBe(keys[0]);
+});
+
+it("closes a silent stream after 15 seconds and resumes without timing out an idle live stream", async () => {
+  const request = globalThis.__nyxidAssistantHttpMock!;
+  const attempts: string[] = [];
+  const cancel = vi.fn();
+  let first: AbortSignal | null | undefined;
+  globalThis.__nyxidAssistantHttpMock = (args) => {
+    if (args.endpoint.includes("/events?")) {
+      attempts.push(args.endpoint);
+      if (attempts.length === 1) {
+        first = args.init.signal;
+        return new Response(new ReadableStream({
+          start(c) { c.enqueue(new TextEncoder().encode(": keep-alive\n\n")); }, cancel,
+        }), { headers: { "content-type": "text/event-stream" } });
+      }
+    }
+    return request(args);
+  };
+  vi.useFakeTimers();
+  try {
+    const view = show();
+    const tick = (ms: number) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
+    await tick(100);
+    expect(screen.getByText("Connecting…")).toBeVisible();
+    expect(first?.aborted).toBe(false);
+    await tick(14_800);
+    expect(cancel).not.toHaveBeenCalled();
+    await tick(200);
+    expect(cancel).toHaveBeenCalledTimes(1);
+    expect(first?.aborted).toBe(true);
+    expect(screen.getByText("Reconnecting")).toBeVisible();
+    await tick(1000);
+    expect(attempts[0]).toContain(`after=${position}`);
+    expect(attempts).toEqual([attempts[0], attempts[0]]);
+    expect(screen.getByText("Live")).toBeVisible();
+    await tick(45_000);
+    expect(signal?.aborted).toBe(false);
+    expect(attempts).toHaveLength(2);
+    view.unmount();
+    await tick(30_000);
+    expect(attempts).toHaveLength(2);
+  } finally {
+    vi.useRealTimers();
+  }
 });
 
 it("reconnects after a draining server returns 503 and keeps the snapshot cursor", async () => {
@@ -274,10 +364,19 @@ it.each(["viewer", "member", "admin", "owner"])("uses the effective %s role for 
   show();
   expect(await screen.findByText("Live")).toBeVisible();
   const manage = role === "admin" || role === "owner";
-  expect(!!screen.queryByText("People")).toBe(manage);
-  expect(!!screen.queryByText("Invitations")).toBe(manage);
+  expect(!!screen.queryByText("Create department")).toBe(manage);
+  expect(screen.queryByText("People with access")).toBeNull();
+  expect(screen.queryByText("Invitations")).toBeNull();
   expect(!!screen.queryByText("Workspace settings")).toBe(manage);
   expect(!!screen.queryByText("Create work")).toBe(role !== "viewer");
+  if (manage) {
+    await userEvent.setup().click(screen.getByRole("button", { name: "Workspace settings" }));
+    const settings = within(screen.getByRole("dialog"));
+    expect(settings.getByText("People with access")).toBeVisible();
+    expect(settings.getByText("Taylor")).toBeVisible();
+    expect(settings.queryByText("Former")).toBeNull();
+    expect(settings.getByRole("button", { name: "Invitations" })).toBeVisible();
+  }
 });
 
 it("keeps the original settings revision", async () => {
@@ -437,6 +536,7 @@ it.each(["admin","owner"])("allows %s to manage only the invitation roles they c
   role=effective;
   const user=userEvent.setup();
   show();
+  await user.click(await screen.findByRole("button",{name:"Workspace settings"}));
   await user.click(await screen.findByRole("button",{name:"Invitations"}));
   const dialog = within(screen.getByRole("dialog"));
   expect(!!dialog.queryByRole("option",{name:"Admin"})).toBe(role==="owner");
@@ -454,12 +554,83 @@ function enableSharing() {
   useAuthStore.setState({user:{...profile,capabilities:{...profile.capabilities!,enabled_features:["assistant:workspaces","assistant:guild","assistant:nyxagent-engine"]}}});
 }
 
+function emptyWorkspace() {
+  const request = globalThis.__nyxidAssistantHttpMock!;
+  globalThis.__nyxidAssistantHttpMock = (args) =>
+    /view=(work|agents)&/.test(args.endpoint) ? Response.json({ items: [], as_of: position }) : request(args);
+}
+
+it.each(["owner", "admin", "member", "viewer"])("explains the next step on an empty board for a %s", async (effective) => {
+  role = effective;
+  enableSharing();
+  emptyWorkspace();
+  show();
+  expect(await screen.findByText("No work items yet.")).toBeVisible();
+  if (role === "owner" || role === "admin") {
+    expect(await screen.findByRole("button", { name: "Turn on agents" })).toBeEnabled();
+    expect(screen.getByText(/so people can share their NyxBot/)).toBeVisible();
+  } else {
+    expect(await screen.findByText(/Ask a workspace administrator/)).toBeVisible();
+    expect(screen.queryByRole("button", { name: "Turn on agents" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Share my agent" })).toBeNull();
+  }
+  expect(actions).toHaveLength(0);
+});
+
+it.each(["member", "owner"])("guides a %s through an empty assignment picker without submitting the work", async (effective) => {
+  role = effective;
+  enableSharing();
+  emptyWorkspace();
+  planning = { originator: member };
+  location.item = item;
+  const user = userEvent.setup();
+  show();
+  await user.click(await screen.findByRole("button", { name: "Assign work" }));
+  const picker = within(screen.getByRole("dialog"));
+  expect(picker.queryByText("No available agents on this page.")).toBeNull();
+  if (role === "member") {
+    expect(picker.getByText(/Ask a workspace administrator to turn on agents/)).toBeVisible();
+    expect(picker.queryByRole("button", { name: "Turn on agents" })).toBeNull();
+    return;
+  }
+  await user.click(picker.getByRole("button", { name: "Turn on agents" }));
+  const confirm = within(screen.getByRole("dialog", { name: "Turn on agents" }));
+  expect(confirm.getByText(/Each person still chooses/)).toBeVisible();
+  expect(actions).toHaveLength(0);
+  worker = true;
+  await user.click(confirm.getByRole("button", { name: "Turn on agents" }));
+  expect(await picker.findByRole("button", { name: "Share my agent" })).toBeVisible();
+  expect(actions).toEqual([{ kind: "connect_nyxid" }]);
+  expect(picker.getByRole("button", { name: "Assign work" })).toBeDisabled();
+});
+
+it.each([true, false])("replaces setup with an account explanation when flags are off (stale flags %s)", async (stale) => {
+  role = "admin";
+  if (stale) enableSharing();
+  emptyWorkspace();
+  const user = userEvent.setup();
+  show();
+  if (stale) {
+    response = 403;
+    refusal = "agents_disabled";
+    await user.click(await screen.findByRole("button", { name: "Turn on agents" }));
+    await user.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Turn on agents" }));
+  }
+  expect(await screen.findByText(/Agent sharing isn’t enabled for your account/)).toBeVisible();
+  expect(screen.queryByRole("button", { name: "Turn on agents" })).toBeNull();
+  await user.click(screen.getByRole("button", { name: "Create work" }));
+  const picker = within(screen.getByRole("dialog"));
+  expect(picker.getByText(/Agent sharing isn’t enabled for your account/)).toBeVisible();
+  expect(picker.queryByRole("button", { name: "Turn on agents" })).toBeNull();
+  expect(actions).toHaveLength(stale ? 1 : 0);
+});
+
 it("only offers the current person's live agents for sharing", async () => {
   worker = true;
   enableSharing();
   const user = userEvent.setup();
   show();
-  expect(screen.queryByText("Connect NyxID")).toBeNull();
+  expect(screen.queryByText("Turn on agents")).toBeNull();
   await user.click(await screen.findByRole("button",{name:"Share my agent"}));
   const dialog=within(screen.getByRole("dialog"));
   const own=await dialog.findByRole("button",{name:/Writer/});
@@ -469,22 +640,22 @@ it("only offers the current person's live agents for sharing", async () => {
   expect(screen.getByText(/You pay for its runs/)).toBeVisible();
 });
 
-it.each(["admin","member"])("requires explicit admin confirmation to connect NyxID as a %s", async (effective) => {
+it.each(["admin","member"])("requires explicit admin confirmation to turn on agents as a %s", async (effective) => {
   role = effective;
   enableSharing();
   const user = userEvent.setup();
   show();
   await screen.findByText("Live");
   if (role === "member") {
-    expect(await screen.findByText(/Ask a workspace administrator to connect/)).toBeVisible();
-    expect(screen.queryByText("Connect NyxID")).toBeNull();
+    expect(await screen.findByText(/Ask a workspace administrator to turn on agents/)).toBeVisible();
+    expect(screen.queryByText("Turn on agents")).toBeNull();
     return;
   }
-  await user.click(await screen.findByRole("button", {name:"Connect NyxID"}));
+  await user.click(await screen.findByRole("button", {name:"Turn on agents"}));
   const dialog = within(screen.getByRole("dialog"));
   expect(dialog.getByText(/Each person still chooses/)).toBeVisible();
   expect(actions).toHaveLength(0);
-  await user.click(dialog.getByRole("button", {name:"Connect NyxID"}));
+  await user.click(dialog.getByRole("button", {name:"Turn on agents"}));
   await waitFor(() => expect(actions).toEqual([{kind:"connect_nyxid"}]));
 });
 
@@ -527,4 +698,290 @@ it("filters owner-only agents and shows the payer for a personal or external wor
   expect(dialog.getByRole("option", {name:/Translator.*Other product/})).toBeVisible();
   await user.selectOptions(dialog.getByLabelText("Assign to"), agent.id);
   expect(dialog.getByText(/You pay for this agent/)).toBeVisible();
+});
+
+it.each(["viewer", "member"])("shows departments and shared agents as plain text without management controls to a %s", async (effective) => {
+  departments = [department, second, archived];
+  role = effective;
+  const user = userEvent.setup();
+  show();
+  for (const d of departments) await user.click(await screen.findByText(d.name));
+  expect(screen.getAllByText(department.description)).toHaveLength(3);
+  for (const d of departments) {
+    const row = within(screen.getByText(d.name).closest("details")!);
+    expect(row.getByRole("list")).toHaveTextContent("PixelEditor");
+  }
+  expect(screen.queryByRole("img")).toBeNull();
+  expect(screen.queryByRole("button", { name: /Create department|Edit|Archive/ })).toBeNull();
+});
+
+it("creates a department with only agents to choose as lead and workers", async () => {
+  role = "admin";
+  const user = userEvent.setup();
+  show();
+  await user.click(await screen.findByRole("button", { name: "Create department" }));
+  const dialog = within(screen.getByRole("dialog"));
+  const create = dialog.getByRole("button", { name: "Create department" });
+  expect(create).toBeDisabled();
+  await user.type(dialog.getByLabelText("Department name"), "Design");
+  await user.type(dialog.getByLabelText("Description (optional)"), "Cover art");
+  await user.selectOptions(dialog.getByLabelText("Department lead"), pixel.id);
+  expect(dialog.queryByText(/Taylor|Former/)).toBeNull();
+  expect(dialog.getByRole("checkbox", { name: /Pixel/ })).toBeChecked();
+  expect(dialog.getByRole("checkbox", { name: /Pixel/ })).toBeDisabled();
+  await user.click(dialog.getByRole("checkbox", { name: /Editor/ }));
+  await user.selectOptions(dialog.getByLabelText("Who chooses the worker?"), "open");
+  await user.click(create);
+  await waitFor(() => expect(actions).toEqual([{ kind: "create_department",
+    fields: { name: "Design", description: "Cover art", leader: pixel.id, members: [agent.id], routing: "open" } }]));
+});
+
+async function openDepartment(button = "Edit") {
+  role = "owner";
+  departments = [department, archived];
+  const user = userEvent.setup();
+  show();
+  await user.click(await screen.findByText(archived.name));
+  const closed = within(screen.getByText(archived.name).closest("details")!);
+  expect(closed.queryByRole("button", { name: "Edit" })).toBeNull();
+  expect(closed.queryByRole("button", { name: "Archive" })).toBeNull();
+  await user.click(screen.getByText(department.name));
+  await user.click(screen.getByRole("button", { name: button }));
+  return { user, dialog: within(screen.getByRole("dialog")) };
+}
+
+it("changes lead, retains the former lead until removed, and edits only changed fields", async () => {
+  const { user, dialog } = await openDepartment();
+  await user.selectOptions(dialog.getByLabelText("Department lead"), agent.id);
+  const previous = dialog.getByRole("checkbox", { name: /Pixel/ });
+  expect(previous).toBeChecked();
+  await user.click(previous);
+  await user.clear(dialog.getByLabelText("Description (optional)"));
+  await user.click(dialog.getByRole("button", { name: "Save" }));
+  await waitFor(() => expect(actions).toEqual([{ kind: "edit_department", department: department.id, revision: 7,
+    fields: { leader: agent.id, members: [], description: "" } }]));
+});
+
+it.each(["Edit", "Archive"])("blocks a stale %s after a live update without replacing the draft", async (button) => {
+  const { user, dialog } = await openDepartment(button);
+  if (button === "Edit") await user.type(dialog.getByLabelText("Department name"), " team");
+  departments = [{ ...department, revision: 8, name: "Changed elsewhere" }];
+  act(() => event("changed", next));
+  expect(await dialog.findByRole("alert")).toHaveTextContent("This department changed");
+  if (button === "Edit") expect(dialog.getByLabelText("Department name")).toHaveValue("Editorial team");
+  expect(dialog.getByRole("button", { name: button === "Edit" ? "Save" : "Archive department" })).toBeDisabled();
+  expect(actions).toHaveLength(0);
+  await user.click(dialog.getByRole("button", { name: "Back" }));
+  await user.click(screen.getByRole("button", { name: "Edit" }));
+  expect(screen.getByLabelText("Department name")).toHaveValue("Changed elsewhere");
+});
+
+it("refreshes on a 412 and never applies an old edit to the new revision", async () => {
+  const { user, dialog } = await openDepartment();
+  await user.type(dialog.getByLabelText("Department name"), " team");
+  departments = [{ ...department, revision: 9 }];
+  response = 412;
+  await user.click(dialog.getByRole("button", { name: "Save" }));
+  expect(await dialog.findByRole("alert")).toHaveTextContent("This department changed");
+  await waitFor(() => expect(seen.filter((url) => url.includes("view=departments"))).toHaveLength(2));
+  expect(dialog.getByRole("button", { name: "Save" })).toBeDisabled();
+  expect(actions).toEqual([{ kind: "edit_department", department: department.id, revision: 7, fields: { name: "Editorial team" } }]);
+});
+
+it("confirms archive by revision and reuses the key after an uncertain result", async () => {
+  const { user, dialog } = await openDepartment("Archive");
+  expect(dialog.getByText(/Queued work waits/)).toBeVisible();
+  expect(actions).toHaveLength(0);
+  response = 503;
+  const confirm = dialog.getByRole("button", { name: "Archive department" });
+  await user.click(confirm);
+  expect(await dialog.findByRole("alert")).toHaveTextContent("Workspaces cannot be reached");
+  response = 200;
+  await user.click(confirm);
+  await waitFor(() => expect(keys).toHaveLength(2));
+  expect(keys[1]).toBe(keys[0]);
+  expect(actions[0]).toEqual({ kind: "archive_department", department: department.id, revision: 7 });
+});
+
+it("removes the department editor if the receiver withdraws the role", async () => {
+  const { user, dialog } = await openDepartment();
+  await user.type(dialog.getByLabelText("Department name"), " team");
+  role = "viewer";
+  response = 403;
+  refusal = "refused";
+  await user.click(dialog.getByRole("button", { name: "Save" }));
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  expect(screen.queryByRole("button", { name: "Edit" })).toBeNull();
+  expect(screen.queryByRole("button", { name: "Create department" })).toBeNull();
+});
+
+it("keeps agents from unloaded pages when replacing the roster", async () => {
+  const request = globalThis.__nyxidAssistantHttpMock!;
+  const writer = { ...agent, name: "Writer", id: agent.id.slice(0, -1) + "2" };
+  globalThis.__nyxidAssistantHttpMock = (args) => args.endpoint.includes("view=agents")
+    ? Response.json({ items: [pixel, writer], next_cursor: "later" }) : request(args);
+  const { user, dialog } = await openDepartment();
+  expect(dialog.getByRole("button", { name: "Load more agents" })).toBeVisible();
+  expect(dialog.getByRole("checkbox", { name: /Agent/ })).toBeChecked();
+  await user.click(dialog.getByRole("checkbox", { name: /Writer/ }));
+  await user.click(dialog.getByRole("button", { name: "Save" }));
+  await waitFor(() => expect(actions).toEqual([{ kind: "edit_department", department: department.id, revision: 7,
+    fields: { members: [agent.id, writer.id] } }]));
+});
+
+it.each([false, true])("keeps an old person lead outside the choices and only replaces people on confirmation (%s)", async (replace) => {
+  role = "owner";
+  departments = [{ ...department, leader: person, members: [person, editor] }];
+  const user = userEvent.setup();
+  show();
+  await user.click(await screen.findByText("Lead · A person"));
+  expect(screen.getByRole("list")).toHaveTextContent("Editor");
+  expect(screen.getByRole("list")).not.toHaveTextContent("Taylor");
+  await user.click(screen.getByRole("button", { name: "Edit" }));
+  const dialog = within(screen.getByRole("dialog"));
+  const save = dialog.getByRole("button", { name: "Save" });
+  expect(dialog.queryByText(/Taylor/)).toBeNull();
+  await user.clear(dialog.getByLabelText("Description (optional)"));
+  if (replace) {
+    await user.selectOptions(dialog.getByLabelText("Department lead"), pixel.id);
+    expect(save).toBeDisabled();
+    await user.click(dialog.getByRole("checkbox", { name: /Replace people/ }));
+  }
+  await user.click(save);
+  await waitFor(() => expect(actions).toEqual([{ kind: "edit_department", department: department.id, revision: 7,
+    fields: replace ? { description: "", leader: pixel.id, members: [agent.id] } : { description: "" } }]));
+});
+
+it("reads historical work assigned to a person and lets an agent take over", async () => {
+  location.item = item;
+  planning = { originator: member, assignee: person };
+  const user = userEvent.setup();
+  show();
+  expect(await screen.findByText(/PR-42 · Queued · Taylor/)).toBeVisible();
+  await user.click(screen.getByRole("button", { name: "Reassign work" }));
+  const dialog = within(screen.getByRole("dialog"));
+  expect(dialog.queryByRole("option", { name: /Taylor/ })).toBeNull();
+  await user.selectOptions(dialog.getByLabelText("Assign to"), agent.id);
+  await user.click(dialog.getByRole("button", { name: "Reassign work" }));
+  await waitFor(() => expect(actions).toEqual([{ kind: "assign", item, assignee: agent.id }]));
+});
+
+it("leaves the board usable without management controls when the department read fails", async () => {
+  role = "owner";
+  const request = globalThis.__nyxidAssistantHttpMock!;
+  globalThis.__nyxidAssistantHttpMock = (args) => args.endpoint.includes("view=departments")
+    ? Response.json({ error: "unavailable" }, { status: 503 }) : request(args);
+  show();
+  expect(await screen.findByRole("alert")).toHaveTextContent("Some entries couldn’t be loaded.");
+  expect(screen.queryByText("Create department")).toBeNull();
+  expect(screen.getByText(entry.title)).toBeVisible();
+  expect(screen.getByRole("button", { name: "Create work" })).toBeEnabled();
+  globalThis.__nyxidAssistantHttpMock = request;
+  await userEvent.setup().click(screen.getByRole("button", { name: "Retry" }));
+  expect(await screen.findByText("No departments yet.")).toBeVisible();
+  expect(screen.getByRole("button", { name: "Create department" })).toBeEnabled();
+});
+
+it("blocks saving a new department when its chosen lead is archived", async () => {
+  role = "owner";
+  const user = userEvent.setup();
+  show();
+  await user.click(await screen.findByRole("button", { name: "Create department" }));
+  const dialog = within(screen.getByRole("dialog"));
+  await user.type(dialog.getByLabelText("Department name"), "Design");
+  await user.selectOptions(dialog.getByLabelText("Department lead"), pixel.id);
+  const create = dialog.getByRole("button", { name: "Create department" });
+  expect(create).toBeEnabled();
+  const request = globalThis.__nyxidAssistantHttpMock!;
+  globalThis.__nyxidAssistantHttpMock = (args) => args.endpoint.includes("view=agents")
+    ? Response.json({ items: [agent, { ...pixel, state: "archived" }] }) : request(args);
+  act(() => event("changed", next));
+  expect(await dialog.findByRole("alert")).toHaveTextContent("A selected agent is no longer available.");
+  expect(create).toBeDisabled();
+  expect(dialog.queryByRole("option", { name: "Pixel" })).toBeNull();
+  await user.selectOptions(dialog.getByLabelText("Department lead"), agent.id);
+  expect(create).toBeEnabled();
+  expect(actions).toHaveLength(0);
+});
+
+it("withholds department changes even from an owner in an archived workspace", async () => {
+  role = "owner";
+  departments = [department];
+  const request = globalThis.__nyxidAssistantHttpMock!;
+  globalThis.__nyxidAssistantHttpMock = (args) => args.endpoint.includes("view=workspace")
+    ? Response.json({ ...place, state: "archived" }) : request(args);
+  const user = userEvent.setup();
+  show();
+  await user.click(await screen.findByText(department.name));
+  expect(screen.queryByRole("button", { name: /Create department|Edit|Archive/ })).toBeNull();
+});
+
+it("does not submit an assignment after the chosen department is archived", async () => {
+  departments = [department];
+  planning = { originator: member };
+  location.item = item;
+  const user = userEvent.setup();
+  show();
+  await user.click(await screen.findByRole("button", { name: "Assign work" }));
+  const dialog = within(screen.getByRole("dialog"));
+  await user.selectOptions(dialog.getByLabelText("Assign to"), department.id);
+  const assign = dialog.getByRole("button", { name: "Assign work" });
+  expect(assign).toBeEnabled();
+  departments = [{ ...department, revision: 8, state: "archived" }];
+  act(() => event("changed", next));
+  expect(await dialog.findByRole("alert")).toHaveTextContent("The assignee is no longer available.");
+  expect(assign).toBeDisabled();
+  expect(actions).toHaveLength(0);
+});
+
+it("marks sparse and failed department pages and retries without submitting the form", async () => {
+  const request = globalThis.__nyxidAssistantHttpMock!;
+  let pages = 0;
+  globalThis.__nyxidAssistantHttpMock = (args) => {
+    if (!args.endpoint.includes("view=departments")) return request(args);
+    if (!args.endpoint.includes("cursor=more")) return Response.json({ items: [], next_cursor: "more" });
+    if (!pages++) return Response.json({ error: "unavailable" }, { status: 503 });
+    return Response.json({ items: [second] });
+  };
+  const user = userEvent.setup();
+  show();
+  await user.click(await screen.findByRole("button", { name: "Create work" }));
+  const dialog = within(screen.getByRole("dialog"));
+  await user.click(await dialog.findByRole("button", { name: "Load more departments" }));
+  expect(await dialog.findByRole("alert")).toHaveTextContent("Some entries couldn’t be loaded.");
+  await user.click(dialog.getByRole("button", { name: "Retry" }));
+  expect(await dialog.findByRole("option", { name: second.name })).toBeInTheDocument();
+  expect(actions).toHaveLength(0);
+  expect(pages).toBe(2);
+});
+
+it.each(["create", "assign", "decide", "route"])("offers departments only for a supported %s target", async (kind) => {
+  departments = [second, archived];
+  if (kind !== "create") location.item = item;
+  planning = { originator: member };
+  askKind = kind === "route" ? "routing" : "decision";
+  options = ["reassign"];
+  const user = userEvent.setup();
+  show();
+  const title = kind === "create" ? "Create work" : kind === "assign" ? "Assign work" : kind === "decide" ? "Make a decision" : "Choose a worker";
+  await user.click(await screen.findByRole("button", { name: title }));
+  const dialog = within(screen.getByRole("dialog"));
+  if (kind === "decide") await user.selectOptions(dialog.getByLabelText("Decision"), "reassign");
+  const picker = dialog.getByLabelText("Assign to") as HTMLSelectElement;
+  expect(Array.from(picker.options, (o) => o.value)).toEqual(kind === "route"
+    ? ["", agent.id, pixel.id] : ["", second.id, agent.id, pixel.id]);
+  if (kind === "route") {
+    expect(dialog.queryByRole("option", { name: second.name })).toBeNull();
+    return;
+  }
+  if (kind === "create") {
+    await user.type(dialog.getByLabelText("Title"), "Launch");
+    await user.type(dialog.getByLabelText("Goal"), "Cover");
+  }
+  expect(dialog.queryByRole("option", { name: archived.name })).toBeNull();
+  await user.selectOptions(dialog.getByLabelText("Assign to"), second.id);
+  expect(dialog.getByText(/first available/)).toBeVisible();
+  expect(dialog.getByText(/organization pays for its agents/)).toHaveTextContent("personal agent’s owner pays");
+  await user.click(dialog.getByRole("button", { name: title }));
+  await waitFor(() => expect(actions[0]).toMatchObject({ kind, assignee: second.id }));
 });

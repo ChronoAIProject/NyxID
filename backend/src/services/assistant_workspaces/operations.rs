@@ -11,7 +11,10 @@ use guild_client::contract::{
     },
     lifecycle::Status,
     operation::{Method, OPERATIONS, Repeat},
-    org::{CreateWorkspace, Lifecycle, Owner, Role, UpdateWorkspace},
+    org::{
+        CreateDepartment, CreateWorkspace, Lifecycle, Owner, Role, Routing, UpdateDepartment,
+        UpdateWorkspace,
+    },
     runtime::{AgentAccess, AgentOwner, AgentState, DeliveryState, Scope},
     work::{Assign, Close, CloseAs, CreateComment, CreateWorkItem, Hold, Resume, RunState},
 };
@@ -95,6 +98,7 @@ enum View {
     Workspace,
     Identity,
     Agents,
+    Departments,
     Connections,
     Members,
     Work,
@@ -138,10 +142,22 @@ enum Action {
         revision: Revision,
         access: Option<Access>,
     },
+    CreateDepartment {
+        fields: DepartmentFields,
+    },
+    EditDepartment {
+        department: DepartmentId,
+        revision: Revision,
+        fields: DepartmentFields,
+    },
+    ArchiveDepartment {
+        department: DepartmentId,
+        revision: Revision,
+    },
     Create {
         title: String,
         goal: String,
-        assignee: Option<AgentId>,
+        assignee: Option<Assignment>,
     },
     Comment {
         item: WorkItemId,
@@ -158,7 +174,7 @@ enum Action {
     },
     Assign {
         item: WorkItemId,
-        assignee: AgentId,
+        assignee: Assignment,
     },
     Start {
         item: WorkItemId,
@@ -170,7 +186,7 @@ enum Action {
     Decide {
         ask: AskId,
         choice: Choice,
-        assignee: Option<AgentId>,
+        assignee: Option<Assignment>,
     },
     ConnectNyxid {},
     CreateInvitation {
@@ -195,6 +211,80 @@ enum Action {
         item: WorkItemId,
         reason: String,
     },
+}
+
+// Keep the original string form. Contract IDs have disjoint, validated prefixes.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Assignment {
+    Agent(AgentId),
+    Department(DepartmentId),
+}
+
+impl From<Assignment> for Assignee {
+    fn from(value: Assignment) -> Self {
+        match value {
+            Assignment::Agent(id) => Self::Agent(id),
+            Assignment::Department(id) => Self::Department(id),
+        }
+    }
+}
+
+// Only the fields this page can change. Omitted fields survive an edit.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DepartmentFields {
+    name: Option<String>,
+    description: Option<String>,
+    leader: Option<AgentId>,
+    members: Option<Vec<AgentId>>,
+    routing: Option<Routing>,
+}
+
+impl DepartmentFields {
+    fn update(self) -> Result<UpdateDepartment> {
+        if self
+            .description
+            .as_ref()
+            .is_some_and(|s| s.chars().count() > 2000)
+            || self
+                .members
+                .as_ref()
+                .is_some_and(|members| members.len() > 200)
+            || self.routing == Some(Routing::Unknown)
+        {
+            return Err(Error::Invalid);
+        }
+        let update = UpdateDepartment {
+            name: self.name.map(|name| text(name, 100)).transpose()?,
+            description: self.description,
+            leader: self.leader.map(Party::Agent),
+            members: self
+                .members
+                .map(|ids| ids.into_iter().map(Party::Agent).collect()),
+            routing: self.routing,
+            ..Default::default()
+        };
+        if update == UpdateDepartment::default() {
+            return Err(Error::Invalid);
+        }
+        Ok(update)
+    }
+
+    fn create(self) -> Result<CreateDepartment> {
+        let fields = self.update()?;
+        Ok(CreateDepartment {
+            name: fields.name.ok_or(Error::Invalid)?,
+            description: fields.description.unwrap_or_default(),
+            leader: fields.leader.ok_or(Error::Invalid)?,
+            members: fields.members.unwrap_or_default(),
+            routing: fields.routing.ok_or(Error::Invalid)?,
+            instructions: String::new(),
+            max_concurrent_runs: None,
+            limits: Default::default(),
+            extensions: Default::default(),
+        })
+    }
 }
 
 // Positive projections only. Do not serialize resources, runtime URLs, key IDs,
@@ -259,9 +349,22 @@ struct Agent {
 }
 
 #[derive(Deserialize, Serialize)]
+struct Department {
+    id: DepartmentId,
+    revision: Revision,
+    name: String,
+    description: String,
+    leader: Party,
+    members: Vec<Party>,
+    routing: Routing,
+    state: Lifecycle,
+}
+
+#[derive(Deserialize, Serialize)]
 struct Member {
     id: MemberId,
     display_name: String,
+    active: bool,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -396,38 +499,50 @@ pub(super) struct Call {
     pub success: u16,
 }
 
-// All substitutions come from the contract's validated ID newtypes.
+pub(super) enum Resource<'a> {
+    Item(&'a WorkItemId),
+    Ask(&'a AskId),
+    Department(&'a DepartmentId),
+    Runtime(&'a RuntimeId),
+}
+
+// Only the configured base supplies the origin. The contract supplies the
+// path and each substituted segment is a validated ID of the required kind.
 pub(super) fn call(
     state: &AppState,
     name: &'static str,
     ws: Option<&WorkspaceId>,
-    item: Option<&WorkItemId>,
-    ask: Option<&AskId>,
+    resource: Option<Resource<'_>>,
 ) -> Result<Call> {
     let config = state.workspaces.as_ref().ok_or(Error::Refused)?;
     let op = OPERATIONS
         .iter()
         .find(|o| o.id == name)
         .ok_or(Error::Unavailable)?;
-    let mut path = op.path.to_owned();
-    if let Some(id) = ws {
-        path = path.replace("{workspace_id}", id.as_str());
-    }
-    if let Some(id) = item {
-        path = path.replace("{work_item_id}", id.as_str());
-    }
-    if let Some(id) = ask {
-        path = path.replace("{ask_id}", id.as_str());
-    }
-    let url = format!("{}{path}", config.base);
-    if path.contains('{') {
-        return Err(Error::Invalid);
+    let mut url = reqwest::Url::parse(&config.base).map_err(|_| Error::Unavailable)?;
+    {
+        let mut segments = url.path_segments_mut().map_err(|_| Error::Unavailable)?;
+        segments.pop_if_empty();
+        for part in op.path.trim_start_matches('/').split('/') {
+            segments.push(match (part, &resource) {
+                ("{workspace_id}", _) => ws.ok_or(Error::Invalid)?.as_str(),
+                ("{work_item_id}", Some(Resource::Item(id))) => id.as_str(),
+                ("{ask_id}", Some(Resource::Ask(id))) => id.as_str(),
+                ("{department_id}", Some(Resource::Department(id))) => id.as_str(),
+                ("{runtime_id}", Some(Resource::Runtime(id))) => id.as_str(),
+                _ if part.contains('{') => return Err(Error::Invalid),
+                _ => part,
+            });
+        }
     }
     // Fail closed on any change to the shared contract’s repeat requirements.
     let request = match (op.method, op.repeat) {
         (Method::Get, Repeat::Safe) => config.http.get(url),
         (Method::Post, Repeat::Key) => config.http.post(url),
-        (Method::Patch, Repeat::KeyAndRevision) if name == "updateWorkspace" => {
+        (Method::Put, Repeat::Natural) if name == "putConnection" => config.http.put(url),
+        (Method::Patch, Repeat::KeyAndRevision)
+            if matches!(name, "updateWorkspace" | "updateDepartment") =>
+        {
             config.http.patch(url)
         }
         _ => return Err(Error::Unavailable),
@@ -439,6 +554,16 @@ pub(super) fn call(
 }
 
 impl Call {
+    fn at_revision(mut self, revision: Revision) -> Result<Self> {
+        if !(1..=9_007_199_254_740_991).contains(&revision.0) {
+            return Err(Error::Invalid);
+        }
+        self.request = self
+            .request
+            .header(header::IF_MATCH, format!("\"{}\"", revision.0));
+        Ok(self)
+    }
+
     async fn send(self, state: &AppState, person: Person) -> Result<Vec<u8>> {
         self.send_with(person.bearer(state).await?).await
     }
@@ -641,6 +766,8 @@ pub(crate) async fn read(state: &AppState, person: Person, query: Read) -> Resul
         View::Identity => "getMe",
         View::Workspace => "getWorkspace",
         View::Agents => "listAgents",
+        View::Departments if item.is_none() => "listDepartments",
+        View::Departments => return Err(Error::Invalid),
         View::Members => "listMembers",
         View::Connections => "listConnections",
         View::Work | View::Parts => "listWorkItems",
@@ -650,7 +777,12 @@ pub(crate) async fn read(state: &AppState, person: Person, query: Read) -> Resul
         View::Messages => "listGuidance",
         View::Questions => "listAsks",
     };
-    let mut request = call(state, name, workspace.as_ref(), item.as_ref(), None)?;
+    let mut request = call(
+        state,
+        name,
+        workspace.as_ref(),
+        item.as_ref().map(Resource::Item),
+    )?;
     if !matches!(view, View::Identity | View::Workspace | View::Item) {
         request.request = request.request.query(&[("limit", PAGE_SIZE)]);
         if let Some(cursor) = cursor {
@@ -685,6 +817,7 @@ pub(crate) async fn read(state: &AppState, person: Person, query: Read) -> Resul
             value(place)
         }
         View::Agents => page::<Agent>(&bytes),
+        View::Departments => page::<Department>(&bytes),
         View::Members => page::<Member>(&bytes),
         View::Connections => page::<Connection>(&bytes),
         View::Work | View::Parts => page::<Item>(&bytes),
@@ -737,21 +870,12 @@ async fn leader(
         leader: Party,
         state: Lifecycle,
     }
-    let op = OPERATIONS
-        .iter()
-        .find(|o| {
-            o.id == "getDepartment" && matches!((o.method, o.repeat), (Method::Get, Repeat::Safe))
-        })
-        .ok_or(Error::Unavailable)?;
-    let config = state.workspaces.as_ref().ok_or(Error::Refused)?;
-    let path = op
-        .path
-        .replace("{workspace_id}", ws.as_str())
-        .replace("{department_id}", id.as_str());
-    let bytes = Call {
-        request: config.http.get(format!("{}{path}", config.base)),
-        success: op.success(),
-    }
+    let bytes = call(
+        state,
+        "getDepartment",
+        Some(ws),
+        Some(Resource::Department(id)),
+    )?
     .send(state, person)
     .await?;
     let department: Department = parse(&bytes)?;
@@ -768,7 +892,7 @@ async fn parent_open(
     struct Parent {
         status: Status,
     }
-    let bytes = call(state, "getWorkItem", Some(ws), Some(id), None)?
+    let bytes = call(state, "getWorkItem", Some(ws), Some(Resource::Item(id)))?
         .send(state, person)
         .await?;
     Ok(matches!(
@@ -806,21 +930,55 @@ pub(crate) async fn change(state: &AppState, person: Person, change: Change) -> 
             return invitations::change(state, person, ws.ok_or(Error::Invalid)?, key, action)
                 .await;
         }
+        Action::CreateDepartment { fields } => (
+            call(state, "createDepartment", ws, None)?,
+            value(fields.create()?)?,
+        ),
+        Action::EditDepartment {
+            department,
+            revision,
+            fields,
+        } => (
+            call(
+                state,
+                "updateDepartment",
+                ws,
+                Some(Resource::Department(&department)),
+            )?
+            .at_revision(revision)?,
+            value(fields.update()?)?,
+        ),
+        Action::ArchiveDepartment {
+            department,
+            revision,
+        } => (
+            call(
+                state,
+                "updateDepartment",
+                ws,
+                Some(Resource::Department(&department)),
+            )?
+            .at_revision(revision)?,
+            value(UpdateDepartment {
+                state: Some(Lifecycle::Archived),
+                ..Default::default()
+            })?,
+        ),
         Action::Start { item } => {
-            let mut start = call(state, "startWorkItem", ws, Some(&item), None)?;
+            let mut start = call(state, "startWorkItem", ws, Some(Resource::Item(&item)))?;
             start.request = start.request.header("Idempotency-Key", key.to_string());
             start.send(state, person).await?;
             return Ok(json!({"ok":true}));
         }
         Action::Assign { item, assignee } => (
-            call(state, "assignWorkItem", ws, Some(&item), None)?,
+            call(state, "assignWorkItem", ws, Some(Resource::Item(&item)))?,
             value(Assign {
-                assignee: Some(Assignee::Agent(assignee)),
+                assignee: Some(assignee.into()),
                 note: String::new(),
             })?,
         ),
         Action::Route { ask, assignee } => (
-            call(state, "answerAsk", ws, None, Some(&ask))?,
+            call(state, "answerAsk", ws, Some(Resource::Ask(&ask)))?,
             value(AnswerAsk {
                 answer: Answer::Routing {
                     assignee: Party::Agent(assignee),
@@ -840,11 +998,11 @@ pub(crate) async fn change(state: &AppState, person: Person, change: Change) -> 
                 return Err(Error::Invalid);
             }
             (
-                call(state, "answerAsk", ws, None, Some(&ask))?,
+                call(state, "answerAsk", ws, Some(Resource::Ask(&ask)))?,
                 value(AnswerAsk {
                     answer: Answer::Decision {
                         choice,
-                        assignee: assignee.map(Assignee::Agent),
+                        assignee: assignee.map(Into::into),
                         note: String::new(),
                     },
                     usage: None,
@@ -881,20 +1039,14 @@ pub(crate) async fn change(state: &AppState, person: Person, change: Change) -> 
             if let Some(access) = access {
                 body["organization_access"] = value(access)?;
             }
-            (call(state, "createWorkspace", None, None, None)?, body)
+            (call(state, "createWorkspace", None, None)?, body)
         }
         Action::Settings {
             name,
             revision,
             access,
         } => {
-            if !(1..=9_007_199_254_740_991).contains(&revision.0) {
-                return Err(Error::Invalid);
-            }
-            let mut request = call(state, "updateWorkspace", ws, None, None)?;
-            request.request = request
-                .request
-                .header(header::IF_MATCH, format!("\"{}\"", revision.0));
+            let request = call(state, "updateWorkspace", ws, None)?.at_revision(revision)?;
             let mut body = value(UpdateWorkspace {
                 name: Some(text(name, 100)?),
                 ..Default::default()
@@ -911,16 +1063,16 @@ pub(crate) async fn change(state: &AppState, person: Person, change: Change) -> 
         } => {
             let body: CreateWorkItem = serde_json::from_value(json!({
                 "title": text(title, 200)?, "goal": text(goal, 20000)?,
-                "assignee": assignee.map(Assignee::Agent),
+                "assignee": assignee.map(Assignee::from),
             }))
             .map_err(|_| Error::Invalid)?;
-            (call(state, "createWorkItem", ws, None, None)?, value(body)?)
+            (call(state, "createWorkItem", ws, None)?, value(body)?)
         }
         Action::Comment {
             item,
             text: message,
         } => (
-            call(state, "createComment", ws, Some(&item), None)?,
+            call(state, "createComment", ws, Some(Resource::Item(&item)))?,
             value(CreateComment {
                 text: text(message, 20000)?,
                 reply_to: None,
@@ -928,7 +1080,7 @@ pub(crate) async fn change(state: &AppState, person: Person, change: Change) -> 
             })?,
         ),
         Action::Resume { item, run } => {
-            let bytes = call(state, "getWorkItem", ws, Some(&item), None)?
+            let bytes = call(state, "getWorkItem", ws, Some(Resource::Item(&item)))?
                 .send(state, person)
                 .await?;
             let current = detail(state, ws.ok_or(Error::Invalid)?, &item, &bytes).await?;
@@ -936,7 +1088,7 @@ pub(crate) async fn change(state: &AppState, person: Person, change: Change) -> 
                 return Err(Error::Changed);
             }
             (
-                call(state, "resumeWorkItem", ws, Some(&item), None)?,
+                call(state, "resumeWorkItem", ws, Some(Resource::Item(&item)))?,
                 value(Resume {
                     run_id: Some(run),
                     note: String::new(),
@@ -944,14 +1096,14 @@ pub(crate) async fn change(state: &AppState, person: Person, change: Change) -> 
             )
         }
         Action::Cancel { item, reason } => (
-            call(state, "closeWorkItem", ws, Some(&item), None)?,
+            call(state, "closeWorkItem", ws, Some(Resource::Item(&item)))?,
             value(Close {
                 outcome: CloseAs::Canceled,
                 reason: text(reason, 2000)?,
             })?,
         ),
         Action::Answer { ask, text: message } => (
-            call(state, "answerAsk", ws, None, Some(&ask))?,
+            call(state, "answerAsk", ws, Some(Resource::Ask(&ask)))?,
             value(AnswerAsk {
                 answer: Answer::Question {
                     text: text(message, 20000)?,
@@ -975,7 +1127,7 @@ pub(crate) async fn change(state: &AppState, person: Person, change: Change) -> 
                 text(feedback, 20000)?
             };
             (
-                call(state, "answerAsk", ws, None, Some(&ask))?,
+                call(state, "answerAsk", ws, Some(Resource::Ask(&ask)))?,
                 value(AnswerAsk {
                     answer: Answer::Review { verdict, feedback },
                     usage: None,

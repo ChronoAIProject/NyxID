@@ -4,7 +4,7 @@ import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { GuildAgentDialog } from "./guild-agent-dialog";
 import { useFeature } from "@/hooks/use-feature-flag";
-import { accountKey, guard, useWorkspaceChange, type Board } from "@/hooks/use-assistant-workspaces";
+import { accountKey, guard, type useWorkspaceChange, type Board } from "@/hooks/use-assistant-workspaces";
 import { translateUi as t } from "@/i18n/use-ui-translation";
 import { ApiError } from "@/lib/api-error";
 import { nyxBotApi } from "@/lib/assistant/nyxbot-api";
@@ -18,9 +18,11 @@ type Props = {
   manage: boolean;
   connections: ReturnType<typeof schema.connection.parse>[];
   complete: boolean;
+  connect: ReturnType<typeof useWorkspaceChange>;
+  empty: boolean;
 };
 
-export function PersonalWorkspaceAgents({ board, workspace, manage, connections, complete }: Props) {
+export function PersonalWorkspaceAgents({ board, workspace, manage, connections, complete, connect, empty }: Props) {
   const enabled = useFeature(FEATURE_FLAG.ASSISTANT_GUILD);
   const engine = useFeature(FEATURE_FLAG.NYXAGENT_ENGINE);
   const [open, setOpen] = useState(false);
@@ -31,23 +33,31 @@ export function PersonalWorkspaceAgents({ board, workspace, manage, connections,
     enabled: enabled && engine && open, retry: false, gcTime: 0,
     refetchOnWindowFocus: false, refetchOnReconnect: false,
   });
-  if (!enabled || !engine) return null;
+  const disabled = !enabled || !engine ||
+    (connect.error instanceof ApiError && connect.error.errorResponse.error === "agents_disabled");
+  if (disabled) return empty || connect.isError ? <p className="type-secondary text-text-secondary">
+    {t("Agent sharing isn’t enabled for your account. Ask a NyxID administrator to enable it.")}
+  </p> : null;
   const candidates = own.data?.agents.filter((agent) =>
     agent.status !== "destroyed" && !agent.share_role && agent.owner_kind !== "org" &&
     (!agent.owner_id || agent.owner_id === board.user));
   const connection = connections.find((c) => c.runtime_id === workspace.nyxid_runtime);
   const ready = connection && ["healthy","retrying"].includes(connection.delivery_state) &&
     ["agents_manage","work_perform","work_create"].every((scope) => connection.scopes.includes(scope));
-  const reason = workspace.spend_unit !== "credit" ? t("This workspace does not use credits.")
+  const reason = !workspace.nyxid_runtime ? t("Agent sharing is unavailable in this workspace.")
+    : workspace.spend_unit !== "credit" ? t("This workspace does not use credits.")
     : !connection && !complete ? t("Load the remaining connections to check sharing.")
-    : manage ? t("Check the NyxID connection and its permissions before sharing.")
-    : t("Ask a workspace administrator to connect NyxID before sharing.");
+    : manage ? t("Check the workspace’s agent permissions before sharing.")
+    : t("Ask a workspace administrator to turn on agents.");
   if (workspace.spend_unit === "credit" && workspace.nyxid_runtime && manage && complete && !connection) {
-    return <ConnectNyxid board={board} name={workspace.name} />;
+    return <TurnOnAgents connect={connect} name={workspace.name} />;
   }
   return <div className="mb-3 space-y-2">
     {ready && workspace.spend_unit === "credit"
-      ? <Button size="sm" onClick={() => setOpen(true)}>{t("Share my agent")}</Button>
+      ? <>
+        {empty && <p className="type-secondary text-text-secondary">{t("Share your NyxBot or a personal specialist to give it work here.")}</p>}
+        <Button size="sm" onClick={() => setOpen(true)}>{t("Share my agent")}</Button>
+      </>
       : <p className="type-secondary text-text-secondary">{reason}</p>}
     <Dialog open={open} onOpenChange={setOpen}>
       <DialogContent>
@@ -73,28 +83,27 @@ export function PersonalWorkspaceAgents({ board, workspace, manage, connections,
   </div>;
 }
 
-function ConnectNyxid({ board, name }: { board: Board; name: string }) {
+function TurnOnAgents({ connect, name }: { connect: Props["connect"]; name: string }) {
   const [open, setOpen] = useState(false);
-  const connect = useWorkspaceChange(board);
   const status = connect.error instanceof ApiError ? connect.error.status : undefined;
   const error = status === 403 ? t("You don’t have access to this workspace or action.")
-    : status === 409 ? t("Check the NyxID connection and its permissions before sharing.")
+    : status === 409 ? t("Check the workspace’s agent permissions before sharing.")
     : t("Workspaces cannot be reached right now");
   return <div className="mb-3 space-y-2">
-    <p className="type-secondary text-text-secondary">{t("Connect NyxID to let members share their agents.")}</p>
-    <Button size="sm" onClick={() => { connect.reset(); setOpen(true); }}>{t("Connect NyxID")}</Button>
+    <p className="type-secondary text-text-secondary">{t("Turn on agents so people can share their NyxBot or specialists and give them work here.")}</p>
+    <Button size="sm" onClick={() => { connect.reset(); setOpen(true); }}>{t("Turn on agents")}</Button>
     <Dialog open={open} onOpenChange={(next) => { if (!connect.isPending) setOpen(next); }}>
       <DialogContent>
         <DialogHeader>
-          <DialogTitle>{t("Connect NyxID")}</DialogTitle>
-          <DialogDescription>{t("Allow NyxID to see the directory for {{workspace}}, manage its own agents, create work and act on their assignments. Each person still chooses which agents to share.", { workspace: name })}</DialogDescription>
+          <DialogTitle>{t("Turn on agents")}</DialogTitle>
+          <DialogDescription>{t("NyxID will be able to read the directory for {{workspace}}, manage its own agents, create work and carry out assignments. Each person still chooses which agents to share.", { workspace: name })}</DialogDescription>
         </DialogHeader>
         {connect.isError && <p role="alert" className="type-secondary text-destructive">{error}</p>}
         <div className="flex justify-end gap-2">
           <Button disabled={connect.isPending} variant="ghost" onClick={() => setOpen(false)}>{t("Back")}</Button>
           <Button disabled={connect.isPending} variant="primary"
             onClick={() => connect.mutate({ kind: "connect_nyxid" }, { onSuccess: () => setOpen(false) })}>
-            {t("Connect NyxID")}
+            {t("Turn on agents")}
           </Button>
         </div>
       </DialogContent>

@@ -74,13 +74,39 @@ Reads start with the board snapshot position. The browser reconnects after
 undecodable frame or expired cursor triggers a fresh read.
 The page receives no upstream event bodies and does no periodic list reads.
 
+### Departments
+
+The `members` view includes the active flag so names stay readable in
+historical work without listing removed people under People with access.
+
+The paged `departments` view exposes only ID, revision, name, description,
+lead, roster, routing and state. Historical person references remain
+readable. The receiver checks the effective role on every change.
+Only an admin or owner can manage departments in an active workspace.
+
+`create_department` takes `fields` with a name (1–100 characters), description
+(up to 2,000), `leader`, up to 200 other `members` and `routing`. Both
+`leader` and each entry in `members` must be agent IDs. The server wraps
+each ID as an agent reference. The lead belongs automatically. With
+`leader` routing the lead chooses a worker. With `open` routing the first
+eligible worker to claim the work takes it. `edit_department` sends only
+changed fields. A supplied roster replaces all entries except the lead.
+`archive_department` changes only the state. Runs continue and queued work
+waits for a decision. Archived departments receive no new assignments.
+
+Edit and archive take `department` and the original `revision`. A mismatch
+returns 412. Each write uses the person's credential and one idempotency key.
+Creation, assignment and decision reassignment accept an agent or department
+ID in `assignee`. The receiver associates work with the selected department.
+A routing answer names an individual agent. No assignment accepts a person ID.
+
 ### Planning and invitations
 
 The server forwards assignment, start and answers to the receiver as the
 person. Agent rows include access and ownership. Item detail resolves the
 active department leader and, for failed child work, whether its parent is
 still open. These facts guide the controls. The receiver checks authority,
-the current status, the chosen agent and the options of an open decision.
+the current status, the chosen assignee and the options of an open decision.
 Starting failed work requires a receiver supporting that transition.
 An unsupported transition leaves the item intact.
 
@@ -184,14 +210,16 @@ approval above can bypass the `changes` floor. Recheck ownership, consent,
 limits and the current parent lease before each child. If any action needs a
 card, fail the run visibly before taking the action and leave no open card.
 
-### Connecting NyxID
+### Turning on agents
 
 An administrator or owner can explicitly connect the configured NyxID
 runtime before anyone shares an agent. The page requests only
 `agents_manage`, `work_perform` and `work_create`. It explains these
 permissions separately from personal sharing consent. The server checks
 the worker flag, engine and readiness, scans connections with the person's
-token and declines to edit an existing connection. The receiver enforces
+token and declines to edit an existing connection. A disabled worker or
+engine flag for the person gives 403 `agents_disabled` before any receiver
+call. Other access refusals retain their usual error. The receiver enforces
 administrative rights. Its PUT is an upsert without a conditional-create
 option. Administrators should avoid concurrent setup of the same runtime.
 
