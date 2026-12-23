@@ -854,6 +854,7 @@ async fn stale_evidence_never_deletes_an_effective_operation_body() {
 #[test]
 fn approval_refuses_non_owner_guest_and_non_orchestrator() {
     let mut chat = crate::services::assistant_acknowledgement_service::ChatAuthority {
+        guild: None,
         key_version: 0,
         turn_usage: None,
         voice_parent_conversation_id: None,

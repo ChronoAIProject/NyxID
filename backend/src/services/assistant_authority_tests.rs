@@ -358,6 +358,7 @@ pub(crate) async fn chat_for_row(
 
 fn orchestrator_chat() -> acks::ChatAuthority {
     acks::ChatAuthority {
+        guild: None,
         key_version: 0,
         turn_usage: None,
         voice_parent_conversation_id: None,

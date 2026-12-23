@@ -1548,7 +1548,7 @@ async fn server_run(cli: Cli) {
     let _orphan_sweep_worker =
         services::personal_erasure_orphan_sweep::jobs::spawn_worker(state.clone());
     let _personal_erasure_worker = services::personal_erasure_service::spawn_worker(state.clone());
-    services::guild::spawn(state.clone());
+    services::guild::spawn(state.clone(), std::sync::Arc::new(handlers::guild::Engine));
     services::telemetry_erasure_service::spawn_worker(state.db.clone(), erasure_clients);
     services::skill_template_catalog_service::spawn_worker(
         services::transaction_service::durable_database(&state.db),

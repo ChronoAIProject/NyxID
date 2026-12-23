@@ -4385,6 +4385,7 @@ mod tests {
             mfa_enabled: None,
             assistant_turn_fence: Some(Box::new(
                 crate::services::assistant_acknowledgement_service::AssistantTurnFence {
+                    guild: None,
                     channel_adapter_origin: None,
                     invocation_id: None,
                     invocation_controlled: false,
@@ -4473,6 +4474,7 @@ mod tests {
             mfa_enabled: None,
             assistant_turn_fence: Some(Box::new(
                 crate::services::assistant_acknowledgement_service::AssistantTurnFence {
+                    guild: None,
                     channel_adapter_origin: None,
                     invocation_id: None,
                     invocation_controlled: false,
@@ -4655,6 +4657,7 @@ mod tests {
         let mut user = test_auth_user(AuthMethod::ApiKey, "proxy");
         user.assistant_turn_fence = Some(Box::new(
             crate::services::assistant_acknowledgement_service::AssistantTurnFence {
+                guild: None,
                 channel_adapter_origin: None,
                 invocation_id: None,
                 invocation_controlled: false,
@@ -4763,6 +4766,7 @@ mod tests {
     #[test]
     fn conversation_fence_requires_a_live_non_stopped_turn() {
         let base = crate::services::assistant_acknowledgement_service::AssistantTurnFence {
+            guild: None,
             channel_adapter_origin: None,
             invocation_id: None,
             invocation_controlled: false,
@@ -5670,6 +5674,7 @@ mod tests {
             let mut original = test_auth_user(AuthMethod::ApiKey, "proxy");
             original.assistant_turn_fence = Some(Box::new(
                 crate::services::assistant_acknowledgement_service::AssistantTurnFence {
+                    guild: None,
                     channel_adapter_origin: None,
                     invocation_id: None,
                     invocation_controlled: false,

@@ -37,14 +37,16 @@ it("requires consent before sharing and starts a specialist with no tools", asyn
   api.get.mockResolvedValueOnce(off).mockResolvedValue(on);
   const user = userEvent.setup();
   mount();
-  await user.click(screen.getByRole("button", { name: "Guild sharing" }));
+  await user.click(screen.getByRole("button", { name: "Workspace sharing" }));
   const toggle = await screen.findByRole("switch");
   expect(toggle).not.toBeChecked();
   await user.click(toggle);
   expect(screen.getByText(/Ask every time still requires a card/)).toBeVisible();
   expect(screen.getByText(/You pay for its runs/)).toBeVisible();
-  expect(screen.getByRole("combobox", { name: "Guild tools" })).toHaveTextContent("Receive work only");
-  await user.type(screen.getByLabelText("Guild workspace ID"), workspace);
+  expect(screen.getByRole("dialog")).not.toHaveTextContent(/guild/i);
+  expect(screen.getByText(/The workspace keeps work history/)).toBeVisible();
+  expect(screen.getByRole("combobox", { name: "Workspace tools" })).toHaveTextContent("Receive work only");
+  await user.type(screen.getByLabelText("Workspace ID"), workspace);
   await user.click(screen.getByRole("button", { name: "Save changes" }));
   expect(api.write).not.toHaveBeenCalled();
   await confirmChanges();
@@ -55,10 +57,20 @@ it("withdraws the existing choice without sending a different workspace", async 
   api.get.mockResolvedValueOnce(on).mockResolvedValue(off);
   const user = userEvent.setup();
   mount();
-  await user.click(screen.getByRole("button", { name: "Guild sharing" }));
-  expect(await screen.findByLabelText("Guild workspace ID")).toHaveAttribute("readonly");
+  await user.click(screen.getByRole("button", { name: "Workspace sharing" }));
+  expect(await screen.findByLabelText("Workspace ID")).toHaveAttribute("readonly");
   await user.click(screen.getByRole("switch"));
   await user.click(screen.getByRole("button", { name: "Save changes" }));
   await confirmChanges();
   await waitFor(() => expect(api.write).toHaveBeenCalledWith(path, { method: "DELETE" }));
+});
+
+it("uses workspace wording even when the server returns an older error", async () => {
+  api.get.mockRejectedValueOnce(new Error("Guild could not verify sharing"));
+  const user = userEvent.setup();
+  mount();
+  expect(screen.getByText("Workspaces")).toBeVisible();
+  await user.click(screen.getByRole("button", { name: "Workspace sharing" }));
+  expect(await screen.findByText("Could not load workspace sharing settings. Try again.")).toBeVisible();
+  expect(screen.getByRole("dialog")).not.toHaveTextContent(/guild/i);
 });

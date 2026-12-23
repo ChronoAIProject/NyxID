@@ -11,7 +11,7 @@ use crate::{
     services::transaction_service,
 };
 
-use super::limits::RECEIPT_TTL;
+use super::{limits::RECEIPT_TTL, routing::Effect};
 
 pub(crate) async fn ensure_indexes(db: &Database) -> mongodb::error::Result<()> {
     let unique = |keys| {
@@ -23,6 +23,12 @@ pub(crate) async fn ensure_indexes(db: &Database) -> mongodb::error::Result<()> 
     db.collection::<Receipt>(COLLECTION_NAME)
         .create_indexes([
             unique(doc! { "event_id": 1 }),
+            IndexModel::builder()
+                .keys(doc! {"runtime_id":1,"workspace_id":1,"route.item":1,"sequence":1})
+                .build(),
+            IndexModel::builder()
+                .keys(doc! {"workspace_id":1,"route.run":1,"route.lost":1})
+                .build(),
             unique(doc! { "runtime_id": 1, "workspace_id": 1, "sequence": 1 }),
             IndexModel::builder()
                 .keys(doc! { "expires_at": 1 })
@@ -37,7 +43,7 @@ struct Batch {
     collection: Collection<Receipt>,
     rows: Vec<Receipt>,
     db: Database,
-    refresh: std::collections::HashSet<String>,
+    effects: Vec<Effect>,
 }
 
 /// Only a definite write race can restart the body. The transaction helper
@@ -52,25 +58,28 @@ fn raced(error: &AppError) -> bool {
                 !errors.is_empty() && errors.iter().all(|e| e.code == 11000)))
 }
 
-pub(super) async fn store(db: &Database, events: Vec<(Identity, bool)>) -> AppResult<()> {
+pub(super) async fn store(db: &Database, events: Vec<(Identity, Effect)>) -> AppResult<()> {
     let now = Utc::now();
+    let (rows, effects) = events
+        .into_iter()
+        .map(|(identity, mut effect)| {
+            (
+                Receipt {
+                    id: uuid::Uuid::new_v4().to_string(),
+                    identity,
+                    route: effect.route.take(),
+                    received_at: now,
+                    expires_at: now + RECEIPT_TTL,
+                },
+                effect,
+            )
+        })
+        .unzip();
     let batch = Batch {
         collection: db.collection(COLLECTION_NAME),
         db: db.clone(),
-        refresh: events
-            .iter()
-            .filter(|(_, dirty)| *dirty)
-            .map(|(id, _)| id.event_id.clone())
-            .collect(),
-        rows: events
-            .into_iter()
-            .map(|(identity, _)| Receipt {
-                id: uuid::Uuid::new_v4().to_string(),
-                identity,
-                received_at: now,
-                expires_at: now + RECEIPT_TTL,
-            })
-            .collect(),
+        rows,
+        effects,
     };
     transaction_service::run_journaled(
         db,
@@ -97,7 +106,7 @@ pub(super) async fn store(db: &Database, events: Vec<(Identity, bool)>) -> AppRe
                         .is_none_or(|new| new.identity != row.identity)
                     {
                         return Err(AppError::BadRequest(
-                            "Inconsistent Guild event identity".into(),
+                            "Inconsistent workspace event identity".into(),
                         ));
                     }
                 }
@@ -111,7 +120,17 @@ pub(super) async fn store(db: &Database, events: Vec<(Identity, bool)>) -> AppRe
                         .insert_many(new)
                         .session(&mut *session)
                         .await?;
-                    if pending.keys().any(|id| batch.refresh.contains(*id)) {
+                    let mut refresh = false;
+                    for (row, effect) in batch.rows.iter().zip(&batch.effects) {
+                        if pending.contains_key(row.identity.event_id.as_str()) {
+                            refresh |= effect.refresh;
+                            effect.project(&batch.db, session, row).await?;
+                            if effect.escalate {
+                                tracing::warn!("Guild agent ask left open for escalation");
+                            }
+                        }
+                    }
+                    if refresh {
                         super::sync::workspace_changed(
                             &batch.db,
                             session,

@@ -3,17 +3,21 @@ mod directory;
 pub(crate) mod ingress;
 mod limits;
 mod receipts;
+pub(crate) mod record;
 pub(crate) mod registration;
+mod routing;
 mod sync;
+pub(crate) mod worker;
 
 pub use config::Config;
 #[cfg(test)]
 pub(crate) use config::tests::configured;
-pub(crate) use limits::{MAX_PUSH_BYTES, PUSH_TIMEOUT};
+pub(crate) use limits::{MAX_LIVE_INPUTS, MAX_PUSH_BYTES, PUSH_TIMEOUT};
 pub(crate) use sync::spawn;
 
 pub(crate) async fn ensure_indexes(db: &mongodb::Database) -> mongodb::error::Result<()> {
     receipts::ensure_indexes(db).await?;
+    worker::ensure_indexes(db).await?;
     registration::ensure_indexes(db).await
 }
 

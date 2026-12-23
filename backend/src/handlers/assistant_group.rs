@@ -496,6 +496,7 @@ async fn run_member_with_work(
         return Ok(());
     }
     let start = TurnStart {
+        guild: None,
         title_language: None,
         automation_work: work.clone(),
         automation_parent: None,

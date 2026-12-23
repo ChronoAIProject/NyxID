@@ -197,7 +197,7 @@ pub(crate) async fn authority_with_access(
     turn_admission: bool,
 ) -> AppResult<KeyAuthority> {
     if super::guild::requires_authority(conversation) {
-        return Err(AppError::AssistantTurnRequired);
+        Box::pin(super::guild::worker::check_turn(db, conversation)).await?;
     }
     if !conversation.credential_api_key_id.is_empty() {
         require_ordinary_key(
@@ -1240,6 +1240,9 @@ pub(crate) async fn validate_claimed(
     row: &AssistantConversation,
     credential: &AssistantCredential,
 ) -> AppResult<()> {
+    if super::guild::requires_authority(row) {
+        Box::pin(super::guild::worker::check_turn(db, row)).await?;
+    }
     let mut filter = super::assistant_nyxagent::WorkerFence::capture(row)?.filter();
     if let Some(turn) = row
         .active_turn

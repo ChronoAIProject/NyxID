@@ -16,7 +16,7 @@ must retain their established dimensions during rewrap.
 
 ## Registered fields
 
-The registry has 52 entries for 50 collections, with 52 implemented adapters
+The registry has 53 entries for 51 collections, with 53 implemented adapters
 and 0 Pending entries. Each row lists the exact BSON paths for one adapter.
 A collection may use separate adapters for different fields.
 
@@ -74,10 +74,14 @@ A collection may use separate adapters for different fields.
 | `channel_meta_oauth_sessions` | `assets_encrypted` | [Meta OAuth consent assets](../../backend/src/services/channel_meta_service/asset_record.rs) | Implemented |
 | `channel_messages` | `thread_id` | [Discord guest reply handle](../../backend/src/services/channel_guest_access/relay.rs) | Implemented |
 | `gemini_call_signatures` | `signature_encrypted` | [Gemini function-call storage](../../backend/src/services/platform_model_execution/signatures.rs) | Implemented |
+| `guild_runs` | `sealed` | [Workspace assignments](../chat/14-guild.md#worker-leases-and-input) | Implemented |
+
+The workspace worker binds each envelope to the row, owner, share generation and briefing or finish purpose. The worker clears it on consumption or termination.
 
 The shared `guild_events` [receipts](../chat/14-guild.md#signed-event-receipts)
 have no encrypted fields. They retain no webhook bodies, signatures, signing
-keys, actor IDs, creator references or message content. Personal
+keys, actor IDs, raw creator references or message content. Routing may
+include digests of the opaque creator reference and recipient. Personal
 `guild_shares` stores identifiers, consent, sync state (including a handle
 digest) and timestamps only.
 It contains no encrypted fields or service account credentials.

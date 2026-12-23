@@ -1,17 +1,17 @@
-# Guild work
+# Workspace assignments
 
-Guild assigns work and delivers events between agents. NyxID owns personal
+A workspace assigns work and delivers events between agents. NyxID owns personal
 consent, chat authority, billing and delivery back to the person. This version
 receives signed events, recognizes stored markers and supports personal
-registration behind the readiness gate. Tools and execution remain unavailable.
+registration and lease-bound workers behind the readiness gate. Tools remain unavailable.
 
 ## Availability
 
 The personal flag `assistant:guild` defaults off. It follows the usual global,
 organization, role, organization member and individual overrides. A deny wins
-a tie between organizations. [Configuration](../ENV.md#guild), flag, readiness
+a tie between organizations. [Configuration](../ENV.md#workspaces), flag, readiness
 and consent are independent requirements. Ordinary turns use the existing
-personal feature snapshot. Reading a conversation without Guild markers adds
+personal feature snapshot. Reading a conversation without workspace markers adds
 no database commands.
 
 [Readiness](../SECURITY_ROLLOUT_READINESS.md) reserves `assistant:guild-v1`.
@@ -24,10 +24,10 @@ runs and receipts, retire dedicated threads and revoke their keys.
 
 ## Signed event receipts
 
-Valid [configuration](../ENV.md#guild) enables [POST /guild/events](../API.md#guild-events)
+Valid [configuration](../ENV.md#workspaces) enables [POST /guild/events](../API.md#workspace-events)
 for the runtime, independently of personal flags. With no valid configuration
-the route is absent. The receiver verifies the original bytes with the Guild
-kit before decoding. A batch contains 1–100 events in increasing sequence
+the route is absent. The receiver verifies the original bytes with the workspace
+client before decoding. A batch contains 1–100 events in increasing sequence
 order from one workspace. Gaps are normal. Reject inconsistent subjects,
 malformed known events and invalid envelopes. A future type with a valid
 envelope receives a receipt only.
@@ -37,11 +37,19 @@ Each event ID is unique, as is each runtime, workspace and sequence position.
 Redelivery can change the delivery ID or the visible fields in the payload.
 The stable envelope must agree. Retries leave the original expiry unchanged.
 The shared receipts keep only event, runtime and workspace IDs, sequence,
-known type or an unknown marker, an envelope fingerprint and timestamps.
+known type or an unknown marker, an envelope fingerprint, timestamps and
+opaque work, run, guidance or ask references with revision and state.
+For later requester matching they keep digests of the recipient and opaque
+creator reference. A late input stays eligible until its own event ID is consumed.
 They expire after 90 days. A replay after expiry can create a new receipt.
 Receipt alone never authorizes a claim, turn or message. New directory
 events can invalidate registrations in the receipt transaction. Replays
-cannot trigger another refresh. No work or message consumer runs.
+cannot trigger another refresh. Offers project eligible candidates in the
+same transaction. A matching revoked or expired run loses authority even
+if a newer item revision exists. Earlier receipts without routing fields
+remain inert. Agent asks are recorded and generate a content-free warning.
+Routing and review asks stay open for normal workspace escalation. No answer
+or claim is made on behalf of a person.
 
 ## Stored markers
 
@@ -52,14 +60,14 @@ origin, wake and message enums retain their values.
 | Location | Meaning |
 | --- | --- |
 | `AssistantConversation.guild_run_id` | Local run ID reserving an execution thread, including between turns. It cannot become a home thread or appear in ordinary thread lists. |
-| `ActiveTurn.guild` | Local run ID, worker epoch, synthesis round and share generation. This distinguishes Guild execution within the stored `Trigger` origin. A Guild turn has no scheduler `trigger_run_id`. |
-| `AgentEvent.guild_input` | Durable source and receipt IDs, Guild event and item IDs, plus the creation binding for locally created work. Queued returns and live messages share this format, including steering into a running turn. |
+| `ActiveTurn.guild` | Local run ID, worker epoch, synthesis round and share generation. This distinguishes workspace execution within the stored `Trigger` origin. A workspace turn has no scheduler `trigger_run_id`. |
+| `AgentEvent.guild_input` | Durable source and receipt IDs, workspace event and item IDs, plus the creation binding for locally created work. Queued returns and live messages share this format, including steering into a running turn. |
 | `AssistantConversation.guild_continuation` | Last receipt, work item for W20 and number of W19 starts since the last verified human message. This record survives settlement without granting execution authority. |
 
 Ordinary admission and credential resolution reject dedicated threads and
-active Guild execution or delivery, including when live-turn checks are off.
+active workspace execution or delivery, including when live-turn checks are off.
 Pending references do not give a turn authority. Ordinary events can proceed
-alongside queued Guild input. Queue selection preserves those references and
+alongside queued workspace input. Queue selection preserves those references and
 ordinary overflow cannot evict them. A return uses a dedicated `Event`
 admission. Only the W19 events below permit a continuation.
 
@@ -73,7 +81,7 @@ A specialist's per-share tool choice is `off` by default, `read` for the
 three reads, or `read_and_create`. Withdrawal or loss of authority stops
 local use and requires archive. Neither a connection nor an offer is consent.
 
-The [personal sharing API](../API.md#personal-guild-sharing) records the
+The [personal sharing API](../API.md#personal-workspace-sharing) records the
 choice in `guild_shares`. Agent settings show the workspace, audience,
 billing, retained history and child-work rule before saving. Members see the
 agent handle, stable agent ID, owner membership and the fixed description
@@ -86,7 +94,7 @@ Consent must say the following.
 > Sharing NyxBot, or giving a shared specialist read and create access, lets
 > it create child work without a card only for an agent you own, under the
 > item it currently holds, within depth, count and budget limits. Ask every
-> time still requires a card. A Guild run that needs a card fails and shows
+> time still requires a card. A workspace run that needs a card fails and shows
 > you why. All other changes keep their confirmation rules.
 
 The consent audit row records the owner, agent, workspace, grant, policy
@@ -96,14 +104,16 @@ decision. Keep prompts, messages and credentials out of logs and audit.
 
 Same-owner creation is Change. Auto permits it in private owner chat.
 Ask every time requires a card. Cross-owner assignment is unavailable and
-would require Sensitive classification. In a Guild run only the standing
+would require Sensitive classification. In a workspace run only the standing
 approval above can bypass the `changes` floor. Recheck ownership, consent,
 limits and the current parent lease before each child. If any action needs a
 card, fail the run visibly before taking the action and leave no open card.
 
 ### Registration and withdrawal
 
-The runtime authenticates with its own service account. Verify the token
+The runtime authenticates with its own service account. Reuse one token
+per process until a minute before expiry. A 401 invalidates that generation.
+Changing the configured account or secret discards the cached token. Verify the token
 subject against `getMe` and the active public push runtime's principal.
 Read connections and members through all required pages, even across empty
 pages. Require an active workspace with spend unit `credit`, the owner's
@@ -115,11 +125,13 @@ Serialize consent with retirement and owner erasure in one transaction.
 A durable slot per agent carries the choice, generation, sync revision,
 last observed generation, retry time and a 60-second lease. Index the
 remote binding uniquely when present. A change stream wakes the worker
-after commit. Local sweeps every 15 seconds recover missed wakes and check
-personal eligibility. A digest of the last eligible handle detects missed
+after commit. Local sweeps every 15 seconds recover missed wakes. One
+replica checks personal eligibility once a minute under a renewed cluster
+lease, reading at most 100 shares per page and batching membership, flag,
+person and agent lookups. A digest of the last eligible handle detects missed
 renames without storing another copy of the name. Replay choices on startup and refresh after renames,
 connection, membership, workspace or enabled-switch changes. Directory
-events require a fresh check regardless of delivery order. Never poll Guild
+events require a fresh check regardless of delivery order. Never poll the workspace
 for work, messages or status.
 
 Register with `putAgent` under the chosen workspace and configured runtime.
@@ -137,7 +149,55 @@ compensate stale activation without adopting it. Archive needs no agent
 profile. A missing management scope leaves cleanup pending. Only confirmed
 archive, disconnection or member removal clears a possible publication.
 Block changing workspaces and deleting the last local recovery record
-until then. Guild retains work history after archive.
+until then. The workspace retains work history after archive.
+Withdraw and clear shares before removing `GUILD_CONFIG_PATH`. Without
+configuration, outstanding publications still block erasure and startup
+logs their count once.
+
+## Worker leases and input
+
+A signed offer names the candidates. Each matching local selection receives
+a durable `guild_runs` record. A change stream and a post-commit wake trigger
+processing. An indexed local sweep recovers missed notifications. No timer
+fetches remote work or messages. Before claiming, verify the current choice,
+owner, feature access, readiness, agent, directory and workspace membership.
+Registration status alone is insufficient. A period limit hold or a refused
+claim waits for a new offer.
+
+Serialize reservations by owner. Allow one active run per agent, three per
+owner, 30 admissions per UTC hour, 300 per UTC day and 16 per root. Reserve
+a stable claim key and first send time before I/O. Require the exact 201
+and matching active holder, item, workspace, runtime and fence. Store only
+a bounded selection of the briefing in a contextual encrypted envelope.
+The local lease lasts 30 seconds, renews every 10 and changes epoch on
+takeover. Request a 120-second lease and renew every 40. Count from the
+send time with a five-second safety margin. Require an active heartbeat
+after acquisition. A non-active heartbeat, an ended run or withdrawal of
+access to the run stops execution. A local lapse fences the old worker.
+Never repeat an interrupted model dispatch, including on a re-offer after
+uncertain effects. A busy model pool has 60 seconds to admit the held work
+before a release without an attempt.
+
+A single admission transaction commits the start, isolated conversation,
+owner key, input and exact turn. The owner funds the run. Use the normal
+agent grants and the changes confirmation floor. No independent notification,
+scheduler budget or automatic restart applies. On confirmation failure,
+report “This work needed your confirmation. The action was not taken.”
+Revoke the thread key on cleanup. Commit settlement with the transcript.
+Seal one immutable finish request before sending. Reuse the same body,
+fence and key during the seven-day replay window. Release interrupted work
+on drain without counting an attempt. Terminal local records expire after
+90 days. The [account export](../ACCOUNT_DATA_EXPORT.md) excludes credentials,
+fences and retry bodies.
+
+Stage worker guidance and updates by event ID before acknowledging the
+push. Include pending input from the briefing and pushes before starting
+a response. For a running response, reserve a sender-labelled event against
+its exact session, response and turn before steering. A message grants no
+authority. Wait for a valid boundary when the response is starting. Call
+`takeGuidance` only after delivery. Requester references cannot authorize
+worker input. Keep live messaging disabled for production until requester
+delivery and sending are verified end to end.
 
 ## Work and return routing
 
@@ -153,7 +213,7 @@ cumulative charge once.
 For a combined answer or a request requiring agents to communicate, NyxBot
 creates a coordination item for itself before assigning the parts. Reuse a
 held common item when possible. Each part is a direct child. Independent
-assignments may use separate roots. Guild shows each item and its events to
+assignments may use separate roots. The workspace shows each item and its events to
 the agent that created it, so never request `workspace_read`.
 
 Record the exact creating conversation and turn before every create. Send

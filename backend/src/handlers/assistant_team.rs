@@ -192,6 +192,7 @@ pub(crate) async fn team_pool_limit(state: &AppState, owner: &str) -> u32 {
 
 pub(crate) fn event_turn(conversation_id: &str) -> TurnStart {
     TurnStart {
+        guild: None,
         title_language: None,
         automation_work: None,
         automation_parent: None,
@@ -1243,6 +1244,7 @@ pub(crate) async fn assign(
         state,
         owner,
         TurnStart {
+            guild: None,
             title_language: None,
             automation_work: None,
             automation_parent: execution_parent

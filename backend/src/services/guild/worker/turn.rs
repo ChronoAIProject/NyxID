@@ -1,0 +1,207 @@
+use super::*;
+use crate::services::{
+    assistant_acknowledgement_service::ChatAuthority, erasure_admission, key_service,
+};
+use mongodb::ClientSession;
+
+pub(crate) async fn admit(
+    db: &Database,
+    tx: &mut ClientSession,
+    owner: &str,
+    agent: &str,
+    claim: &ClaimInput,
+    thread: &str,
+    turn: &str,
+) -> AppResult<()> {
+    let m = &claim.marker;
+    let mut filter = store::live(&m.run_id, m.worker_epoch, m.share_generation);
+    filter.extend(doc! {"phase":"held","agent_id":agent,"user_id":owner,"turn_id":null});
+    erasure_admission::fence_in_session(db, owner, tx).await?;
+    let row = jobs(db)
+        .find_one_and_update(
+            filter,
+            doc! {"$set":{"phase":"running",
+            "conversation_id":thread,"turn_id":turn,"sealed":null,"delivered":&claim.guidance,
+            "inputs":&claim.events},"$currentDate":{"admitted_at":true}},
+        )
+        .session(&mut *tx)
+        .await?
+        .ok_or_else(invalid)?;
+    if store::share(db, &row).await?.is_none() {
+        return Err(invalid());
+    }
+    // Serialize against withdrawal and a connection change, including
+    // one which races the external directory check.
+    if db
+        .collection::<Share>(guild_share::COLLECTION_NAME)
+        .update_one(
+            store::share_filter(&row),
+            doc! {"$inc":{"work_revision":1_i64}},
+        )
+        .session(tx)
+        .await?
+        .matched_count
+        != 1
+    {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
+fn execution(m: &Execution, owner: &str, thread: &str, turn: &str) -> Document {
+    let mut filter = store::live(&m.run_id, m.worker_epoch, m.share_generation);
+    filter.extend(doc! {"user_id":owner,"phase":"running","conversation_id":thread,"turn_id":turn});
+    filter
+}
+
+pub(crate) async fn authorize(
+    db: &Database,
+    m: &Execution,
+    owner: &str,
+    thread: &str,
+    turn: &str,
+) -> AppResult<()> {
+    let row = jobs(db)
+        .find_one(execution(m, owner, thread, turn))
+        .await?
+        .ok_or_else(invalid)?;
+    if store::share(db, &row).await?.is_none() || store::revoked(db, &row).await? {
+        return Err(invalid());
+    }
+    if db
+        .collection::<Document>(assistant_conversation::COLLECTION_NAME)
+        .find_one(
+            doc! {"_id":thread,"user_id":owner,"agent_id":&row.agent_id,"guild_run_id":&row.id,
+            "active_turn.turn_id":turn,"active_turn.stop_requested":false,
+            "active_turn.guild.worker_epoch":m.worker_epoch,"active_turn.guild.run_id":&row.id},
+        )
+        .projection(doc! {"_id":1})
+        .await?
+        .is_none()
+    {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
+pub(crate) async fn check_turn(db: &Database, row: &AssistantConversation) -> AppResult<()> {
+    let turn = engine::live_turn(row, Utc::now())
+        .filter(|t| !t.stop_requested)
+        .ok_or_else(invalid)?;
+    let m = turn
+        .guild
+        .as_ref()
+        .filter(|m| Some(&m.run_id) == row.guild_run_id.as_ref())
+        .ok_or_else(invalid)?;
+    authorize(db, m, &row.user_id, &row.id, &turn.turn_id).await
+}
+
+/// Latch before any approval or card writer. The same run write conflicts
+/// with transcript settlement. A losing draft cannot become a submission.
+pub(crate) async fn confirmation(db: &Database, chat: &ChatAuthority) -> AppResult<()> {
+    if let Some(m) = &chat.guild {
+        let filter = execution(
+            m,
+            &chat.user_id,
+            &chat.conversation_id,
+            chat.turn_id.as_deref().ok_or_else(invalid)?,
+        );
+        jobs(db)
+            .update_one(filter, doc! {"$set":{"reason":"confirmation_required"}})
+            .await?;
+        return Err(AppError::ApprovalUnsupported);
+    }
+    Ok(())
+}
+
+/// The model has accepted the input only after response.created. Wake the
+/// exact worker, including for a stream which also finishes in that frame.
+pub(crate) async fn response_started(db: &Database, row: &AssistantConversation) -> AppResult<()> {
+    let turn = row.active_turn.as_ref().ok_or_else(invalid)?;
+    let m = turn.guild.as_ref().ok_or_else(invalid)?;
+    let filter = execution(m, &row.user_id, &row.id, &turn.turn_id);
+    if jobs(db)
+        .update_one(filter, doc! {"$currentDate":{"response_started":true}})
+        .await?
+        .matched_count
+        != 1
+    {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
+pub(crate) async fn settled(
+    db: &Database,
+    tx: &mut ClientSession,
+    thread: &AssistantConversation,
+) -> AppResult<bool> {
+    let turn = thread.active_turn.as_ref().ok_or_else(invalid)?;
+    let m = turn.guild.as_ref().ok_or_else(invalid)?;
+    let filter = execution(m, &thread.user_id, &thread.id, &turn.turn_id);
+    let current = jobs(db)
+        .find_one_and_update(filter, doc! {"$set":{"phase":"settled"}})
+        .session(&mut *tx)
+        .await?;
+    let Some(row) = current else { return Ok(false) };
+    Ok(store::share(db, &row).await?.is_some() && !store::revoked(db, &row).await?)
+}
+
+pub(super) async fn latch(db: &Database, row: &Run, reason: &str) -> AppResult<()> {
+    let mut filter = store::local(row);
+    filter.insert("reason", bson::Bson::Null);
+    jobs(db)
+        .update_one(filter, doc! {"$set":{"reason":reason}})
+        .await?;
+    Ok(())
+}
+
+pub(super) async fn cleanup(db: &Database, row: &Run) -> AppResult<()> {
+    let (Some(thread), Some(turn)) = (&row.conversation_id, &row.turn_id) else {
+        return Ok(());
+    };
+    let conversations =
+        db.collection::<AssistantConversation>(assistant_conversation::COLLECTION_NAME);
+    let filter = doc! {"_id":thread,"user_id":&row.user_id,"guild_run_id":&row.id};
+    let Some(current) = conversations.find_one(filter.clone()).await? else {
+        return Ok(());
+    };
+    if current
+        .active_turn
+        .as_ref()
+        .is_some_and(|t| t.turn_id == *turn)
+    {
+        Box::pin(engine::request_stop_row_target(db, &current)).await?;
+        Box::pin(engine::force_stop(db, &row.user_id, thread, turn)).await?;
+    }
+    if !current.credential_api_key_id.is_empty() {
+        match key_service::delete_api_key(db, &row.user_id, &current.credential_api_key_id).await {
+            Ok(()) | Err(AppError::NotFound(_)) => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+pub(super) async fn lost(db: &Database, row: &Run) -> AppResult<()> {
+    // A terminal signal outranks any in-flight local transition. Persist
+    // it before cleanup, including if the model settles in this instant.
+    let latest = jobs(db)
+        .find_one_and_update(
+            store::local(row),
+            doc! {"$set":{"reason":"lost","revoked":true}},
+        )
+        .return_document(mongodb::options::ReturnDocument::After)
+        .await?
+        .ok_or_else(invalid)?;
+    cleanup(db, &latest).await?;
+    end(db, &latest, "lost").await
+}
+
+pub(super) async fn freeze(db: &Database, row: &Run) -> AppResult<()> {
+    if row.phase == "running" {
+        latch(db, row, "turn_lost").await?;
+        cleanup(db, row).await?;
+    }
+    defer(db, row, Duration::from_secs(5)).await
+}

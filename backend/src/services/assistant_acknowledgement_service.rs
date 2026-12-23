@@ -30,6 +30,7 @@ use crate::{
 /// never contains key material.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AssistantTurnFence {
+    pub(crate) guild: Option<crate::models::guild_turn::Execution>,
     pub channel_adapter_origin: Option<crate::models::channel_adapter::TurnAuthority>,
     pub invocation_id: Option<String>,
     pub invocation_controlled: bool,
@@ -74,6 +75,20 @@ pub async fn enforce_turn_gate(
     user_agent: Option<&str>,
     route: &str,
 ) -> AppResult<()> {
+    if let Some(guild) = &fence.guild {
+        fence.require_live()?;
+        return Box::pin(super::guild::worker::authorize(
+            db,
+            guild,
+            user_id,
+            &fence.conversation_id,
+            fence
+                .turn_id
+                .as_deref()
+                .ok_or(AppError::AssistantTurnRequired)?,
+        ))
+        .await;
+    }
     if super::channel_guest_access::is_hosted_conversation(&fence.conversation_id) {
         fence.require_live()?;
         super::channel_guest_access::require_live_request(
@@ -676,6 +691,14 @@ pub async fn confirmation_needed_with_org(
     org_instruction: OrgInstructionRequirement,
 ) -> AppResult<Gate> {
     let webhook = webhook_confirmation_required(chat, facts.read_only, facts.destructive);
+    if chat.guild.is_some()
+        && (webhook
+            || policy_floor
+            || facts.delegation
+            || org_instruction == OrgInstructionRequirement::Required)
+    {
+        super::guild::worker::confirmation(db, chat).await?;
+    }
     let effective = if chat.guest
         || (facts.class == OwnerActionClass::Read
             && !webhook
@@ -987,6 +1010,7 @@ async fn confirm_action_inner(
     on_invalid: InvalidCard,
     automation_update: Option<crate::models::assistant_acknowledgement::AutomationUpdateReview>,
 ) -> AppResult<Option<Value>> {
+    super::guild::worker::confirmation(db, chat).await?;
     if let Some(id) = args["acknowledgement_id"].as_str() {
         if let Some(expected) = automation_update.as_ref()
             && let Some(card) = db
@@ -1353,6 +1377,7 @@ mod access_mode_tests {
     #[test]
     fn webhook_policy_floor_remains_independent_of_owner_mode() {
         let mut chat = ChatAuthority {
+            guild: None,
             key_version: 0,
             turn_usage: None,
             voice_parent_conversation_id: None,
@@ -1398,6 +1423,7 @@ mod access_mode_tests {
 
 #[derive(Clone)]
 pub struct ChatAuthority {
+    pub(crate) guild: Option<crate::models::guild_turn::Execution>,
     pub(crate) turn_usage: Option<Box<crate::models::usage_meter::TurnUsageIdentity>>,
     pub(crate) key_version: i64,
     pub(crate) voice_parent_conversation_id: Option<String>,
@@ -1459,7 +1485,7 @@ impl ChatAuthority {
     /// the same transport-independent options as every other caller.
     pub(crate) fn approval_options(&self) -> super::approval_service::ApprovalOptions {
         super::approval_service::ApprovalOptions {
-            allow_request: !self.execution_voice_task,
+            allow_request: !self.execution_voice_task && self.guild.is_none(),
         }
     }
 
@@ -1502,6 +1528,7 @@ impl ChatAuthority {
 
     pub fn turn_fence(&self) -> AssistantTurnFence {
         AssistantTurnFence {
+            guild: self.guild.clone(),
             channel_adapter_origin: self.channel_adapter_origin.clone(),
             invocation_id: self.invocation_id.clone(),
             invocation_controlled: self.invocation_controlled,
@@ -1992,7 +2019,7 @@ pub(crate) async fn bound_thread_for_key(
         (conversation, agent)
     };
     if super::guild::requires_authority(&conversation) {
-        return Err(AppError::AssistantTurnRequired);
+        Box::pin(super::guild::worker::check_turn(db, &conversation)).await?;
     }
     if agent.destroyed_at.is_some() {
         return Err(not_found());
@@ -2136,7 +2163,9 @@ async fn chat_with_override(
         .map(|a| a.for_thread(&agent, &conversation))
         .transpose()?;
     let access = bound.as_ref();
-    let confirmation_policy = if let Some(work) = conversation
+    let confirmation_policy = if conversation.guild_run_id.is_some() {
+        Some(crate::models::trigger_schedule::ConfirmationPolicy::Changes)
+    } else if let Some(work) = conversation
         .active_turn
         .as_ref()
         .and_then(|t| t.automation_work.as_ref())
@@ -2173,6 +2202,7 @@ async fn chat_with_override(
         .map(|turn| (turn.report_to.clone(), turn.with_nyxbot))
         .unwrap_or((None, false));
     let chat = ChatAuthority {
+        guild: live.and_then(|t| t.guild.as_deref().cloned()),
         key_version: version,
         turn_usage: live.and_then(|_| super::billing::turn_usage_identity(&conversation)),
         voice_parent_conversation_id: conversation.voice_parent_conversation_id.clone(),
@@ -3254,6 +3284,7 @@ async fn prepare_request_candidate(
     confirmation: Option<crate::models::assistant_acknowledgement::ActionConfirmation>,
     automation_update: Option<crate::models::assistant_acknowledgement::AutomationUpdateReview>,
 ) -> AppResult<AssistantAcknowledgement> {
+    super::guild::worker::confirmation(db, chat).await?;
     if request.kind != "action" && !chat.is_orchestrator() && !chat.guest && !chat.involved() {
         use super::assistant_access_policy as policy;
         let area =
@@ -4373,6 +4404,7 @@ pub(crate) async fn decide_in_session(
             .await?;
     }
     let chat = ChatAuthority {
+        guild: None,
         key_version: target.credential_version_floor(),
         turn_usage: None,
         voice_parent_conversation_id: target.voice_parent_conversation_id.clone(),

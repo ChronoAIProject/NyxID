@@ -2455,9 +2455,12 @@ bandwidth measurements are in [validation and measurements](../MACHINE_NODES.md#
 
 ## Trigger turns
 
-[Guild work](14-guild.md#stored-markers) reserves a separate execution
-marker. Ordinary admission and key authority reject marked executions even
-when the personal flag is off. A Guild marker never supplies a schedule claim.
+[Workspace assignments](14-guild.md#stored-markers) reserves a separate execution
+marker. Ordinary admission rejects marked executions. The dedicated key
+requires a live [worker lease](14-guild.md#worker-leases-and-input) and
+current sharing authority. A workspace marker never supplies a schedule claim.
+Internal steering binds the active session and response and records untrusted
+input as an event. Public steering still requires a first-party person.
 
 Scheduled and assistant-webhook work enters the same engine with
 `TurnOrigin::Trigger`, `guest = false` and an internal fenced `TurnClaim`.

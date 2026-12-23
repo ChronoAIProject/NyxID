@@ -14,6 +14,7 @@ import { Switch } from "@/components/ui/switch";
 import { useFeature } from "@/hooks/use-feature-flag";
 import { translateUi, useUiTranslation } from "@/i18n/use-ui-translation";
 import { assistantHttp, assistantJson } from "@/lib/assistant/assistant-http";
+import { ApiError } from "@/lib/api-error";
 import { FEATURE_FLAG } from "@/lib/feature-flags";
 import { describeChanges, labelValue } from "@/lib/grouped-form-changes";
 import type { AssistantAgent } from "@/schemas/assistant-nyxagent";
@@ -28,7 +29,7 @@ const selection = z.object({
 });
 const draft = z.object({ enabled: z.boolean(), workspace_id: z.string().trim(), tools })
   .refine((v) => !v.enabled || /^wsp_[0-7][0-9a-hjkmnp-tv-z]{25}$/.test(v.workspace_id), {
-    path: ["workspace_id"], message: "Enter a valid Guild workspace ID.",
+    path: ["workspace_id"], message: "Enter a valid workspace ID.",
   });
 type Draft = z.infer<typeof draft>;
 
@@ -52,9 +53,9 @@ export function GuildAgentDialog({ agent }: { readonly agent: AssistantAgent }) 
     onSuccess: () => client.invalidateQueries({ queryKey }),
   });
   if (!available || !owner) return null;
-  const title = translateUi("Guild sharing");
+  const title = translateUi("Workspace sharing");
   return <>
-    <GroupedList title={translateUi("Guild")}>
+    <GroupedList title={translateUi("Workspaces")}>
       <GroupedDisclosure search={{ id: "guild-sharing", title, breadcrumb: translateUi("Overview") }}
         onClick={() => setOpen(true)}>{title}</GroupedDisclosure>
     </GroupedList>
@@ -62,15 +63,21 @@ export function GuildAgentDialog({ agent }: { readonly agent: AssistantAgent }) 
       <GroupedDialogContent className="max-h-[85vh] overflow-y-auto bg-background">
         <DialogHeader>
           <DialogTitle>{title}</DialogTitle>
-          <DialogDescription>{translateUi("Only you and your agents can assign work to this agent. You pay for its runs. Guild keeps work history after you stop sharing.")}</DialogDescription>
+          <DialogDescription>{translateUi("Only you and your agents can assign work to this agent. You pay for its runs. The workspace keeps work history after you stop sharing.")}</DialogDescription>
         </DialogHeader>
         <GroupedFormScope>
           {query.isPending && <p role="status">{translateUi("Loading sharing settings…")}</p>}
-          {query.error && <ErrorBanner message={query.error.message} />}
+          {query.error && <ErrorBanner message={translateUi("Could not load workspace sharing settings. Try again.")} />}
           {query.data && !query.error && <GuildChoice
             key={JSON.stringify([query.data.enabled, query.data.workspace_id, query.data.tools])}
             agent={agent} choice={query.data} pending={save.isPending} submit={save.mutateAsync} />}
-          {save.error && <ErrorBanner message={save.error.message} />}
+          {save.error && <ErrorBanner message={
+            save.error instanceof ApiError && save.error.status === 400
+              ? translateUi("Check the workspace ID and your membership before sharing.")
+              : save.error instanceof ApiError && save.error.status === 409
+                ? translateUi("Could not confirm workspace sharing. Reopen the settings to check the current status.")
+                : translateUi("Could not save workspace sharing settings. Try again.")
+          } />}
           <GroupedFormBar dialog />
         </GroupedFormScope>
       </GroupedDialogContent>
@@ -95,13 +102,13 @@ function GuildChoice({ agent, choice, pending, submit }: {
   });
   const statuses = {
     archived: translateUi("Sharing is off."),
-    archiving: translateUi("Sharing is off. Guild is archiving the agent."),
-    active: translateUi("Shared with Guild."),
-    disabled: translateUi("The agent is disabled in Guild."),
-    paused: translateUi("Guild sharing is paused."),
+    archiving: translateUi("Sharing is off. The workspace is archiving the agent."),
+    active: translateUi("Shared with the workspace."),
+    disabled: translateUi("This agent is disabled in the workspace."),
+    paused: translateUi("Workspace sharing is paused."),
     blocked: translateUi("The workspace or membership is unavailable."),
-    pending: translateUi("Updating Guild sharing…"),
-    retrying: translateUi("Guild did not confirm the change. NyxID will retry."),
+    pending: translateUi("Updating workspace sharing…"),
+    retrying: translateUi("The workspace hasn’t confirmed the change. NyxID will retry."),
   };
   const labels = {
     off: translateUi("Receive work only"),
@@ -113,7 +120,7 @@ function GuildChoice({ agent, choice, pending, submit }: {
       <GroupedList footer={<span role="status">{statuses[choice.status]}</span>}>
         <GroupedRow asChild>
           <Label className="flex items-center justify-between gap-3">
-            {translateUi("Share with Guild")}
+            {translateUi("Share with a workspace")}
             <Switch checked={active} disabled={pending || (!choice.enabled && !!choice.workspace_id)}
               onCheckedChange={(value) => form.setValue("enabled", value, { shouldDirty: true, shouldValidate: true })} />
           </Label>
@@ -121,30 +128,30 @@ function GuildChoice({ agent, choice, pending, submit }: {
         {active && <FormField control={form.control} name="workspace_id" render={({ field, fieldState }) => (
           <GroupedRow asChild className="grouped-field">
             <FormItem>
-              <FormLabel>{translateUi("Guild workspace ID")}</FormLabel>
+              <FormLabel>{translateUi("Workspace ID")}</FormLabel>
               <FormControl><GroupedInput autoComplete="off" readOnly={choice.enabled} {...field} /></FormControl>
-              {fieldState.error && <FormMessage role="alert">{translateUi("Enter a valid Guild workspace ID.")}</FormMessage>}
+              {fieldState.error && <FormMessage role="alert">{translateUi("Enter a valid workspace ID.")}</FormMessage>}
             </FormItem>
           </GroupedRow>
         )} />}
         {active && agent.kind === "specialist" && <GroupedRow>
-          <span className="flex-1">{translateUi("Guild tools")}</span>
+          <span className="flex-1">{translateUi("Workspace tools")}</span>
           <Select value={form.watch("tools")} onValueChange={(value) => form.setValue("tools", tools.parse(value), { shouldDirty: true })}>
-            <GroupedSelectTrigger aria-label={translateUi("Guild tools")}><SelectValue /></GroupedSelectTrigger>
+            <GroupedSelectTrigger aria-label={translateUi("Workspace tools")}><SelectValue /></GroupedSelectTrigger>
             <SelectContent>{tools.options.map((value) => <SelectItem key={value} value={value}>{labels[value]}</SelectItem>)}</SelectContent>
           </Select>
         </GroupedRow>}
       </GroupedList>
       {active && <div className="space-y-3 type-secondary text-text-secondary">
-        <p>{translateUi("Workspace members can see {{name}}, its agent ID, your membership and the description “Personal NyxID agent”. Name changes sync to Guild. A private memory reference gives no access to your chats or notes.", { name: agent.name })}</p>
-        <p>{translateUi("Sharing NyxBot, or giving a shared specialist read and create access, lets it create child work without a card only for an agent you own, under the item it currently holds, within depth, count and budget limits. Ask every time still requires a card. A Guild run that needs a card fails and shows you why. All other changes keep their confirmation rules.")}</p>
+        <p>{translateUi("Workspace members can see {{name}}, its agent ID, your membership and the description “Personal NyxID agent”. Name changes sync to the workspace. A private memory reference gives no access to your chats or notes.", { name: agent.name })}</p>
+        <p>{translateUi("Sharing NyxBot, or giving a shared specialist read and create access, lets it create child work without a card only for an agent you own, under the item it currently holds, within depth, count and budget limits. Ask every time still requires a card. A workspace run that needs a card fails and shows you why. All other changes keep their confirmation rules.")}</p>
       </div>}
-      <GroupedFormActions label={translateUi("Guild sharing")} dirty={form.formState.isDirty}
+      <GroupedFormActions label={translateUi("Workspace sharing")} dirty={form.formState.isDirty}
         pending={pending} disabled={!form.formState.isValid} save={saving} discard={() => form.reset()}
         changes={() => describeChanges(form.formState.defaultValues, form.getValues(), [
-          { key: "enabled", label: translateUi("Share with Guild") },
-          { key: "workspace_id", label: translateUi("Guild workspace ID") },
-          { key: "tools", label: translateUi("Guild tools"), format: labelValue(labels, labels.off) },
+          { key: "enabled", label: translateUi("Share with a workspace") },
+          { key: "workspace_id", label: translateUi("Workspace ID") },
+          { key: "tools", label: translateUi("Workspace tools"), format: labelValue(labels, labels.off) },
         ])} />
     </form>
   </Form>;
