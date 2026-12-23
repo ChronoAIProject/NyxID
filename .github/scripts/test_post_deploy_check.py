@@ -1351,7 +1351,7 @@ class WorkflowContractTests(unittest.TestCase):
                     "${{ secrets.NYXID_CHECK_ACCOUNT != '' && secrets.NYXID_CHECK_ALERT_URL != '' }}",
                 )
 
-                uploads = [step for step in job["steps"] if step.get(USES_WITH_TAG) == "actions/upload-artifact@v7"]
+                uploads = [step for step in job["steps"] if step.get(USES_WITH_TAG) == "actions/upload-artifact@v7.0.2"]
                 self.assertEqual(len(uploads), 2)
                 self.assertEqual(
                     uploads[0]["with"]["name"],

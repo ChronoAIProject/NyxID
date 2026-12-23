@@ -6,7 +6,6 @@
     "lib": ["ES2022", "DOM", "DOM.Iterable"],
     "jsx": "react-jsx",
     "strict": true,
-    "baseUrl": ".",
     "typeRoots": ["../../frontend/node_modules/@types"],
     "paths": {
       "@nyxids/oauth-core": ["../oauth-core/dist/index"],
