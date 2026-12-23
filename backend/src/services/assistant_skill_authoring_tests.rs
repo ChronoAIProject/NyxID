@@ -5428,8 +5428,7 @@ async fn owner_edit_starts_an_improve_draft_from_the_exact_pinned_package() {
     let encoded = record::body(&f.state.encryption_keys, &proposal)
         .await
         .unwrap();
-    let mut mac =
-        <Hmac<Sha256> as Mac>::new_from_slice(f.state.audit_chain_hmac_key.as_slice()).unwrap();
+    let mut mac = Hmac::<Sha256>::new_from_slice(f.state.audit_chain_hmac_key.as_slice()).unwrap();
     mac.update(b"nyxid-authored-skill-v1\0");
     mac.update(proposal.agent_id.as_bytes());
     mac.update(&encoded);

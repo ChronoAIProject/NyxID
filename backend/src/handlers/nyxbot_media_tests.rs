@@ -2987,7 +2987,7 @@ mod guest_media_tests;
 #[tokio::test]
 async fn signed_feishu_direct_pdf_webhook_delivers_pages_and_replies() {
     use base64::Engine as _;
-    use cbc::cipher::{BlockEncryptMut, KeyIvInit, block_padding::Pkcs7};
+    use cbc::cipher::{BlockModeEncrypt, KeyIvInit, block_padding::Pkcs7};
     use sha2::{Digest, Sha256};
     use tower::ServiceExt;
 
@@ -3133,7 +3133,7 @@ async fn signed_feishu_direct_pdf_webhook_delivers_pages_and_replies() {
     let length = plaintext.len();
     plaintext.resize(length + 16, 0);
     let ciphertext = cbc::Encryptor::<aes::Aes256>::new(&key, (&iv).into())
-        .encrypt_padded_mut::<Pkcs7>(&mut plaintext, length)
+        .encrypt_padded::<Pkcs7>(&mut plaintext, length)
         .unwrap();
     let raw = json!({"encrypt":base64::engine::general_purpose::STANDARD.encode([iv.as_slice(), ciphertext].concat())}).to_string();
     let timestamp = Utc::now().timestamp().to_string();

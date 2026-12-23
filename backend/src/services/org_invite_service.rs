@@ -6,7 +6,7 @@
 
 use chrono::{Duration, Utc};
 use mongodb::bson::{self, doc};
-use rand::Rng;
+use rand::RngExt;
 use uuid::Uuid;
 
 use crate::errors::{AppError, AppResult};
@@ -26,10 +26,10 @@ const NONCE_INSERT_MAX_ATTEMPTS: usize = 5;
 
 /// Generate a URL-safe one-time token.
 fn generate_nonce() -> String {
-    let mut rng = rand::thread_rng();
+    let mut rng = crate::crypto::os_rng();
     let suffix: String = (0..NONCE_SUFFIX_LEN)
         .map(|_| {
-            let idx = rng.gen_range(0..NONCE_CHARSET.len());
+            let idx = rng.random_range(0..NONCE_CHARSET.len());
             NONCE_CHARSET[idx] as char
         })
         .collect();

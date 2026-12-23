@@ -777,14 +777,11 @@ async fn family_contract_readiness_gates_authoring_and_both_admin_and_public_rea
     tariff.public_model = model.public_id.clone();
     tariff.contract.version = "openai.responses.v2".into();
     use sha2::{Digest, Sha256};
-    tariff.contract.fixture_sha256 = format!(
-        "{:x}",
-        Sha256::digest(
-            certification::family_fixture(tariff.contract.family)
-                .unwrap()
-                .as_bytes()
-        )
-    );
+    tariff.contract.fixture_sha256 = hex::encode(Sha256::digest(
+        certification::family_fixture(tariff.contract.family)
+            .unwrap()
+            .as_bytes(),
+    ));
     tariff.source = format!(
         "contract-attested-v1:{} provider documentation verified",
         model.public_id

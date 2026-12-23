@@ -1,4 +1,5 @@
 //! Provider wire formats and authentication; untrusted bodies never grant authority.
+use crate::crypto::hmac_keys::HmacKeyInit;
 use crate::{
     errors::{AppError, AppResult},
     models::channel_adapter::{Binding, Profile},

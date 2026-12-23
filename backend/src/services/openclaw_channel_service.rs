@@ -1,6 +1,7 @@
+use crate::crypto::hmac_keys::HmacKeyInit;
 use hmac::{Hmac, Mac};
 use mongodb::bson::doc;
-use rand::RngCore;
+use rand::Rng;
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 
@@ -82,7 +83,7 @@ pub(crate) async fn ensure_mapping_index(db: &mongodb::Database) -> mongodb::err
 /// Generate a random 32-byte webhook secret, returned as a hex string.
 pub fn generate_webhook_secret() -> String {
     let mut bytes = [0u8; 32];
-    rand::thread_rng().fill_bytes(&mut bytes);
+    crate::crypto::os_rng().fill_bytes(&mut bytes);
     hex::encode(bytes)
 }
 

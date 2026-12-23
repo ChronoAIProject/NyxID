@@ -13,7 +13,7 @@ use std::collections::{HashMap, HashSet};
 use chrono::Utc;
 use futures::TryStreamExt;
 use mongodb::bson::{self, doc};
-use rand::Rng;
+use rand::RngExt;
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 use zeroize::Zeroizing;
@@ -220,10 +220,10 @@ fn generate_slug_from_label(label: &str) -> String {
 }
 
 fn random_slug_suffix() -> String {
-    let mut rng = rand::thread_rng();
+    let mut rng = crate::crypto::os_rng();
     (0..RANDOM_SLUG_SUFFIX_LEN)
         .map(|_| {
-            let idx: u8 = rng.gen_range(0..36);
+            let idx: u8 = rng.random_range(0..36);
             if idx < 10 {
                 (b'0' + idx) as char
             } else {

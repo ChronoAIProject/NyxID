@@ -3649,7 +3649,7 @@ async fn finish_resolution(
             use sha2::{Digest, Sha256};
             let mut hasher = Sha256::new();
             hasher.update(&catalog_service.credential_encrypted);
-            Some(format!("master:{:x}", hasher.finalize()))
+            Some(format!("master:{}", hex::encode(hasher.finalize())))
         };
         return Ok(UserServiceResolution {
             target: ProxyTarget {

@@ -12,12 +12,13 @@ use crate::models::billing_ledger::{BillingPosting, PostingSide};
 use crate::models::credits::Credits;
 use std::sync::OnceLock;
 
+use crate::crypto::hmac_keys::HmacKeyInit;
 use chrono::{DateTime, TimeZone, Utc};
 use dashmap::DashMap;
 use futures::TryStreamExt;
 use hmac::{Hmac, Mac};
 use mongodb::bson::{Document, doc};
-use rand::Rng;
+use rand::RngExt;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
@@ -1252,7 +1253,7 @@ pub(super) fn is_duplicate_key_error(error: &mongodb::error::Error) -> bool {
 
 async fn sleep_before_retry(attempt: usize) {
     let base_ms = 5_u64.saturating_mul(1_u64 << attempt.min(5));
-    let jitter_ms = rand::thread_rng().gen_range(0..=10);
+    let jitter_ms = rand::rng().random_range(0..=10);
     tokio::time::sleep(std::time::Duration::from_millis(base_ms + jitter_ms)).await;
 }
 
@@ -1505,6 +1506,28 @@ mod tests {
             ),
             None,
         )
+    }
+
+    // Independent HMAC vectors. V1 uses decimal lengths and separators.
+    // V2 prefixes each field with a big-endian u64 length.
+    #[test]
+    fn known_answers_for_both_ledger_encodings() {
+        for (mut entry, expected) in [
+            (
+                entry("req-1"),
+                "5dcd8238558a27da02a36d65b4afcee890be4e1198593337363391fba72bb060",
+            ),
+            (
+                v2_entry("req-1", "wallet:1"),
+                "2bd27fb4071928010c0ff52698ec58f34547cba7557796c3359eafe134f054a8",
+            ),
+        ] {
+            entry.id = "entry-1".into();
+            entry.seq = 1;
+            entry.prev_hash = GENESIS_PREV_HASH.into();
+            entry.created_at = chrono::DateTime::from_timestamp_millis(1_700_000_000_123).unwrap();
+            assert_eq!(compute_entry_hash(&entry, TEST_KEY), expected);
+        }
     }
 
     #[test]

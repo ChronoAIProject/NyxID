@@ -808,7 +808,9 @@ async fn rebuild_request(
         revision: 1,
         previous_challenge_hashes: Vec::new(),
         username_seed: None,
-        challenge_hash: super::telegram_new_service::hash(&hex::encode(rand::random::<[u8; 24]>())),
+        challenge_hash: super::telegram_new_service::hash(&hex::encode(
+            crate::crypto::random_bytes::<24>(),
+        )),
         telegram_user_id: Some(a.telegram_sender_id),
         telegram_bot_id: installation
             .telegram_bot_id

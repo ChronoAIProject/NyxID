@@ -153,7 +153,7 @@ impl EncryptionKeys {
         context: &RecordContext<'_>,
     ) -> Result<Vec<u8>, AppError> {
         let mut dek = Zeroizing::new([0u8; 32]);
-        rand::thread_rng().fill_bytes(dek.as_mut());
+        crate::crypto::os_rng().fill_bytes(dek.as_mut());
         let wrapped = self.provider.wrap_dek(dek.as_ref()).await?;
         if wrapped.ciphertext.is_empty() || wrapped.ciphertext.len() > MAX_WRAPPED_DEK_SIZE {
             return Err(invalid_record());
@@ -171,11 +171,11 @@ impl EncryptionKeys {
         result.extend_from_slice(&wrapped.ciphertext);
         let aad = context.authenticated_bytes(&result);
         let mut nonce = [0u8; NONCE_SIZE];
-        rand::thread_rng().fill_bytes(&mut nonce);
+        crate::crypto::os_rng().fill_bytes(&mut nonce);
         let cipher = Aes256Gcm::new_from_slice(dek.as_ref()).map_err(|_| invalid_record())?;
         let encrypted = cipher
             .encrypt(
-                Nonce::from_slice(&nonce),
+                (&nonce).into(),
                 Payload {
                     msg: plaintext,
                     aad: &aad,
@@ -261,14 +261,16 @@ impl EncryptionKeys {
             return Err(invalid_record());
         }
         let aad = context.authenticated_bytes(&ciphertext[..header_len]);
-        let payload = &ciphertext[header_len..];
+        let (nonce, encrypted) = ciphertext[header_len..]
+            .split_first_chunk::<NONCE_SIZE>()
+            .ok_or_else(invalid_record)?;
         let cipher =
             Aes256Gcm::new_from_slice(open.dek.as_slice()).map_err(|_| invalid_record())?;
         let plaintext = cipher
             .decrypt(
-                Nonce::from_slice(&payload[..NONCE_SIZE]),
+                nonce.into(),
                 Payload {
-                    msg: &payload[NONCE_SIZE..],
+                    msg: encrypted,
                     aad: &aad,
                 },
             )

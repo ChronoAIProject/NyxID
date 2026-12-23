@@ -1,5 +1,6 @@
 //! Full relay contracts with raw signed Meta batches and real reply-token auth.
 use super::*;
+use crate::crypto::hmac_keys::HmacKeyInit;
 use crate::services::channel_adapters::meta::{self, tests::fixture};
 use crate::services::channel_platform::PlatformAdapter;
 use axum::{

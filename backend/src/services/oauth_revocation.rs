@@ -1,6 +1,7 @@
 use std::sync::LazyLock;
 use std::time::Duration;
 
+use crate::crypto::hmac_keys::HmacKeyInit;
 use hmac::{Hmac, Mac};
 use reqwest::header::{ACCEPT, USER_AGENT};
 use reqwest::{Method, StatusCode};

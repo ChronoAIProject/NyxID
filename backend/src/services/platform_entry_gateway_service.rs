@@ -874,9 +874,9 @@ tokio::task_local! {
 }
 
 fn transport_key(owner: &str) -> (ApiKey, Zeroizing<String>) {
-    use rand::RngCore;
+    use rand::Rng;
     let mut entropy = Zeroizing::new([0_u8; 32]);
-    rand::rngs::OsRng.fill_bytes(entropy.as_mut());
+    crate::crypto::os_rng().fill_bytes(entropy.as_mut());
     let raw = Zeroizing::new(format!(
         "{}{}",
         crate::crypto::token::AGENT_KEY_PREFIX,
@@ -1084,7 +1084,7 @@ pub(super) async fn migrate_request(
 
 pub(in crate::services) fn sha256(bytes: &[u8]) -> String {
     use sha2::{Digest, Sha256};
-    format!("sha256:{:x}", Sha256::digest(bytes))
+    format!("sha256:{}", hex::encode(Sha256::digest(bytes)))
 }
 fn canonical_json(value: Value) -> String {
     fn sort(value: Value) -> Value {

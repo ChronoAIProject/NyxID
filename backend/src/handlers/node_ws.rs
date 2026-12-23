@@ -2367,7 +2367,7 @@ mod tests {
         let executable = std::env::var_os("NYXID_PREVIOUS_NODE_CLI").expect("previous release CLI");
         let owner = uuid::Uuid::new_v4().to_string();
         let token = uuid::Uuid::new_v4().to_string();
-        let signing_key = rand::random::<[u8; 32]>();
+        let signing_key = crate::crypto::random_bytes::<32>();
         let db = test_db("node_previous_release").await;
         let node = test_node(&owner, "previous-release", &token);
         insert_user_and_node(&db, &owner, &node).await;

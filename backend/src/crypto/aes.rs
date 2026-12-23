@@ -1,8 +1,8 @@
 use aes_gcm::{
-    Aes256Gcm, Nonce,
+    Aes256Gcm,
     aead::{Aead, KeyInit, Payload},
 };
-use rand::RngCore;
+use rand::Rng;
 use serde::Serialize;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -319,14 +319,14 @@ impl EncryptionKeys {
     pub(super) async fn encrypt(&self, plaintext: &[u8]) -> Result<Vec<u8>, AppError> {
         // Generate random 32-byte DEK
         let mut dek = Zeroizing::new([0u8; 32]);
-        rand::thread_rng().fill_bytes(dek.as_mut());
+        crate::crypto::os_rng().fill_bytes(dek.as_mut());
 
         // Encrypt plaintext with DEK (AES-256-GCM)
         let data_cipher = Aes256Gcm::new_from_slice(dek.as_ref())
             .map_err(|e| AppError::Internal(format!("Failed to create DEK cipher: {e}")))?;
         let mut data_nonce_bytes = [0u8; NONCE_SIZE];
-        rand::thread_rng().fill_bytes(&mut data_nonce_bytes);
-        let data_nonce = Nonce::from_slice(&data_nonce_bytes);
+        crate::crypto::os_rng().fill_bytes(&mut data_nonce_bytes);
+        let data_nonce = (&data_nonce_bytes).into();
         let data_ciphertext = data_cipher
             .encrypt(data_nonce, plaintext)
             .map_err(|e| AppError::Internal(format!("AES data encryption failed: {e}")))?;
@@ -369,14 +369,14 @@ impl EncryptionKeys {
     ) -> Result<Vec<u8>, AppError> {
         // Generate random 32-byte DEK
         let mut dek = Zeroizing::new([0u8; 32]);
-        rand::thread_rng().fill_bytes(dek.as_mut());
+        crate::crypto::os_rng().fill_bytes(dek.as_mut());
 
         // Encrypt plaintext with DEK (AES-256-GCM)
         let data_cipher = Aes256Gcm::new_from_slice(dek.as_ref())
             .map_err(|e| AppError::Internal(format!("Failed to create DEK cipher: {e}")))?;
         let mut data_nonce_bytes = [0u8; NONCE_SIZE];
-        rand::thread_rng().fill_bytes(&mut data_nonce_bytes);
-        let data_nonce = Nonce::from_slice(&data_nonce_bytes);
+        crate::crypto::os_rng().fill_bytes(&mut data_nonce_bytes);
+        let data_nonce = (&data_nonce_bytes).into();
         let data_ciphertext = data_cipher
             .encrypt(
                 data_nonce,
@@ -746,14 +746,12 @@ fn decrypt_raw_with_aad(
     key: &[u8],
     aad: &[u8],
 ) -> Result<Zeroizing<Vec<u8>>, AppError> {
-    if data.len() < NONCE_SIZE {
+    let Some((nonce_bytes, encrypted)) = data.split_first_chunk::<NONCE_SIZE>() else {
         return Err(AppError::Internal(
             "Ciphertext too short to contain nonce".to_string(),
         ));
-    }
-
-    let (nonce_bytes, encrypted) = data.split_at(NONCE_SIZE);
-    let nonce = Nonce::from_slice(nonce_bytes);
+    };
+    let nonce = nonce_bytes.into();
 
     let cipher = Aes256Gcm::new_from_slice(key)
         .map_err(|e| AppError::Internal(format!("Failed to create AES cipher: {e}")))?;
@@ -788,8 +786,8 @@ fn encrypt(plaintext: &[u8], key: &[u8]) -> Result<Vec<u8>, AppError> {
         .map_err(|e| AppError::Internal(format!("Failed to create AES cipher: {e}")))?;
 
     let mut nonce_bytes = [0u8; NONCE_SIZE];
-    rand::thread_rng().fill_bytes(&mut nonce_bytes);
-    let nonce = Nonce::from_slice(&nonce_bytes);
+    crate::crypto::os_rng().fill_bytes(&mut nonce_bytes);
+    let nonce = (&nonce_bytes).into();
 
     let ciphertext = cipher
         .encrypt(nonce, plaintext)
@@ -826,8 +824,8 @@ fn encrypt_v1(plaintext: &[u8], key: &[u8]) -> Result<Vec<u8>, AppError> {
         .map_err(|e| AppError::Internal(format!("Failed to create AES cipher: {e}")))?;
 
     let mut nonce_bytes = [0u8; NONCE_SIZE];
-    rand::thread_rng().fill_bytes(&mut nonce_bytes);
-    let nonce = Nonce::from_slice(&nonce_bytes);
+    crate::crypto::os_rng().fill_bytes(&mut nonce_bytes);
+    let nonce = (&nonce_bytes).into();
 
     let ciphertext = cipher
         .encrypt(nonce, plaintext)
@@ -855,6 +853,56 @@ mod tests {
     use super::*;
     use async_trait::async_trait;
     use zeroize::Zeroizing;
+
+    // Independent AES-256-GCM vectors from Node's crypto module, using the local test KEK.
+    #[tokio::test]
+    async fn known_answers_for_stored_envelopes() {
+        let keys = crate::test_utils::test_encryption_keys();
+        for encoded in [
+            "0a0a0a0a0a0a0a0a0a0a0a0a8232172dce6d8e90b06f770d1a446e25ff593f01f449f640abfb42da",
+            "01020b0b0b0b0b0b0b0b0b0b0b0b8d14374edebda12df626679e9bb95f19ab0839a84d88b83930aaf560",
+        ] {
+            let data = hex::decode(encoded).unwrap();
+            assert_eq!(
+                keys.decrypt(&data).await.unwrap().as_slice(),
+                b"stored value"
+            );
+        }
+
+        let v2 = hex::decode(concat!(
+            "0202003c050505050505050505050505d9ee23ff648b1e433b545f63d25319c3",
+            "483deacd08b7d5a4ce78d86cbfd5d698e1c4bd0d576b81e805b60b0637d8076b",
+            "0c0c0c0c0c0c0c0c0c0c0c0cc7eb470ebebc534095f9eedf98b87e200a863db6",
+            "ca265980cc59eb8e",
+        ))
+        .unwrap();
+        assert_eq!(
+            keys.decrypt_with_aad(&v2, b"context")
+                .await
+                .unwrap()
+                .as_slice(),
+            b"stored value"
+        );
+        assert!(keys.decrypt_with_aad(&v2, b"other").await.is_err());
+
+        let v3 = hex::decode(concat!(
+            "034e595802003c050505050505050505050505d9ee23ff648b1e433b545f63d2",
+            "5319c3483deacd08b7d5a4ce78d86cbfd5d698e1c4bd0d576b81e805b60b0637",
+            "d8076b0d0d0d0d0d0d0d0d0d0d0d0d95d4fc78926a9d9a8fb5a5343117aa9150",
+            "817043d92d062b4c069c4e",
+        ))
+        .unwrap();
+        let context =
+            |owner| RecordContext::new("accounts", "record", owner, &["tokens", "access"]).unwrap();
+        assert_eq!(
+            keys.decrypt_record(&v3, &context("owner"))
+                .await
+                .unwrap()
+                .as_slice(),
+            b"stored value"
+        );
+        assert!(keys.decrypt_record(&v3, &context("other")).await.is_err());
+    }
 
     /// Size of a wrapped DEK produced by LocalKeyProvider:
     /// dek_nonce(12) + encrypted_dek(32) + dek_tag(16) = 60 bytes.
@@ -2134,7 +2182,7 @@ mod tests {
             0x70,
             0x80,
         ];
-        let nonce = Nonce::from_slice(&nonce_bytes);
+        let nonce = (&nonce_bytes).into();
         let cipher = Aes256Gcm::new_from_slice(&key_bytes).unwrap();
         let encrypted = cipher.encrypt(nonce, plaintext.as_slice()).unwrap();
 
@@ -2170,7 +2218,7 @@ mod tests {
             0x70,
             0x80,
         ];
-        let nonce = Nonce::from_slice(&nonce_bytes);
+        let nonce = (&nonce_bytes).into();
         let cipher = Aes256Gcm::new_from_slice(&key_bytes).unwrap();
         let encrypted = cipher.encrypt(nonce, plaintext.as_slice()).unwrap();
 

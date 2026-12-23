@@ -1212,18 +1212,18 @@ async fn mixed_account_lifecycle_balances_after_issue_hold_release_expire_revoke
 
 #[tokio::test]
 async fn randomized_real_settlements_conserve_funding_and_account_balances() {
-    use rand::{Rng, SeedableRng};
+    use rand::{RngExt, SeedableRng};
     let mut rng = rand::rngs::StdRng::seed_from_u64(1672);
     for iteration in 0..24 {
         let db = database("exact_randomized_settlement").await;
-        let quantity = rng.gen_range(1_i64..=1_000);
+        let quantity = rng.random_range(1_i64..=1_000);
         let rate = [1_i64, 800_000, 1_000_001, 1_000_000_000_000][iteration % 4];
         let total = Credits::from_pico(i128::from(rate))
             .unwrap()
             .checked_mul(quantity)
             .unwrap();
-        let grant_amount = Credits::from_pico(rng.gen_range(0..=total.pico())).unwrap();
-        let allowed = rng.gen_range(0..=quantity);
+        let grant_amount = Credits::from_pico(rng.random_range(0..=total.pico())).unwrap();
+        let allowed = rng.random_range(0..=quantity);
         db.collection::<Document>("billing_wallet")
             .insert_one(old_wallet(if iteration % 2 == 0 { 0 } else { 1000 }))
             .await

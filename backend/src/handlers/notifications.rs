@@ -1,7 +1,7 @@
 use axum::{Json, extract::State};
 use chrono::Utc;
 use mongodb::bson::{self, doc};
-use rand::Rng;
+use rand::RngExt;
 use serde::{Deserialize, Serialize};
 
 use crate::AppState;
@@ -261,10 +261,10 @@ pub async fn telegram_link(
 
     // Generate an 8-character alphanumeric code (~41 bits of entropy)
     let code: String = {
-        let mut rng = rand::thread_rng();
+        let mut rng = crate::crypto::os_rng();
         (0..8)
             .map(|_| {
-                let idx = rng.gen_range(0..36);
+                let idx = rng.random_range(0..36);
                 if idx < 10 {
                     (b'0' + idx) as char
                 } else {

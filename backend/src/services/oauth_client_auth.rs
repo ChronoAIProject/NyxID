@@ -173,7 +173,7 @@ mod tests {
     #[test]
     fn reusable_es256_signer_uses_generic_settings_and_contract_gate_stays_closed() {
         use p256::pkcs8::{EncodePrivateKey, LineEnding};
-        let key = p256::SecretKey::random(&mut rand::rngs::OsRng);
+        let key = p256::SecretKey::random(&mut p256::elliptic_curve::rand_core::OsRng);
         let pem = key.to_pkcs8_pem(LineEnding::LF).unwrap();
         let jwk = super::super::client_assertion_service::public_jwk(&key);
         let kid = jwk["kid"].as_str().unwrap();

@@ -244,7 +244,7 @@ fn consent_message(request: &TelegramBotRequest) -> String {
 }
 
 fn nonce() -> Zeroizing<String> {
-    Zeroizing::new(hex::encode(rand::random::<[u8; 24]>()))
+    Zeroizing::new(hex::encode(crate::crypto::random_bytes::<24>()))
 }
 fn conflict(message: &str) -> AppError {
     AppError::Conflict(message.into())

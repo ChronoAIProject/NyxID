@@ -120,7 +120,7 @@ impl TelegramNewService<'_> {
                     "Telegram returned a different bot identity".into(),
                 ));
             }
-            let secret = Zeroizing::new(hex::encode(rand::random::<[u8; 32]>()));
+            let secret = Zeroizing::new(crate::crypto::token::generate_random_token());
             let mut bot = ChannelBot {
                 meta_binding: None,
                 manager_instance: None,

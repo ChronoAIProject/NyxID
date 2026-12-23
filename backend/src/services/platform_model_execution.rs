@@ -29,7 +29,7 @@ use async_trait::async_trait;
 use bson::{Document, doc};
 use chrono::Utc;
 use futures::{StreamExt, TryStreamExt};
-use rand::distributions::{Distribution, WeightedIndex};
+use rand::distr::{Distribution, weighted::WeightedIndex};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
@@ -123,7 +123,7 @@ impl Plan {
                 .count();
             let index = WeightedIndex::new(routes[..n].iter().map(|r| r.weight))
                 .map_err(|_| registry::unavailable())?
-                .sample(&mut rand::thread_rng());
+                .sample(&mut rand::rng());
             ordered.push(routes.remove(index));
         }
         Ok(Self {
@@ -244,7 +244,7 @@ fn credential_version(row: &DownstreamService) -> String {
     hash.update(row.id.as_bytes());
     hash.update(&row.credential_encrypted);
     hash.update(row.updated_at.timestamp_millis().to_be_bytes());
-    format!("{:x}", hash.finalize())
+    hex::encode(hash.finalize())
 }
 async fn credential(db: &mongodb::Database, id: &str) -> AppResult<DownstreamService> {
     let row = db
@@ -352,12 +352,9 @@ pub(crate) async fn dispatch(
             // changing a key cannot evade the local project pressure budget.
             let resource = format!(
                 "model:{}",
-                format_args!(
-                    "{:x}",
-                    Sha256::digest(
-                        serde_json::to_vec(&route.target).map_err(|_| registry::unavailable())?
-                    )
-                )
+                hex::encode(Sha256::digest(
+                    serde_json::to_vec(&route.target).map_err(|_| registry::unavailable())?
+                ))
             );
             let mut leases = Vec::new();
             for (person, limit) in [("platform_model_project_capacity", 8), (ctx.actor, 2)] {

@@ -2,9 +2,10 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
+use crate::crypto::hmac_keys::HmacKeyInit;
 use axum::http::HeaderMap;
 use hmac::{Hmac, Mac};
-use rand::Rng;
+use rand::RngExt;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
@@ -299,7 +300,7 @@ pub async fn complete(
         fields: BTreeMap::from([("phone_number_id", phone), ("waba_id", waba.to_string())]),
         registration_pin: Zeroizing::new(format!(
             "{:06}",
-            rand::thread_rng().gen_range(0..1_000_000_u32)
+            crate::crypto::os_rng().random_range(0..1_000_000_u32)
         )),
         setup: ManagedBotSetup {
             subscription: "pending".to_string(),

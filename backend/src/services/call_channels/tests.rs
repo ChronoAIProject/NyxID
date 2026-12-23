@@ -1275,6 +1275,7 @@ fn twilio_signature(
     fields: &std::collections::BTreeMap<String, String>,
     secret: &str,
 ) -> String {
+    use crate::crypto::hmac_keys::HmacKeyInit;
     use base64::Engine;
     use hmac::{Hmac, Mac};
     let mut mac = Hmac::<sha1::Sha1>::new_from_slice(secret.as_bytes()).unwrap();

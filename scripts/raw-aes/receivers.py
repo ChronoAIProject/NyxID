@@ -44,6 +44,8 @@ REVIEWED = {
         | {AEAD + "::decrypt", OBSERVATION_UNWRAP},
     "crypto/aes/record.rs": SEAL | {AEAD + "::decrypt"} | paths(KEYS, "encrypt", "decrypt_with_aad"),
     "crypto/local_key_provider.rs": SEAL | {AEAD + "::decrypt"},
+    # Hmac<D> uses the same KeyInit trait as GCM. No cipher types or operations here.
+    "crypto/hmac_keys.rs": {INIT + "::new_from_slice"},
     "crypto/record_field.rs": SEAL | paths(KEYS, "encrypt", "decrypt"),
     "crypto/record_field/historical.rs": paths(KEYS, "encrypt_with_aad", "decrypt_with_aad"),
     "crypto/record_field/historical/tests.rs": SEAL,

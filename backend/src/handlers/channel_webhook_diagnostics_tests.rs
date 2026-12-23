@@ -1,6 +1,7 @@
 //! Webhook diagnostics: unauthenticated deliveries never write a bot row;
 //! authenticated ones record and clear the bot's delivery state.
 use super::*;
+use crate::crypto::hmac_keys::HmacKeyInit;
 use crate::services::channel_platform::PlatformAdapter;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use hmac::{Hmac, Mac};

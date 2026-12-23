@@ -29,7 +29,7 @@ pub(crate) fn hash(wire: &str) -> String {
     let mut digest = Sha256::new();
     digest.update(b"nyxid:mcp-session-id:v1\0");
     digest.update(wire.as_bytes());
-    format!("{PREFIX}{:x}", digest.finalize())
+    format!("{PREFIX}{}", hex::encode(digest.finalize()))
 }
 
 /// Used only for keys obtained from storage. Wire input always goes through hash().

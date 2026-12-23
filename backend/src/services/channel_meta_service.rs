@@ -391,7 +391,7 @@ impl MetaService<'_> {
         {
             return Err(conflict());
         }
-        let state = Zeroizing::new(hex::encode(rand::random::<[u8; 32]>()));
+        let state = Zeroizing::new(crate::crypto::token::generate_random_token());
         let redirect = format!(
             "{}/channel-bots/meta-callback/{platform}",
             self.config.frontend_url.trim_end_matches('/')

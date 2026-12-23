@@ -80,7 +80,7 @@ pub async fn relay_event_key(
         hash.update((part.len() as u64).to_be_bytes());
         hash.update(part.as_bytes());
     }
-    Ok(Some(format!("{:x}", hash.finalize())))
+    Ok(Some(hex::encode(hash.finalize())))
 }
 
 /// Called after native addressing and live chat consent. The existing source

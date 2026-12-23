@@ -1,5 +1,6 @@
 //! Persisted v1 rows use the pre-native HMAC field order and BSON layout.
 use super::*;
+use crate::crypto::hmac_keys::HmacKeyInit;
 use hmac::{Hmac, Mac};
 use sha2::Sha256;
 use zeroize::Zeroizing;

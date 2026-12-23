@@ -7,7 +7,7 @@ pub(crate) fn test_rotation_keys() -> (JwtKeys, JwtKeys) {
     KEYS.get_or_init(|| {
         use rsa::pkcs8::EncodePublicKey;
         fn pair(dir: &Path) -> (JwtKeys, String) {
-            let private = RsaPrivateKey::new(&mut rand::thread_rng(), 3072).unwrap();
+            let private = RsaPrivateKey::new(&mut rsa::rand_core::OsRng, 3072).unwrap();
             let private_path = dir.join("private.pem");
             let public_path = dir.join("public.pem");
             fs::write(
@@ -1640,7 +1640,7 @@ mod tests {
 
     /// Generate a test RSA key pair (2048-bit for speed) and return JwtKeys + AppConfig.
     fn test_keys_and_config() -> (JwtKeys, AppConfig) {
-        let mut rng = rand::thread_rng();
+        let mut rng = rsa::rand_core::OsRng;
         let private_key = RsaPrivateKey::new(&mut rng, 2048).unwrap();
         let public_key = private_key.to_public_key();
 
