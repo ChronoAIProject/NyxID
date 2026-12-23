@@ -924,6 +924,7 @@ jobs:
         run: |
           python3 scripts/test-frontend-readiness.py
           python3 scripts/test-nginx-policy.py
+          python3 scripts/test-public-page-hits.py
           python3 scripts/test-nginx-readiness.py
       - if: matrix.lane == 'lint-and-build'
         run: npm run lint && npm run build
@@ -976,6 +977,7 @@ jobs:
         run: |
           python3 scripts/test-frontend-readiness.py
           python3 scripts/test-nginx-policy.py
+          python3 scripts/test-public-page-hits.py
           python3 scripts/test-nginx-readiness.py
       - run: npm run build
       - name: Install Chromium for the production avatar worker check

@@ -76,6 +76,10 @@ expiration of the HttpOnly session. Failed revocation is reported as an error.
 | Voice / dictation | Self websocket transports, plus explicit deployment WS(S) origins. Microphone allowed only for self; both PCM paths load the shipped self AudioWorklet through `worker-src 'self'`. Voice WebRTC uses negotiated media, which CSP does not turn into an HTTP allowlist. |
 | Standalone credential accept | Backend-packaged HTML, script bytes and release manifest, independently generated strict SRI CSP and `no-referrer`. Both Docker builds use the same Node, npm lockfile, source commit and epoch inputs. Release publication must additionally compare actual shipped manifests (see RELEASE_INTEGRITY.md). |
 
+Successful published HTML requests can produce [minimal anonymous hit
+records](TELEMETRY.md#anonymous-public-page-hits) at nginx. These records have
+no browser egress and are separate from operational access records.
+
 ## Reproducible production harness
 
 This harness executes built production output through the real renderer and

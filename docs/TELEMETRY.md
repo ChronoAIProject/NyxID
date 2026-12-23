@@ -68,6 +68,38 @@ Social token exchange emits `auth.token_exchanged` with the short canonical `sub
 
 The backend's `telemetry::dispatch_inventory_tests` enumerates direct `track` calls, durable dispatch admission, queue-job construction and vendor capture endpoints across Rust source, including test callers. A new call site fails the inventory test until its consent boundary has been reviewed. Runtime regressions separately exercise the live database and vendor boundary, including withdrawal across independent app states sharing a database, database failure and device restrictions. Product-analytics denial does not suppress security audit writes.
 
+## Anonymous public page hits
+
+The production frontend's nginx counts GET requests that serve published HTML
+with status 200 or 304. Labels come from canonical public locations generated
+from the publication and documentation inventories. Supported locales are
+separate and documentation paths share a label. Legacy or locale redirects
+count only when followed to their final canonical document. HEAD, errors,
+probes, assets, API routes, previews, private routes and unknown routes are
+excluded. A supplied Fetch Metadata destination must be `document`.
+
+For qualifying requests, nginx replaces the operational access record with a
+JSON line containing only `event: nyxid.public_page_hit` and a fixed `page`
+label. The hit record contains no browser identifier, IP, referrer, user agent,
+timestamp, request path or query. Other nginx records serve operational and
+security purposes and are outside the hit report. Browsers make no additional
+request for this measurement.
+
+Run the report with the label inventory from the serving frontend build:
+
+```sh
+docker logs --since 24h <frontend-container> |
+  python3 frontend/scripts/report-public-page-hits.py --labels frontend/dist/public-page-hit-labels.json
+```
+
+The command reads the stream and outputs only totals by allowed label. Use the
+log transport to choose the time window. A repeat or a bot can count as a hit.
+Requests served by an upstream cache can miss this nginx, and client-side
+route changes count only if they request a new HTML document. Hit totals
+measure requests. Keep them separate from consented PostHog pageviews and
+sessions. NyxID sends no anonymous hit records to PostHog and does not import
+or link them after opt-in.
+
 ## Server configuration
 
 `NYXID_TELEMETRY_DSN` selects the operator's PostHog ingestion project; `NYXID_TELEMETRY_HOST` selects its ingest host. The built-in default is `https://us.i.posthog.com`. `NYXID_SHARE_ANALYTICS` is an alternative operator configuration. Without a configured backend destination no product event dispatches. A configured destination never grants account or device permission. Public configuration may describe availability to clients; it supplies no consent authority.

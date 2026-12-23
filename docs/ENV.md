@@ -564,6 +564,10 @@ Legacy derivation couples pairing and other domains to encryption/JWT sources. A
 
 ## Product analytics and vendor erasure
 
+The production frontend's [anonymous public page-hit report](TELEMETRY.md#anonymous-public-page-hits)
+uses the frontend nginx log and generated label inventory. This measurement is
+independent of the PostHog destination and requires no additional environment variable.
+
 | Variable | Default | Semantics |
 |---|---|---|
 | `NYXID_TELEMETRY_DSN` | unset | Backend PostHog ingestion key/project configuration. A configured destination never grants account/device permission; absent/false consent and pre-login events fail closed. |

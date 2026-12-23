@@ -63,6 +63,16 @@ export function applicationPaths(source) {
     ),
   ];
 }
+export function publicPageHitLabel(page) {
+  const name = page.route === "/" ? "home"
+    : page.route === "/docs" || page.route.startsWith("/docs/") ? "docs"
+    : page.route.slice(1);
+  const label = `${page.locale}:${name}`;
+  if (!/^(en|zh):[a-z0-9][a-z0-9/-]{0,95}$/.test(label))
+    throw new Error(`Invalid public page hit label for ${page.path}`);
+  return label;
+}
+
 const headers = `include @@STATIC_HEADERS@@;`;
 export async function writeRouting(root, dist, pages) {
   const app = applicationPaths(
@@ -115,6 +125,7 @@ ${pages
   const locations = pages
     .map(
       (p) => `location = ${p.path} {
+ set $nyxid_public_page "${publicPageHitLabel(p)}";
  ${p.translated ? "if ($nyxid_repeated_lang) { return 400; }\n if ($nyxid_public_redirect) { return 301 $nyxid_public_redirect$nyxid_locale_query; }" : ""}
  if ($request_method !~ ^(GET|HEAD)$) { return 405; }
  default_type text/html;
@@ -155,6 +166,7 @@ location = /data-deletion.html { return 301 /data-deletion$is_args$args; }
 location ^~ /__public/ { internal; }
 location = /public-routing.conf { return 404; }
 location = /public-routing-maps.conf { return 404; }
+location = /public-page-hit-labels.json { return 404; }
 location = /legal-cache.conf { return 404; }
 location = /app.html { internal; }
 location = /index.html { return 404; }
@@ -167,6 +179,10 @@ location ~ ^(?:${patterns.join("|")})/?$ {
  try_files /app.html =404;
 }
 `,
+  );
+  await fs.writeFile(
+    `${dist}/public-page-hit-labels.json`,
+    JSON.stringify([...new Set(pages.map(publicPageHitLabel))].sort(), null, 2) + "\n",
   );
   await fs.writeFile(
     `${dist}/application-routes.json`,
