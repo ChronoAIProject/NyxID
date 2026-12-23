@@ -63,4 +63,26 @@ pub struct Run {
     pub child_receipts: Vec<(String, String)>,
     #[serde(default)]
     pub taken: Vec<String>,
+    #[serde(default)]
+    pub creator_hash: Option<String>,
+    #[serde(default)]
+    pub parent_hash: Option<String>,
+    #[serde(default)]
+    pub repeats: u32,
+    #[serde(default)]
+    pub earlier_usage: Vec<EarlierUsage>,
+}
+
+/// Local meter identity and the totals the workspace already counted.
+/// A release before admission can also have reported a preceding balance.
+#[derive(Serialize, Deserialize, Clone)]
+pub struct EarlierUsage {
+    pub conversation_id: Option<String>,
+    pub turn_id: Option<String>,
+    #[serde(default)]
+    pub previous_turns: Vec<String>,
+    pub created_at: DateTime,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub spend_micros: u64,
 }

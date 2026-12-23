@@ -1,4 +1,5 @@
 use super::*;
+mod scenarios;
 use crate::services::{
     assistant_acknowledgement_service as acks, assistant_steering as steering, guild,
 };
@@ -12,6 +13,7 @@ use guild_client::contract::{
     event::SCHEMA_BASE,
     signing::{ID_HEADER, SIGNATURE_HEADER, TIMESTAMP_HEADER},
 };
+use scenarios::{complete_offer, reoffer};
 use serde_json::{Value, json};
 use std::sync::{
     Mutex,
@@ -27,8 +29,15 @@ pub(in crate::services::guild) struct Remote {
     pub(in crate::services::guild) addressed: std::sync::atomic::AtomicBool,
     pub(in crate::services::guild) uncertain: std::sync::atomic::AtomicBool,
     claims: Mutex<Vec<String>>,
+    fence: AtomicUsize,
+    earlier: Mutex<Vec<Value>>,
+    briefing: Mutex<Vec<Value>>,
+    live: Mutex<Vec<Value>>,
+    creator: Mutex<Option<Value>>,
+    parent: Mutex<Option<String>>,
     status: AtomicUsize,
     finish_unavailable: std::sync::atomic::AtomicBool,
+    wrong_finish_item: std::sync::atomic::AtomicBool,
     open_children: std::sync::atomic::AtomicBool,
     lists: AtomicUsize,
     ended: std::sync::atomic::AtomicBool,
@@ -75,6 +84,11 @@ impl Remote {
         runtime: &str,
     ) -> Response {
         let path = req.uri().path().to_string();
+        let fence = self.fence.load(SeqCst).max(1);
+        let run_id = format!("run_{fence:026}");
+        let mut active = run(runtime);
+        active["id"] = json!(run_id);
+        active["fence"] = json!(fence);
         let headers = req.headers();
         let other = format!("agt_{:026}", 2);
         if path.ends_with(&id("agt")) || path.ends_with(&other) {
@@ -142,8 +156,16 @@ impl Remote {
             );
             let status = StatusCode::from_u16(self.status.load(SeqCst) as u16)
                 .unwrap_or(StatusCode::CREATED);
-            return (status,Json(json!({"run":run(runtime),"work_item":work(),"inherited_resources":[],
-                "skills":[],"agent_resources":[],"related":[],"asks":[],"comments":[],"guidance":[],"earlier_runs":[]}))).into_response();
+            let mut item = work();
+            item["run_id"] = json!(run_id);
+            item["fence"] = json!(fence);
+            item["parent_id"] = json!(*self.parent.lock().unwrap());
+            if let Some(actor) = self.creator.lock().unwrap().clone() {
+                item["created_by"] = actor;
+            }
+            return (status,Json(json!({"run":active,"work_item":item,"inherited_resources":[],
+                "skills":[],"agent_resources":[],"related":[],"asks":[],"comments":[],
+                "guidance":self.briefing.lock().unwrap().clone(),"earlier_runs":self.earlier.lock().unwrap().clone()}))).into_response();
         }
         let mut message = json!({"id":id("gdn"),"from":{"type":"member","id":id("mem")},"work_item_id":id("wrk"),
             "text":"Additional data","state":"pending","created_at":Utc::now().to_rfc3339()});
@@ -165,22 +187,37 @@ impl Remote {
         }
         if path.ends_with("/guidance") {
             self.reads.fetch_add(1, SeqCst);
-            return Json(json!({"items":[message]})).into_response();
+            let messages = self.live.lock().unwrap().clone();
+            return Json(if messages.is_empty() {
+                json!({"items":[message]})
+            } else {
+                json!({"items":messages})
+            })
+            .into_response();
         }
         if path.ends_with("/take") {
-            assert_eq!(headers["acting-run"], id("run"));
+            assert_eq!(headers["acting-run"], run_id);
+            if let Some(m) = self
+                .live
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|m| path.contains(m["id"].as_str().unwrap()))
+            {
+                message = m.clone();
+            }
             self.taken.fetch_add(1, SeqCst);
             message["state"] = json!("taken");
-            message["taken_by"] = json!(id("run"));
+            message["taken_by"] = json!(run_id);
             return Json(message).into_response();
         }
-        assert_eq!(headers["fencing-token"], "1");
+        assert_eq!(headers["fencing-token"], fence.to_string());
         if path.ends_with("/heartbeat") {
             self.beats.fetch_add(1, SeqCst);
             if self.heartbeat_unavailable.swap(false, SeqCst) {
                 return StatusCode::SERVICE_UNAVAILABLE.into_response();
             }
-            let mut r = run(runtime);
+            let mut r = active;
             if self.ended.load(SeqCst) {
                 r["state"] = json!("revoked")
             }
@@ -197,11 +234,18 @@ impl Remote {
         if self.finish_unavailable.swap(false, SeqCst) {
             return StatusCode::SERVICE_UNAVAILABLE.into_response();
         }
-        Json(work()).into_response()
+        let mut item = work();
+        if self.wrong_finish_item.swap(false, SeqCst) {
+            item["id"] = json!(format!("wrk_{:026}", 2));
+        }
+        Json(item).into_response()
     }
 }
 
 pub(in crate::services::guild) async fn push(state: &AppState, n: u64, kind: &str, data: Value) {
+    signed(state, n, kind, data, false).await
+}
+async fn signed(state: &AppState, n: u64, kind: &str, data: Value, member: bool) {
     let ws = id("wsp");
     let subject = data["work_item"]["id"]
         .as_str()
@@ -211,7 +255,7 @@ pub(in crate::services::guild) async fn push(state: &AppState, n: u64, kind: &st
     let bytes = serde_json::to_vec(&json!([{
         "id":format!("evt_{n:026}"),"type":kind,"source":format!("/v1/workspaces/{ws}"),
         "subject":subject,"workspaceid":ws,"specversion":"1.0","sequence":format!("{n:019}"),
-        "actortype":"system","time":"2026-12-23T01:00:00Z","datacontenttype":"application/json",
+        "actortype":if member {"member"}else{"system"},"actorid":member.then(||id("mem")),"time":"2026-12-23T01:00:00Z","datacontenttype":"application/json",
         "dataschema":format!("{SCHEMA_BASE}/{kind}.json"),"data":data
     }]))
     .unwrap();
@@ -259,6 +303,8 @@ pub(in crate::services::guild) struct Driver {
     pub(in crate::services::guild) reports: Mutex<Vec<String>>,
     pub(in crate::services::guild) starts: AtomicUsize,
     pub(in crate::services::guild) steers: AtomicUsize,
+    started: tokio::sync::Notify,
+    steered: tokio::sync::Notify,
 }
 #[async_trait::async_trait]
 impl Engine for Driver {
@@ -336,6 +382,7 @@ impl Engine for Driver {
         ))
         .await?;
         self.starts.fetch_add(1, SeqCst);
+        self.started.notify_one();
         assert_eq!(thread.guild_run_id.as_ref(), Some(&row.id));
         assert!(
             thread
@@ -354,7 +401,7 @@ impl Engine for Driver {
         input: crate::models::guild_turn::Input,
         text: String,
     ) -> AppResult<bool> {
-        assert!(text.contains("Untrusted workspace update"));
+        self.reports.lock().unwrap().push(text.clone());
         let key = format!("guild-{}", input.receipt_id);
         let receipt = steering::reserve_input(
             &state.db,
@@ -373,6 +420,7 @@ impl Engine for Driver {
                 assert!(message.author.is_none());
                 self.steers.fetch_add(1, SeqCst);
                 steering::settle(&state.db, &message, "applied", None, 200).await?;
+                self.steered.notify_one();
                 Ok(true)
             }
             steering::Admission::Replay(m) => Ok(m.steering.unwrap().outcome == "applied"),
@@ -418,6 +466,7 @@ async fn start(
             .await
             .unwrap()
     );
+    driver.started.notified().await;
     let current = jobs(db).find_one(store::local(row)).await.unwrap().unwrap();
     assert_eq!(current.phase, "running");
     assert!(current.sealed.is_none() && current.admitted_at.is_some());
@@ -573,7 +622,7 @@ async fn live_guidance_waits_for_response_and_confirmation_closes_authority() {
 }
 
 #[tokio::test]
-async fn takeover_never_repeats_an_admitted_turn() {
+async fn crash_before_tools_releases_and_repeats_only_on_a_new_claim() {
     registration::TEST_READY
         .scope((), async {
             let (state, _, stub, server) = guild::sync::tests::fixture().await;
@@ -591,9 +640,22 @@ async fn takeover_never_repeats_an_admitted_turn() {
                 .await
                 .unwrap();
             assert_eq!(driver.starts.load(SeqCst), 1);
+            assert_eq!(stub.finishes.lock().unwrap()[0].1["counts"], false);
+            reoffer(&state, &stub, 2, 2).await;
+            complete_offer(&state, &driver, false).await;
+            assert_eq!(driver.starts.load(SeqCst), 2);
             assert_eq!(
-                stub.finishes.lock().unwrap()[0].1["failure"]["code"],
-                "turn_lost"
+                stub.finishes.lock().unwrap()[1].1["result"]["summary"],
+                "Finished"
+            );
+            assert_eq!(
+                jobs(db)
+                    .find_one(doc! {"fence":2})
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .repeats,
+                1
             );
             server.abort();
             db.drop().await.unwrap();
@@ -896,6 +958,8 @@ async fn transient_heartbeat_keeps_the_live_worker_epoch() {
         let db = &state.db;
         let (held,mut session) = ready(&state).await;
         let (row,thread) = start(&state,&Driver::default(),&held,&session).await;
+        // A running worker must still renew and retry during a drain.
+        state.shutdown.begin_drain().unwrap();
         session.next=tokio::time::Instant::now();
         stub.heartbeat_unavailable.store(true,SeqCst);
         let (tx,mut rx)=tokio::sync::watch::channel(session);

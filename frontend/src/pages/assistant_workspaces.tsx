@@ -313,6 +313,30 @@ function Section({ title, query, empty, children }: { title: string; query: Page
   </section>;
 }
 
+function ResumeWork({ board, item, run }: { board: Board; item: string; run: string }) {
+  const [open, setOpen] = useState(false);
+  const submit = useWorkspaceChange(board);
+  const title = translateUi("Resume work");
+  return <>
+    <Button className="mt-3" onClick={() => setOpen(true)}>{title}</Button>
+    <Dialog open={open} onOpenChange={(next) => { if (!submit.isPending) setOpen(next); }}>
+      <DialogContent>
+        <DialogHeader>
+          <DialogTitle>{title}</DialogTitle>
+          <DialogDescription>{translateUi("Check what the agent already did. Starting again may repeat those actions.")}</DialogDescription>
+        </DialogHeader>
+        {submit.isError && <p role="alert" className="type-secondary text-destructive">{problem(submit.error)}</p>}
+        <DialogFooter>
+          <Button variant="ghost" disabled={submit.isPending} onClick={() => setOpen(false)}>{translateUi("Back")}</Button>
+          <Button variant="primary" isLoading={submit.isPending} onClick={() => submit.mutate({ kind: "resume", item, run }, {
+            onSuccess: () => setOpen(false),
+          })}>{title}</Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  </>;
+}
+
 type Picker = {
   agents: Pages & { rows: Agent[] };
   who: Names;
@@ -348,6 +372,8 @@ function Detail({ board, id, picker, writable }: { board: Board; id: string; pic
         {["queued", "backlog", "working"].includes(item.status) &&
           <Change board={board} kind="assign" target={id} picker={assign} current={item.assignee} working={item.status === "working"} />}
       </div>}
+      {writable && item.status === "waiting" && item.waiting_for?.type === "authorization" && item.resume_run &&
+        <ResumeWork key={item.resume_run} board={board} item={id} run={item.resume_run} />}
     </header>
     <div className="grid gap-8 lg:grid-cols-[minmax(0,3fr)_minmax(0,2fr)]">
       <div className="min-w-0 space-y-6">
@@ -511,7 +537,7 @@ function Change({ board, kind, target = "", picker, choices = [], options = [], 
           <DialogTitle>{title}</DialogTitle>
           <DialogDescription>{kind === "cancel" ? translateUi("This also cancels unfinished plan parts.") :
             working ? translateUi("Reassigning stops the current run.") :
-            restart ? translateUi("The work keeps its history and goes back in the queue.") : translateUi("Review the details before sending.")}</DialogDescription>
+            restart ? translateUi("Check what the agent already did. Starting again may repeat those actions.") : translateUi("Review the details before sending.")}</DialogDescription>
         </DialogHeader>
         <form onSubmit={(event) => void confirm(event)} className="space-y-4">
           {kind === "decide" && <Label className="block space-y-2"><span>{translateUi("Decision")}</span>

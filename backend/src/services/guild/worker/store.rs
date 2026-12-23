@@ -182,12 +182,6 @@ pub(super) async fn superseded(db: &Database, row: &Run) -> AppResult<bool> {
         .is_some())
 }
 
-pub(super) async fn interrupted(db: &Database, row: &Run) -> AppResult<bool> {
-    Ok(jobs(db).find_one(doc!{"workspace_id":&row.workspace_id,"item":&row.item,
-        "phase":"ended","admitted_at":{"$type":"date"},
-        "reason":{"$in":["lost","turn_lost","released","finish_unknown","finish_refused","authority_lost"]}}).await?.is_some())
-}
-
 pub(super) async fn revoked(db: &Database, row: &Run) -> AppResult<bool> {
     if row.revoked {
         return Ok(true);

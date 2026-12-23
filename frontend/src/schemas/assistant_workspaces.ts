@@ -33,7 +33,7 @@ export const workItem = z.object({
   originator: memberId.optional(), leader: actor.nullish(),
   parent_id: itemId.nullish(), parent_open: z.boolean().nullish(),
   acceptance_criteria: z.array(z.string()), blocked_by: z.array(itemId),
-  holds: z.array(z.string()),
+  holds: z.array(z.string()), resume_run: id("run").nullish(),
   waiting_for: z.object({ type: z.string(), reason: z.string().nullish(), until: z.string().nullish() }).nullish(),
 });
 export const run = z.object({
@@ -85,6 +85,7 @@ export type Action =
   | { kind: "assign"; item: string; assignee: string }
   | { kind: "route"; ask: string; assignee: string }
   | { kind: "decide"; ask: string; choice: Decision; assignee?: string }
+  | { kind: "resume"; item: string; run: string }
   | { kind: "cancel"; item: string; reason: string }
   | { kind: "answer"; ask: string; text: string }
   | { kind: "review"; ask: string; approve: boolean; feedback: string };

@@ -11,7 +11,8 @@ use crate::{
 };
 use guild_client::contract::{
     common::Party,
-    event::{EventBody, WorkState},
+    event::{EventBody, WaitKind, WorkState},
+    lifecycle::Cause,
     work::RunState,
 };
 use mongodb::{
@@ -74,6 +75,9 @@ impl Effect {
                     r.run = Some(run.id.to_string());
                     r.fence = i64::try_from(run.fence.0).ok();
                     r.lost = matches!(run.state, RunState::Revoked | RunState::Expired);
+                    r.authorization_pause = e.cause == Cause::Pause
+                        && run.state == RunState::Paused
+                        && e.waiting_for == Some(WaitKind::Authorization);
                 }
                 Some(r)
             }

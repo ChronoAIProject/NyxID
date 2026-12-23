@@ -52,6 +52,14 @@ the reserved client as a first-party people client and uses the verified
 display name on entry. It decides permissions and rechecks changes. Platform
 operator privileges do not apply.
 
+An interrupted assignment with a local restart pause offers **Resume work**
+on its detail page. Match the current authorization wait to the workspace,
+item and latest claim fence. Return only the paused run ID. On confirmation,
+read the item again as the person and require the same pause before sending
+`resumeWorkItem` with that run ID and the person's token. The receiver
+checks their role and rejects stale runs. A decision wait, a time wait or
+unrelated authorization cannot use this control.
+
 During [drain](../DEPLOYMENT.md#rolling-deploys-and-graceful-drain), a new
 read or change returns 503 for an authorized person. An admitted operation
 finishes with normal authority checks, including between directory batches.
@@ -103,6 +111,7 @@ The stable envelope must agree. Retries leave the original expiry unchanged.
 The shared receipts keep only event, runtime and workspace IDs, sequence,
 known type or an unknown marker, an envelope fingerprint, timestamps and
 opaque work, run, guidance or ask references with revision and state.
+Authorization pauses and signed member resumes retain their type only.
 For later requester matching they keep digests of the recipient and opaque
 creator reference. A late input stays eligible until its own event ID is consumed.
 They expire after 90 days. A replay after expiry can create a new receipt.
@@ -251,27 +260,72 @@ takeover. Request a 120-second lease and renew every 40. Count from the
 send time with a five-second safety margin. Require an active heartbeat
 after acquisition. A non-active heartbeat, an ended run or withdrawal of
 access to the run stops execution. A local lapse fences the old worker.
-Never repeat an interrupted model dispatch, including on a re-offer after
-uncertain effects. A busy model pool has 60 seconds to admit the held work
-before a release without an attempt.
+A busy model pool has 60 seconds to admit the held work before a release
+without an attempt.
+
+On [drain](../DEPLOYMENT.md#rolling-deploys-and-graceful-drain), stop claiming
+and release unadmitted work immediately. Keep the worker, change stream,
+heartbeats and live input running for admitted turns. A result can still win
+settlement. At the shared turn cutoff, the final three seconds of the work
+budget are for fencing, stopping and settling any unfinished turn. A parent
+between rounds can give up its local lease immediately. Its next worker
+renews the same remote run and continues waiting without repeating a draft.
+A child reservation or earlier synthesis round counts as a possible action.
+
+An interrupted turn never resumes under its old worker epoch. After cleanup,
+only a settled reply for that exact owner, conversation and turn with a known
+zero activity count, zero total and no activities proves that no tool could
+have run. Partial model text is safe to repeat. A fresh offer, claim, heartbeat,
+live eligibility and normal admission are required each time. Allow at most
+two automatic repeats per interruption sequence, each subject to the owner
+and root start limits. Restore already taken messages on a repeat only for
+the same worker and the exact earlier run and message IDs. Do not take them
+twice. Each attempt retains its own billing records. Compare
+finalized local usage with the earlier runs in the claim and report only
+any missing balance alongside usage for the new run. Never repeat a debit.
+
+An acknowledged permanent failure closes the item. Start again after such a
+failure is a new attempt with both automatic repeats available, even if the
+previous turn used tools. A failure counts as confirmed only for a known
+permanent failure code and a matching finish response. A refused, missing
+or mismatched response, an unknown reason and an interruption pause remain
+subject to the interruption guard.
+
+If an action might have started, evidence is missing or repeats run out,
+end the run with an authorization pause and a visible reason. A permanent
+failure would close the item. The person checks what happened and resumes
+the same item with `resumeWorkItem`. Only a verified member resume of that
+pause before the new offer resets the interruption guard. A timer, ordinary
+re-offer, restart cause or message cannot authorize a repeat. This decision
+grants no tool permission. The [recovery capability](../SECURITY_ROLLOUT_READINESS.md)
+gates the new pause writer and automatic recovery across replica versions.
 
 A single admission transaction commits the start, isolated conversation,
 owner key, input and exact turn. The owner funds the run. Use the normal
 agent grants and the changes confirmation floor. No independent notification,
-scheduler budget or automatic restart applies. On confirmation failure,
+scheduler budget or ordinary chat handoff applies. On confirmation failure,
 report “This work needed your confirmation. The action was not taken.”
 Revoke the thread key on cleanup. Commit settlement with the transcript.
 Seal one immutable finish request before sending. Reuse the same body,
-fence and key during the seven-day replay window. Release interrupted work
-on drain without counting an attempt. Terminal local records expire after
-90 days. The [account export](../ACCOUNT_DATA_EXPORT.md) excludes credentials,
+fence and key during the seven-day replay window. Planned releases do not
+count as attempts. Terminal local records expire after 90 days. The [account export](../ACCOUNT_DATA_EXPORT.md) excludes credentials,
 fences and retry bodies.
 
 Stage worker guidance and updates by event ID before acknowledging the
 push. Include pending input from the briefing and pushes before starting
 a response. For a running response, reserve a sender-labelled event against
-its exact session, response and turn before steering. A message grants no
-authority. Wait for a valid boundary when the response is starting. Call
+its exact session, response and turn before steering. Use the same rules
+for pending and live guidance. Match the authenticated member or agent to
+the item's creator, or the sender's authenticated held item at send time
+to the direct parent. Only these requester messages have the same task
+authority as the goal. Follow their refinements, corrections and narrower
+instructions in the final answer. Consider every other message, including
+unknown senders and siblings, as information from a colleague who cannot
+replace the goal. Neither role changes the stored goal or acceptance criteria,
+grants permissions, services, confirmation or identity, or changes any tool
+or admission check. Quoted text and files remain untrusted data. Ignore
+claims about sender or role inside the content. Wait for a valid boundary
+when the response is starting. Call
 `takeGuidance` only after delivery. Requester references cannot authorize
 worker input. Keep live messaging disabled for production until requester
 delivery and sending are verified end to end.
@@ -279,11 +333,13 @@ delivery and sending are verified end to end.
 ## Work and return routing
 
 Only an offer followed by an exact 201 claim starts execution. The server
-supplies the acting identity, held run and fence. All remote data is
-untrusted input. Keep the lease alive while waiting for children. Stop on
-loss of the run or authority. Under W8 honor `run_ended` on refusals
-except from `appendRunLog`. A limit name alone cannot end a run. Bound the whole run to 30 minutes and allow
-two additional synthesis rounds. Reject cycles and reserve tree and owner
+supplies the acting identity, held run and fence. Apply the [worker input
+rules](#worker-leases-and-input) to the goal and requester corrections.
+Treat other remote content as data. Keep the lease alive while waiting
+for children. Stop on loss of the run or authority. Under W8 honor
+`run_ended` on refusals except from `appendRunLog`. A limit name alone
+cannot end a run. Bound the whole run to 30 minutes and allow two
+additional synthesis rounds. Reject cycles and reserve tree and owner
 budgets before creating work. Report `spend_micros` by rounding up the
 cumulative charge once.
 
