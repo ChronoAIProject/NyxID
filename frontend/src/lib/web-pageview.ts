@@ -7,6 +7,7 @@ interface Visit {
   pathname: string;
   accountId: string;
   epoch: string | undefined;
+  pageviewGeneration: number;
 }
 
 interface PageviewOptions {
@@ -47,14 +48,15 @@ export function observeWebPageviews(router: AnyRouter, options: PageviewOptions)
     if (pathname !== visit?.pathname) visit = undefined;
 
     const eligible = !isSensitivePath(pathname) ? options.resolve(browserPath, leaf.fullPath) : undefined;
-    if (!eligible || !options.ready() || !isTelemetryActive()) {
+    const { accountId, epoch, pendingWebPageviewChoice, webPageviewGeneration } = useConsentStore.getState();
+    if (!eligible || !options.ready() || !isTelemetryActive() || pendingWebPageviewChoice !== null) {
       visit = undefined;
       return;
     }
 
-    const { accountId, epoch } = useConsentStore.getState();
-    if (!accountId || (visit?.accountId === accountId && visit.epoch === epoch)) return;
-    visit = { pathname, accountId, epoch };
+    if (!accountId || (visit?.accountId === accountId && visit.epoch === epoch
+        && visit.pageviewGeneration === webPageviewGeneration)) return;
+    visit = { pathname, accountId, epoch, pageviewGeneration: webPageviewGeneration };
     void capturePageview(eligible);
   }
 

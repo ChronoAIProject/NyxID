@@ -132,6 +132,8 @@ pub struct PublicConfigResponse {
     /// Process-local rollout discovery hint, independent of account permission.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub crash_diagnostics_offered: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub web_pageviews_offered: bool,
     /// Public PostHog ingest key for the frontend. Non-secret by design
     /// (PostHog ingest keys are write-only and project-scoped). Empty
     /// when telemetry is off. See docs/TELEMETRY.md §3.
@@ -230,6 +232,7 @@ pub async fn public_config(State(state): State<AppState>) -> AppResult<Json<Publ
         crash_diagnostics_offered: crate::services::crash_report_service::public_config::offered(
             &state.db,
         ),
+        web_pageviews_offered: state.telemetry.is_some(),
         telemetry_dsn,
         telemetry_host,
         telemetry_share_analytics,
@@ -450,6 +453,7 @@ mod tests {
             browser_sso_enabled: false,
             mobile_new_domains: true,
             crash_diagnostics_offered: false,
+            web_pageviews_offered: false,
             telemetry_dsn: None,
             telemetry_host: None,
             telemetry_share_analytics: false,
@@ -477,6 +481,7 @@ mod tests {
             browser_sso_enabled: false,
             mobile_new_domains: false,
             crash_diagnostics_offered: false,
+            web_pageviews_offered: false,
             telemetry_dsn: None,
             telemetry_host: None,
             telemetry_share_analytics: false,
@@ -505,6 +510,7 @@ mod tests {
             browser_sso_enabled: false,
             mobile_new_domains: false,
             crash_diagnostics_offered: false,
+            web_pageviews_offered: false,
             telemetry_dsn: Some("phc_test123".to_string()),
             telemetry_host: Some("https://us.i.posthog.com".to_string()),
             telemetry_share_analytics: true,

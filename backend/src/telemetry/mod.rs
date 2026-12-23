@@ -75,6 +75,7 @@ pub struct TelemetryClient {
 #[derive(Debug)]
 struct CaptureJob {
     consent_revision: String,
+    pageview_revision: Option<String>,
     distinct_id: String,
     event_name: &'static str,
     properties: serde_json::Value,
@@ -182,8 +183,19 @@ impl TelemetryClient {
         let Some(db) = self.db.as_ref() else {
             return;
         };
+        let pageview_revision = match &event {
+            TelemetryEvent::WebPageview {
+                pageview_revision, ..
+            } => Some(pageview_revision.as_str()),
+            _ => None,
+        };
         let Some(consent_revision) =
-            crate::services::analytics_consent_service::permitted_revision(db, distinct_id).await
+            crate::services::analytics_consent_service::permitted_relay_revision(
+                db,
+                distinct_id,
+                pageview_revision,
+            )
+            .await
         else {
             return;
         };
@@ -236,6 +248,7 @@ impl TelemetryClient {
 
         let job = CaptureJob {
             consent_revision,
+            pageview_revision: pageview_revision.map(str::to_owned),
             distinct_id: distinct_id.to_string(),
             event_name,
             properties: props,
@@ -264,19 +277,20 @@ async fn drain_loop(
         let Some(db) = db.as_ref() else {
             continue;
         };
-        if !crate::services::analytics_consent_service::permits_dispatch(
+        let live_revision = crate::services::analytics_consent_service::permitted_relay_revision(
             db,
             &job.distinct_id,
-            &job.consent_revision,
+            job.pageview_revision.as_deref(),
         )
-        .await
-        {
+        .await;
+        if live_revision.as_deref() != Some(&job.consent_revision) {
             continue;
         }
         let Some(dispatch_id) = crate::services::analytics_dispatch_service::begin(
             db,
             &job.distinct_id,
             &job.consent_revision,
+            job.pageview_revision.as_deref(),
         )
         .await
         else {
@@ -532,14 +546,27 @@ mod tests {
         };
         let mut auth = crate::test_utils::test_auth_user(actor);
         auth.session_id = Some(uuid::Uuid::new_v4());
-        let authority =
-            || SessionAuthority::for_request(&auth, &ctx, actor, &revision, &[7; 32]).unwrap();
+        let pageview_revision = analytics_consent_service::set_web_pageviews(db, actor, true, None)
+            .await
+            .unwrap()
+            .revision;
+        let authority = || {
+            SessionAuthority::for_request(
+                &auth,
+                &ctx,
+                actor,
+                &revision,
+                &pageview_revision,
+                &[7; 32],
+            )
+            .unwrap()
+        };
         let at = chrono::Utc::now();
         let started_at =
             chrono::DateTime::from_timestamp_millis(at.timestamp_millis() + 20_000).unwrap();
         let offer = json!(authority().offer(started_at));
         let input =
-            serde_json::from_value(json!({"route": "assistant", "session": offer["token"]}))
+            serde_json::from_value(json!({"route": "assistant", "session": offer["token"], "pageview_revision": pageview_revision}))
                 .unwrap();
         let pageview = authority()
             .verify(&input, "https://studio.example.test", at)
@@ -552,6 +579,7 @@ mod tests {
             || TelemetryEvent::WebPageview {
                 pageview: pageview.clone(),
                 revision: revision.clone(),
+                pageview_revision: pageview_revision.clone(),
             },
             &ctx,
             "skewed pageview must export",
@@ -639,6 +667,7 @@ mod tests {
     async fn track_silently_drops_when_channel_is_full() {
         let (tx, mut rx) = mpsc::channel(1);
         tx.try_send(CaptureJob {
+            pageview_revision: None,
             consent_revision: "first-revision".into(),
             distinct_id: "first".to_string(),
             event_name: "auth.logged_in",

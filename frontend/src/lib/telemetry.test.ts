@@ -135,19 +135,22 @@ describe('authenticated relay analytics', () => {
       token: `019481ff-3c00-7000-8000-000000000001.${'a'.repeat(64)}`,
       epoch: 'b'.repeat(64),
     };
-    let first!: (value: typeof permission & { web_pageview_session: typeof offer }) => void;
+    const granted = {
+      ...permission, web_pageview_session: offer, web_pageviews: { enabled: true, revision: 'web-revision' },
+    };
+    let first!: (value: typeof granted) => void;
     state.api.mockImplementationOnce(() => new Promise((resolve) => { first = resolve; }));
-    state.api.mockResolvedValueOnce({ ...permission, web_pageview_session: offer });
+    state.api.mockResolvedValueOnce(granted);
     window.history.replaceState(null, '', '/assistant?secret=query');
     const pending = capturePageview({ route: 'assistant' });
     window.history.replaceState(null, '', '/keys/private-id');
     await capturePageview({ route: 'key' });
-    first({ ...permission, web_pageview_session: offer });
+    first(granted);
     await pending;
     const posts = state.api.mock.calls.filter(([path]) => path.endsWith('/events'));
     expect(posts.map(([, options]) => options.body.event)).toEqual([
-      { name: 'web.page_view', props: { route: 'key', session: offer.token } },
-      { name: 'web.page_view', props: { route: 'assistant', session: offer.token } },
+      { name: 'web.page_view', props: { route: 'key', session: offer.token, pageview_revision: 'web-revision' } },
+      { name: 'web.page_view', props: { route: 'assistant', session: offer.token, pageview_revision: 'web-revision' } },
     ]);
     expect(state.api.mock.calls.every(([, options]) => options.referrerPolicy === 'no-referrer')).toBe(true);
   });
@@ -157,8 +160,13 @@ describe('authenticated relay analytics', () => {
     state.api.mockResolvedValueOnce({ ...permission, enabled: false });
     await capturePageview({ route: 'assistant' });
     await capturePageview({ route: 'assistant' });
+    state.api.mockResolvedValueOnce({
+      ...permission,
+      web_pageview_session: { token: `019481ff-3c00-7000-8000-000000000001.${'a'.repeat(64)}`, epoch: 'b'.repeat(64) },
+    });
+    await capturePageview({ route: 'assistant' });
     expect(state.api.mock.calls.map(([path]) => path)).toEqual([
-      '/users/me/preferences/analytics', '/users/me/preferences/analytics',
+      '/users/me/preferences/analytics', '/users/me/preferences/analytics', '/users/me/preferences/analytics',
     ]);
   });
 

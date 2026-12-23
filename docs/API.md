@@ -1242,15 +1242,23 @@ Possible error keys in the redirect:
 
 #### GET /api/v1/users/me/preferences/analytics
 
-Returns the first-party person's current analytics permission with
-`Cache-Control: no-store`. An enabled account with a nonempty revision,
-an authenticated browser cookie session, a matching account-bound web device
-opt-in and a configured analytics destination can also receive
-`web_pageview_session: { "token": "...", "epoch": "..." }`. DNT and GPC
-suppress this offer. Treat both fields as opaque. The token may be reused for
-eligible pageviews during the same consented analytics session. Its epoch
-changes with the account revision or browser login. The offer grants no capture
-authority and is omitted for older servers and ineligible requests.
+Returns the first-party person's analytics permission with `Cache-Control: no-store`.
+A browser cookie session also receives `web_pageviews: { "account_id": "...",
+"enabled": false, "revision": null }` until the person makes the separate account
+choice. Both account permissions, browser usage opt-in and the configured
+analytics destination are required for `web_pageview_session: { "token": "...",
+"epoch": "..." }`. DNT and GPC suppress the offer. The proof binds both
+revisions to the browser login.
+
+#### PUT /api/v1/users/me/preferences/analytics/web-pageviews
+
+A first-party browser cookie session can save `{ "account_id": "...",
+"enabled": true, "expected_revision": null }`. Use the revision displayed to
+the person or `null` for an unset choice. A conflict returns 409. Enabling
+requires enabled account usage analytics. The response contains `account_id`,
+`enabled` and the new independent `revision`, with `Cache-Control: no-store`.
+The public configuration's optional `web_pageviews_offered` flag describes
+availability.
 
 #### POST /api/v1/users/me/analytics/events
 
@@ -1264,7 +1272,11 @@ envelope:
   "revision": "account-consent-revision",
   "event": {
     "name": "web.page_view",
-    "props": { "route": "assistant", "session": "<server-issued token>" }
+    "props": {
+      "route": "assistant",
+      "session": "<server-issued token>",
+      "pageview_revision": "053ead3a-e4cb-48d2-9f7b-1a302e8d23ce"
+    }
   }
 }
 ```
@@ -1272,7 +1284,8 @@ envelope:
 `route` is checked against the server's finite web route taxonomy. Public routes
 include a supported `locale` such as `"en"`; app routes omit it. The
 `session` is a proof from a preference response for that browser login,
-account and revision. NyxID determines the vendor event, URL and timestamp.
+account and both consent revisions. `pageview_revision` is the exact revision
+of the separate web pageview choice. NyxID determines the vendor event, URL and timestamp.
 The signed UUIDv7 timestamp may be up to 30 seconds ahead of the receiving
 replica and must be less than 24 hours old. The exported pageview timestamp is
 at least the signed session start.

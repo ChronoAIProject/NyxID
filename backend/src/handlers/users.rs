@@ -2047,6 +2047,31 @@ pub struct AnalyticsConsentRequest {
     pub enabled: bool,
 }
 
+#[derive(Serialize)]
+pub struct WebPageviewPreferenceResponse {
+    account_id: String,
+    enabled: bool,
+    revision: Option<String>,
+}
+
+impl WebPageviewPreferenceResponse {
+    fn new(account_id: &str, choice: Option<crate::models::user::WebPageviewConsent>) -> Self {
+        Self {
+            account_id: account_id.to_owned(),
+            enabled: choice.as_ref().is_some_and(|choice| choice.enabled),
+            revision: choice.map(|choice| choice.revision),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WebPageviewPreferenceRequest {
+    account_id: String,
+    enabled: bool,
+    expected_revision: Option<String>,
+}
+
 #[derive(serde::Serialize)]
 pub struct AnalyticsConsentResponse {
     pub current_policy_version: String,
@@ -2061,6 +2086,8 @@ pub struct AnalyticsConsentResponse {
     pub changed_at: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub web_pageview_session: Option<crate::telemetry::web_pageview::SessionOffer>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub web_pageviews: Option<WebPageviewPreferenceResponse>,
 }
 
 async fn analytics_consent_response(
@@ -2089,6 +2116,7 @@ async fn analytics_consent_response(
             enabled: value.enabled,
             changed_at: value.changed_at.map(|time| time.to_rfc3339()),
             web_pageview_session: None,
+            web_pageviews: None,
         }),
     )
 }
@@ -2102,26 +2130,73 @@ pub async fn get_analytics_consent(
 
     super::login_client_context::require_first_party_human(&auth_user)?;
     let actor = auth_user.user_id.to_string();
-    let (headers, Json(mut response)) = analytics_consent_response(
-        &state.db,
-        &actor,
-        crate::services::analytics_consent_service::read(&state.db, &actor).await?,
-    )
-    .await;
-    if state.telemetry.is_some()
-        && response.enabled
-        && !response.revision.is_empty()
-        && let Some(issuer) = SessionAuthority::for_request(
-            &auth_user,
-            &tele,
-            &actor,
-            &response.revision,
-            state.auth_device_hmac_key.as_slice(),
-        )
-    {
-        response.web_pageview_session = Some(issuer.offer(chrono::Utc::now()));
+    let profile =
+        crate::services::analytics_consent_service::read_preferences(&state.db, &actor).await?;
+    let (headers, Json(mut response)) =
+        analytics_consent_response(&state.db, &actor, profile.analytics).await;
+    if auth_user.auth_method == crate::mw::auth::AuthMethod::Session {
+        let choice = WebPageviewPreferenceResponse::new(&actor, profile.web_pageviews);
+        if state.telemetry.is_some()
+            && response.enabled
+            && !response.revision.is_empty()
+            && choice.enabled
+            && let Some(pageview_revision) = choice.revision.as_deref()
+            && let Some(issuer) = SessionAuthority::for_request(
+                &auth_user,
+                &tele,
+                &actor,
+                &response.revision,
+                pageview_revision,
+                state.auth_device_hmac_key.as_slice(),
+            )
+        {
+            response.web_pageview_session = Some(issuer.offer(chrono::Utc::now()));
+        }
+        response.web_pageviews = Some(choice);
     }
     Ok((headers, Json(response)))
+}
+
+pub async fn set_web_pageview_consent(
+    State(state): State<AppState>,
+    auth_user: AuthUser,
+    Json(body): Json<WebPageviewPreferenceRequest>,
+) -> AppResult<(HeaderMap, Json<WebPageviewPreferenceResponse>)> {
+    super::login_client_context::require_first_party_human(&auth_user)?;
+    if auth_user.auth_method != crate::mw::auth::AuthMethod::Session
+        || auth_user.session_id.is_none()
+    {
+        return Err(AppError::Forbidden("A browser login is required".into()));
+    }
+    let actor = auth_user.user_id.to_string();
+    if body.account_id != actor {
+        return Err(AppError::Forbidden("Analytics account changed".into()));
+    }
+    if body
+        .expected_revision
+        .as_deref()
+        .is_some_and(|value| uuid::Uuid::try_parse(value).is_err())
+    {
+        return Err(AppError::ValidationError(
+            "Invalid web pageview choice revision".into(),
+        ));
+    }
+    let saved = crate::services::analytics_consent_service::set_web_pageviews(
+        &state.db,
+        &actor,
+        body.enabled,
+        body.expected_revision.as_deref(),
+    )
+    .await?;
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        header::CACHE_CONTROL,
+        axum::http::HeaderValue::from_static("no-store"),
+    );
+    Ok((
+        headers,
+        Json(WebPageviewPreferenceResponse::new(&actor, Some(saved))),
+    ))
 }
 
 pub async fn set_analytics_consent(
@@ -2456,6 +2531,7 @@ pub async fn capture_analytics(
                 &tele,
                 &actor,
                 &revision,
+                &event.props.pageview_revision,
                 state.auth_device_hmac_key.as_slice(),
             ) else {
                 return Ok(axum::http::StatusCode::NO_CONTENT);
@@ -2465,7 +2541,11 @@ pub async fn capture_analytics(
             else {
                 return Ok(axum::http::StatusCode::NO_CONTENT);
             };
-            TelemetryEvent::WebPageview { pageview, revision }
+            TelemetryEvent::WebPageview {
+                pageview,
+                revision,
+                pageview_revision: event.props.pageview_revision,
+            }
         }
     };
     emit_event(state.telemetry.as_deref(), &actor, None, &tele, event).await;
@@ -2551,9 +2631,10 @@ mod analytics_ingress_tests {
             );
         }
         let valid_session_shape = format!("{}.{}", uuid::Uuid::now_v7(), "0".repeat(64));
+        let pageview_revision = uuid::Uuid::new_v4().to_string();
         assert_eq!(
             send(envelope(serde_json::json!({
-                "name":"web.page_view", "props":{"route":"assistant", "session":valid_session_shape}
+                "name":"web.page_view", "props":{"route":"assistant", "session":valid_session_shape, "pageview_revision":pageview_revision}
             })))
             .await
             .unwrap()
@@ -2561,9 +2642,9 @@ mod analytics_ingress_tests {
             StatusCode::NO_CONTENT
         );
         for props in [
-            serde_json::json!({"route":"assistant", "session":valid_session_shape, "$host":"forged"}),
-            serde_json::json!({"route":"assistant", "session":valid_session_shape, "pathname":"/secret"}),
-            serde_json::json!({"route":"/settings/private", "session":valid_session_shape}),
+            serde_json::json!({"route":"assistant", "session":valid_session_shape, "pageview_revision":pageview_revision, "$host":"forged"}),
+            serde_json::json!({"route":"assistant", "session":valid_session_shape, "pageview_revision":pageview_revision, "pathname":"/secret"}),
+            serde_json::json!({"route":"/settings/private", "session":valid_session_shape, "pageview_revision":pageview_revision}),
         ] {
             assert_eq!(
                 send(envelope(
@@ -2576,9 +2657,9 @@ mod analytics_ingress_tests {
             );
         }
         for props in [
-            serde_json::json!({"route":"assistant", "session":"bad"}),
-            serde_json::json!({"route":"assistant", "locale":"zh", "session":valid_session_shape}),
-            serde_json::json!({"route":"public_home", "session":valid_session_shape}),
+            serde_json::json!({"route":"assistant", "session":"bad", "pageview_revision":pageview_revision}),
+            serde_json::json!({"route":"assistant", "locale":"zh", "session":valid_session_shape, "pageview_revision":pageview_revision}),
+            serde_json::json!({"route":"public_home", "session":valid_session_shape, "pageview_revision":pageview_revision}),
         ] {
             assert_eq!(
                 send(envelope(

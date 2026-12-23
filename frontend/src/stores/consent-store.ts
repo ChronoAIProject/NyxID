@@ -11,6 +11,7 @@ const OFF: Choice = { enabled: false, asked: false, policy: undefined, epoch: un
 // Only a successful explicit positive write clears this in-memory denial.
 const failedDenials = new Map<string, Choice>();
 const persistenceFailures = new Set<string>();
+const pendingPageviewChoices = new Map<string, boolean>();
 export const consentStorageKey = (accountId: string) => `nyxid.telemetry_consent.v3.${encodeURIComponent(accountId)}`;
 function readChoice(accountId: string | null): Choice {
   if (!accountId) return OFF;
@@ -33,12 +34,24 @@ export interface ConsentState extends Choice {
   revision: number;
   persistenceError: boolean;
   accountId: string | null;
+  pendingWebPageviewChoice: boolean | null;
+  webPageviewGeneration: number;
+  setPendingWebPageviewChoice(choice: boolean | null): void;
   bindAccount(accountId: string | null): void;
   setConsent(enabled: boolean, policy?: 1|2, options?: { markAsked?: boolean }): void;
   clearConsent(): void;
 }
 export const useConsentStore = create<ConsentState>((set, get) => ({
   accountId: null, ...OFF, revision: 0, persistenceError: false,
+  pendingWebPageviewChoice: null,
+  webPageviewGeneration: 0,
+  setPendingWebPageviewChoice(choice) {
+    const { accountId, webPageviewGeneration } = get();
+    if (!accountId) return;
+    if (choice === null) pendingPageviewChoices.delete(accountId);
+    else pendingPageviewChoices.set(accountId, choice);
+    set({ pendingWebPageviewChoice: choice, webPageviewGeneration: webPageviewGeneration + 1 });
+  },
   bindAccount(accountId) {
     const state = get();
     const choice = readChoice(accountId);
@@ -48,7 +61,13 @@ export const useConsentStore = create<ConsentState>((set, get) => ({
     // still invalidate pending work, even on withdraw/regrant cycles.
     if (accountId === state.accountId && choice.enabled === state.enabled
         && choice.asked === state.asked && choice.policy === state.policy && choice.epoch === state.epoch && persistenceError === state.persistenceError) return;
-    set({ accountId, persistenceError, ...choice, revision: state.revision + 1 });
+    set({
+      accountId,
+      persistenceError,
+      ...choice,
+      revision: state.revision + 1,
+      pendingWebPageviewChoice: accountId === null ? null : pendingPageviewChoices.get(accountId) ?? null,
+    });
   },
   setConsent(enabled, policy = 1, options) {
     const { accountId, asked } = get();

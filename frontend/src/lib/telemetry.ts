@@ -96,6 +96,7 @@ interface RelayPermission {
   enabled: boolean;
   revision: string;
   web_pageview_session?: WebPageviewSessionOffer;
+  web_pageviews?: { enabled: boolean; revision: string | null };
 }
 
 /** Bounded ephemeral work. Every event obtains its own fresh consent revision. */
@@ -103,14 +104,20 @@ function relay(event: UiEvent | WebPageviewRoute): Promise<void> {
   if (!isTelemetryActive() || admissions >= MAX_ADMISSIONS) return Promise.resolve();
   const accountId = actorId!;
   const epoch = generation;
-  const { revision: deviceRevision, epoch: deviceEpoch } = useConsentStore.getState();
-  const order = 'route' in event ? ++pageviewOrder : undefined;
+  const {
+    revision: deviceRevision, epoch: deviceEpoch, pendingWebPageviewChoice, webPageviewGeneration,
+  } = useConsentStore.getState();
+  const isPageview = 'route' in event;
+  if (isPageview && pendingWebPageviewChoice !== null) return Promise.resolve();
+  const order = isPageview ? ++pageviewOrder : undefined;
   const requestOptions = order === undefined ? {} : { referrerPolicy: 'no-referrer' as const };
   admissions++;
   return (async () => {
     const guard = () => {
-      if (generation !== epoch || useConsentStore.getState().revision !== deviceRevision
+      const current = useConsentStore.getState();
+      if (generation !== epoch || current.revision !== deviceRevision
           || !isTelemetryActive() || actorId !== accountId
+          || (isPageview && (current.pendingWebPageviewChoice !== null || current.webPageviewGeneration !== webPageviewGeneration))
           || useAuthStore.getState().user?.id !== accountId) throw new Error('Analytics authority changed');
     };
     guard();
@@ -126,9 +133,14 @@ function relay(event: UiEvent | WebPageviewRoute): Promise<void> {
 
     let payload;
     if ('route' in event && order !== undefined) {
+      const choice = permission.web_pageviews;
+      if (!choice?.enabled || !choice.revision) {
+        clearPageviewSession();
+        return;
+      }
       const session = pageviewSession(permission.web_pageview_session, accountId, deviceEpoch, order);
       if (!session) return;
-      payload = { name: 'web.page_view', props: { ...event, session } };
+      payload = { name: 'web.page_view', props: { ...event, session, pageview_revision: choice.revision } };
     } else {
       payload = event;
     }

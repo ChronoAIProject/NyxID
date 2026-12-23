@@ -101,6 +101,7 @@ function Root() {
   const consentAsked = useConsentStore((s) => s.asked);
   const consentEnabled = useConsentStore((s) => s.enabled);
   const consentRevision = useConsentStore((s) => s.revision);
+  const pageviewGeneration = useConsentStore((s) => s.webPageviewGeneration);
 
   // Share runtime configuration with the rest of the app. A declined local
   // choice needs no telemetry config lookup until the person opts in.
@@ -146,7 +147,7 @@ function Root() {
       telemetryIdentify(user.id);
     }
     refreshPageviews();
-  }, [ready, publicConfig, consentEnabled, consentRevision, isAuthenticated, agentKeyLogin, telemetryAccountId]);
+  }, [ready, publicConfig, consentEnabled, consentRevision, pageviewGeneration, isAuthenticated, agentKeyLogin, telemetryAccountId]);
 
   // When auth resolves, redirect as needed:
   // - Authenticated user on landing → assistant
@@ -212,7 +213,7 @@ function Root() {
     <>
       <RouterProvider router={router} />
       <BuildUpdateBanner ready={ready} queryClient={queryClient} />
-      {!agentKeyLogin && <ConsentBanner />}
+      {!agentKeyLogin && <ConsentBanner renewWebPageviews />}
     </>
   );
 }

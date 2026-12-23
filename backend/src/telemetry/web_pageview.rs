@@ -207,6 +207,7 @@ pub struct WebPageviewInput {
     route: WebRoute,
     locale: Option<Locale>,
     session: String,
+    pub pageview_revision: String,
 }
 
 impl WebPageviewInput {
@@ -216,6 +217,7 @@ impl WebPageviewInput {
                 (self.route, self.locale),
                 (WebRoute::Docs, Some(Locale::Zh))
             )
+            || Uuid::try_parse(&self.pageview_revision).is_err()
             || split_session(&self.session).is_none()
         {
             return Err(invalid_pageview());
@@ -242,6 +244,7 @@ impl SessionAuthority {
         context: &TelemetryContext,
         account: &str,
         revision: &str,
+        pageview_revision: &str,
         deployment_key: &[u8],
     ) -> Option<Self> {
         if auth.auth_method != AuthMethod::Session
@@ -253,10 +256,12 @@ impl SessionAuthority {
         }
         let auth_session = auth.session_id?;
         let mut mac = HmacSha256::new_from_slice(deployment_key).expect("valid HMAC key");
-        mac.update(b"nyxid:web-pageview-session:v1");
+        mac.update(b"nyxid:web-pageview-session:v2");
         mac.update(auth.user_id.as_bytes());
         mac.update(auth_session.as_bytes());
         mac.update(revision.as_bytes());
+        mac.update(b"\0");
+        mac.update(pageview_revision.as_bytes());
         Some(Self(mac))
     }
 
@@ -389,7 +394,7 @@ mod tests {
     use super::*;
 
     fn input(route: &str, locale: Option<&str>, token: &str) -> WebPageviewInput {
-        serde_json::from_value(json!({ "route": route, "locale": locale, "session": token }))
+        serde_json::from_value(json!({ "route": route, "locale": locale, "session": token, "pageview_revision": "11111111-1111-4111-8111-111111111111" }))
             .unwrap()
     }
 
@@ -405,7 +410,14 @@ mod tests {
             ..Default::default()
         };
         let authority = |auth: &AuthUser, context: &TelemetryContext, rev: &str| {
-            SessionAuthority::for_request(auth, context, &account, rev, &[7; 32])
+            SessionAuthority::for_request(
+                auth,
+                context,
+                &account,
+                rev,
+                "11111111-1111-4111-8111-111111111111",
+                &[7; 32],
+            )
         };
         let now = Utc::now();
         let origin = "https://studio.example.test:8443";
@@ -462,10 +474,17 @@ mod tests {
         other_auth.session_id = auth.session_id;
         context.analytics_account = Some(other.clone());
         assert!(
-            SessionAuthority::for_request(&other_auth, &context, &other, "epoch", &[7; 32])
-                .unwrap()
-                .verify(&event, origin, now)
-                .is_err()
+            SessionAuthority::for_request(
+                &other_auth,
+                &context,
+                &other,
+                "epoch",
+                "11111111-1111-4111-8111-111111111111",
+                &[7; 32]
+            )
+            .unwrap()
+            .verify(&event, origin, now)
+            .is_err()
         );
         assert!(authority(&auth, &context, "epoch").is_none());
 

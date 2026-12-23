@@ -1,7 +1,9 @@
 //! Default-off account analytics permission, checked at admission and dispatch.
 use crate::{
     errors::{AppError, AppResult},
-    models::user::{AnalyticsConsent, COLLECTION_NAME, User},
+    models::user::{
+        AnalyticsConsent, COLLECTION_NAME, User, UserProfileConfig, WebPageviewConsent,
+    },
 };
 use mongodb::{
     Database,
@@ -65,12 +67,56 @@ fn active_person(user_id: &str) -> Document {
     doc! {"_id": user_id, "is_active": true, "user_type": {"$ne": "org"}, "platform_personal_deleting": {"$ne": true}}
 }
 
+#[cfg(test)]
 pub async fn read(db: &Database, user_id: &str) -> AppResult<AnalyticsConsent> {
+    Ok(read_preferences(db, user_id).await?.analytics)
+}
+
+pub(crate) async fn read_preferences(db: &Database, user_id: &str) -> AppResult<UserProfileConfig> {
     db.collection_with_options::<User>(COLLECTION_NAME, options())
         .find_one(active_person(user_id))
         .await?
-        .map(|user| user.profile_config.analytics)
+        .map(|user| user.profile_config)
         .ok_or_else(|| AppError::NotFound("Active personal account not found".into()))
+}
+
+pub(crate) async fn set_web_pageviews(
+    db: &Database,
+    user_id: &str,
+    enabled: bool,
+    expected_revision: Option<&str>,
+) -> AppResult<WebPageviewConsent> {
+    let mut filter = active_person(user_id);
+    if enabled {
+        filter.insert("profile_config.analytics.enabled", true);
+    }
+    if let Some(revision) = expected_revision {
+        filter.insert("profile_config.web_pageviews.revision", revision);
+    } else {
+        filter.insert("profile_config.web_pageviews", doc! {"$exists": false});
+    }
+    // An independent choice fences only pageviews and leaves the revision
+    // used by categorical analytics and crash diagnostics intact.
+    let user = db.collection_with_options::<User>(COLLECTION_NAME, options())
+        .find_one_and_update(
+            filter,
+            vec![doc! {"$set": {"profile_config.web_pageviews": {
+                "enabled": enabled, "changed_at": "$$NOW", "revision": uuid::Uuid::new_v4().to_string()
+            }}}],
+        )
+        .return_document(ReturnDocument::After)
+        .await?
+        .ok_or_else(|| AppError::Conflict("Web pageview permission changed".into()))?;
+    user.profile_config
+        .web_pageviews
+        .ok_or_else(|| AppError::Internal("Missing web pageview choice after save".into()))
+}
+
+pub(crate) fn require_web_pageview_revision(filter: &mut Document, revision: Option<&str>) {
+    if let Some(revision) = revision {
+        filter.insert("profile_config.web_pageviews.enabled", true);
+        filter.insert("profile_config.web_pageviews.revision", revision);
+    }
 }
 
 pub async fn set(db: &Database, user_id: &str, enabled: bool) -> AppResult<AnalyticsConsent> {
@@ -140,13 +186,26 @@ impl ConsentPermission<String> {
 }
 
 /// Never cache positive permission. Queued work retains its admitted revision.
+pub(crate) async fn permitted_relay_revision(
+    db: &Database,
+    user_id: &str,
+    pageview_revision: Option<&str>,
+) -> Option<String> {
+    permitted_revision_for(db, user_id, false, pageview_revision)
+        .await
+        .revision()
+}
+
+#[cfg(test)]
 pub async fn permitted_revision(db: &Database, user_id: &str) -> Option<String> {
-    permitted_revision_for(db, user_id, false).await.revision()
+    permitted_relay_revision(db, user_id, None).await
 }
 
 #[cfg(test)]
 pub async fn permitted_diagnostics_revision(db: &Database, user_id: &str) -> Option<String> {
-    permitted_revision_for(db, user_id, true).await.revision()
+    permitted_revision_for(db, user_id, true, None)
+        .await
+        .revision()
 }
 
 pub async fn permits_diagnostics(
@@ -154,7 +213,7 @@ pub async fn permits_diagnostics(
     user_id: &str,
     revision: &str,
 ) -> ConsentPermission {
-    permitted_revision_for(db, user_id, true)
+    permitted_revision_for(db, user_id, true, None)
         .await
         .for_revision(revision)
 }
@@ -163,12 +222,14 @@ async fn permitted_revision_for(
     db: &Database,
     user_id: &str,
     diagnostics: bool,
+    pageview_revision: Option<&str>,
 ) -> ConsentPermission<String> {
     if uuid::Uuid::parse_str(user_id).is_err() {
         return ConsentPermission::Unknown;
     }
     let mut filter = active_person(user_id);
     filter.insert("profile_config.analytics.enabled", true);
+    require_web_pageview_revision(&mut filter, pageview_revision);
     if diagnostics {
         filter.insert(
             "profile_config.analytics.policy_version",
@@ -210,6 +271,7 @@ pub(crate) async fn bounded_consent_read(
     }
 }
 
+#[cfg(test)]
 pub async fn permits_dispatch(db: &Database, user_id: &str, revision: &str) -> bool {
     permitted_revision(db, user_id).await.as_deref() == Some(revision)
 }

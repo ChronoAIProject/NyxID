@@ -86,6 +86,9 @@ pub struct UserProfileConfig {
     pub security: SecurityPreferences,
     #[serde(default)]
     pub analytics: AnalyticsConsent,
+    /// Specific opt-in for account-linked web page history.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub web_pageviews: Option<WebPageviewConsent>,
     #[serde(default)]
     pub onboarding: OnboardingState,
     #[serde(default)]
@@ -146,6 +149,14 @@ pub struct AnalyticsConsent {
     pub enabled: bool,
     #[serde(default, with = "bson_datetime::optional")]
     pub changed_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WebPageviewConsent {
+    pub enabled: bool,
+    pub revision: String,
+    #[serde(with = "bson::serde_helpers::chrono_datetime_as_bson_datetime")]
+    pub changed_at: DateTime<Utc>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]

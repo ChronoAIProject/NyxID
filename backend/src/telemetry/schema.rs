@@ -28,6 +28,7 @@ pub enum TelemetryEvent {
     WebPageview {
         pageview: super::web_pageview::VerifiedPageview,
         revision: String,
+        pageview_revision: String,
     },
     // --- handlers/auth.rs -----------------------------------------------
     UserSignedUp {

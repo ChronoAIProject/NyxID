@@ -7,24 +7,24 @@ import { ConsentBanner } from "./consent-banner";
 import { useAuthStore } from "@/stores/auth-store";
 import { useConsentStore } from "@/stores/consent-store";
 import type { User } from "@/types/api";
-import type { AnalyticsConsent } from "@/lib/analytics-consent";
+import { saveWebPageviewConsent, type AnalyticsConsent } from "@/lib/analytics-consent";
 
-const mocks = vi.hoisted(() => ({ api: vi.fn(), error: vi.fn(), telemetry: true, crashOffered: false, permission: {} as Partial<AnalyticsConsent> }));
+const mocks = vi.hoisted(() => ({ api: vi.fn(), error: vi.fn(), telemetry: true, crashOffered: false, webOffered: false, permission: {} as Partial<AnalyticsConsent> }));
 vi.mock("@/lib/api-client", async (original) => ({
   ...await original<typeof import("@/lib/api-client")>(),
   apiClient: mocks.api,
 }));
-vi.mock("@/lib/telemetry", () => ({ disableTelemetry: vi.fn(), identify: vi.fn(), reset: vi.fn() }));
+vi.mock("@/lib/telemetry", () => ({ disableTelemetry: vi.fn(), identify: vi.fn(), reset: vi.fn(), isDntActive: () => false }));
 vi.mock("sonner", () => ({ toast: { error: mocks.error } }));
 vi.mock("@/hooks/use-public-config", () => ({
-  usePublicConfig: () => ({ data: { telemetry_share_analytics: mocks.telemetry, crash_diagnostics_offered: mocks.crashOffered || undefined } }),
+  usePublicConfig: () => ({ data: { telemetry_share_analytics: mocks.telemetry, crash_diagnostics_offered: mocks.crashOffered || undefined, web_pageviews_offered: mocks.webOffered || undefined } }),
 }));
 
 const initialAuth = useAuthStore.getState();
 const initialConsent = useConsentStore.getState();
 let client: QueryClient;
-function show() {
-  return render(<ConsentBanner />, { wrapper: ({ children }) => <QueryClientProvider client={client}>{children}</QueryClientProvider> });
+function show(renewWebPageviews = false) {
+  return render(<ConsentBanner renewWebPageviews={renewWebPageviews} />, { wrapper: ({ children }) => <QueryClientProvider client={client}>{children}</QueryClientProvider> });
 }
 function reads() {
   return mocks.api.mock.calls.filter(([, options]) => options.method !== "PUT");
@@ -38,6 +38,7 @@ beforeEach(() => {
   localStorage.clear();
   mocks.telemetry = true;
   mocks.crashOffered = false;
+  mocks.webOffered = false;
   mocks.permission = { account_id: owner.id, enabled: false, prompt_seen: false, revision: "", current_policy_version: "1", diagnostics_offered: false };
   client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   mocks.api.mockReset().mockImplementation(async (_path, options) => {
@@ -48,6 +49,7 @@ beforeEach(() => {
   mocks.error.mockReset();
   useAuthStore.setState({ user: owner, isAuthenticated: true });
   useConsentStore.getState().bindAccount(owner.id);
+  useConsentStore.getState().setPendingWebPageviewChoice(null);
 });
 
 afterEach(() => {
@@ -275,4 +277,96 @@ it("failed discovery does not retry on remount, focus or reconnect", async () =>
   });
   expect(reads()).toHaveLength(1);
   expect(await screen.findByRole("dialog")).toBeInTheDocument();
+});
+
+
+it.each([false, true])("dismisses renewal after an offline write (allow=%s) and permits a Settings retry", async (enabled) => {
+  mocks.webOffered = true;
+  useConsentStore.getState().setConsent(true);
+  mocks.permission = {
+    ...mocks.permission, enabled: true, revision: "usage-existing",
+    web_pageviews: { account_id: owner.id, enabled: false, revision: null },
+  };
+  let offline = false;
+  mocks.api.mockImplementation(async (_path, options) => {
+    options.authorityGuard();
+    if (offline) throw new Error("offline");
+    if (options.method === "PUT") return { account_id: owner.id, enabled: options.body.enabled, revision: "web-saved" };
+    return mocks.permission;
+  });
+  show(true);
+  const renewal = await screen.findByRole("dialog", { name: "Web pageview analytics" });
+  expect(renewal).toHaveTextContent("To see which pages people use");
+  expect(renewal).toHaveTextContent("linked to your account");
+  offline = true;
+  await userEvent.click(screen.getByRole("button", { name: enabled ? "Allow web pageviews" : "No Thanks" }));
+  await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+  await waitFor(() => expect(client.getQueryState(["analytics-consent", owner.id])?.status).toBe("error"));
+  expect(useConsentStore.getState()).toMatchObject({ enabled: true, pendingWebPageviewChoice: enabled });
+  expect(mocks.api.mock.calls.filter(([, options]) => options.method === "PUT")).toEqual([
+    ["/users/me/preferences/analytics/web-pageviews", expect.objectContaining({
+      body: { account_id: owner.id, enabled, expected_revision: null },
+    })],
+  ]);
+  offline = false;
+  // Settings uses this same write against the revision shown in its control.
+  const retry = await saveWebPageviewConsent(owner.id, enabled, null);
+  expect(retry).toMatchObject({ enabled, revision: "web-saved" });
+  expect(useConsentStore.getState()).toMatchObject({ enabled: true, pendingWebPageviewChoice: null });
+});
+
+it.each([false, true])("records the unchecked or checked pageview choice in the first prompt (allow=%s)", async (allow) => {
+  mocks.webOffered = true;
+  mocks.permission = {
+    ...mocks.permission, web_pageviews: { account_id: owner.id, enabled: false, revision: null },
+  };
+  mocks.api.mockImplementation(async (path, options) => {
+    options.authorityGuard();
+    if (options.method !== "PUT") return mocks.permission;
+    if (path.endsWith("/web-pageviews")) {
+      const web_pageviews = { account_id: owner.id, enabled: options.body.enabled, revision: "web-saved" };
+      mocks.permission = { ...mocks.permission, web_pageviews };
+      return web_pageviews;
+    }
+    mocks.permission = { ...mocks.permission, enabled: true, revision: "usage-saved", prompt_seen: true };
+    return mocks.permission;
+  });
+  show(true);
+  const checkbox = screen.getByRole("checkbox", { name: "Allow web pageviews" });
+  expect(checkbox).not.toBeChecked();
+  if (allow) await userEvent.click(checkbox);
+  await userEvent.click(screen.getByRole("button", { name: "Accept telemetry" }));
+  await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+  expect(mocks.api).toHaveBeenCalledWith("/users/me/preferences/analytics/web-pageviews", expect.objectContaining({
+    method: "PUT", body: { account_id: owner.id, enabled: allow, expected_revision: null },
+  }));
+  expect(useConsentStore.getState().enabled).toBe(true);
+});
+
+it("uses the choice revision from the combined prompt when another browser writes concurrently", async () => {
+  mocks.webOffered = true;
+  let resolveUsage!: () => void;
+  mocks.api.mockImplementation(async (path, options) => {
+    options.authorityGuard();
+    if (options.method !== "PUT") return mocks.permission;
+    if (path.endsWith("/web-pageviews")) {
+      expect(options.body.expected_revision).toBeNull();
+      throw new Error("conflict");
+    }
+    await new Promise<void>((resolve) => { resolveUsage = resolve; });
+    return mocks.permission;
+  });
+  show(true);
+  await userEvent.click(screen.getByRole("checkbox", { name: "Allow web pageviews" }));
+  await userEvent.click(screen.getByRole("button", { name: "Accept telemetry" }));
+  await act(async () => {
+    mocks.permission = {
+      ...mocks.permission, enabled: true, revision: "usage-saved", prompt_seen: true,
+      web_pageviews: { account_id: owner.id, enabled: false, revision: "concurrent-choice" },
+    };
+    resolveUsage();
+  });
+  await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+  expect(useConsentStore.getState()).toMatchObject({ enabled: true, pendingWebPageviewChoice: true });
+  expect(mocks.api.mock.calls.filter(([path, options]) => path.endsWith("/web-pageviews") && options.method === "PUT")).toHaveLength(1);
 });
