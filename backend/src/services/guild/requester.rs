@@ -42,7 +42,8 @@ use mongodb::{
 };
 use serde_json::{Value, json};
 use std::time::Duration;
-use store::{links, owned, release};
+pub(super) use store::release;
+use store::{links, owned};
 use uuid::Uuid;
 
 pub(crate) use access::report_only;

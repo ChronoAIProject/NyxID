@@ -671,3 +671,36 @@ async fn only_the_live_requester_correction_changes_the_submitted_last_word() {
     };
     registration::TEST_READY.scope((), check).await
 }
+
+#[tokio::test]
+async fn constant_wakes_never_strand_a_taken_offer() {
+    registration::TEST_READY
+        .scope((), async {
+            let (state, _, _, server) = guild::sync::tests::fixture().await;
+            offer(&state).await;
+            super::super::spawn(state.clone(), std::sync::Arc::new(Driver::default()));
+            let wake = &state.guild.as_ref().unwrap().wake;
+            // The spawned task has no readiness scope, so it must end the
+            // offer as ineligible. Any verdict proves that the taken row
+            // reached a worker instead of waiting for its lease to expire.
+            let judged = tokio::time::timeout(Duration::from_secs(15), async {
+                loop {
+                    for _ in 0..50 {
+                        let _ = wake.send(());
+                        tokio::task::yield_now().await;
+                    }
+                    let row = jobs(&state.db).find_one(doc! {}).await.unwrap().unwrap();
+                    if row.phase != "offered" {
+                        return row.epoch;
+                    }
+                }
+            })
+            .await
+            .expect("the offer waited for its lease");
+            assert_eq!(judged, 1);
+            state.shutdown.begin_drain().unwrap();
+            server.abort();
+            state.db.drop().await.unwrap();
+        })
+        .await
+}

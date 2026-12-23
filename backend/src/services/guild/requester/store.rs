@@ -219,7 +219,11 @@ pub(in crate::services::guild) async fn acquire(
         .sort(doc!{"due_at":1}).return_document(ReturnDocument::After).await?)
 }
 
-pub(super) async fn release(db: &Database, row: &Link, next: Option<Duration>) -> AppResult<()> {
+pub(in crate::services::guild) async fn release(
+    db: &Database,
+    row: &Link,
+    next: Option<Duration>,
+) -> AppResult<()> {
     let delay = next.map(|d| doc! {"$add":["$$NOW",d.as_millis().min(86_400_000) as i64]});
     links(db)
         .update_one(
