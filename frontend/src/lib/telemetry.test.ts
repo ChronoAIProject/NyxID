@@ -8,7 +8,7 @@ const state = vi.hoisted(() => ({
 vi.mock('./api-client', () => ({ apiClient: state.api }));
 vi.mock('@/stores/auth-store', () => ({ useAuthStore: { getState: () => ({ user: state.actor ? { id: state.actor } : null }) } }));
 vi.mock('@/stores/consent-store', () => ({ useConsentStore: { getState: () => state.device } }));
-import { capture, captureException, identify, reset, initTelemetry, disableTelemetry, isTelemetryActive } from './telemetry';
+import { capture, capturePageview, captureException, identify, reset, initTelemetry, disableTelemetry, isTelemetryActive } from './telemetry';
 
 const event = { name: 'ui.docs_opened', props: { page: 'encryption' } } as const;
 const config = { dsn: 'configured', consent: true };
@@ -127,6 +127,39 @@ describe('authenticated relay analytics', () => {
       window.history.replaceState(null, '', path); await capture(event);
     }
     expect(state.api).not.toHaveBeenCalled();
+  });
+
+  it('admits two completed paths with delayed permission and a shared session', async () => {
+    boot();
+    const offer = {
+      token: `019481ff-3c00-7000-8000-000000000001.${'a'.repeat(64)}`,
+      epoch: 'b'.repeat(64),
+    };
+    let first!: (value: typeof permission & { web_pageview_session: typeof offer }) => void;
+    state.api.mockImplementationOnce(() => new Promise((resolve) => { first = resolve; }));
+    state.api.mockResolvedValueOnce({ ...permission, web_pageview_session: offer });
+    window.history.replaceState(null, '', '/assistant?secret=query');
+    const pending = capturePageview({ route: 'assistant' });
+    window.history.replaceState(null, '', '/keys/private-id');
+    await capturePageview({ route: 'key' });
+    first({ ...permission, web_pageview_session: offer });
+    await pending;
+    const posts = state.api.mock.calls.filter(([path]) => path.endsWith('/events'));
+    expect(posts.map(([, options]) => options.body.event)).toEqual([
+      { name: 'web.page_view', props: { route: 'key', session: offer.token } },
+      { name: 'web.page_view', props: { route: 'assistant', session: offer.token } },
+    ]);
+    expect(state.api.mock.calls.every(([, options]) => options.referrerPolicy === 'no-referrer')).toBe(true);
+  });
+
+  it('requires an enabled account and a valid server session offer for pageviews', async () => {
+    boot();
+    state.api.mockResolvedValueOnce({ ...permission, enabled: false });
+    await capturePageview({ route: 'assistant' });
+    await capturePageview({ route: 'assistant' });
+    expect(state.api.mock.calls.map(([path]) => path)).toEqual([
+      '/users/me/preferences/analytics', '/users/me/preferences/analytics',
+    ]);
   });
 
   it('never forwards raw exception text or stacks', async () => {

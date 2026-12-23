@@ -1240,6 +1240,44 @@ Possible error keys in the redirect:
 
 ### Users
 
+#### GET /api/v1/users/me/preferences/analytics
+
+Returns the first-party person's current analytics permission with
+`Cache-Control: no-store`. An enabled account with a nonempty revision,
+an authenticated browser cookie session, a matching account-bound web device
+opt-in and a configured analytics destination can also receive
+`web_pageview_session: { "token": "...", "epoch": "..." }`. DNT and GPC
+suppress this offer. Treat both fields as opaque. The token may be reused for
+eligible pageviews during the same consented analytics session. Its epoch
+changes with the account revision or browser login. The offer grants no capture
+authority and is omitted for older servers and ineligible requests.
+
+#### POST /api/v1/users/me/analytics/events
+
+Submits an event with the authenticated person's `account_id` and the expected
+consent `revision`. The web pageview event uses the existing bounded relay
+envelope:
+
+```json
+{
+  "account_id": "550e8400-e29b-41d4-a716-446655440000",
+  "revision": "account-consent-revision",
+  "event": {
+    "name": "web.page_view",
+    "props": { "route": "assistant", "session": "<server-issued token>" }
+  }
+}
+```
+
+`route` is checked against the server's finite web route taxonomy. Public routes
+include a supported `locale` such as `"en"`; app routes omit it. The
+`session` is a proof from a preference response for that browser login,
+account and revision. NyxID determines the vendor event, URL and timestamp.
+Unknown routes, extra properties and malformed or invalid proofs are rejected.
+A 204 means the relay processed the request. Consent denial, saturation and
+vendor failure can all result in no delivery. Existing custom events use the
+same relay. See [Product analytics](TELEMETRY.md#event-data-and-limits).
+
 #### GET /api/v1/users/me/quick-access
 
 Returns the ordered account preference used by the Duo quick-access rail.

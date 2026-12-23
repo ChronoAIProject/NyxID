@@ -13,6 +13,7 @@ const runtime = vi.hoisted(() => ({
   consent: { asked: true, enabled: false },
   initTelemetry: vi.fn(),
   subscribeCrashPermission: vi.fn(),
+  subscribeConsent: vi.fn(),
 }));
 
 vi.mock("react-dom/client", () => ({
@@ -23,8 +24,9 @@ vi.mock("@/stores/auth-store", () => ({
   useAuthStore: { getState: () => runtime.auth, subscribe: vi.fn() },
 }));
 vi.mock("@/stores/consent-store", () => ({
-  useConsentStore: { getState: () => runtime.consent, subscribe: vi.fn() },
+  useConsentStore: { getState: () => runtime.consent, subscribe: runtime.subscribeConsent },
 }));
+vi.mock("@/lib/web-pageview", () => ({ observeWebPageviews: () => vi.fn() }));
 vi.mock("@/lib/telemetry", () => ({
   initTelemetry: runtime.initTelemetry,
   capture: vi.fn(),
@@ -74,6 +76,21 @@ it("keeps declined public sessions free of configuration and diagnostic requests
   expect(runtime.auth.checkAuth).toHaveBeenCalledOnce();
   expect(fetch).not.toHaveBeenCalled();
   expect(runtime.initTelemetry).not.toHaveBeenCalled();
+});
+
+it("loads configuration after a cross-tab opt-in on a previously declined page", async () => {
+  const fetch = vi.fn(async () => new Response(JSON.stringify({ telemetry_dsn: "configured" })));
+  vi.stubGlobal("fetch", fetch);
+  await startPublicSession(publicRouter());
+  expect(fetch).not.toHaveBeenCalled();
+
+  runtime.consent.enabled = true;
+  runtime.subscribeConsent.mock.calls[0]?.[0]();
+  await vi.waitFor(() => expect(runtime.initTelemetry).toHaveBeenCalledWith(expect.objectContaining({
+    dsn: "configured",
+    consent: true,
+  })));
+  expect(fetch).toHaveBeenCalledExactlyOnceWith("/api/v1/public/config");
 });
 
 it("passes the public discovery hint to the existing crash permission gate", async () => {

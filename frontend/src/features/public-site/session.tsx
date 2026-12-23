@@ -10,12 +10,16 @@ import { discardUnrelatedSkillSetup, pendingSkillSetupLanding } from "@/lib/assi
 import { parsePublicPath, publishedRoute } from "./publication";
 import type { publicRouter } from "./router";
 import { hasAppEntryHint } from "@/lib/app-entry-hint";
+import { observeWebPageviews } from "@/lib/web-pageview";
+import { publicPageviewRoute } from "@/lib/web-pageview-routes";
 export async function startPublicSession(
   router: ReturnType<typeof publicRouter>,
 ) {
   const initialHref = window.location.href;
   const initialEntryHint = hasAppEntryHint();
   let checkedInitialReturn = false;
+  let authReady = false;
+  let redirectingHome = false;
   installCrashReporting();
   const queryClient = new QueryClient();
   subscribeCrashPermission(queryClient);
@@ -49,7 +53,10 @@ export async function startPublicSession(
       if (!setup) discardUnrelatedSkillSetup(path, window.location.search);
       // A background profile read may backfill the hint for an older session.
       // It must not reverse the initial local choice and flash this public page.
-      if (entryHint || setup) window.location.replace(setup ? `/assistant?${new URLSearchParams({ ...setup })}` : `/assistant${window.location.search}${window.location.hash}`);
+      if (entryHint || setup) {
+        redirectingHome = true;
+        window.location.replace(setup ? `/assistant?${new URLSearchParams({ ...setup })}` : `/assistant${window.location.search}${window.location.hash}`);
+      }
     } else {
       discardUnrelatedSkillSetup(path, window.location.search);
     }
@@ -58,10 +65,16 @@ export async function startPublicSession(
     .getState()
     .checkAuth()
     .then(() => {
-      initialize();
       redirectHome(initialEntryHint);
+      authReady = true;
+      initialize();
     });
   router.subscribe("onResolved", () => redirectHome());
+  const refreshPageviews = observeWebPageviews(router, {
+    ready: () => authReady && !redirectingHome && useAuthStore.getState().isAuthenticated,
+    resolve: publicPageviewRoute,
+    initiallyLoaded: true,
+  });
   let config:
     | {
         telemetry_dsn?: string;
@@ -80,35 +93,34 @@ export async function startPublicSession(
       });
     const user = useAuthStore.getState().user;
     if (user?.id) identify(user.id);
+    refreshPageviews();
   };
-  const state = useConsentStore.getState();
-  if (!state.asked || state.enabled) {
-    try {
-      const response = await fetch("/api/v1/public/config");
-      if (response.ok) {
-        config = await response.json();
-        queryClient.setQueryData(["public-config"], config);
-        initialize();
-      }
-    } catch (error) {
-      console.warn(
-        "[public-config] Unavailable",
-        error instanceof Error ? error.name : "error",
-      );
+  let configRequest: Promise<void> | undefined;
+  const loadConfig = async () => {
+    const state = useConsentStore.getState();
+    if (config || (state.asked && !state.enabled)) return;
+    if (!configRequest) {
+      configRequest = (async () => {
+        try {
+          const response = await fetch("/api/v1/public/config");
+          if (response.ok) {
+            config = await response.json();
+            queryClient.setQueryData(["public-config"], config);
+            initialize();
+          }
+        } catch (error) {
+          console.warn("[public-config] Unavailable", error instanceof Error ? error.name : "error");
+        }
+      })().finally(() => { configRequest = undefined; });
     }
-  }
-  useConsentStore.subscribe(initialize);
-  const pageView = () => {
-    const { route, locale } = parsePublicPath(window.location.pathname),
-      page = publishedRoute(route);
-    if (!page) return;
-    capture({ name: "public_page_view", props: { page_id: page.id, locale } });
-    if (route.startsWith("/solutions/"))
-      capture({
-        name: "solution_detail_view",
-        props: { page_id: page.id, locale },
-      });
+    await configRequest;
   };
+  useConsentStore.subscribe(() => {
+    initialize();
+    void loadConfig();
+  });
+  useAuthStore.subscribe(initialize);
+  await loadConfig();
   document.addEventListener("nyxid:contact-mailto-open", () => {
     const { route, locale } = parsePublicPath(window.location.pathname),
       page = publishedRoute(route);
@@ -135,6 +147,4 @@ export async function startPublicSession(
             : null;
     if (name) capture({ name, props: { page_id: page.id, locale } });
   });
-  pageView();
-  router.subscribe("onResolved", pageView);
 }

@@ -133,16 +133,18 @@ describe("account-bound device restrictions", () => {
     const store = await loadFreshStore();
     store.getState().bindAccount("account-a");
     store.getState().setConsent(true);
-    expect(JSON.parse(localStorage.getItem("nyxid.telemetry_consent.v3.account-a")!)).toEqual({
-      enabled: true, asked: true, policy: 1,
-    });
+    const persisted = JSON.parse(localStorage.getItem("nyxid.telemetry_consent.v3.account-a")!);
+    expect(persisted).toEqual({ enabled: true, asked: true, policy: 1, epoch: expect.stringMatching(/^[0-9a-f]{32}$/) });
     vi.resetModules();
     const reloaded = await loadFreshStore();
     expect(reloaded.getState()).toMatchObject({ accountId: null, enabled: false });
     reloaded.getState().bindAccount("account-b");
     expect(reloaded.getState().enabled).toBe(false);
     reloaded.getState().bindAccount("account-a");
-    expect(reloaded.getState().enabled).toBe(true);
+    expect(reloaded.getState()).toMatchObject({ enabled: true, epoch: persisted.epoch });
+    reloaded.getState().setConsent(false);
+    reloaded.getState().setConsent(true);
+    expect(reloaded.getState().epoch).not.toBe(persisted.epoch);
   });
 
   it("discards historical unbound positives instead of assigning them", async () => {
@@ -228,7 +230,9 @@ it("reports persistence failure, keeps account denial isolated, and clears error
   store.getState().bindAccount("a"); expect(store.getState().persistenceError).toBe(true);
   localStorage.setItem = original; store.getState().setConsent(false);
   expect(store.getState()).toMatchObject({ enabled: false, persistenceError: false });
-  expect(JSON.parse(localStorage.getItem("nyxid.telemetry_consent.v3.a")!)).toEqual({ enabled: false, asked: true, policy: 1 });
+  expect(JSON.parse(localStorage.getItem("nyxid.telemetry_consent.v3.a")!)).toEqual({
+    enabled: false, asked: true, policy: 1, epoch: expect.stringMatching(/^[0-9a-f]{32}$/),
+  });
 });
 
 it("legacy bound choices read as policy one and updated acknowledgement survives reload", async () => {

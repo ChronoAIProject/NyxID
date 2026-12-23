@@ -72,7 +72,7 @@ expiration of the HttpOnly session. Failed revocation is reported as an error.
 | Telegram bot setup | Browser `api.telegram.org/bot…/getMe` validation. Bearer bot tokens are not logged by this policy harness. |
 | Aevatar onboarding | Fixed `aevatar-console-backend-api.aevatar.ai` connection origin. |
 | API / OAuth popup | Self and explicit runtime API origin; popups retain their own backend response policy. OAuth completion scripts continue to use their handler-specific CSP. |
-| Product analytics | Authenticated same-origin NyxID relay only: a fresh `GET /api/v1/users/me/preferences/analytics` gates each `POST /api/v1/users/me/analytics/events`. Account permission, account-bound device opt-in and DNT retain their existing gates. No browser vendor SDK, anonymous events, autocapture, pageviews, replay, remote config, flags, surveys or lazy vendor scripts. No third-party analytics origin in the default CSP; a custom backend ingestion host never widens browser policy. |
+| Product analytics | Authenticated same-origin NyxID relay only: a fresh `GET /api/v1/users/me/preferences/analytics` gates each `POST /api/v1/users/me/analytics/events`. Account permission, account-bound device opt-in, DNT and GPC gate custom events and typed web pageviews. The server constructs vendor URLs from the trusted deployment origin and a fixed path. No browser vendor SDK, anonymous events, autocapture, replay, remote config, flags, surveys or lazy vendor scripts. No third-party analytics origin in the default CSP; a custom backend ingestion host never widens browser policy. |
 | Voice / dictation | Self websocket transports, plus explicit deployment WS(S) origins. Microphone allowed only for self; both PCM paths load the shipped self AudioWorklet through `worker-src 'self'`. Voice WebRTC uses negotiated media, which CSP does not turn into an HTTP allowlist. |
 | Standalone credential accept | Backend-packaged HTML, script bytes and release manifest, independently generated strict SRI CSP and `no-referrer`. Both Docker builds use the same Node, npm lockfile, source commit and epoch inputs. Release publication must additionally compare actual shipped manifests (see RELEASE_INTEGRITY.md). |
 
@@ -119,8 +119,8 @@ NYXID_CHROME_EXECUTABLE=/path/to/chrome \
 npm exec playwright test -- --config playwright.production.config.ts
 ```
 
-The analytics probe restores an authenticated fixture account and submits real
-reply feedback through the built UI. It verifies fresh consent admission, the
+The analytics probe restores an authenticated fixture account, observes its
+pageview and submits real reply feedback through the built UI. It verifies fresh consent admission, the
 exact revision-bound relay body, device off/account off/DNT/withdrawal behavior,
 and zero vendor data or script egress, including with a custom ingestion host.
 Anonymous pages never send analytics. The microphone probe uses Chromium's fake

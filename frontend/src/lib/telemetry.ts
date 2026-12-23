@@ -5,11 +5,14 @@ import { apiClient } from './api-client';
 import { useAuthStore } from '@/stores/auth-store';
 import type { UiEvent } from './telemetry-schema';
 import { useConsentStore } from '@/stores/consent-store';
+import { clearPageviewSession, pageviewSession, type WebPageviewSessionOffer } from './web-pageview-session';
+import type { WebPageviewRoute } from './web-pageview-routes';
 
 let configured = false;
 let actorId: string | null = null;
 let generation = 0;
 let admissions = 0;
+let pageviewOrder = 0;
 const MAX_ADMISSIONS = 16;
 
 export function isDntActive(): boolean {
@@ -70,46 +73,80 @@ export function initTelemetry(args: InitTelemetryArgs): void {
 /** Local identity only; the server authenticates every admission and capture. */
 export function identify(userId: string): void {
   if (actorId === userId) return;
+  if (actorId) clearPageviewSession();
   generation++;
   actorId = userId || null;
 }
 
 export function reset(): void {
+  if (actorId) clearPageviewSession();
   generation++;
   actorId = null;
   configured = false;
 }
 
 export function disableTelemetry(): void {
+  clearPageviewSession();
   generation++;
   configured = false;
 }
 
+interface RelayPermission {
+  account_id: string;
+  enabled: boolean;
+  revision: string;
+  web_pageview_session?: WebPageviewSessionOffer;
+}
+
 /** Bounded ephemeral work. Every event obtains its own fresh consent revision. */
-export function capture(event: UiEvent): Promise<void> {
+function relay(event: UiEvent | WebPageviewRoute): Promise<void> {
   if (!isTelemetryActive() || admissions >= MAX_ADMISSIONS) return Promise.resolve();
   const accountId = actorId!;
   const epoch = generation;
-  const deviceRevision = useConsentStore.getState().revision;
+  const { revision: deviceRevision, epoch: deviceEpoch } = useConsentStore.getState();
+  const order = 'route' in event ? ++pageviewOrder : undefined;
+  const requestOptions = order === undefined ? {} : { referrerPolicy: 'no-referrer' as const };
   admissions++;
   return (async () => {
     const guard = () => {
-      if (generation !== epoch || useConsentStore.getState().revision !== deviceRevision || !isTelemetryActive() || actorId !== accountId
+      if (generation !== epoch || useConsentStore.getState().revision !== deviceRevision
+          || !isTelemetryActive() || actorId !== accountId
           || useAuthStore.getState().user?.id !== accountId) throw new Error('Analytics authority changed');
     };
     guard();
-    const permission = await apiClient<{ account_id: string; enabled: boolean; revision: string }>(
-      '/users/me/preferences/analytics', { authorityGuard: guard },
+    const permission = await apiClient<RelayPermission>(
+      '/users/me/preferences/analytics', { ...requestOptions, authorityGuard: guard },
     );
     guard();
-    if (!permission.enabled || permission.account_id !== accountId || !permission.revision) return;
+    if (permission.account_id !== accountId || !permission.revision) return;
+    if (!permission.enabled) {
+      clearPageviewSession();
+      return;
+    }
+
+    let payload;
+    if ('route' in event && order !== undefined) {
+      const session = pageviewSession(permission.web_pageview_session, accountId, deviceEpoch, order);
+      if (!session) return;
+      payload = { name: 'web.page_view', props: { ...event, session } };
+    } else {
+      payload = event;
+    }
     await apiClient('/users/me/analytics/events', {
-      method: 'POST', authorityGuard: guard,
-      body: { account_id: accountId, revision: permission.revision, event },
+      ...requestOptions, method: 'POST', authorityGuard: guard,
+      body: { account_id: accountId, revision: permission.revision, event: payload },
     });
   })().catch(() => {
     // Analytics is optional. Never fall back to direct vendor delivery.
   }).finally(() => { admissions--; });
+}
+
+export function capture(event: UiEvent): Promise<void> {
+  return relay(event);
+}
+
+export function capturePageview(route: WebPageviewRoute): Promise<void> {
+  return relay(route);
 }
 
 /** Error text and stacks may contain credentials; no raw exception forwarding. */

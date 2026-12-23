@@ -2059,6 +2059,8 @@ pub struct AnalyticsConsentResponse {
     pub revision: String,
     pub enabled: bool,
     pub changed_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub web_pageview_session: Option<crate::telemetry::web_pageview::SessionOffer>,
 }
 
 async fn analytics_consent_response(
@@ -2086,6 +2088,7 @@ async fn analytics_consent_response(
             revision: value.revision,
             enabled: value.enabled,
             changed_at: value.changed_at.map(|time| time.to_rfc3339()),
+            web_pageview_session: None,
         }),
     )
 }
@@ -2093,15 +2096,32 @@ async fn analytics_consent_response(
 pub async fn get_analytics_consent(
     State(state): State<AppState>,
     auth_user: AuthUser,
+    tele: TelemetryContext,
 ) -> AppResult<(HeaderMap, Json<AnalyticsConsentResponse>)> {
+    use crate::telemetry::web_pageview::SessionAuthority;
+
     super::login_client_context::require_first_party_human(&auth_user)?;
     let actor = auth_user.user_id.to_string();
-    Ok(analytics_consent_response(
+    let (headers, Json(mut response)) = analytics_consent_response(
         &state.db,
         &actor,
         crate::services::analytics_consent_service::read(&state.db, &actor).await?,
     )
-    .await)
+    .await;
+    if state.telemetry.is_some()
+        && response.enabled
+        && !response.revision.is_empty()
+        && let Some(issuer) = SessionAuthority::for_request(
+            &auth_user,
+            &tele,
+            &actor,
+            &response.revision,
+            state.auth_device_hmac_key.as_slice(),
+        )
+    {
+        response.web_pageview_session = Some(issuer.offer(chrono::Utc::now()));
+    }
+    Ok((headers, Json(response)))
 }
 
 pub async fn set_analytics_consent(
@@ -2381,7 +2401,23 @@ mod analytics_tests {
 pub struct ClientAnalyticsRequest {
     pub account_id: String,
     pub revision: String,
-    pub event: crate::telemetry::client_event::ClientEvent,
+    pub event: ClientAnalyticsEvent,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(untagged)]
+pub enum ClientAnalyticsEvent {
+    WebPageview(crate::telemetry::web_pageview::WebPageviewEvent),
+    Custom(crate::telemetry::client_event::ClientEvent),
+}
+
+impl ClientAnalyticsEvent {
+    fn validate(&self) -> AppResult<()> {
+        match self {
+            Self::WebPageview(event) => event.props.validate(),
+            Self::Custom(event) => event.properties().map(|_| ()),
+        }
+    }
 }
 
 /// Limits the raw relay body before Json buffers/deserializes it. The event
@@ -2408,18 +2444,31 @@ pub async fn capture_analytics(
             "Analytics revision missing or invalid".into(),
         ));
     }
-    body.event.properties()?;
-    emit_event(
-        state.telemetry.as_deref(),
-        &actor,
-        None,
-        &tele,
-        TelemetryEvent::ClientOriginated {
-            event: body.event,
-            revision: body.revision,
-        },
-    )
-    .await;
+    body.event.validate()?;
+    let revision = body.revision;
+    let event = match body.event {
+        ClientAnalyticsEvent::Custom(event) => TelemetryEvent::ClientOriginated { event, revision },
+        ClientAnalyticsEvent::WebPageview(event) => {
+            use crate::telemetry::web_pageview::SessionAuthority;
+
+            let Some(authority) = SessionAuthority::for_request(
+                &auth_user,
+                &tele,
+                &actor,
+                &revision,
+                state.auth_device_hmac_key.as_slice(),
+            ) else {
+                return Ok(axum::http::StatusCode::NO_CONTENT);
+            };
+            let Some(pageview) =
+                authority.verify(&event.props, &state.config.frontend_url, chrono::Utc::now())?
+            else {
+                return Ok(axum::http::StatusCode::NO_CONTENT);
+            };
+            TelemetryEvent::WebPageview { pageview, revision }
+        }
+    };
+    emit_event(state.telemetry.as_deref(), &actor, None, &tele, event).await;
     Ok(axum::http::StatusCode::NO_CONTENT)
 }
 
@@ -2441,7 +2490,7 @@ mod analytics_ingress_tests {
         let app = Router::new().route(
             "/",
             post(|Json(body): Json<ClientAnalyticsRequest>| async move {
-                body.event.properties().map(|_| StatusCode::NO_CONTENT)
+                body.event.validate().map(|_| StatusCode::NO_CONTENT)
             })
             .layer(analytics_body_limit()),
         );
@@ -2476,7 +2525,16 @@ mod analytics_ingress_tests {
                 StatusCode::UNPROCESSABLE_ENTITY
             );
         }
-        for key in ["$set", "$set_once", "$groups", "$process_person_profile"] {
+        for key in [
+            "$set",
+            "$set_once",
+            "$groups",
+            "$process_person_profile",
+            "$current_url",
+            "$host",
+            "$pathname",
+            "$session_id",
+        ] {
             let mut props = serde_json::Map::new();
             props.insert(
                 key.into(),
@@ -2485,6 +2543,46 @@ mod analytics_ingress_tests {
             assert_eq!(
                 send(envelope(
                     serde_json::json!({"name":"ui.docs_opened", "props": props})
+                ))
+                .await
+                .unwrap()
+                .status(),
+                StatusCode::BAD_REQUEST
+            );
+        }
+        let valid_session_shape = format!("{}.{}", uuid::Uuid::now_v7(), "0".repeat(64));
+        assert_eq!(
+            send(envelope(serde_json::json!({
+                "name":"web.page_view", "props":{"route":"assistant", "session":valid_session_shape}
+            })))
+            .await
+            .unwrap()
+            .status(),
+            StatusCode::NO_CONTENT
+        );
+        for props in [
+            serde_json::json!({"route":"assistant", "session":valid_session_shape, "$host":"forged"}),
+            serde_json::json!({"route":"assistant", "session":valid_session_shape, "pathname":"/secret"}),
+            serde_json::json!({"route":"/settings/private", "session":valid_session_shape}),
+        ] {
+            assert_eq!(
+                send(envelope(
+                    serde_json::json!({"name":"web.page_view", "props":props})
+                ))
+                .await
+                .unwrap()
+                .status(),
+                StatusCode::UNPROCESSABLE_ENTITY
+            );
+        }
+        for props in [
+            serde_json::json!({"route":"assistant", "session":"bad"}),
+            serde_json::json!({"route":"assistant", "locale":"zh", "session":valid_session_shape}),
+            serde_json::json!({"route":"public_home", "session":valid_session_shape}),
+        ] {
+            assert_eq!(
+                send(envelope(
+                    serde_json::json!({"name":"web.page_view", "props":props})
                 ))
                 .await
                 .unwrap()

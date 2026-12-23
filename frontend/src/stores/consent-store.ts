@@ -5,8 +5,8 @@
  */
 import { create } from 'zustand';
 
-type Choice = { enabled: boolean; asked: boolean; policy?: 1|2 };
-const OFF: Choice = { enabled: false, asked: false, policy: undefined };
+type Choice = { enabled: boolean; asked: boolean; policy?: 1|2; epoch?: string };
+const OFF: Choice = { enabled: false, asked: false, policy: undefined, epoch: undefined };
 // A failed withdrawal must not be undone by rereading an older disk opt-in.
 // Only a successful explicit positive write clears this in-memory denial.
 const failedDenials = new Map<string, Choice>();
@@ -20,7 +20,12 @@ function readChoice(accountId: string | null): Choice {
     const value: unknown = JSON.parse(localStorage.getItem(consentStorageKey(accountId)) ?? 'null');
     if (value && typeof value === 'object' && 'enabled' in value && 'asked' in value
         && typeof value.enabled === 'boolean' && typeof value.asked === 'boolean')
-      return { enabled: value.enabled, asked: value.asked, policy: 'policy' in value && value.policy === 2 ? 2 : 1 };
+      return {
+        enabled: value.enabled,
+        asked: value.asked,
+        policy: 'policy' in value && value.policy === 2 ? 2 : 1,
+        epoch: 'epoch' in value && typeof value.epoch === 'string' ? value.epoch : undefined,
+      };
   } catch { /* Missing, blocked or corrupt storage fails closed. */ }
   return OFF;
 }
@@ -42,14 +47,20 @@ export const useConsentStore = create<ConsentState>((set, get) => ({
     // and its device choice are unchanged. Real choices and storage events
     // still invalidate pending work, even on withdraw/regrant cycles.
     if (accountId === state.accountId && choice.enabled === state.enabled
-        && choice.asked === state.asked && choice.policy === state.policy && persistenceError === state.persistenceError) return;
+        && choice.asked === state.asked && choice.policy === state.policy && choice.epoch === state.epoch && persistenceError === state.persistenceError) return;
     set({ accountId, persistenceError, ...choice, revision: state.revision + 1 });
   },
   setConsent(enabled, policy = 1, options) {
     const { accountId, asked } = get();
     if (!accountId) return;
     // A temporary denial while an account choice is saving is not an answer.
-    const choice = { enabled, asked: options?.markAsked === false ? asked : true, policy };
+    const choice = {
+      enabled,
+      asked: options?.markAsked === false ? asked : true,
+      policy,
+      epoch: Array.from(globalThis.crypto.getRandomValues(new Uint8Array(16)),
+        (byte) => byte.toString(16).padStart(2, '0')).join(''),
+    };
     try { localStorage.setItem(consentStorageKey(accountId), JSON.stringify(choice)); }
     catch { /* An unsaved opt-in must not appear durable. Withdrawal still wins. */
       const denied = { ...choice, enabled: false };

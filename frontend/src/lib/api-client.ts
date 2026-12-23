@@ -22,6 +22,7 @@ interface RequestOptions {
   readonly authorityGuard?: () => void;
   readonly apiBaseUrl?: string;
   readonly credentials?: RequestCredentials;
+  readonly referrerPolicy?: ReferrerPolicy;
   readonly method?: string;
   readonly body?: unknown;
   readonly headers?: Record<string, string>;
@@ -106,6 +107,7 @@ export function buildFetchConfig(options: RequestOptions): RequestInit {
       ...headers,
     },
     credentials: options.credentials ?? "include",
+    ...(options.referrerPolicy && { referrerPolicy: options.referrerPolicy }),
     signal,
   };
 

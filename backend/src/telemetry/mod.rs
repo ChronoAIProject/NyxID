@@ -18,6 +18,7 @@ pub mod erasure;
 pub mod sampling;
 pub mod schema;
 pub mod scrub;
+pub mod web_pageview;
 
 pub use context::{TelemetryContext, emit_event};
 // Re-exported for downstream emit-site chunks.
@@ -186,13 +187,23 @@ impl TelemetryClient {
         else {
             return;
         };
-        if let TelemetryEvent::ClientOriginated { revision, .. } = &event
+        if let TelemetryEvent::ClientOriginated { revision, .. }
+        | TelemetryEvent::WebPageview { revision, .. } = &event
             && revision != &consent_revision
         {
             return;
         }
         let event_name = event.name();
-        let mut props = event.properties();
+        let timestamp = chrono::Utc::now();
+        let mut props = match &event {
+            TelemetryEvent::WebPageview { pageview, .. } => {
+                let Some(props) = pageview.properties(timestamp) else {
+                    return;
+                };
+                props
+            }
+            _ => event.properties(),
+        };
 
         // Merge common props (surface, app_version, environment, optional
         // client_version, optional api_key_id) into the scrubbed props.
@@ -209,7 +220,9 @@ impl TelemetryClient {
             obj.insert("surface".into(), json!(ctx.surface));
             obj.insert("app_version".into(), json!(self.app_version));
             obj.insert("environment".into(), json!(self.environment));
-            if let Some(v) = &ctx.client_version {
+            if !matches!(event, TelemetryEvent::WebPageview { .. })
+                && let Some(v) = &ctx.client_version
+            {
                 let scrubbed = scrub::scrub_string(v).into_owned();
                 obj.insert("client_version".into(), json!(scrubbed));
             }
@@ -226,7 +239,7 @@ impl TelemetryClient {
             distinct_id: distinct_id.to_string(),
             event_name,
             properties: props,
-            timestamp: chrono::Utc::now(),
+            timestamp,
         };
 
         // `try_send` is the "drop on full" path we want. Failure to send

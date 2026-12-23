@@ -497,10 +497,13 @@ async fn serving_readiness_with_flag_off_does_not_offer_diagnostics_or_fail_cons
     let (db, id, _) = account("crash_not_offered").await;
     crate::services::security_readiness_service::ready_test_replica(&db).await;
     let state = test_app_state(db.clone());
-    let (_, Json(response)) =
-        super::super::users::get_analytics_consent(State(state.clone()), test_auth_user(&id))
-            .await
-            .unwrap();
+    let (_, Json(response)) = super::super::users::get_analytics_consent(
+        State(state.clone()),
+        test_auth_user(&id),
+        crate::telemetry::TelemetryContext::default(),
+    )
+    .await
+    .unwrap();
     assert_eq!(response.current_policy_version, "1");
     assert!(!response.diagnostics_offered);
     assert!(!response.diagnostics_available);
@@ -513,10 +516,13 @@ async fn serving_readiness_with_flag_off_does_not_offer_diagnostics_or_fail_cons
     )
     .await
     .unwrap();
-    let (_, Json(response)) =
-        super::super::users::get_analytics_consent(State(state.clone()), test_auth_user(&id))
-            .await
-            .unwrap();
+    let (_, Json(response)) = super::super::users::get_analytics_consent(
+        State(state.clone()),
+        test_auth_user(&id),
+        crate::telemetry::TelemetryContext::default(),
+    )
+    .await
+    .unwrap();
     assert_eq!(response.current_policy_version, "2");
     assert!(response.diagnostics_offered);
     crate::services::feature_flag_service::set_platform_override(
@@ -528,10 +534,13 @@ async fn serving_readiness_with_flag_off_does_not_offer_diagnostics_or_fail_cons
     )
     .await
     .unwrap();
-    let (_, Json(response)) =
-        super::super::users::get_analytics_consent(State(state), test_auth_user(&id))
-            .await
-            .unwrap();
+    let (_, Json(response)) = super::super::users::get_analytics_consent(
+        State(state),
+        test_auth_user(&id),
+        crate::telemetry::TelemetryContext::default(),
+    )
+    .await
+    .unwrap();
     assert_eq!(response.current_policy_version, "1");
     assert!(!response.diagnostics_offered);
 }
@@ -543,10 +552,13 @@ async fn crash_status_lookup_failures_do_not_fail_consent_get_or_put() {
     db.collection::<bson::Document>(crate::models::feature_flag_override::COLLECTION_NAME)
         .insert_one(bson::doc! {"_id":uuid::Uuid::new_v4().to_string(),"org_user_id":null,"enabled":"invalid"}).await.unwrap();
     let state = test_app_state(db.clone());
-    let (_, Json(response)) =
-        super::super::users::get_analytics_consent(State(state.clone()), test_auth_user(&id))
-            .await
-            .unwrap();
+    let (_, Json(response)) = super::super::users::get_analytics_consent(
+        State(state.clone()),
+        test_auth_user(&id),
+        crate::telemetry::TelemetryContext::default(),
+    )
+    .await
+    .unwrap();
     assert_eq!(response.current_policy_version, "1");
     assert!(!response.diagnostics_offered);
     let (_, Json(response)) = super::super::users::set_analytics_consent(
