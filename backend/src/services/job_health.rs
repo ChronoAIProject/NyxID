@@ -1,5 +1,6 @@
 //! Process-local health of the scheduled workers on this replica.
 pub(crate) mod capacity;
+mod memory;
 pub(crate) mod metrics;
 pub(crate) mod requests;
 

@@ -321,9 +321,11 @@ async fn actual_server_process(scenario: ProcessDrain) {
         );
         assert_eq!(response.headers()["cache-control"], "no-store");
         let text = response.text().await.unwrap();
-        // HTTP request series grow with each route the process has served.
+        // HTTP request series grow with each route the process has served, and only some
+        // platforms report the allocator.
         assert_eq!(
             text.lines()
+                .filter(|line| !line.starts_with("nyxid_allocator_"))
                 .filter(|line| !line.starts_with('#') && !line.starts_with("nyxid_http_"))
                 .count(),
             58

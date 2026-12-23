@@ -92,7 +92,7 @@ pub(crate) fn router(jobs: Arc<Jobs>, runtime: Runtime) -> Router {
                     ),
                     (header::CACHE_CONTROL, "no-store"),
                 ],
-                render(&jobs, runtime.is_draining()),
+                render(&jobs, runtime.is_draining()) + &super::memory::render(),
             )
         }),
     )
