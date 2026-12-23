@@ -9235,6 +9235,45 @@ fn channel_model_first_output_excludes_keepalives_and_reports_once() {
 }
 
 #[test]
+fn model_first_text_excludes_tools_reasoning_and_blank_deltas() {
+    use crate::services::assistant_model_observer::{Protocol, StreamObserver};
+    for (protocol, output, text) in [
+        (
+            Protocol::Responses,
+            r#"{"type":"response.reasoning_summary_text.delta","delta":"thinking"}"#,
+            r#"{"type":"response.output_text.delta","delta":"42"}"#,
+        ),
+        (
+            Protocol::ChatCompletions,
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0}]}}]}"#,
+            r#"{"choices":[{"delta":{"content":"42"}}]}"#,
+        ),
+        (
+            Protocol::Anthropic,
+            r#"{"type":"content_block_delta","delta":{"thinking":"thinking"}}"#,
+            r#"{"type":"content_block_delta","delta":{"text":"42"}}"#,
+        ),
+    ] {
+        let mut observer = StreamObserver::new(protocol);
+        observer.event(None, output);
+        assert!(observer.take_first_output());
+        observer.event(None, &text.replace("42", "   "));
+        assert!(!observer.has_text());
+        for byte in format!("data: {text}\n\n").bytes() {
+            observer.push_byte(byte);
+        }
+        assert!(observer.has_text());
+        assert!(!observer.take_first_output());
+        for failure in ["invalid", r#"{"type":"error"}"#] {
+            let mut failed = StreamObserver::new(protocol);
+            failed.event(None, failure);
+            failed.event(None, text);
+            assert!(!failed.has_text());
+        }
+    }
+}
+
+#[test]
 fn response_notices_accept_only_the_bounded_known_image_code() {
     for (code, expected) in [
         (json!("image_input_unsupported"), true),
