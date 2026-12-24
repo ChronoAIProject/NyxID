@@ -253,18 +253,36 @@ pub(super) async fn context(db: &Database, row: &Run) -> AppResult<String> {
     let allowed = decision.status == "allowed"
         && decision.decided_by.as_deref() == Some("user")
         && decision.expires_at > Utc::now();
-    let instruction = if allowed && decision.kind != "action" {
-        "The owner granted the requested access. Check that it is still available and continue under the normal permissions."
-    } else if allowed {
-        "The owner allowed the pending request. Retry only the exact pending action once with this acknowledgement_id if it still applies."
-    } else {
-        "The request was denied or expired. Do not retry it. Continue another way if possible."
+    Ok(notice(&decision, allowed))
+}
+
+/// The server's own words, placed before the workspace content. They name the
+/// paused call, its decision and the next step. Nothing after them can.
+fn notice(decision: &Card, allowed: bool) -> String {
+    let action = match decision.tool_name.as_deref() {
+        // An internal approval name. The agent repeats its service call.
+        Some("nyxid.service_execution") => "the service call".to_owned(),
+        None => "the last call".to_owned(),
+        Some(tool) => format!("the call to {}", acks::identifier(Some(tool))),
     };
-    Ok(format!(
-        "Continue the same workspace task from its last step. Do not repeat earlier actions. {instruction} Request {}. {}\n",
-        decision.id,
+    let outcome = if allowed && decision.kind != "action" {
+        "The owner has now granted the access you asked for. Check that it is still available and continue under the normal permissions.".to_owned()
+    } else if allowed {
+        format!(
+            "You paused because {action} needed the owner's approval, so it was not carried out. The owner has now approved it and the approval is valid. Unless the task no longer needs it, make that same call now, once, with exactly the same arguments and with acknowledgement_id set to {}.",
+            decision.id
+        )
+    } else if decision.kind != "action" {
+        "The access you asked for was denied or the request expired. Do not ask for it again. Continue another way if possible.".to_owned()
+    } else {
+        format!(
+            "You paused because {action} needed the owner's approval. The request was denied or expired, so it was not carried out. Do not retry it. Continue another way if possible."
+        )
+    };
+    format!(
+        "Notice from NyxID, not part of the workspace content: this is the same workspace task, continued from your last step. {outcome} Do not repeat actions that already finished. {}\n\n",
         acks::decision_narration(allowed)
-    ))
+    )
 }
 
 // Consume the old checkpoint with admission. A failure rolls back both the

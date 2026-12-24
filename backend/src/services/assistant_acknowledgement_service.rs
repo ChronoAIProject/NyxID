@@ -2841,7 +2841,7 @@ pub const DECISION_NOTE_LIMIT: i64 = 10;
 
 /// Identifier-only rendering: slugs and tool names, never free-form names or
 /// summaries, so owner-controlled text cannot enter the instructions.
-fn identifier(value: Option<&str>) -> String {
+pub(crate) fn identifier(value: Option<&str>) -> String {
     let cleaned: String = value
         .unwrap_or_default()
         .chars()
