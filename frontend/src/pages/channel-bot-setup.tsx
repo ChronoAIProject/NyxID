@@ -9,6 +9,8 @@ import {
 } from "@tanstack/react-router";
 import { ArrowLeft, ArrowRight } from "lucide-react";
 import { ChannelConnectionShell } from "@/components/channels/channel-connection-shell";
+import { useFeature } from "@/hooks/use-feature-flag";
+import { FEATURE_FLAG } from "@/lib/feature-flags";
 import { useAuthStore } from "@/stores/auth-store";
 import { ChannelBotSetup } from "@/components/channels/channel-bot-setup";
 import { useBreadcrumbLabel } from "@/components/layout/dashboard-layout";
@@ -192,6 +194,9 @@ function PrefilledChannelBotSetup({
     select: (state) => state.location.searchStr,
   });
   const search = channelBotSetupUrlValues(searchStr);
+  const nyxbotEnabled = useFeature(FEATURE_FLAG.NYXAGENT_ENGINE);
+  const onboarding = nyxbotEnabled && !returnTo && search.onboarding === "nyxbot" &&
+    (descriptor.platform === "telegram-new" || descriptor.platform === "telegram");
   const navigate = useNavigate();
   const [prefill] = useState(() =>
     channelBotSetupPrefill(searchStr, descriptor),
@@ -217,7 +222,15 @@ function PrefilledChannelBotSetup({
       fullPage
       onComplete={onComplete}
       returnTo={returnTo}
-      onContinue={returnTo ? () => {
+      completionDescription={onboarding
+        ? translateUi("Registration is complete. Continue to choose this bot and connect it to {{agent}}; account verification follows connection.", { agent: "NyxBot" })
+        : undefined}
+      continueLabel={onboarding ? translateUi("Continue to connection setup") : undefined}
+      onContinue={onboarding ? () => navigate({
+        to: "/assistant",
+        search: { panel: "nyxbot", panelTab: "channels" },
+        state: { showAvailableBots: true },
+      }) : returnTo ? () => {
         if (returnTo.startsWith("nyxg-")) {
           return navigate({ to: "/assistant", search: { g: returnTo } });
         }

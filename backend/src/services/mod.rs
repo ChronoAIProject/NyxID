@@ -60,6 +60,8 @@ pub(crate) mod assistant_stream_replay;
 pub mod assistant_tool_files;
 pub mod assistant_turn_observability;
 pub mod assistant_turn_restart;
+// Legacy TTL fixtures remain covered by the personal-data inventory tests.
+#[cfg(test)]
 pub mod assistant_wire_log_service;
 pub mod assistant_workspaces;
 pub(crate) mod attachment_filename;

@@ -3,13 +3,12 @@ import { z } from "zod";
 export const ACTION_SCHEMA_VERSION = 4;
 export const ACTION_SERVICE_SLUG_PATTERN = /^[A-Za-z0-9._-]{1,128}$/;
 
-// Aevatar uses these values as control-plane identities. Keep this stricter
-// than a generic non-empty string so an invalid report never reaches /stream.
+// Control identities must be safe as individual path segments.
 export const actionControlIdentitySchema = z
   .string()
   .min(1)
   .max(256)
-  // eslint-disable-next-line no-control-regex -- mirrors the live Aevatar DTO guard
+  // eslint-disable-next-line no-control-regex -- reject control characters in identifiers
   .regex(/^[^\s\x00-\x1f\x7f/\\?#]+$/, "Invalid control identity");
 
 const wireStringSchema = z.string().max(4_096).optional().default("");
@@ -158,7 +157,7 @@ export const keyRotateActionParamsSchema = z
   })
   .strict();
 
-// ---- Wave 2 param shapes (WS-0; dormant until an Aevatar revision pins the
+// ---- Wave 2 param shapes (WS-0; dormant until a manifest revision pins the
 // verbs). Journey resolution stays "unsupported" in action-registry until the
 // owning team lands its journey, so accepting the shapes here changes no
 // behavior. Optional members deliberately have NO defaults: protobuf elides

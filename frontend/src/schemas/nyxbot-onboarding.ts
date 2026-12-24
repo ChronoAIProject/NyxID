@@ -1,5 +1,4 @@
 import { z } from "zod";
-import { createChannelBotSchema } from "@/schemas/channels";
 import type { KeyInfo } from "@/types/keys";
 
 export const GOOGLE_WORKSPACE_SLUG = "api-google";
@@ -24,39 +23,9 @@ export type NyxbotChannel = "telegram" | "whatsapp" | "messenger" | "instagram";
 
 export const nyxbotProgressSchema = z.object({
   channel: z.enum(["telegram", "whatsapp", "messenger", "instagram"]).nullable().default(null),
-  channelUrl: z
-    .string()
-    .regex(/^https:\/\/t\.me\/[A-Za-z0-9_]{1,64}$/)
-    .nullable()
-    .catch(null)
-    .default(null),
   googleKeyId: z.string().max(128).nullable().default(null),
-  botId: z.string().max(128).nullable().default(null),
-  registrationId: z.string().max(128).nullable().default(null),
 });
 export type NyxbotProgress = z.infer<typeof nyxbotProgressSchema>;
-
-// Syntax only; the submit flow obtains the bot identity from Telegram getMe.
-export function createNyxbotTelegramSchema(messages: {
-  required: string;
-  invalid: string;
-}) {
-  return z.object({
-    bot_token: z
-      .string()
-      .trim()
-      .min(1, messages.required)
-      .refine(
-        (value) =>
-          createChannelBotSchema.shape.bot_token.safeParse(value).success &&
-          /^[0-9]+:[A-Za-z0-9_-]+$/.test(value),
-        messages.invalid,
-      ),
-  });
-}
-export type NyxbotTelegramForm = z.infer<
-  ReturnType<typeof createNyxbotTelegramSchema>
->;
 
 export function isPersonalGoogleKey(key: KeyInfo): boolean {
   return (

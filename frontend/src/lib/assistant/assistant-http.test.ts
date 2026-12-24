@@ -2,12 +2,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { capture, identify, initTelemetry, reset as resetTelemetry } from "@/lib/telemetry";
 import { useConsentStore } from "@/stores/consent-store";
 import {
-  assignAssistantResponseConversation,
   assistantHttp,
   assistantJson,
 } from "@/lib/assistant/assistant-http";
 import { ApiError } from "@/lib/api-client";
-import { useAssistantWireLogStore } from "@/stores/assistant-wire-log-store";
 import { useAuthStore } from "@/stores/auth-store";
 import type { User } from "@/types/api";
 import { transitionAssistantIdentity } from "./identity";
@@ -21,7 +19,6 @@ vi.mock("@/lib/telemetry", async (importOriginal) => {
 });
 
 const ACTOR_ID = "nyxid-chat-f8369965a444433f92ec50e67ad8ee52";
-const WIRE_LOG_ID = "d7dbbf38-a31c-4331-8ddb-13fda5a70d12";
 
 describe("assistantHttp", () => {
   it("reports malformed successful JSON without forwarding its body", async () => {
@@ -140,14 +137,6 @@ describe("assistantHttp", () => {
     globalThis.__nyxidAssistantHttpMock = undefined;
     resetTelemetry();
     useConsentStore.getState().bindAccount(null);
-    useAssistantWireLogStore.setState({
-      featureEnabled: false,
-      captureEnabled: false,
-      showResponses: true,
-      entries: [],
-      totalBytes: 0,
-      captureBytes: 0,
-    });
   });
 
   it.each([
@@ -179,7 +168,7 @@ describe("assistantHttp", () => {
       );
 
       await expect(
-        assistantHttp("/assistant/chat", { method: "POST" }),
+        assistantHttp("/assistant/nyxagent/turns", { method: "POST" }),
       ).rejects.toBeInstanceOf(ApiError);
       expect(capture).toHaveBeenCalledExactlyOnceWith({
         name: "nyxbot.error",
@@ -220,7 +209,7 @@ describe("assistantHttp", () => {
         ),
     );
     await expect(
-      assistantHttp("/assistant/chat", {
+      assistantHttp("/assistant/nyxagent/turns", {
         reportErrors: false,
         onError: () => {
           order.push("report");
@@ -236,7 +225,7 @@ describe("assistantHttp", () => {
       "fetch",
       vi.fn().mockRejectedValue(new TypeError("Failed to fetch")),
     );
-    await expect(assistantHttp("/assistant/conversations")).rejects.toThrow();
+    await expect(assistantHttp("/assistant/nyxagent/conversations")).rejects.toThrow();
     expect(capture).toHaveBeenCalledExactlyOnceWith({
       name: "nyxbot.error",
       props: expect.objectContaining({ error_code: "NYXBOT_NETWORK_ERROR" }),
@@ -245,7 +234,7 @@ describe("assistantHttp", () => {
     const controller = new AbortController();
     controller.abort();
     await expect(
-      assistantHttp("/assistant/conversations", { signal: controller.signal }),
+      assistantHttp("/assistant/nyxagent/conversations", { signal: controller.signal }),
     ).rejects.toThrow();
     expect(capture).not.toHaveBeenCalled();
   });
@@ -259,10 +248,10 @@ describe("assistantHttp", () => {
     const fetchMock = vi.fn().mockResolvedValue(new Response(null, { status: 204 }));
     vi.stubGlobal("fetch", fetchMock);
 
-    await assistantHttp("/assistant/conversations");
+    await assistantHttp("/assistant/nyxagent/conversations");
 
     expect(fetchMock).toHaveBeenCalledWith(
-      "/api/v1/assistant/conversations",
+      "/api/v1/assistant/nyxagent/conversations",
       expect.objectContaining({ credentials: "include" }),
     );
     expect(fetchMock.mock.calls[0]?.[1]?.headers).toMatchObject({
@@ -285,7 +274,7 @@ describe("assistantHttp", () => {
       ),
     );
 
-    await expect(assistantHttp("/assistant/chat")).rejects.toMatchObject({
+    await expect(assistantHttp("/assistant/nyxagent/turns")).rejects.toMatchObject({
       status: 401,
       errorCode: -1,
     });
@@ -311,84 +300,13 @@ describe("assistantHttp", () => {
         ),
       );
 
-      await expect(assistantHttp("/assistant/chat")).rejects.toBeInstanceOf(
+      await expect(assistantHttp("/assistant/nyxagent/turns")).rejects.toBeInstanceOf(
         ApiError,
       );
       expect(setUser).toHaveBeenCalledWith(null);
     },
   );
 
-  it("adds debug capture only for non-list assistant requests", async () => {
-    useAssistantWireLogStore.getState().setFeatureEnabled(true);
-    useAssistantWireLogStore.getState().setCaptureEnabled(true);
-    const fetchMock = vi
-      .fn()
-      .mockResolvedValue(new Response(null, { status: 204 }));
-    vi.stubGlobal("fetch", fetchMock);
-
-    await assistantHttp("/assistant/conversations");
-    await assistantHttp(`/assistant/conversations/${ACTOR_ID}/state`);
-
-    expect(fetchMock.mock.calls[0]?.[1]?.headers).not.toHaveProperty(
-      "X-NyxID-Debug-Upstream",
-    );
-    expect(fetchMock.mock.calls[1]?.[1]?.headers).toMatchObject({
-      "X-NyxID-Debug-Upstream": "1",
-    });
-  });
-
-  it("captures an id-backed response and assigns its adopted conversation", async () => {
-    useAssistantWireLogStore.getState().setFeatureEnabled(true);
-    useAssistantWireLogStore.getState().setCaptureEnabled(true);
-    vi.stubGlobal(
-      "fetch",
-      vi.fn().mockResolvedValue(
-        new Response('data: {"type":"RUN_FINISHED"}\n\n', {
-          status: 200,
-          headers: {
-            "Content-Type": "text/event-stream",
-            "X-NyxID-Debug-Upstream-Id": WIRE_LOG_ID,
-          },
-        }),
-      ),
-    );
-
-    const response = await assistantHttp("/assistant/chat", { method: "POST" });
-    assignAssistantResponseConversation(response, ACTOR_ID);
-
-    await vi.waitFor(() => {
-      expect(useAssistantWireLogStore.getState().entries[0]).toMatchObject({
-        wireLogId: WIRE_LOG_ID,
-        conversationId: ACTOR_ID,
-        label: "POST /assistant/chat",
-        capture: {
-          state: "settled",
-          outcome: "complete",
-          body: { truncated: false },
-        },
-      });
-    });
-  });
-
-  it("never captures list or wire-log retrieval responses recursively", async () => {
-    useAssistantWireLogStore.getState().setFeatureEnabled(true);
-    useAssistantWireLogStore.getState().setCaptureEnabled(true);
-    const fetchMock = vi.fn().mockResolvedValue(
-      new Response("{}", {
-        status: 200,
-        headers: { "X-NyxID-Debug-Upstream-Id": WIRE_LOG_ID },
-      }),
-    );
-    vi.stubGlobal("fetch", fetchMock);
-
-    await assistantHttp("/assistant/conversations");
-    await assistantHttp(`/assistant/wire-logs/${WIRE_LOG_ID}`);
-
-    for (const call of fetchMock.mock.calls) {
-      expect(call[1]?.headers).not.toHaveProperty("X-NyxID-Debug-Upstream");
-    }
-    expect(useAssistantWireLogStore.getState().entries).toEqual([]);
-  });
 });
 
 
@@ -405,7 +323,6 @@ describe("originating-account telemetry", () => {
     vi.mocked(capture).mockClear();
     globalThis.__nyxidAssistantHttpMock = undefined;
     transitionAssistantIdentity("account-a");
-    useAssistantWireLogStore.setState({ featureEnabled: false, captureEnabled: false });
   });
 
   it.each([false, true])("does not report a late HTTP failure after an account transition (ABA: %s)", async (aba) => {
@@ -460,7 +377,6 @@ describe("assistant transport authority", () => {
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
     globalThis.__nyxidAssistantHttpMock = undefined;
-    useAssistantWireLogStore.setState({ featureEnabled: false, captureEnabled: false });
   });
 
   it("rejects stale authority before calling either transport", async () => {
@@ -577,7 +493,6 @@ describe("development mock bootstrap", () => {
     sessionStorage.clear();
     globalThis.__nyxidAssistantHttpMock = undefined;
     globalThis.__nyxidAssistantHttpFixtureWorld = undefined;
-    useAssistantWireLogStore.setState({ featureEnabled: false, captureEnabled: false });
   });
   afterEach(() => {
     window.history.replaceState(null, "", previousUrl);

@@ -27,7 +27,7 @@ vi.mock("@/lib/api-client", async (original) => ({
   api: { get, post, delete: remove },
 }));
 vi.mock("@/components/layout/dashboard-layout", () => ({ useBreadcrumbLabel: () => {} }));
-vi.mock("@/hooks/use-orgs", () => ({ useOrgs }));
+vi.mock("@/hooks/use-orgs", () => ({ useOrgs, useOrg: () => ({ data: undefined }) }));
 vi.mock("@/stores/auth-store", () => ({
   useAuthStore: (selector: (state: typeof authState) => unknown) =>
     selector(authState),

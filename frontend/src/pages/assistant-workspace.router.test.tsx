@@ -113,9 +113,6 @@ vi.mock("@/hooks/use-feature-flag", () => ({
   useFeature: (flag: FeatureFlag) =>
     useAuthStore((auth) => userHasFeature(auth.user, flag)),
 }));
-vi.mock("@/hooks/use-assistant-chat", () => ({
-  useAssistantChat: () => ({ visibleConversations: [] }),
-}));
 vi.mock("@/hooks/use-assistant-direct", () => ({
   useDirectAssistantChat: () => ({ conversations: [] }),
 }));
@@ -147,12 +144,9 @@ vi.mock("@/components/assistant/plugins-view", () => ({ PluginsView: () => <h2>P
 vi.mock("@/components/assistant/assistant-chat-page", async () => {
   const { AssistantShell } = await import("@/components/assistant/assistant-shell");
   const { AssistantSidebar } = await import("@/components/assistant/assistant-sidebar");
-  const Chat = () => <AssistantShell title="Chat" sidebar={<div data-testid={`sidebar-${userHasFeature(useAuthStore.getState().user, FEATURE_FLAG.NYXAGENT_ENGINE) ? "nyxagent" : "actor"}`}><AssistantSidebar conversations={[]} activeConversationId={undefined} onNewChat={vi.fn()} onSelect={vi.fn()} onDelete={vi.fn()} /></div>}><h2>Chat background</h2></AssistantShell>;
-  return { AssistantChatPage: Chat, DirectAssistantChatPage: Chat, NyxAgentAssistantChatPage: Chat };
+  const Chat = () => <AssistantShell title="Chat" sidebar={<div data-testid={`sidebar-${userHasFeature(useAuthStore.getState().user, FEATURE_FLAG.NYXAGENT_ENGINE) ? "nyxagent" : "direct"}`}><AssistantSidebar conversations={[]} activeConversationId={undefined} onNewChat={vi.fn()} onSelect={vi.fn()} onDelete={vi.fn()} /></div>}><h2>Chat background</h2></AssistantShell>;
+  return { DirectAssistantChatPage: Chat, NyxAgentAssistantChatPage: Chat };
 });
-vi.mock("@/components/assistant/assistant-wire-log-panel", () => ({
-  AssistantWireLogAction: () => null,
-}));
 vi.mock("@/components/assistant/mock-scenarios-action", () => ({
   MockScenariosAction: () => null,
 }));
@@ -164,11 +158,8 @@ vi.mock("@/components/assistant/assistant-engine-sidebar", async () => {
   const { AssistantSidebar } =
     await import("@/components/assistant/assistant-sidebar");
   return {
-    AssistantEngineSidebar: ({
-      engine,
-      ...props
-    }: ComponentProps<typeof AssistantSidebar> & { engine: string }) => (
-      <div data-testid={`sidebar-${engine}`}>
+    AssistantEngineSidebar: (props: ComponentProps<typeof AssistantSidebar>) => (
+      <div data-testid={`sidebar-${userHasFeature(useAuthStore.getState().user, FEATURE_FLAG.NYXAGENT_ENGINE) ? "nyxagent" : "direct"}`}>
         <AssistantSidebar {...props} />
       </div>
     ),
@@ -373,7 +364,7 @@ for (const nyxagent of [true, false]) {
         }),
       ).toBeInTheDocument();
       const sidebar = screen.getByTestId(
-        `sidebar-${nyxagent ? "nyxagent" : "actor"}`,
+        `sidebar-${nyxagent ? "nyxagent" : "direct"}`,
       );
       const expected = [
         "Home",
@@ -397,7 +388,7 @@ for (const nyxagent of [true, false]) {
       ).not.toBeInTheDocument();
       await userEvent.click(screen.getByRole("button", { name: "Open chats" }));
       const sidebars = screen.getAllByTestId(
-        `sidebar-${nyxagent ? "nyxagent" : "actor"}`,
+        `sidebar-${nyxagent ? "nyxagent" : "direct"}`,
       );
       expect(sidebars).toHaveLength(2);
       expect(
@@ -480,7 +471,7 @@ for (const nyxagent of [true, false]) {
     if (panel === "settings") expect(within(dialog).getByRole("heading", { name: tab })).toBeVisible();
     else expect(within(dialog).getByRole("tab", { name: tab })).toHaveAttribute("data-state", "active");
     expect(screen.getByRole("heading", { name: "Plugins workspace content", hidden: true })).toBeInTheDocument();
-    expect(screen.getByTestId(`sidebar-${nyxagent ? "nyxagent" : "actor"}`)).toBeInTheDocument();
+    expect(screen.getByTestId(`sidebar-${nyxagent ? "nyxagent" : "direct"}`)).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Account menu", hidden: true })).toHaveClass("bg-overlay-strong");
     expect(router.state.location.pathname).toBe("/assistant/plugins");
   });

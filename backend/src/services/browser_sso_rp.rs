@@ -543,7 +543,6 @@ pub async fn authorize_session(
                 | "/api/v1/nodes"
                 | "/api/v1/orgs"
                 | "/api/v1/users/me/preferences/analytics"
-                | "/api/v1/assistant/conversations"
                 | "/api/v1/assistant/connections"
                 | "/api/v1/assistant/models"
                 | "/api/v1/assistant/settings"

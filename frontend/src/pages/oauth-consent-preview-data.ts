@@ -24,17 +24,6 @@ export const previewServices: readonly ConsentServiceDisplay[] = [
     credential_source: { type: "personal" },
   },
   {
-    id: "aevatar",
-    label: "Aevatar",
-    slug: "aevatar",
-    catalog_service_name: "Aevatar",
-    catalog_service_description:
-      "Connect agents to Aevatar workflows and capabilities. Use your approved connection through NyxID.",
-    resource_uri: "https://nyx.example/api/v1/proxy/s/aevatar",
-    is_active: true,
-    credential_source: { type: "personal" },
-  },
-  {
     id: "ornn-api",
     label: "ornn-api",
     slug: "ornn-api",

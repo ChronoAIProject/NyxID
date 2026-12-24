@@ -256,7 +256,7 @@ export interface UpdateChannelConversationRequest {
  *
  * **Per ADR-013 (NyxID Pure Passthrough), message content is not stored.**
  * The `text` and `attachments` fields that used to live here were removed —
- * the message body lives with the downstream agent (e.g. Aevatar grain state)
+ * the message body lives with the downstream agent
  * and NyxID retains only routing metadata.
  */
 export type ChannelDeliveryStatus = "accepted" | "sent" | "delivered" | "read" | "played" | "failed" | "partial" | "unknown" | "legacy_final_only" | "recipient_only";

@@ -50,7 +50,7 @@ def render(env: dict[str, str], template: str, output: Path, root: Path,
     if len(extra) > 16 or len(env.get("NYXID_BROWSER_CONNECT_ORIGINS", "")) > 8192:
         raise ValueError("NYXID_BROWSER_CONNECT_ORIGINS exceeds its bounded origin list")
     connect = {
-        "'self'", "https://api.telegram.org", "https://aevatar-console-backend-api.aevatar.ai",
+        "'self'",
         "https://www.facebook.com", "https://connect.facebook.net", "https://graph.facebook.com",
         "https://assets.unicorn.studio", "https://storage.googleapis.com/unicornstudio-production/",
         "https://oauth.telegram.org",

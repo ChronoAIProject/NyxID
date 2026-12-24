@@ -1421,7 +1421,7 @@ guest authorization; their catalog inclusion grants no execution access.
     a remote spec instead of the overlay loses it, failing closed). An owner
     who mounts a hosted overlay on another API applies that overlay's marks
     to it. A DELETE, and an operation
-    Aevatar's `x-aevatar-tool.destructive` marks (Telegram's `deleteMessage`,
+    the catalog marks `x-aevatar-tool.destructive` (Telegram's `deleteMessage`,
     Sheets' `values:clear`, Docs' `batchUpdate`, IFTTT's
     triggers and tool calls), never, except a POST with a compiled NyxID
     `x-nyxid-append-only: true` attestation. This attests adding data without
@@ -1433,8 +1433,8 @@ guest authorization; their catalog inclusion grants no execution access.
     Remote and mounted remote specs cannot assert this exception; the trusted
     attestation is matched by exact method/path only. Generic MCP fallbacks and
     raw calls also apply the compiled contract to their concrete route, even
-    when stored endpoint rows are missing. NyxID adds its own marker rather than
-    change Aevatar's, which Aevatar's approvals read. So editing a sheet, doc,
+    when stored endpoint rows are missing. NyxID keeps separate markers for append-only
+    queries and published approval metadata. Editing a sheet, doc,
     Notion page or calendar event, trashing a Drive file or running an IFTTT
     applet is beyond `use`;
   - `all`: everything the specialist may do with the service, changing and

@@ -141,9 +141,7 @@ Check both API hosts against the same account and pre-cutover credentials:
   Lago webhook deliveries. Observe status/metadata only; never log credentials.
 - Browser sign-in, social callbacks on the old host, CORS preflights, CSRF,
   approval flows, voice and logout. Re-login on the new site is expected.
-- Hosted tools and overlays, catalog icons, Aevatar browser authorization and
-  persisted gateway entries. Aevatar's accepted public API origins come from
-  NyxID's own discovery, not a downstream service's claimed configuration.
+- Hosted tools and overlays, catalog icons and persisted gateway entries.
 
 Release CLI/plugin defaults and mobile builds separately, then update stored
 callback/client URLs where supported. Existing API hostnames must remain live

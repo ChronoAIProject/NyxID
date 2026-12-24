@@ -1786,7 +1786,7 @@ Content-Type: application/json
 <a id="reply-token"></a>
 #### Reply Token
 
-Each inbound callback carries a short-lived `reply_token` (RS256 JWT) that lets the agent post its async reply without holding the full agent API key. Intended for downstream runtimes (e.g. Aevatar) that would otherwise need to persist agent credentials and take on the associated secret-management burden.
+Each inbound callback carries a short-lived `reply_token` (RS256 JWT) that lets the agent post its async reply without holding the full agent API key. Intended for downstream runtimes that would otherwise need to persist agent credentials and take on the associated secret-management burden.
 
 | Property | Value |
 |---|---|
@@ -2098,9 +2098,9 @@ You can update the bot either via the API or the CLI:
 
 ---
 
-## Tool Approval API (Aevatar Integration)
+## Tool Approval API
 
-Aevatar agents use a **tool approval middleware** that pauses destructive tool calls and asks the user for permission before executing. The approval can be handled locally (in the chat UI) or remotely via NyxID. NyxID's `NyxIdToolApprovalHandler` creates an approval request on NyxID, then polls until the user decides (via Telegram push, mobile app, or web UI).
+External agents can use a **tool approval middleware** that pauses destructive tool calls and asks the user for permission before executing. The approval can be handled locally (in the chat UI) or remotely via NyxID. NyxID's `NyxIdToolApprovalHandler` creates an approval request on NyxID, then polls until the user decides (via Telegram push, mobile app, or web UI).
 
 This is a **prerequisite** for the channel relay: when an agent receives a forwarded message and invokes tools on behalf of the user, destructive tools must go through the approval flow.
 
@@ -2108,7 +2108,7 @@ This is a **prerequisite** for the channel relay: when an agent receives a forwa
 
 ```mermaid
 sequenceDiagram
-    participant A as Aevatar Agent
+    participant A as External Agent
     participant M as Tool Approval Middleware
     participant H as NyxIdToolApprovalHandler
     participant N as NyxID API
@@ -2171,13 +2171,13 @@ Content-Type: application/json
 | `tool_call_id` | string | No | LLM-generated tool call ID for correlation |
 | `arguments` | string | No | Serialized JSON of tool arguments (max 65536 chars) |
 | `is_destructive` | bool | No | Whether the tool performs irreversible operations (default: false) |
-| `approval_mode` | string | No | Aevatar's approval mode: `"alwaysrequire"`, `"auto"`, `"neverrequire"` (informational, stored but not enforced -- NyxID always creates the request) |
+| `approval_mode` | string | No | Caller approval mode: `"alwaysrequire"`, `"auto"`, `"neverrequire"` (informational, stored but not enforced -- NyxID always creates the request) |
 
 ### Polling
 
-Aevatar polls the existing `GET /api/v1/approvals/requests/{id}` endpoint. No dedicated tool-specific polling endpoint is needed — the existing endpoint returns the full `ApprovalRequestItem` which includes `status` and all tool fields.
+The caller polls the existing `GET /api/v1/approvals/requests/{id}` endpoint. No dedicated tool-specific polling endpoint is needed — the existing endpoint returns the full `ApprovalRequestItem` which includes `status` and all tool fields.
 
-NyxID uses `"rejected"` as the status value (not `"denied"`). Aevatar should check for `"rejected"` when determining if a request was denied.
+NyxID uses `"rejected"` as the status value (not `"denied"`). Callers should check for `"rejected"` when determining if a request was denied.
 
 ### Rollback Compatibility
 
@@ -2186,7 +2186,7 @@ This design is fully rollback-safe:
 | Concern | Design Decision | On Rollback |
 |---|---|---|
 | **New model fields** (`tool_name`, etc.) | Optional with `#[serde(default)]` | Old code ignores extra fields in MongoDB documents (no `deny_unknown_fields`) |
-| **New endpoint** (`POST /requests`) | Additive only, no existing endpoint behavior changes | Old code returns 404; Aevatar times out (expected for new feature) |
+| **New endpoint** (`POST /requests`) | Additive only, no existing endpoint behavior changes | Old code returns 404; callers must handle unavailable approval creation |
 | **Status values** | `"rejected"` used consistently everywhere -- no normalization layer | No change needed |
 | **Sentinel `service_id: "tool_approval"`** | Tool approval documents appear in `list_requests` with `service_name` = tool name | Old frontend renders them as normal approval entries (odd `service_name` but functional) |
 | **Frontend** | Additive: new tool approval rendering in approval list/detail pages. Guards on `tool_name != null` to distinguish tool vs proxy approvals | Old frontend ignores `tool_name` field (not in its type), renders tool approvals as normal entries with tool name as service name -- functional, just not pretty |
@@ -2231,7 +2231,7 @@ Prerequisite for agent tool execution. Backend + frontend changes to properly re
 **Backend (modified):**
 - `nyxid-core/src/models/approval_request.rs` -- add optional tool fields (`tool_name`, `tool_call_id`, `tool_arguments`, `is_destructive`), all `Option` with `#[serde(default)]`
 - `backend/src/services/approval_service.rs` -- add `create_tool_approval_request()` function
-- `backend/src/handlers/approvals.rs` -- add `create_request` handler (`POST /requests`), new request/response types (`CreateToolApprovalRequest`, `CreateApprovalResponse`). Existing `get_request_by_id` adds optional `tool_name`, `tool_call_id`, `tool_arguments`, `is_destructive` fields to `ApprovalRequestItem` (additive, no behavior change -- `null` for existing proxy approvals). Aevatar polls the existing `GET /requests/{id}` endpoint and checks for `"rejected"` status.
+- `backend/src/handlers/approvals.rs` -- add `create_request` handler (`POST /requests`), new request/response types (`CreateToolApprovalRequest`, `CreateApprovalResponse`). Existing `get_request_by_id` adds optional `tool_name`, `tool_call_id`, `tool_arguments`, `is_destructive` fields to `ApprovalRequestItem` (additive, no behavior change -- `null` for existing proxy approvals). The caller polls the existing `GET /requests/{id}` endpoint and checks for `"rejected"` status.
 - `backend/src/routes.rs` -- add `POST /requests` to approval routes
 
 **Frontend (modified):**
@@ -2431,7 +2431,7 @@ graph LR
 | **OpenClaw channel bridge** | Superseded. The new relay is a generalized version. | Phase 6: dual-path lookup, gradual migration |
 | **Agent isolation** (PR #132) | Complementary. `ApiKey.id` is the `agent_api_key_id` reference. Proxy scope enforcement applies when agents make proxy calls. | Already integrated via shared `ApiKey` model |
 | **Proxy gateway** | Parallel path. Relay forwards messages; proxy forwards API calls. Agents may use both. | None needed |
-| **Approval system** | Extended. Tool approval creation endpoint (`POST /requests`) added for Aevatar agent tool execution. Reuses existing approval infrastructure. | Phase 0: add creation endpoint + response format alignment |
+| **Approval system** | Extended. Tool approval creation endpoint (`POST /requests`) added for external agent tool execution. Reuses existing approval infrastructure. | Phase 0: add creation endpoint + response format alignment |
 
 ---
 

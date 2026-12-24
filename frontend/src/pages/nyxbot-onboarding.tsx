@@ -25,7 +25,6 @@ import {
 import { DataSourceStep } from "@/features/nyxbot-onboarding/data-source-step";
 import { SignInStep } from "@/features/nyxbot-onboarding/sign-in-step";
 import { ChannelStep } from "@/features/nyxbot-onboarding/channel-step";
-import { ChannelResult } from "@/features/nyxbot-onboarding/channel-result";
 import { SpendingCapStep } from "@/features/nyxbot-onboarding/spending-cap-step";
 import "@/features/nyxbot-onboarding/onboarding.css";
 
@@ -186,17 +185,8 @@ function ConnectedOnboarding({
         onNavigate={onNavigate}
       />
     );
-  if (step === "link")
+  if (step === "link" || step === "success")
     return <StepRedirect step="channel" onNavigate={onNavigate} />;
-  if (step === "success")
-    return progress.botId && progress.registrationId && progress.channelUrl ? (
-      <ChannelResult
-        telegramUrl={progress.channelUrl}
-        onAddAnother={() => onNavigate("channel")}
-      />
-    ) : (
-      <StepRedirect step="channel" onNavigate={onNavigate} />
-    );
   if (showSpendingCap)
     return <SpendingCapStep onBack={() => setShowSpendingCap(false)} />;
   return (
@@ -206,14 +196,6 @@ function ConnectedOnboarding({
       onSelect={(channel) => updateProgress({ channel })}
       onBack={() => onNavigate("source")}
       onSpendingCap={() => setShowSpendingCap(true)}
-      onConnected={(registration) => {
-        updateProgress({
-          botId: registration.nyx_channel_bot_id,
-          registrationId: registration.registration_id,
-          channelUrl: registration.telegram_url ?? null,
-        });
-        onNavigate("success");
-      }}
     />
   );
 }

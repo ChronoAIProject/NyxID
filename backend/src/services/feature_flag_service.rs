@@ -115,24 +115,13 @@ const SERVICE_MONITORING_FLAG: FeatureFlagDef = FeatureFlagDef {
     default_enabled: false,
 };
 
-/// Operator gate for the Aevatar chat wire-log diagnostic. Off by default and
-/// toggled at runtime (platform-global, org cohort, or per user) so enabling a
-/// browser-side capture of raw assistant payloads never needs a redeploy.
-pub const AEVATAR_CHAT_WIRE_LOG_FLAG_KEY: &str = "experimental:aevatar-chat-wire-log";
-
-const AEVATAR_CHAT_WIRE_LOG_FLAG: FeatureFlagDef = FeatureFlagDef {
-    key: AEVATAR_CHAT_WIRE_LOG_FLAG_KEY,
-    description: "Exposes the Aevatar chat wire-log diagnostic (per-browser capture).",
-    default_enabled: false,
-};
-
 /// Operator-selected engine for the human assistant surface. The backend
 /// direct routes enforce this independently of the frontend selection.
 pub const DIRECT_CHAT_ENGINE_FLAG_KEY: &str = "experimental:direct-chat-engine";
 
 const DIRECT_CHAT_ENGINE_FLAG: FeatureFlagDef = FeatureFlagDef {
     key: DIRECT_CHAT_ENGINE_FLAG_KEY,
-    description: "Selects direct Chrono-LLM instead of Aevatar for assistant chat.",
+    description: "Enables Direct Chat through Chrono-LLM.",
     default_enabled: false,
 };
 
@@ -261,7 +250,7 @@ const ASSISTANT_CMA_SANDBOXES_FLAG: FeatureFlagDef = FeatureFlagDef {
 pub const NYXAGENT_ENGINE_FLAG_KEY: &str = "assistant:nyxagent-engine";
 const NYXAGENT_ENGINE_FLAG: FeatureFlagDef = FeatureFlagDef {
     key: NYXAGENT_ENGINE_FLAG_KEY,
-    description: "Routes assistant chat through NyxAgent (catalog slug llm-nyx) instead of Aevatar.",
+    description: "Routes assistant chat through NyxAgent (catalog slug llm-nyx).",
     default_enabled: true,
 };
 
@@ -714,7 +703,6 @@ pub const FEATURE_FLAGS: &[FeatureFlagDef] = &[
         description: "Platform model catalog; activation requires complete model execution and billing readiness.",
         default_enabled: false,
     },
-    AEVATAR_CHAT_WIRE_LOG_FLAG,
     DIRECT_CHAT_ENGINE_FLAG,
     NYXBOT_GATEWAY_FLAG_DEFS[0],
     NYXBOT_GATEWAY_FLAG_DEFS[1],
@@ -811,7 +799,6 @@ pub const FEATURE_FLAGS: &[FeatureFlagDef] = &[
         description: "Platform model catalog; activation requires complete model execution and billing readiness.",
         default_enabled: false,
     },
-    AEVATAR_CHAT_WIRE_LOG_FLAG,
     DIRECT_CHAT_ENGINE_FLAG,
     NYXBOT_GATEWAY_FLAG_DEFS[0],
     NYXBOT_GATEWAY_FLAG_DEFS[1],
@@ -1763,25 +1750,6 @@ pub async fn billing_recipient_rollout_enabled(
         resolve_personal_features(db, &recipient.id).await?
     };
     Ok(enabled.iter().any(|key| key == BILLING_FLAG_KEY))
-}
-
-/// Whether the Aevatar chat wire-log diagnostic is enabled for the acting user.
-///
-/// Assistant chat is a **personal** surface, so this resolves through the same
-/// specificity chain as `/users/me`: default, global, matching org scopes,
-/// and finally a personal per-user override.
-///
-/// Callers gate a diagnostic that exposes raw upstream payloads to the
-/// browser, so a resolution error must be treated as disabled — never as
-/// enabled.
-pub async fn aevatar_chat_wire_log_enabled(
-    db: &mongodb::Database,
-    user_id: &str,
-) -> AppResult<bool> {
-    Ok(resolve_personal_features(db, user_id)
-        .await?
-        .iter()
-        .any(|key| key == AEVATAR_CHAT_WIRE_LOG_FLAG_KEY))
 }
 
 /// Whether a personal-surface flag is on for a person: default, global,
@@ -4389,7 +4357,6 @@ mod tests {
                 "services:monitoring",
                 "diagnostics:crash-reports",
                 "inference:platform-models",
-                "experimental:aevatar-chat-wire-log",
                 "experimental:direct-chat-engine",
                 "nyxbot:gateway-lark",
                 "nyxbot:gateway-feishu",
@@ -4425,21 +4392,11 @@ mod tests {
                 .default_enabled,
             "CMA Sandbox surfaces must default to off"
         );
-        assert_eq!(
-            AEVATAR_CHAT_WIRE_LOG_FLAG_KEY,
-            "experimental:aevatar-chat-wire-log"
-        );
         assert!(
             !find_flag(ASSISTANT_VOICE_FLAG_KEY)
                 .expect("voice flag is registered")
                 .default_enabled,
             "voice must default to off"
-        );
-        assert!(
-            !find_flag(AEVATAR_CHAT_WIRE_LOG_FLAG_KEY)
-                .expect("wire-log flag is registered")
-                .default_enabled,
-            "the wire-log diagnostic must default to off"
         );
     }
 

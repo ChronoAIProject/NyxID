@@ -161,7 +161,6 @@ describe("feature flag catalog", () => {
       CMA_SANDBOX_BILLING: "experimental:cma-sandbox-billing",
       CMA_SANDBOX_RATE_SYNC: "experimental:cma-sandbox-rate-sync",
       SERVICE_MONITORING: "services:monitoring",
-      AEVATAR_CHAT_WIRE_LOG: "experimental:aevatar-chat-wire-log",
       DIRECT_CHAT_ENGINE: "experimental:direct-chat-engine",
       NYXBOT_ADAPTERS: "nyxbot:service-adapters",
       NYXBOT_THREAD_FOLLOW: "nyxbot:thread-follow",

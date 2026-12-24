@@ -63,7 +63,6 @@ subscribeCrashPermission(queryClient);
 subscribeAssistantIdentity((userId, previousUserId) => {
   if (previousUserId) clearWorkspaceInvite();
   queryClient.removeQueries({ queryKey: ["assistant"] });
-  queryClient.removeQueries({ queryKey: ["assistant-wire-log"] });
   queryClient.removeQueries({ queryKey: ["cma-session"] });
   announceAssistantAccount(userId);
 });

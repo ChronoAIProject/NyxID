@@ -7707,7 +7707,7 @@ mod tests {
         let creator = test_user(&uuid::Uuid::new_v4().to_string(), UserType::Person);
         let mut catalog = dummy_service();
         catalog.created_by.clone_from(&creator.id);
-        catalog.slug = crate::services::assistant_service::AEVATAR_SLUG.into();
+        catalog.slug = "assistant-fixture".into();
         catalog.auth_method = "none".into();
         catalog.service_category = "internal".into();
         catalog.requires_user_credential = false;
@@ -7745,11 +7745,12 @@ mod tests {
             Some("fixture")
         );
         assert_eq!(target.base_url, catalog.base_url);
-        let aevatar = crate::services::assistant_service::resolve_admin_service(&db)
-            .await
-            .unwrap();
+        let platform =
+            crate::services::assistant_service::resolve_admin_service_by_slug(&db, &catalog.slug)
+                .await
+                .unwrap();
         let keys = test_encryption_keys();
-        let mut assistant = resolve_admin_proxy_target(&db, &keys, &aevatar.id)
+        let mut assistant = resolve_admin_proxy_target(&db, &keys, &platform.id)
             .await
             .unwrap();
         assert_eq!(
