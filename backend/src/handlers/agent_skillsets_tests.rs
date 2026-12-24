@@ -329,7 +329,11 @@ async fn skillset_reads_need_no_cards_in_ask_every_time_or_webhook_changes() {
 #[tokio::test]
 async fn zero_skillset_tools_and_instructions_are_byte_identical_and_old_rows_deserialize() {
     let f = orchestrator_fixture("skillset_zero_compat").await;
-    let before = assistant_account_tools::virtual_service(&f.chat);
+    let mut before = assistant_account_tools::virtual_service(&f.chat);
+    // The private owner gets these endpoints independently of skillset attachment.
+    before
+        .endpoints
+        .splice(..0, crate::services::assistant_everyday::endpoints());
     assert!(!before.endpoints.iter().any(|e| e.name == sets::TOOL));
     let agent = team::agent(&f.state.db, &f.owner, &f.chat.agent_id)
         .await

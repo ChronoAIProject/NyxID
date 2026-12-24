@@ -24,6 +24,7 @@ pub(crate) fn native_activity_names() -> &'static std::collections::HashSet<Stri
                 definitions.into_iter().map(|tool| tool.name).collect();
             for name in crate::services::assistant_account_tools::TOOL_NAMES
                 .iter()
+                .chain(super::assistant_everyday::NAMES)
                 .chain(crate::services::assistant_team_tools::TOOL_NAMES)
                 .chain(crate::services::assistant_team_tools::AGENT_TOOL_NAMES)
                 .chain(std::iter::once(

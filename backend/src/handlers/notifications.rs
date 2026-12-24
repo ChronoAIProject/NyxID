@@ -153,28 +153,12 @@ pub async fn update_settings(
         ));
     }
 
-    // Cannot enable Telegram without a linked chat
-    if body.telegram_enabled == Some(true) && channel.telegram_chat_id.is_none() {
-        return Err(AppError::BadRequest(
-            "Cannot enable Telegram notifications without linking your Telegram account first"
-                .to_string(),
-        ));
-    }
-
-    // Cannot enable push without at least one registered device
-    if body.push_enabled == Some(true) && channel.push_devices.is_empty() {
-        return Err(AppError::BadRequest(
-            "Cannot enable push notifications without registering at least one device first"
-                .to_string(),
-        ));
-    }
-
-    let now = bson::DateTime::from_chrono(Utc::now());
-    let mut update_doc = doc! { "updated_at": now };
-
-    if let Some(v) = body.telegram_enabled {
-        update_doc.insert("telegram_enabled", v);
-    }
+    let mut update_doc = notification_service::delivery_update(
+        &channel,
+        body.telegram_enabled,
+        body.push_enabled,
+        body.group_mentions_enabled,
+    )?;
     let mut unset_doc = doc! {};
     match requested_mode {
         Some(GlobalApprovalMode::WritesOnly) => {
@@ -200,13 +184,6 @@ pub async fn update_settings(
         debug_assert!(v <= i32::MAX as u32, "grant_expiry_days exceeds i32::MAX");
         update_doc.insert("grant_expiry_days", v as i32);
     }
-    if let Some(v) = body.group_mentions_enabled {
-        update_doc.insert("group_mentions_enabled", v);
-    }
-    if let Some(v) = body.push_enabled {
-        update_doc.insert("push_enabled", v);
-    }
-
     let mut update = doc! { "$set": update_doc };
     if !unset_doc.is_empty() {
         update.insert("$unset", unset_doc);

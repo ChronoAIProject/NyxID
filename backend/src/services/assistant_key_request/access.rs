@@ -4,7 +4,7 @@ use crate::{
     models::{
         agent_operation_scope::{AgentOperationScope, ScopedOperation},
         downstream_service::{ProxyOperationPolicy, ProxyOperationRule},
-        service_endpoint::{self, EndpointRisk, PublicationState, ServiceEndpoint},
+        service_endpoint::{self, EndpointRisk, ServiceEndpoint},
     },
     services::{
         agent_operation_scope_service as scopes,
@@ -173,20 +173,7 @@ fn bind_stored(
     mut endpoint: McpToolEndpoint,
     rows: &[&ServiceEndpoint],
 ) -> Option<McpToolEndpoint> {
-    let same_route = rows
-        .iter()
-        .filter(|row| {
-            row.is_active
-                && row.publication == PublicationState::Published
-                && row.operation_generation > 0
-                && row.method.eq_ignore_ascii_case(&endpoint.method)
-                && row.path == endpoint.path
-        })
-        .collect::<Vec<_>>();
-    let row = match same_route.as_slice() {
-        [row] => row,
-        several => several.iter().find(|row| row.name == endpoint.name)?,
-    };
+    let row = mcp_service::stored_operation_for_route(&endpoint, rows.iter().copied())?;
     let own = service
         .durable_endpoint_metadata
         .get(&endpoint.endpoint_id)

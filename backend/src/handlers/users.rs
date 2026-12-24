@@ -12,8 +12,8 @@ use serde::{Deserialize, Serialize};
 use crate::AppState;
 use crate::errors::{AppError, AppResult};
 use crate::models::user::{
-    COLLECTION_NAME as USERS, PROVIDER_DISPLAY_NAME, ServiceViewPreferences, ServiceViewSource,
-    ServiceViewState, ServiceViewType, User,
+    COLLECTION_NAME as USERS, ServiceViewPreferences, ServiceViewSource, ServiceViewState,
+    ServiceViewType, User,
 };
 use crate::mw::auth::{AuthUser, ProfileAccount};
 use crate::services::{admin_user_service, personal_data_registry, role_service};
@@ -981,15 +981,7 @@ pub async fn update_me(
 
     let mut set_doc = doc! {};
 
-    if let Some(ref name) = body.display_name {
-        if name.len() > 200 {
-            return Err(AppError::ValidationError(
-                "Display name must be 200 characters or less".to_string(),
-            ));
-        }
-        set_doc.insert("display_name", name);
-        set_doc.insert(PROVIDER_DISPLAY_NAME, bson::Bson::Null);
-    }
+    crate::services::auth_service::set_display_name(&mut set_doc, body.display_name.as_deref())?;
 
     if let Some(ref url) = body.avatar_url {
         if url.len() > 2048 {

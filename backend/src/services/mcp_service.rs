@@ -2073,6 +2073,30 @@ pub(crate) fn service_endpoint_durable_metadata(
         .collect()
 }
 
+/// A mounted operation has its own identity. Match a published route before
+/// considering names, and refuse an ambiguous match.
+pub(super) fn stored_operation_for_route<'a>(
+    endpoint: &McpToolEndpoint,
+    rows: impl IntoIterator<Item = &'a ServiceEndpoint>,
+) -> Option<&'a ServiceEndpoint> {
+    let mut matched = None;
+    let mut named = None;
+    let mut multiple = false;
+    for row in rows.into_iter().filter(|row| {
+        row.is_active
+            && row.publication == crate::models::service_endpoint::PublicationState::Published
+            && row.operation_generation > 0
+            && row.method.eq_ignore_ascii_case(&endpoint.method)
+            && row.path == endpoint.path
+    }) {
+        multiple |= matched.replace(row).is_some();
+        if row.name == endpoint.name && named.replace(row).is_some() {
+            return None;
+        }
+    }
+    if multiple { named } else { matched }
+}
+
 pub(super) fn stored_endpoint_metadata(
     endpoint: &ServiceEndpoint,
     catalog_slug: Option<&str>,
@@ -3232,6 +3256,10 @@ pub fn generate_tool_definitions(
 /// as potentially destructive. Unknown names return `None`.
 pub fn tool_annotations(name: &str, services: &[McpToolService]) -> Option<serde_json::Value> {
     let (read_only, destructive, open_world) = match name {
+        "nyxid__read_my_account" => (true, false, false),
+        "nyxid__check_my_services" => (true, false, true),
+        "nyxid__revoke_permission" | "nyxid__end_session" => (false, true, false),
+        "nyxid__change_display_name" | "nyxid__update_notifications" => (false, false, false),
         "nyxid__skillset_read" => (true, false, true),
         "nyxid__set_agent_operations" => (false, false, false),
         "nyxid__get_settings"
@@ -6610,7 +6638,8 @@ pub fn execute_tool_resolved<'a>(
         .flatten();
         let wiki_slug = catalog_service_slug
             .filter(|_| super::lark_wiki::matches(catalog_service_slug, service, endpoint));
-        let redirects = if resource_source.is_some()
+        let redirects = if super::assistant_everyday::checks::active()
+            || resource_source.is_some()
             || wiki_slug.is_some()
             || scoped_execution(exec_ctx, service)
         {
@@ -6669,6 +6698,9 @@ pub fn execute_tool_resolved<'a>(
             return execution.await;
         }
         let mut outcome = hold_tool_capacity(lease, execution).await?;
+        if super::assistant_everyday::checks::active() {
+            return Ok(outcome);
+        }
         if exec_ctx.assistant_chat.is_some_and(|chat| !chat.guest)
             && let McpToolExecutionOutcome::Response(response) = &mut outcome
             && matches!(response.wire_downstream_status(), Some(403 | 404))
@@ -7605,6 +7637,11 @@ async fn execute_tool_resolved_inner(
             super::llm_usage_service::model_execution(super::llm_usage_service::inference_service(&target.service), method.as_str(), &path, false),
         ).with_request_body(body.as_deref());
         if let Some(body) = body.as_deref() { billing_ctx.capture_requested_model(body); }
+        if super::assistant_everyday::checks::active() &&
+            (billing_ctx.service_platform_billable || billing_ctx.has_billable_layers()
+             || billing_ctx.model_tariff.is_some() || proxy_service::protocol::managed_executor(&target).is_some()) {
+            return Err(super::assistant_everyday::checks::billable());
+        }
         let attribution = exec_ctx.attribution.clone().unwrap_or_else(|| {
             super::service_insights_activity::RequestAttribution {
                 actor: super::audit_service::AuditActor {
@@ -7971,7 +8008,8 @@ async fn execute_tool_resolved_inner(
                         return Err(error);
                     }
                 }
-                let node_result = node_ws_manager
+                super::assistant_everyday::checks::dispatching();
+        let node_result = node_ws_manager
                     .send_proxy_request_classified(
                         nid,
                         attempt,
@@ -8209,6 +8247,7 @@ async fn execute_tool_resolved_inner(
             super::lark_attachment_tool::diagnostics::outcome(super::lark_attachment_tool::diagnostics::Outcome::Uncertain);
         }
         let catalog_route = super::lark_attachment_tool::routing::for_call(db, &target, service, endpoint, &path).await?;
+        super::assistant_everyday::checks::dispatching();
         let response = match proxy_service::forward_request_with_resource_proof(
             redirects,
             &target,

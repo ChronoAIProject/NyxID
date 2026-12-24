@@ -16,6 +16,8 @@ use std::sync::{
     atomic::{AtomicUsize, Ordering},
 };
 
+#[path = "mcp_everyday_tests.rs"]
+mod everyday_tools;
 #[path = "mcp_github_tests.rs"]
 mod github;
 #[path = "mcp_retry_defensive_tests.rs"]

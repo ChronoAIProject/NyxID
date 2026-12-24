@@ -1527,7 +1527,7 @@ async fn browser_disconnect_does_not_cancel_detached_turn_and_headers_are_server
     assert!(uuid::Uuid::parse_str(call.headers["x-request-id"].to_str().unwrap()).is_ok());
     assert!(!call.headers.contains_key("baggage"));
     assert!(!call.headers.contains_key("tracestate"));
-    assert_eq!(call.body["input"], "hello");
+    crate::services::assistant_everyday::assert_guided_input(&call.body, "hello");
     assert!(call.body.get("previous_response_id").is_none());
     let dto = serde_json::to_string(&ConversationResponse::from_row(row.clone(), false)).unwrap();
     assert!(!dto.contains(key.raw_key.as_str()));

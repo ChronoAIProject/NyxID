@@ -9439,7 +9439,24 @@ fn connection_instructions_match_who_can_mint_links() {
 #[test]
 fn owner_tool_map_names_real_operations_and_limits_lookup() {
     use crate::services::assistant_continuation::native_activity_names;
-    for name in [SYSTEM_PROMPT, SCHEDULE_PROMPT, SUBAGENT_PROMPT]
+    let private = crate::services::assistant_everyday::GUIDANCE;
+    for tool in crate::services::assistant_everyday::NAMES {
+        let name = format!("nyxid__{tool}");
+        assert!(private.contains(&name));
+        assert!(
+            ![SYSTEM_PROMPT, SCHEDULE_PROMPT, SUBAGENT_PROMPT]
+                .iter()
+                .any(|prompt| prompt.contains(&name))
+        );
+    }
+    assert!(private.contains("nyxid__list_cma_resources"));
+    assert!(private.contains("sandbox_presence is none"));
+    assert!(SYSTEM_PROMPT.contains("Explain in one sentence and link the exact step"));
+    for section in ["privacy", "security", "security/delete", "billing/topup"] {
+        assert!(private.contains(section));
+        assert!(crate::services::assistant_team_tools::settings_sections().contains(&section));
+    }
+    for name in [SYSTEM_PROMPT, SCHEDULE_PROMPT, SUBAGENT_PROMPT, private]
         .into_iter()
         .flat_map(|text| text.split(|c: char| !c.is_ascii_alphanumeric() && c != '_'))
         .filter(|word| word.starts_with("nyx__") || word.starts_with("nyxid__"))

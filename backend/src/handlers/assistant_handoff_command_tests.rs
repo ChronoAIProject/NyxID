@@ -126,6 +126,7 @@ async fn check_cost(enabled: bool, fleet_ready: bool) {
         captured[0].body["background"] == true,
         enabled && fleet_ready
     );
+    crate::services::assistant_everyday::assert_guided_input(&captured[0].body, "hello");
     drop(captured);
     let saved = settled(&state).await;
     let mut input = engine::parse_turn(br#"{"text":"second"}"#).unwrap();

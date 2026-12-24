@@ -88,7 +88,7 @@ fn owner_agent(chat: &ChatAuthority) -> Document {
 
 /// With execution permissions on, every message the owner writes starts its own task. Work that
 /// came from a channel, a group or an invocation has another root or audience.
-fn own_message(task: &TaskAdmission, owner: &str) -> bool {
+pub(crate) fn own_message(task: &TaskAdmission, owner: &str) -> bool {
     task.channel_source.is_none()
         && !task.cancelled
         && task.task.root_kind == TaskRootKind::Message
@@ -108,31 +108,38 @@ async fn enabled(db: &Database, owner: &str) -> AppResult<bool> {
 }
 
 pub(crate) async fn visible(db: &Database, chat: &ChatAuthority) -> AppResult<bool> {
-    if !chat.is_orchestrator()
-        || chat.guest
-        || !chat.turn_live
-        || chat.turn_stopped
-        || chat.turn_id.is_none()
-        || chat.org_agent_access.is_some()
-        || chat.guild.is_some()
-        || chat.execution_group_id.is_some()
-        || chat.channel_guest.is_some()
-        || chat.channel_adapter_origin.is_some()
-        || chat.collaboration_thread
-        || chat.platform_thread
-        || chat.invocation_controlled
-        || chat.automation_work.is_some()
-        || chat.execution_voice_task
-        || !chat
-            .execution_task
-            .as_ref()
-            .is_none_or(|t| own_message(t, &chat.user_id))
-        || chat.report_to.is_some()
-        || !enabled(db, &chat.user_id).await?
-    {
+    if !private_owner(chat) || !enabled(db, &chat.user_id).await? {
         return Ok(false);
     }
     security_readiness_service::require_serving(db, READINESS).await?;
+    live_owner(db, chat).await
+}
+
+/// Also used by personal account tools, independently of workspace rollout.
+pub(crate) fn private_owner(chat: &ChatAuthority) -> bool {
+    chat.is_orchestrator()
+        && !chat.guest
+        && chat.turn_live
+        && !chat.turn_stopped
+        && chat.turn_id.is_some()
+        && chat.org_agent_access.is_none()
+        && chat.guild.is_none()
+        && chat.execution_group_id.is_none()
+        && chat.channel_guest.is_none()
+        && chat.channel_adapter_origin.is_none()
+        && !chat.collaboration_thread
+        && !chat.platform_thread
+        && !chat.invocation_controlled
+        && chat.automation_work.is_none()
+        && !chat.execution_voice_task
+        && chat
+            .execution_task
+            .as_ref()
+            .is_none_or(|t| own_message(t, &chat.user_id))
+        && chat.report_to.is_none()
+}
+
+pub(crate) async fn live_owner(db: &Database, chat: &ChatAuthority) -> AppResult<bool> {
     let live = db
         .collection::<Document>(assistant_conversation::COLLECTION_NAME)
         .find_one(source_filter(chat))
@@ -167,7 +174,7 @@ pub(crate) async fn visible(db: &Database, chat: &ChatAuthority) -> AppResult<bo
         .is_some_and(|p| p.user_type.is_person()))
 }
 
-pub(crate) async fn guidance(state: &AppState, row: &AssistantConversation) -> bool {
+pub(crate) fn owner_message(row: &AssistantConversation) -> bool {
     !row.is_subagent()
         && !row.guest_turn
         && !row.shared_agent_thread
@@ -185,6 +192,10 @@ pub(crate) async fn guidance(state: &AppState, row: &AssistantConversation) -> b
         && row.active_turn.as_ref().is_some_and(|t| {
             t.origin == TurnOrigin::User && t.events.is_empty() && t.guild.is_none()
         })
+}
+
+pub(crate) async fn guidance(state: &AppState, row: &AssistantConversation) -> bool {
+    owner_message(row)
         && state.workspaces.is_some()
         && enabled(&state.db, &row.user_id).await.unwrap_or(false)
         && security_readiness_service::require_serving(&state.db, READINESS)

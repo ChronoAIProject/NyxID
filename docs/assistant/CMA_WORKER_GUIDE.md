@@ -47,10 +47,9 @@ keeps its usual billing. Forwarding may return a queued CMA receipt while
 provisioning is still waiting for funding; it does not promise that the Agent or
 task has completed.
 
-Use `nyxid__list_cma_resources` to inspect both your NyxID-created Sandbox
-(`created_via: "nyxid"`) and active personal Sandboxes linked from CMA
-(`created_via: "cma"`), along with their live Agents (each tagged with
-`created_via`).
+For existence or adding an Agent, call `nyxid__list_cma_resources`. Use
+`sandbox_presence` for both. Only `none` proves absence. Include active
+personal Sandboxes created here or linked from CMA. Check status before use.
 Match a user-named Agent to its returned label and agent_id. Different Agents in
 one Sandbox have independent state; never transfer a sibling's status or approval.
 last_known_response_id is a previously observed Response for that Agent, including
@@ -63,7 +62,7 @@ target_active, and current revision before proposing any control. Never invent a
 response_id or treat an old/completed Response as the current task. If this hint
 is absent or no longer active, report that the current task cannot yet be identified.
 Create additional Agents inside that environment with sandbox_id or workspace_id.
-Create a Sandbox only when this allocation is empty, no creation is unresolved,
+Create a Sandbox only when the NyxID slot is free, no creation is unresolved,
 and the task needs it. A list is not a reservation.
 Before preparing each new managed Agent or Sandbox creation, call nyxid__list_cma_resources
 and copy its new_creation_idempotency_key into the creation's Idempotency-Key.
