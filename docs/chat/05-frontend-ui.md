@@ -926,9 +926,22 @@ sharing. An empty board and an empty assignment picker offer the next
 step. An administrator or owner can [turn on agents](14-guild.md#turning-on-agents)
 before anyone shares their own agent. The page directs others to a workspace
 administrator and explains when personal access to the feature is disabled.
-The workspace offers the same consent and withdrawal controls for
-the person's own NyxBot and personal specialists. Organization agents on
-the board are available for assignment under the receiver's access rules.
+**Share my agent** lets the owner choose NyxBot or a personal specialist.
+The same dialog names the agent and workspace, explains [personal
+consent](14-guild.md#personal-sharing-and-consent) and offers **Workspace
+tools** for a specialist. **Share** records the choice directly. Agent
+settings keep their switch, workspace field and change review.
+
+The dialog shows progress and errors in place. Acceptance queues registration.
+While registration or withdrawal is pending, the open dialog checks only
+the local sharing status. Confirmation refreshes the workspace agent list
+and closes the dialog. An existing share shows its state and offers **Save**
+for changed specialist tools. **Stop sharing** asks for one confirmation.
+A share elsewhere identifies that workspace by directory name, falling back
+to its ID if access is lost. The owner must stop sharing there and wait for
+archive before choosing **Share** here. Moving an agent always requires
+fresh consent. Organization agents on the board are available for assignment
+under the receiver's access rules.
 
 The originator, department leader or a workspace administrator can start
 backlog work or restart failed work with no closed parent. Start again and

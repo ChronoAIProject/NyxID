@@ -1,7 +1,7 @@
 import { useState, type ReactNode } from "react";
 import { InvitationLanding, InvitationManager } from "@/components/assistant/workspace-invitations";
 import { DepartmentRouting, Departments, DirectoryStatus } from "@/components/assistant/workspace-departments";
-import { PersonalWorkspaceAgents } from "@/components/assistant/workspace-agents";
+import { PersonalWorkspaceAgents, WorkspaceAgentPicker } from "@/components/assistant/workspace-agents";
 import { toast } from "sonner";
 import { Link, useNavigate, useSearch } from "@tanstack/react-router";
 import { ArrowLeft, Bot, Building2, CheckCircle2, ChevronRight, Circle, CircleDashed, CircleDot, Clock3, Layers3, Plus, UserRound } from "lucide-react";
@@ -191,15 +191,15 @@ function Workspace({ board, item }: { board: Board; item?: string }) {
   return <>
     <Feedback query={directory} />
     <BoardView board={board} item={item} work={work} initial={work.data.pages[0]?.as_of}
-      workspace={info.data} role={role} />
+      workspace={info.data} role={role} places={directory.data?.workspaces ?? []} />
   </>;
 }
 
 type Names = (actor?: Actor | null) => string;
 type WorkspaceInfo = ReturnType<typeof schema.workspace.parse>;
-function BoardView({ board, work, item, initial, workspace, role }: {
+function BoardView({ board, work, item, initial, workspace, role, places }: {
   board: Board; work: Pages & { rows: Item[] }; item?: string; initial?: string | null;
-  workspace: WorkspaceInfo; role?: string;
+  workspace: WorkspaceInfo; role?: string; places: Membership[];
 }) {
   const { name, owner } = workspace;
   const manage = role === "admin" || role === "owner";
@@ -213,7 +213,8 @@ function BoardView({ board, work, item, initial, workspace, role }: {
   const connect = useWorkspaceChange(board);
   const noAgents = agents.isSuccess && !agents.hasNextPage && !agents.rows.length;
   const empty = noAgents && !work.rows.length && !work.hasNextPage;
-  const setup = (emptyPicker: boolean) => writable && <PersonalWorkspaceAgents board={board} workspace={workspace}
+  const [shareFrom, setShareFrom] = useState<HTMLButtonElement | null>(null);
+  const setup = (emptyPicker: boolean) => writable && <PersonalWorkspaceAgents onShare={setShareFrom} workspace={workspace}
     manage={manage} connections={connections.rows} complete={connections.isSuccess && !connections.hasNextPage}
     connect={connect} empty={noAgents || emptyPicker} />;
   const names = new Map([
@@ -244,6 +245,8 @@ function BoardView({ board, work, item, initial, workspace, role }: {
       </span>
     </div>
     {identity.isError && <Feedback query={identity} />}
+    {writable && shareFrom && <WorkspaceAgentPicker board={board} workspace={workspace} places={places}
+      opener={shareFrom} refresh={agents.refetch} close={() => setShareFrom(null)} />}
     {item ? <Detail key={item} board={board} id={item} picker={picker} writable={writable} /> : <>
       <header className="flex flex-wrap items-center justify-between gap-3">
         <div className="min-w-0"><div className={secondary}>{ownerLabel(owner)}{role && ` · ${label(role)}`}{workspace.state !== "active" && ` · ${label(workspace.state)}`}</div><h1 className={heading}>{name}</h1></div>

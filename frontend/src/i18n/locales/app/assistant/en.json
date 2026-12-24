@@ -1277,7 +1277,6 @@
   "This agent gets access to {{name}} for its model.": "This agent gets access to {{name}} for its model.",
   "This agent has its own workspace and browser profiles. Use a separate machine container or VM per agent for stronger separation; containers still share their host kernel.": "This agent has its own workspace and browser profiles. Use a separate machine container or VM per agent for stronger separation; containers still share their host kernel.",
   "This agent is no longer available. Choose another assignee.": "This agent is no longer available. Choose another assignee.",
-  "This agent is shared elsewhere. Stop sharing there before choosing another workspace.": "This agent is shared elsewhere. Stop sharing there before choosing another workspace.",
   "This agent needs your approval to use this machine. Choose an access option below.": "This agent needs your approval to use this machine. Choose an access option below.",
   "This also cancels unfinished plan parts.": "This also cancels unfinished plan parts.",
   "This artifact carries no download URL yet": "This artifact carries no download URL yet",

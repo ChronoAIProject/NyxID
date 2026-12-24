@@ -636,8 +636,245 @@ it("only offers the current person's live agents for sharing", async () => {
   const own=await dialog.findByRole("button",{name:/Writer/});
   expect(dialog.queryByText(/Company|Borrowed|Gone/)).toBeNull();
   await user.click(own);
-  expect(await screen.findByRole("switch")).not.toBeChecked();
+  expect(await screen.findByRole("button", { name: "Share" })).toBeEnabled();
+  expect(screen.queryByRole("switch")).toBeNull();
   expect(screen.getByText(/You pay for its runs/)).toBeVisible();
+});
+
+type Share = { enabled: boolean; workspace_id: string | null; tools: string; status: string };
+const unshared: Share = { enabled: false, workspace_id: null, tools: "off", status: "archived" };
+const shared: Share = { enabled: true, workspace_id: workspace, tools: "off", status: "active" };
+const elsewhere = workspace.slice(0, -1) + "2";
+
+function sharing(initial = unshared, nyxbot = false) {
+  worker = true;
+  enableSharing();
+  const request = globalThis.__nyxidAssistantHttpMock!;
+  const writes: unknown[] = [];
+  const state = { choice: initial, withdrawal: unshared, error: 0, loadError: false, listError: false, writes, visible: false };
+  globalThis.__nyxidAssistantHttpMock = async (args) => {
+    const { endpoint, init } = args;
+    if (endpoint.endsWith("/agents/own/guild")) {
+      if (init.method === "GET" && !state.loadError) return Response.json(state.choice);
+      if (init.method !== "GET") {
+        writes.push([init.method, init.body ? JSON.parse(String(init.body)) : null]);
+        if (!state.error && init.method === "DELETE") state.choice = state.withdrawal;
+        if (!state.error) return new Response(null, { status: init.method === "PUT" ? 202 : 204 });
+      }
+      return Response.json({ message: "Guild internal failure" }, { status: state.error || 503 });
+    }
+    if (endpoint.includes("view=mine")) return Response.json({
+      workspaces: [place, { ...place, id: elsewhere, name: "Design studio" }], organizations: {}, can_create_for: [],
+    });
+    if (endpoint.includes("view=agents") && state.listError) return new Response(null, { status: 503 });
+    if (endpoint.includes("view=agents")) return Response.json({ items: state.visible
+      ? [{ ...agent, name: nyxbot ? "NyxBot" : "Writer" }] : [] });
+    if (nyxbot && endpoint.endsWith("/agents?include_destroyed=false")) {
+      const result = await (await request(args))!.json();
+      Object.assign(result.agents[0], { name: "NyxBot", kind: "nyxbot" });
+      return Response.json(result);
+    }
+    return request(args);
+  };
+  return state;
+}
+
+async function pickAgent(nyxbot = false) {
+  const user = userEvent.setup();
+  show();
+  const opener = await screen.findByRole("button", { name: "Share my agent" });
+  await user.click(opener);
+  const dialog = screen.getByRole("dialog");
+  await user.click(await within(dialog).findByRole("button", { name: nyxbot ? /NyxBot/ : /Writer/ }));
+  return { user, opener, dialog };
+}
+
+it("shares NyxBot with one keyboard action and waits for workspace confirmation before refreshing the list", async () => {
+  const state = sharing(unshared, true);
+  const { user, dialog } = await pickAgent(true);
+  const share = await screen.findByRole("button", { name: "Share" });
+  expect(dialog).toHaveAccessibleName("Share NyxBot with Release team");
+  expect(dialog).toHaveTextContent(/Only you and your agents/);
+  expect(dialog).toHaveTextContent(/You pay/);
+  expect(dialog).toHaveTextContent(/work history/);
+  expect(dialog).toHaveTextContent(/Personal NyxID agent/);
+  expect(dialog).toHaveTextContent(/Ask every time/);
+  expect(dialog).not.toHaveTextContent(/Guild|Review changes|Save changes/i);
+  expect(screen.queryByRole("switch")).toBeNull();
+  expect(screen.queryByRole("combobox")).toBeNull();
+  expect(state.writes).toEqual([]);
+  state.choice = { ...shared, tools: "read_and_create", status: "pending" };
+  expect(screen.getByRole("heading", { name: "Share NyxBot with Release team" })).toHaveFocus();
+  await user.tab();
+  await user.tab();
+  expect(share).toHaveFocus();
+  await user.keyboard("{Enter}");
+  expect(await screen.findByText("Updating workspace sharing…")).toBeVisible();
+  expect(state.writes).toEqual([["PUT", { workspace_id: workspace }]]);
+  expect(screen.getByRole("dialog")).toBe(dialog);
+  expect(screen.queryByRole("button", { name: "Share" })).toBeNull();
+  state.visible = true;
+  state.choice = { ...shared, tools: "read_and_create" };
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull(), { timeout: 4000 });
+  expect(await screen.findByText("NyxBot")).toBeVisible();
+  expect(state.writes).toHaveLength(1);
+});
+
+it("retains a specialist’s tools and explains a failed share in place before retry", async () => {
+  const state = sharing();
+  const { user, dialog, opener } = await pickAgent();
+  const tools = await screen.findByRole("combobox", { name: "Workspace tools" });
+  expect(tools).toHaveValue("off");
+  expect(dialog).toHaveAccessibleName("Share Writer with Release team");
+  await user.selectOptions(tools, "read_and_create");
+  state.error = 400;
+  await user.click(screen.getByRole("button", { name: "Share" }));
+  expect(await within(dialog).findByRole("alert")).toBeVisible();
+  expect(dialog).not.toHaveTextContent(/Guild/i);
+  expect(tools).toHaveValue("read_and_create");
+  state.error = 0;
+  state.choice = { ...shared, tools: "read_and_create" };
+  await user.click(screen.getByRole("button", { name: "Share" }));
+  await waitFor(() => expect(opener).toHaveFocus());
+  expect(state.writes).toEqual(Array(2).fill(["PUT", { workspace_id: workspace, tools: "read_and_create" }]));
+});
+
+it("saves changed specialist tools directly for an existing share here", async () => {
+  const state = sharing({ ...shared, tools: "read" });
+  const { user, dialog } = await pickAgent();
+  const tools = await screen.findByRole("combobox", { name: "Workspace tools" });
+  expect(tools).toHaveValue("read");
+  expect(dialog).toHaveTextContent("Shared with the workspace.");
+  expect(screen.getByRole("button", { name: "Stop sharing" })).toBeEnabled();
+  const save = screen.getByRole("button", { name: "Save" });
+  expect(save).toBeDisabled();
+  await user.selectOptions(tools, "off");
+  state.choice = shared;
+  await user.click(save);
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  expect(state.writes).toEqual([["PUT", { workspace_id: workspace, tools: "off" }]]);
+});
+
+it("shows a disabled NyxBot here and confirms withdrawal once, including keyboard cancellation", async () => {
+  const state = sharing({ ...shared, status: "disabled" }, true);
+  const { user, dialog } = await pickAgent(true);
+  const stop = await screen.findByRole("button", { name: "Stop sharing" });
+  expect(dialog).toHaveTextContent("This agent is disabled in the workspace.");
+  expect(screen.queryByRole("button", { name: "Save" })).toBeNull();
+  await user.click(stop);
+  expect(dialog).toHaveAccessibleName("Stop sharing NyxBot with Release team?");
+  expect(state.writes).toEqual([]);
+  expect(screen.getByRole("heading", { name: "Stop sharing NyxBot with Release team?" })).toHaveFocus();
+  await user.tab();
+  expect(screen.getByRole("button", { name: "Cancel" })).toHaveFocus();
+  await user.keyboard("{Enter}");
+  await user.click(screen.getByRole("button", { name: "Stop sharing" }));
+  expect(state.writes).toEqual([]);
+  await user.click(screen.getByRole("button", { name: "Stop sharing" }));
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  expect(state.writes).toEqual([["DELETE", null]]);
+});
+
+it("names the other workspace, waits for archive and requires fresh consent before moving", async () => {
+  const state = sharing({ ...shared, workspace_id: elsewhere, tools: "read" });
+  const { user, dialog } = await pickAgent();
+  const stop = await screen.findByRole("button", { name: "Stop sharing" });
+  expect(dialog).toHaveTextContent("Design studio");
+  expect(screen.queryByRole("button", { name: "Share" })).toBeNull();
+  expect(screen.queryByRole("combobox")).toBeNull();
+  await user.click(stop);
+  expect(dialog).toHaveAccessibleName("Stop sharing Writer with Design studio?");
+  state.withdrawal = { ...unshared, workspace_id: elsewhere, status: "archiving" };
+  await user.click(screen.getByRole("button", { name: "Stop sharing" }));
+  expect(await screen.findByText(/archiving the agent/)).toBeVisible();
+  expect(screen.queryByRole("button", { name: "Share" })).toBeNull();
+  state.choice = unshared;
+  expect(await screen.findByRole("button", { name: "Share" }, { timeout: 4000 })).toBeEnabled();
+  expect(dialog).toHaveAccessibleName("Share Writer with Release team");
+  expect(screen.getByRole("combobox", { name: "Workspace tools" })).toHaveValue("off");
+  expect(state.writes).toEqual([["DELETE", null]]);
+});
+
+it("can retry a failed sharing read and shows an inaccessible workspace by ID", async () => {
+  const hidden = elsewhere.slice(0, -1) + "8";
+  const state = sharing({ ...shared, workspace_id: hidden });
+  state.loadError = true;
+  const { user, opener, dialog } = await pickAgent();
+  expect(await within(dialog).findByRole("alert")).toBeVisible();
+  expect(dialog).not.toHaveTextContent(/Guild/i);
+  state.loadError = false;
+  await user.click(screen.getByRole("button", { name: "Retry" }));
+  expect(await screen.findByRole("button", { name: "Stop sharing" })).toBeEnabled();
+  expect(dialog).toHaveTextContent(hidden);
+  await user.keyboard("{Escape}");
+  await waitFor(() => expect(opener).toHaveFocus());
+  expect(state.writes).toEqual([]);
+});
+
+it("retries a list refresh after confirmation without submitting a second share", async () => {
+  const state = sharing();
+  const { user, dialog } = await pickAgent();
+  const share = await screen.findByRole("button", { name: "Share" });
+  state.choice = shared;
+  state.listError = true;
+  await user.click(share);
+  expect(await within(dialog).findByRole("alert")).toHaveTextContent("Couldn’t refresh the agent list.");
+  state.listError = false;
+  state.visible = true;
+  await user.click(within(dialog).getByRole("button", { name: "Retry" }));
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  expect(screen.getByText("Writer")).toBeVisible();
+  expect(state.writes).toEqual([["PUT", { workspace_id: workspace, tools: "off" }]]);
+});
+
+it("keeps the assignment draft and restores focus when a live event replaces its empty picker", async () => {
+  const state = sharing();
+  const user = userEvent.setup();
+  show();
+  await user.click(await screen.findByRole("button", { name: "Create work" }));
+  const assignment = screen.getByRole("dialog", { name: "Create work" });
+  const title = within(assignment).getByRole("textbox", { name: "Title" });
+  await user.type(title, "A draft");
+  await user.click(await within(assignment).findByRole("button", { name: "Share my agent" }));
+  await user.click(await screen.findByRole("button", { name: /Writer/ }));
+  const share = await screen.findByRole("button", { name: "Share" });
+  state.choice = { ...shared, status: "pending" };
+  await user.click(share);
+  state.visible = true;
+  event("changed", next);
+  await waitFor(() => expect(within(assignment).queryByText("Share my agent")).toBeNull());
+  expect(screen.getByRole("dialog", { name: "Writer in Release team" })).toBeVisible();
+  state.choice = shared;
+  const assignee = await within(assignment).findByRole("combobox", { name: "Assign to" }, { timeout: 4000 });
+  await waitFor(() => expect(assignee).toHaveFocus());
+  expect(assignee).toHaveTextContent("Writer");
+  expect(title).toHaveValue("A draft");
+  expect(actions).toEqual([]);
+  expect(state.writes).toHaveLength(1);
+});
+
+it("does not withdraw a different share that replaced the one under review", async () => {
+  const state = sharing(shared);
+  const { user, dialog } = await pickAgent();
+  await user.click(await screen.findByRole("button", { name: "Stop sharing" }));
+  state.choice = { ...shared, workspace_id: elsewhere };
+  await user.click(screen.getByRole("button", { name: "Stop sharing" }));
+  await waitFor(() => expect(dialog).toHaveAccessibleName("Writer in Design studio"));
+  expect(state.writes).toEqual([]);
+});
+
+it("reloads a conflicting share and never replaces another workspace on retry", async () => {
+  const state = sharing();
+  const { user, dialog } = await pickAgent();
+  const share = await screen.findByRole("button", { name: "Share" });
+  state.choice = { ...shared, workspace_id: elsewhere };
+  state.error = 409;
+  await user.click(share);
+  expect(await within(dialog).findByRole("button", { name: "Stop sharing" })).toBeVisible();
+  expect(dialog).toHaveTextContent("Design studio");
+  expect(dialog).not.toHaveTextContent(/Guild/i);
+  expect(screen.queryByRole("button", { name: "Share" })).toBeNull();
+  expect(state.writes).toHaveLength(1);
 });
 
 it.each(["admin","member"])("requires explicit admin confirmation to turn on agents as a %s", async (effective) => {

@@ -1277,7 +1277,6 @@
   "This agent gets access to {{name}} for its model.": "此代理程式將獲得使用 {{name}} 執行模型的權限。",
   "This agent has its own workspace and browser profiles. Use a separate machine container or VM per agent for stronger separation; containers still share their host kernel.": "此代理程式擁有自己的工作區和瀏覽器設定檔。如需更強的隔離，請為每個代理程式使用獨立的機器容器或虛擬機器；容器仍共用主機核心。",
   "This agent is no longer available. Choose another assignee.": "此智慧體已無法使用。請選擇其他執行者。",
-  "This agent is shared elsewhere. Stop sharing there before choosing another workspace.": "此代理程式已共用至其他工作區。請先停止共用，再選擇新工作區。",
   "This agent needs your approval to use this machine. Choose an access option below.": "這個智慧體需要你的核准才能使用這台機器。請在下方選擇使用方式。",
   "This also cancels unfinished plan parts.": "未完成的計畫步驟也會一併取消。",
   "This artifact carries no download URL yet": "此產出內容暫無下載 URL",
