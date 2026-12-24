@@ -130,7 +130,7 @@ it("confirms the displayed access one agent at a time and requires explicit coor
   await u.click(await screen.findByRole("button", { name: /Writer.*Write/ }));
   const dialog = within(screen.getByRole("dialog"));
   for (const text of ["GET /docs", "Brand voice · 1.1", "File tools", "NyxBot (coordinator)", "Pixel (lead)", "You · Personal credits"])
-    expect(dialog.getByText(new RegExp(text.replace(/[()]/g, "\\$&")))).toBeVisible();
+    expect(dialog.getByText(text, { exact: false })).toBeVisible();
   expect(dialog.getByRole("radio", { name: "Auto" })).toBeChecked();
   await u.click(click("Confirm access"));
   expect(await screen.findByText("Read account information")).toBeVisible();
