@@ -40,27 +40,30 @@ pub async fn sync_seeded_service_endpoints(db: &mongodb::Database) -> AppResult<
         // Startup sync precedes the first fleet heartbeat. Retry only the
         // deferred catalogs once the old readers have drained.
         let db = db.clone();
-        super::shutdown::process().spawn_worker(async move {
-            loop {
-                tokio::time::sleep(std::time::Duration::from_secs(10)).await;
-                let Some(_work) = super::shutdown::process().background() else {
-                    return;
-                };
-                if super::security_readiness_service::require_serving(&db, GITHUB_FILE_WRITE)
-                    .await
-                    .is_err()
-                {
-                    continue;
+        super::shutdown::process().spawn_recurring(
+            super::job_health::mongo::DbJob::Catalog,
+            async move {
+                loop {
+                    tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+                    let Some(_work) = super::shutdown::process().background() else {
+                        return;
+                    };
+                    if super::security_readiness_service::require_serving(&db, GITHUB_FILE_WRITE)
+                        .await
+                        .is_err()
+                    {
+                        continue;
+                    }
+                    match sync_seeded_slugs(&db, pending.iter().copied(), true).await {
+                        Ok(_) => return,
+                        Err(error) => tracing::warn!(
+                            code = error.error_code(),
+                            "Deferred GitHub catalog sync failed"
+                        ),
+                    }
                 }
-                match sync_seeded_slugs(&db, pending.iter().copied(), true).await {
-                    Ok(_) => return,
-                    Err(error) => tracing::warn!(
-                        code = error.error_code(),
-                        "Deferred GitHub catalog sync failed"
-                    ),
-                }
-            }
-        });
+            },
+        );
     }
     Ok(())
 }

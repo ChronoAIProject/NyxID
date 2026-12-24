@@ -12,6 +12,7 @@
 //! Rows carry identifiers, kind, counts, timestamps, read/resolved state and
 //! push state only. Previews are computed at list time from the referenced
 //! source after live ownership checks; rows whose source is gone are purged.
+use crate::services::job_health::mongo::DbJob;
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     sync::{Mutex, OnceLock},
@@ -3766,7 +3767,7 @@ pub(crate) async fn settle_push(
 /// Delivery and decision expiry have their own interval. Slow push transport
 /// cannot delay watches, execution recovery, or the shared assistant sweep.
 pub fn spawn_worker(state: AppState) {
-    state.shutdown.clone().spawn_worker(async move {
+    state.shutdown.clone().spawn_recurring(DbJob::Notifications, async move {
         let mut interval = tokio::time::interval(std::time::Duration::from_secs(15));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {

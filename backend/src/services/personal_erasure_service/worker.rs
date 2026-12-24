@@ -1,6 +1,7 @@
 //! Bounded, restartable domain scheduling. Every checkpoint compares the
 //! current lease token and server time; an expired worker cannot advance it.
 use super::*;
+use crate::services::job_health::mongo::DbJob;
 use mongodb::options::ReturnDocument;
 
 const LEASE_SECONDS: i64 = 120;
@@ -648,7 +649,8 @@ pub(crate) async fn retry_domain(
 }
 
 pub(crate) fn spawn_worker(state: crate::AppState) -> tokio::task::JoinHandle<()> {
-    state.shutdown.clone().spawn_worker(async move {
+    let shutdown = state.shutdown.clone();
+    shutdown.spawn_recurring(DbJob::PersonalErasure, async move {
         let mut timer = tokio::time::interval(std::time::Duration::from_secs(1));
         timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut reconciliation = CompletedReconciliationSchedule::default();

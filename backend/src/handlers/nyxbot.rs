@@ -14,6 +14,7 @@
 use crate::models::nyxbot_gateway_release::ReleaseReason;
 use crate::services::assistant_links::AssistantPage;
 use crate::services::channel_inbound_diagnostics::{self as x_diagnostics, Outcome as XOutcome};
+use crate::services::job_health::mongo::DbJob;
 use crate::services::nyxbot_channel_key as channel_key;
 use crate::services::nyxbot_dispatch_identity as dispatch_identity;
 use crate::services::nyxbot_event_record as event_record;
@@ -2281,7 +2282,8 @@ fn resolve<'a>(state: &'a AppState, watch: &'a NyxbotWatch) -> futures::future::
 pub fn spawn_live_dispatch(state: AppState) {
     use crate::services::assistant_live::LiveEvent;
     let mut events = state.assistant_live.subscribe();
-    state.shutdown.clone().spawn_worker(async move {
+    let shutdown = state.shutdown.clone();
+    shutdown.spawn_recurring(DbJob::WatchEvents, async move {
         loop {
             let received = tokio::select! {
                 () = state.shutdown.intake_stopped() => break,

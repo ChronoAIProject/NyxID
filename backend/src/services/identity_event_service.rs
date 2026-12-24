@@ -1,5 +1,6 @@
 //! Transactional identity invalidations. A missed acknowledgement is safe
 //! to repeat because receivers deduplicate on the immutable event ID.
+use crate::services::job_health::mongo::DbJob;
 use std::{sync::Arc, time::Duration};
 
 use bson::{Document, doc};
@@ -436,7 +437,7 @@ async fn dispatch(db: &Database, keys: &EncryptionKeys, row: Delivery) -> AppRes
 
 pub fn start(db: Database, keys: Arc<EncryptionKeys>, fingerprint: String) {
     let db = super::transaction_service::durable_database(&db);
-    super::shutdown::process().spawn_worker(async move {
+    super::shutdown::process().spawn_recurring(DbJob::IdentityEvents, async move {
         let mut observed = false;
         let mut interval = tokio::time::interval(Duration::from_secs(2));
         while let Some(_work) = super::shutdown::process().tick(&mut interval).await {

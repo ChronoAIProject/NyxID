@@ -3,6 +3,7 @@
 #[cfg(test)]
 pub(super) mod tests;
 
+use crate::services::job_health::mongo::DbJob;
 use std::{sync::Arc, time::Duration};
 
 use chrono::Utc;
@@ -406,7 +407,7 @@ pub(crate) fn spawn(state: AppState, engine: Arc<dyn super::worker::Engine>) {
     let Some(config) = &state.guild else {
         state
             .shutdown
-            .spawn_worker(warn_unconfigured(state.db.clone()));
+            .spawn_recurring(DbJob::WorkspaceSync, warn_unconfigured(state.db.clone()));
         return;
     };
     let runtime = config.runtime_id.clone();
@@ -414,7 +415,7 @@ pub(crate) fn spawn(state: AppState, engine: Arc<dyn super::worker::Engine>) {
     let listener = wake.clone();
     let db = state.db.clone();
     let shutdown = state.shutdown.clone();
-    state.shutdown.spawn_worker(async move {
+    state.shutdown.spawn_recurring(DbJob::WorkspaceListener, async move {
         loop {
             tokio::select! {
                 () = shutdown.intake_stopped() => return,
@@ -428,7 +429,8 @@ pub(crate) fn spawn(state: AppState, engine: Arc<dyn super::worker::Engine>) {
     });
     // Never let eligibility scans or a startup diagnostic delay revocation.
     let checks = state.clone();
-    state.shutdown.spawn_worker(async move {
+    let shutdown = state.shutdown.clone();
+    shutdown.spawn_recurring(DbJob::WorkspaceEligibility, async move {
         if !matches!(
             tokio::time::timeout(limits::DIRECTORY_TIMEOUT, Directory::connect(&checks)).await,
             Ok(Ok(_))
@@ -449,7 +451,7 @@ pub(crate) fn spawn(state: AppState, engine: Arc<dyn super::worker::Engine>) {
             }
         }
     });
-    state.shutdown.clone().spawn_worker(async move {
+    shutdown.spawn_recurring(DbJob::WorkspaceSync, async move {
         let mut sweep = tokio::time::interval(limits::SYNC_SWEEP);
         sweep.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut startup = true;

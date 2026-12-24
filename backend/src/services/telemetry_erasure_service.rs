@@ -1,5 +1,6 @@
 //! Leased, fenced and bounded vendor erasure. Never dispatch while the source
 //! account exists: deletion must succeed before a vendor person can be removed.
+use crate::services::job_health::mongo::DbJob;
 use crate::{
     errors::{AppError, AppResult},
     models::telemetry_erasure_job::{COLLECTION_NAME, TelemetryErasureJob},
@@ -62,7 +63,7 @@ pub async fn register_destinations(db: &Database, clients: &ErasureClients) -> A
 
 pub fn spawn_worker(db: crate::db::DbHandle, clients: ErasureClients) {
     let clients = Arc::new(clients);
-    crate::services::shutdown::process().spawn_worker(async move {
+    crate::services::shutdown::process().spawn_recurring(DbJob::PersonalErasure, async move {
         let mut timer = tokio::time::interval(Duration::from_secs(30));
         timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {

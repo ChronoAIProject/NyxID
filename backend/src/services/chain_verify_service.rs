@@ -11,6 +11,7 @@
 //! (a restore of the original row clears it); an intact chain keeps
 //! rolling so earlier regions are periodically re-covered.
 
+use crate::services::job_health::mongo::DbJob;
 use chrono::Utc;
 use mongodb::bson::doc;
 
@@ -305,7 +306,7 @@ pub(crate) fn spawn_chain_verify_worker(
         return;
     }
 
-    crate::services::shutdown::process().spawn_worker(async move {
+    crate::services::shutdown::process().spawn_recurring(DbJob::ChainVerify, async move {
         let mut interval = tokio::time::interval(std::time::Duration::from_secs(interval_secs));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {

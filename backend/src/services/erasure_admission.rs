@@ -32,6 +32,58 @@ pub(crate) async fn is_erasure_accepted(db: &Database, owner: &str) -> AppResult
             .is_some())
 }
 
+/// Preselect a page only. Writes still take their transactional fences.
+pub(crate) async fn exclude_accepted(
+    db: &Database,
+    owners: &mut std::collections::HashSet<String>,
+) -> AppResult<()> {
+    use crate::models::service_account::COLLECTION_NAME;
+    use futures::TryStreamExt;
+    #[derive(serde::Deserialize)]
+    struct AccountOwner {
+        #[serde(rename = "_id")]
+        id: String,
+        owner_user_id: Option<String>,
+        created_by: String,
+    }
+    if owners.is_empty() {
+        return Ok(());
+    }
+    let mut ids: Vec<_> = owners.iter().cloned().collect();
+    let canonical: std::collections::HashMap<_, _> = db
+        .collection::<AccountOwner>(COLLECTION_NAME)
+        .find(doc! {"_id":{"$in":&ids}})
+        .projection(doc! {"_id":1,"owner_user_id":1,"created_by":1})
+        .await?
+        .map_ok(|account| {
+            (
+                account.id,
+                account.owner_user_id.unwrap_or(account.created_by),
+            )
+        })
+        .try_collect()
+        .await?;
+    ids.extend(canonical.values().cloned());
+    let fences: Vec<Document> = db
+        .collection(COLLECTION)
+        .find(doc! {"_id":{"$in":ids},"erasure_accepted":true})
+        .projection(doc! {"_id":1})
+        .await?
+        .try_collect()
+        .await?;
+    let erased: std::collections::HashSet<_> = fences
+        .iter()
+        .map(|f| {
+            f.get_str("_id")
+                .map_err(|e| crate::errors::AppError::Internal(e.to_string()))
+        })
+        .collect::<AppResult<_>>()?;
+    owners.retain(|id| {
+        !erased.contains(id.as_str()) && !erased.contains(canonical.get(id).unwrap_or(id).as_str())
+    });
+    Ok(())
+}
+
 pub(crate) async fn fence_in_session(
     db: &Database,
     owner: &str,

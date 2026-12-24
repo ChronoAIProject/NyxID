@@ -1,6 +1,8 @@
 //! Backend-owned personal wallet lifecycle. Account creation commits the setup
 //! obligation; discovery also covers older accounts and missed lifecycle hooks.
 //! GET handlers only observe this state. Money/provider effects stay in ensure_wallet.
+use crate::services::job_health::mongo::DbJob;
+use std::collections::HashSet;
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
@@ -225,6 +227,45 @@ fn continuing(running: &AtomicBool, shutdown: &shutdown::Runtime) -> bool {
     running.load(Ordering::Acquire) && !shutdown.is_draining()
 }
 
+/// Read only the owner keys from the unique indexes.
+async fn existing(db: &Database, collection: &str, owners: &[&str]) -> AppResult<HashSet<String>> {
+    #[derive(serde::Deserialize)]
+    struct Existing {
+        owner_id: String,
+    }
+    Ok(db
+        .collection::<Existing>(collection)
+        .find(doc! {"owner_id":{"$in":owners}})
+        .projection(doc! {"_id":0,"owner_id":1})
+        .await?
+        .map_ok(|row| row.owner_id)
+        .try_collect()
+        .await?)
+}
+
+async fn candidates(db: &Database, owners: &[&str]) -> AppResult<HashSet<String>> {
+    if owners.is_empty() {
+        return Ok(HashSet::new());
+    }
+    let (queued, wallets) = tokio::try_join!(
+        existing(db, SETUPS, owners),
+        existing(db, crate::models::billing_wallet::COLLECTION_NAME, owners)
+    )?;
+    let missing: Vec<_> = owners
+        .iter()
+        .copied()
+        .filter(|owner| !queued.contains(*owner) && !wallets.contains(*owner))
+        .collect();
+    let mut enabled = feature_flag_service::personal_batch(
+        db,
+        &missing,
+        &[feature_flag_service::BILLING_FLAG_KEY],
+    )
+    .await?;
+    erasure_admission::exclude_accepted(db, &mut enabled).await?;
+    Ok(enabled)
+}
+
 /// A bounded page advances durably only under the discovery lease. Incomplete
 /// pages may repeat after a crash; owner-unique obligations make that harmless.
 async fn discover(
@@ -248,14 +289,28 @@ async fn discover(
         .await?
         .try_collect()
         .await?;
+    if !continuing(running, shutdown) {
+        return Ok(());
+    }
+    let owners = people
+        .iter()
+        .map(|row| {
+            row.get_str("_id")
+                .map_err(|e| AppError::Internal(e.to_string()))
+        })
+        .collect::<AppResult<Vec<_>>>()?;
+    let selected = candidates(db, &owners).await.unwrap_or_else(|_| {
+        tracing::warn!("Wallet page selection failed, checking owners individually");
+        owners.iter().map(|id| (*id).to_owned()).collect()
+    });
     let mut failures = Failures::default();
-    for person in &people {
+    for owner in owners {
         if !continuing(running, shutdown) {
             return failures.finish(());
         }
-        let owner = person
-            .get_str("_id")
-            .map_err(|e| AppError::Internal(e.to_string()))?;
+        if !selected.contains(owner) {
+            continue;
+        }
         failures
             .unit(async {
                 if feature_flag_service::billing_rollout_enabled(db, owner, owner).await?
@@ -393,7 +448,7 @@ pub(crate) async fn run_once_with_shutdown(
 }
 
 pub fn spawn(billing: Arc<BillingService>, db: Database) {
-    shutdown::process().spawn_worker(async move {
+    shutdown::process().spawn_recurring(DbJob::WalletDiscovery, async move {
         let shutdown = shutdown::process();
         let mut interval = tokio::time::interval(std::time::Duration::from_secs(TICK_SECS));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);

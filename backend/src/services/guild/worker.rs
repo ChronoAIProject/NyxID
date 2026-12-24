@@ -11,6 +11,7 @@ mod turn;
 mod usage;
 
 use super::{directory::Directory, limits, registration, requester};
+use crate::services::job_health::mongo::DbJob;
 use crate::{
     AppState,
     errors::{AppError, AppResult},
@@ -128,7 +129,8 @@ pub(super) fn spawn(state: AppState, engine: Arc<dyn Engine>) {
     // worker exits, including while the local HTTP listener is draining.
     let (done, mut stopped) = tokio::sync::oneshot::channel::<()>();
     let watch_db = db.clone();
-    state.shutdown.spawn_worker(async move {
+    let shutdown = state.shutdown.clone();
+    shutdown.spawn_recurring(DbJob::WorkspaceListener, async move {
         loop {
             tokio::select! {
                 _=&mut stopped=>return,
@@ -140,7 +142,7 @@ pub(super) fn spawn(state: AppState, engine: Arc<dyn Engine>) {
             }
         }
     });
-    state.shutdown.clone().spawn_worker(async move {
+    state.shutdown.clone().spawn_recurring(DbJob::WorkspaceWork, async move {
         let _done = done;
         let mut receiver = wake.subscribe();
         let mut sweep = tokio::time::interval(limits::SYNC_SWEEP);

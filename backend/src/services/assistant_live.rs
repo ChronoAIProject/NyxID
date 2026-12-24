@@ -374,16 +374,17 @@ impl AssistantLive {
         let live = self.clone();
         let worker_db = db.clone();
         crate::services::shutdown::process().spawn_worker_joined(&mut workers, async move {
-            org_group_worker(pending, |id| {
-                live.publish_resolved(
-                    &worker_db,
-                    LiveEvent::OrgGroup {
-                        id,
-                        user_id: String::new(),
-                    },
-                )
-            })
-            .await;
+            crate::services::job_health::mongo::DbJob::LiveGroupResolution
+                .scope(org_group_worker(pending, |id| {
+                    live.publish_resolved(
+                        &worker_db,
+                        LiveEvent::OrgGroup {
+                            id,
+                            user_id: String::new(),
+                        },
+                    )
+                }))
+                .await;
         });
         let mut resume: Option<ResumeToken> = None;
         let mut backoff = 1;
@@ -481,7 +482,17 @@ fn pipeline() -> Vec<Document> {
                         1,
                     ]}},
                 ]},
-                {"ns.coll": {"$in": [GROUPS, GROUP_MESSAGES, crate::models::assistant_settings::COLLECTION_NAME]}},
+                // A rotation stamp alone cannot change the visible group.
+                {"ns.coll": GROUPS, "$nor": [{
+                    "operationType": "update",
+                    "updateDescription.removedFields": {"$size":0},
+                    "updateDescription.truncatedArrays": {"$size":0},
+                    "$expr":{"$and":[
+                        {"$eq":[{"$type":"$updateDescription.updatedFields.pending_checked_at"},"date"]},
+                        {"$eq":[{"$size":{"$objectToArray":{"$ifNull":["$updateDescription.updatedFields",{}]}}},1]}
+                    ]}
+                }]},
+                {"ns.coll": {"$in": [GROUP_MESSAGES, crate::models::assistant_settings::COLLECTION_NAME]}},
                 {"ns.coll": CHANNEL_THREADS,"$or":[
                     {"operationType":{"$in":["insert","replace"]}},
                     {"updateDescription.updatedFields.follow_state":{"$exists":true}},
@@ -980,6 +991,74 @@ mod tests {
         assert!(!project.contains_key("fullDocument.operation_summary"));
         assert!(!project.contains_key("fullDocument.resource"));
         assert!(!project.contains_key("fullDocument.tool_arguments"));
+    }
+
+    #[tokio::test]
+    async fn group_rotation_only_is_quiet_and_mixed_changes_still_wake() {
+        use crate::services::job_health::mongo::{
+            DbJob,
+            page_tests::{add, budget, database},
+        };
+        let db = database("group_rotation_stream").await;
+        let groups = db.collection::<Document>(GROUPS);
+        for n in [0, 1, 50, 150] {
+            groups.delete_many(doc! {}).await.unwrap();
+            add(
+                &db,
+                GROUPS,
+                (0..n).map(|i| doc! {"_id":i.to_string(),"user_id":"owner","name":"before"}),
+            )
+            .await;
+            let mut stream = budget(
+                DbJob::AssistantLive,
+                db.watch()
+                    .pipeline(pipeline())
+                    .full_document(FullDocumentType::UpdateLookup)
+                    .into_future(),
+                1,
+            )
+            .await
+            .unwrap();
+            groups
+                .update_many(
+                    doc! {},
+                    doc! {"$set":{"pending_checked_at":bson::DateTime::now()}},
+                )
+                .await
+                .unwrap();
+            // A mixed change is a barrier behind all of the stamps.
+            groups
+                .insert_one(doc! {"_id":"barrier","user_id":"owner","name":"first"})
+                .await
+                .unwrap();
+            groups
+                .update_one(
+                    doc! {"_id":"barrier"},
+                    doc! {"$set":{"pending_checked_at":bson::DateTime::now(),"name":"next"}},
+                )
+                .await
+                .unwrap();
+            groups.update_one(doc!{"_id":"barrier"},doc!{"$set":{"pending_checked_at":bson::DateTime::from_millis(1)},"$unset":{"name":""}}).await.unwrap();
+            budget(
+                DbJob::AssistantLive,
+                async {
+                    for _ in 0..3 {
+                        let event = tokio::time::timeout(Duration::from_secs(10), stream.next())
+                            .await
+                            .unwrap()
+                            .unwrap()
+                            .unwrap();
+                        assert_eq!(
+                            event.document_key.unwrap().get_str("_id").unwrap(),
+                            "barrier"
+                        );
+                    }
+                },
+                3,
+            )
+            .await;
+        }
+        db.drop().await.unwrap();
     }
 
     #[tokio::test]

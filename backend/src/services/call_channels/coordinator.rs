@@ -5,6 +5,7 @@ use super::{
     protocol::{self, Ingress, RelayFrame},
     session,
 };
+use crate::services::job_health::mongo::DbJob;
 use crate::{
     AppState,
     errors::{AppError, AppResult},
@@ -1287,7 +1288,8 @@ async fn close_inner(
     Ok(())
 }
 pub fn spawn_sweep(state: AppState) {
-    state.shutdown.clone().spawn_worker(async move {
+    let shutdown = state.shutdown.clone();
+    shutdown.spawn_recurring(DbJob::Calls, async move {
         let mut tick = tokio::time::interval(std::time::Duration::from_secs(15));
         loop {
             let Some(_work) = state.shutdown.tick(&mut tick).await else {

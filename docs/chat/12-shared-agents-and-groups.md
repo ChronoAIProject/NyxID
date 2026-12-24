@@ -524,6 +524,17 @@ must not give owners/managers a private-chat activity feed.
 | Group action cards | Group sees safe status and who must decide; exact account labels/arguments and decision controls are actor-only |
 | Hidden execution threads and credentials | Runtime only; no participant or agent-owner enumeration through ordinary history routes |
 
+The legacy retry sweep selects personal groups with waiting agents or
+followers and organization groups with pending requests. It joins distinct
+request group IDs before rotating the oldest checks across both kinds.
+Collaboration requests remain separate. Dispatch rechecks current authority.
+Startup builds additive partial indexes for the two selections in the
+background. Requests and retries can proceed during the build, and the
+previous hinted index stays available to older replicas. The live listener
+ignores a group update only when the sole change sets the rotation date
+`pending_checked_at`. Mixed changes, removals and replacements still wake
+the usual audience checks.
+
 New participants see the existing group transcript; the invitation/quick-add UI
 must state this before membership is changed. Former participants lose server
 access immediately. Previously read/exported content cannot be recalled. A

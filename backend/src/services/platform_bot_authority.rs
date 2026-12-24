@@ -49,6 +49,85 @@ impl PersonalRouteCheck {
     }
 }
 
+fn marked(bot: &Document) -> bool {
+    [
+        "platform_profile_id",
+        "platform_installation_id",
+        "platform_entry_version",
+        "platform_entry_pending",
+    ]
+    .iter()
+    .any(|field| bot.contains_key(*field))
+}
+
+/// Reservations are candidates for a fresh individual check, including
+/// paused and tombstoned profiles. Never authorize a route from this page.
+pub(crate) async fn reserved_on_page(
+    db: &mongodb::Database,
+    bots: &[Document],
+) -> AppResult<std::collections::HashSet<String>> {
+    use crate::models::{platform_bot_config, platform_installation};
+    use futures::TryStreamExt;
+    let mut reserved = std::collections::HashSet::new();
+    let mut installations = Vec::new();
+    let mut profiles = Vec::new();
+    let mut keys = Vec::new();
+    for bot in bots {
+        let id = bot
+            .get_str("_id")
+            .map_err(|e| AppError::Internal(e.to_string()))?;
+        let platform = bot.get_str("platform").unwrap_or("");
+        let remote = bot.get_str("platform_bot_id").unwrap_or("");
+        if marked(bot) {
+            reserved.insert(id.to_owned());
+            continue;
+        }
+        installations.push(installation_filter(id, platform, remote));
+        profiles.push(profile_filter(id, platform, remote));
+        keys.push((id, platform, remote));
+    }
+    if keys.is_empty() {
+        return Ok(reserved);
+    }
+    let installs: Vec<Document> = db
+        .collection(platform_installation::COLLECTION_NAME)
+        .find(doc! {"$or":installations})
+        .projection(doc! {"channel_bot_id":1,"telegram_bot_id":1})
+        .await?
+        .try_collect()
+        .await?;
+    let configs: Vec<Document> = db
+        .collection(platform_bot_config::COLLECTION_NAME)
+        .find(doc! {"$or":profiles})
+        .projection(doc! {"channel_bot_id":1,"manager_bot_id":1,"native_entry.identity":1})
+        .await?
+        .try_collect()
+        .await?;
+    for (id, platform, remote) in keys {
+        let telegram = matches!(platform, "telegram" | "telegram-new");
+        if installs.iter().any(|i| {
+            i.get_str("channel_bot_id") == Ok(id)
+                || (telegram && i.get_str("telegram_bot_id") == Ok(remote))
+        }) || configs.iter().any(|c| {
+            c.get_str("channel_bot_id") == Ok(id)
+                || if telegram {
+                    c.get_str("manager_bot_id") == Ok(remote)
+                        && matches!(c.get("native_entry"), None | Some(bson::Bson::Null))
+                } else {
+                    c.get_document("native_entry")
+                        .and_then(|e| e.get_document("identity"))
+                        .is_ok_and(|identity| {
+                            identity.get_str("platform") == Ok(platform)
+                                && identity.get_str("platform_bot_id") == Ok(remote)
+                        })
+                }
+        }) {
+            reserved.insert(id.to_owned());
+        }
+    }
+    Ok(reserved)
+}
+
 pub(crate) async fn read_personal_routes(
     db: &mongodb::Database,
     bot_id: &str,
@@ -65,15 +144,7 @@ pub(crate) async fn read_personal_routes(
     let Some(bot) = checked.bot.as_ref() else {
         return Ok(checked);
     };
-    if [
-        "platform_profile_id",
-        "platform_installation_id",
-        "platform_entry_version",
-        "platform_entry_pending",
-    ]
-    .iter()
-    .any(|field| bot.contains_key(*field))
-    {
+    if marked(bot) {
         return Ok(checked);
     }
     if db

@@ -290,6 +290,16 @@ async fn durable_wake_idle_selectors_each_use_one_indexed_read() {
     .await;
     engine::ensure_indexes(&db).await.unwrap();
     let state = crate::test_utils::test_app_state(db.clone());
+    let groups = crate::models::assistant_group::COLLECTION_NAME;
+    crate::services::job_health::mongo::page_tests::add(
+        &db,
+        groups,
+        (0..150).map(|i| doc! {"_id":i,"created_by_user_id":"owner"}),
+    )
+    .await;
+    super::super::assistant_group_service::index_pending_requests(&db)
+        .await
+        .unwrap();
     commands.lock().unwrap().clear();
     crate::handlers::nyxbot::process_watches(&state)
         .await
@@ -309,6 +319,19 @@ async fn durable_wake_idle_selectors_each_use_one_indexed_read() {
     let reads = std::mem::take(&mut *commands.lock().unwrap());
     assert_eq!(reads.len(), 4);
     for (name, command) in reads {
+        if name == "aggregate" {
+            let command = doc! {"aggregate":command.get_str("aggregate").unwrap(),
+            "pipeline":command.get_array("pipeline").unwrap().clone(),"cursor":{}};
+            let explained = db
+                .run_command(doc! {"explain":command,"verbosity":"queryPlanner"})
+                .await
+                .unwrap();
+            let plan = explained.to_string();
+            assert!(plan.contains("assistant_legacy_pending_requests"), "{plan}");
+            assert!(plan.contains("assistant_personal_pending_wakes"), "{plan}");
+            assert!(!plan.contains("COLLSCAN"), "{plan}");
+            continue;
+        }
         assert_eq!(name, "find");
         let mut find = doc! {"find":command.get_str("find").unwrap(),"filter":command.get_document("filter").unwrap().clone()};
         for field in ["sort", "hint", "limit"] {

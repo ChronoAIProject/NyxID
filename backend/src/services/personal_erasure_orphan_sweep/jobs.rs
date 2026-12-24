@@ -2,6 +2,7 @@
 //! checkpoint protocol as personal_erasure_service::worker. Candidate pages
 //! contain identifiers only; no document bodies enter the durable report.
 use super::*;
+use crate::services::job_health::mongo::DbJob;
 use mongodb::options::{ReadConcern, ReturnDocument, WriteConcern};
 
 pub const JOBS: &str = "personal_erasure_orphan_sweep_jobs";
@@ -1001,7 +1002,8 @@ pub async fn finish(db: &mongodb::Database, id: &str) -> AppResult<OrphanSweepRe
 
 /// Shutdown-aware worker; claim/checkpoint follow personal_erasure_service::worker.
 pub fn spawn_worker(state: crate::AppState) -> tokio::task::JoinHandle<()> {
-    state.shutdown.clone().spawn_worker(async move {
+    let shutdown = state.shutdown.clone();
+    shutdown.spawn_recurring(DbJob::PersonalErasure, async move {
         let mut timer = tokio::time::interval(std::time::Duration::from_secs(1));
         timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {

@@ -1,4 +1,5 @@
 use super::*;
+use crate::services::job_health::mongo::DbJob;
 use crate::{
     models::assistant_conversation::{EngineWorkerInstance, RestartSource, TeamRestartSource},
     services::assistant_turn_restart,
@@ -570,7 +571,7 @@ pub(crate) fn spawn(state: AppState) {
         crate::models::assistant_conversation::COLLECTION_NAME,
     );
     let shutdown = state.shutdown.clone();
-    state.shutdown.spawn_worker(async move {
+    state.shutdown.spawn_recurring(DbJob::TurnListener, async move {
         loop {
             let listen = async {
                 let mut stream = collection.watch().pipeline([doc!{"$match":{"$or":[{"updateDescription.updatedFields.active_turn.restart_offer":{"$exists":true}},{"operationType":{"$in":["replace","insert"]},"fullDocument.active_turn.restart_offer.due_at":{"$type":"date"}}]}}]).await?;
@@ -581,7 +582,7 @@ pub(crate) fn spawn(state: AppState) {
             tokio::select!{() = shutdown.intake_stopped() => return, () = tokio::time::sleep(Duration::from_secs(5)) => {}}
         }
     });
-    state.shutdown.clone().spawn_worker(async move {
+    state.shutdown.clone().spawn_recurring(DbJob::TurnRestart, async move {
         let worker = crate::services::assistant_engine_worker::instance();
         let mut interval = tokio::time::interval(Duration::from_secs(3));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);

@@ -1,6 +1,7 @@
 //! Background orchestration. The services own persistence; assistant and channel
 //! turns enter their existing owner-authorized handlers without HTTP loopback.
 use crate::models::trigger_run::RunOutcome;
+use crate::services::job_health::mongo::DbJob;
 use crate::{
     AppState,
     errors::{AppError, AppResult},
@@ -17,7 +18,8 @@ use chrono::{Duration, Utc};
 use mongodb::bson::{Document, doc};
 
 pub fn spawn(state: AppState) -> tokio::task::JoinHandle<()> {
-    state.shutdown.clone().spawn_worker(async move {
+    let shutdown = state.shutdown.clone();
+    shutdown.spawn_recurring(DbJob::Schedules, async move {
         let mut interval = tokio::time::interval(std::time::Duration::from_secs(1));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {

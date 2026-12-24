@@ -503,6 +503,7 @@ filters, replies, errors, IDs or credentials.
 | --- | --- | --- |
 | `nyxid_mongodb_command_duration_seconds{collection,command,outcome}` | Histogram | Driver send-to-reply time per completed attempt. Retries count separately. Network time is included. Server selection and connection checkout are separate. |
 | `nyxid_mongodb_commands_total{collection,command,outcome}` | Counter | Same count as the corresponding command histogram. |
+| `nyxid_background_mongodb_commands_total{worker,command}` | Counter | Completed background command attempts, including failures and retries. |
 | `nyxid_mongodb_connection_checkout_duration_seconds{outcome}` | Histogram | Time to acquire a connection or fail, including opening a new connection. |
 | `nyxid_mongodb_connection_checkout_failures_total` | Counter | Failed checkouts. |
 | `nyxid_mongodb_connections_in_use` | Gauge | Checked-out connections summed across monitored pools. |
@@ -515,7 +516,19 @@ The [fixed lists](../backend/src/services/job_health/mongo.rs) allow 20 collecti
 and 11 command labels including `other`. Unknown or missing values map to
 `other`, including commands without a namespace. Separate `getMore` when
 investigating latency because change streams can wait for new data.
-There are at most 440 command combinations (17 samples each) and 274 fixed
+
+The private listener also exports a subset of those attempts by
+[background worker](../backend/src/services/job_health/mongo/background.rs).
+The fixed enum permits at most 64 worker names. Related maintenance tasks
+share a name. Commands count once under the innermost worker, including in
+nested assistant phases. Tracked children inherit the worker unless they
+enter a more specific scope. Listener waits and the work they wake can have
+different labels. Foreground operations outside these scopes contribute
+only to the existing metrics. Scrapes read process counters from memory.
+The background family adds at most 704 series, with no collection or outcome
+label.
+
+For the original command families there are at most 440 command combinations (17 samples each) and 274 fixed
 samples. Time buckets in milliseconds are 1, 2, 5, 10, 15, 25, 50, 100, 200,
 500, 1000, 2500 and 5000, exported in seconds. Command count buckets are 0,
 1, 2, 4, 8, 16, 32, 64, 128, 256 and 512. All include `+Inf`.
