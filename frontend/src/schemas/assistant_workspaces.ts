@@ -1,9 +1,9 @@
 import { z } from "zod";
 
-const id = (prefix: string) => z.string().regex(new RegExp(`^${prefix}_[0-7][0-9a-hjkmnp-tv-z]{25}$`));
+export const id = (prefix: string) => z.string().regex(new RegExp(`^${prefix}_[0-7][0-9a-hjkmnp-tv-z]{25}$`));
 export const workspaceId = id("wsp");
 export const itemId = id("wrk");
-const actor = z.object({ type: z.string(), id: z.string().optional() });
+export const actor = z.object({ type: z.string(), id: z.string().optional() });
 const access = z.enum(["invite_only","members"]);
 export type Access = z.infer<typeof access>;
 export const memberId = id("mem");
@@ -54,7 +54,7 @@ export const workItem = z.object({
   id: itemId, key: z.string(), title: z.string(), goal: z.string(), status: z.string(),
   assignee: actor.nullish(), result, failure,
   originator: memberId.optional(), leader: actor.nullish(),
-  parent_id: itemId.nullish(), parent_open: z.boolean().nullish(),
+  root_id: itemId.nullish(), department_id: id("dep").nullish(), parent_id: itemId.nullish(), parent_open: z.boolean().nullish(),
   acceptance_criteria: z.array(z.string()), blocked_by: z.array(itemId),
   holds: z.array(z.string()), resume_run: id("run").nullish(),
   waiting_for: z.object({ type: z.string(), reason: z.string().nullish(), until: z.string().nullish() }).nullish(),

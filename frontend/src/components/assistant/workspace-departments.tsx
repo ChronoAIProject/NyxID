@@ -112,7 +112,7 @@ export function Departments(props: Props) {
   </section>;
 }
 
-function DepartmentDialog({ board, original, archive, departments, agents, who, close }: Props & Draft & { close: () => void }) {
+export function DepartmentDialog({ board, original, archive, departments, agents, who, close }: Props & Draft & { close: () => void }) {
   const submit = useWorkspaceChange(board);
   const current = departments.rows.find((row) => row.id === original?.id);
   const stale = (original && (current?.revision !== original.revision || current.state !== "active")) ||

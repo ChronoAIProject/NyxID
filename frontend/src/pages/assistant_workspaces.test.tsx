@@ -7,12 +7,13 @@ import { useAuthStore } from "@/stores/auth-store";
 import { captureWorkspaceInvite, clearWorkspaceInvite, workspaceLink } from "@/lib/workspace-invite";
 import { WorkspacesPage } from "./assistant_workspaces";
 
-const location = vi.hoisted(() => ({ workspace: "", item: "" } as { workspace?: string; item?: string }));
+const location = vi.hoisted(() => ({ workspace: "", item: "" } as { workspace?: string; item?: string; map?: "team" | "work"; tree?: true }));
 vi.mock("@tanstack/react-router", async (load) => ({
   ...await load<typeof import("@tanstack/react-router")>(),
   useSearch: () => location,
   useNavigate: () => vi.fn(),
-  Link: ({ children }: { children: ReactNode }) => <a>{children}</a>,
+  Link: ({ children, to, search }: { children: ReactNode; to: string; search?: Record<string, string> }) =>
+    <a href={to + "?" + new URLSearchParams(search)}>{children}</a>,
 }));
 
 const workspace = "wsp_00000000000000000000000000";
@@ -55,12 +56,12 @@ let response: number;
 let stream: ReadableStreamDefaultController<Uint8Array>;
 let signal: AbortSignal | null | undefined;
 
-function login(id: string, enabled = true) {
+function login(id: string, enabled = true, chat = false) {
   useAuthStore.setState({ user: {
     id, display_name: "Example", email: "reader@example.com", avatar_url: null,
     email_verified: true, mfa_enabled: false, is_admin: false, is_active: true,
     created_at: "2026-01-01T00:00:00Z",
-    capabilities: { billing_available: false, enabled_features: enabled ? ["assistant:workspaces"] : [] },
+    capabilities: { billing_available: false, enabled_features: enabled ? ["assistant:workspaces", ...(chat ? ["assistant:nyxagent-engine"] : [])] : [] },
   } });
 }
 
@@ -75,6 +76,8 @@ function event(name: string, data = "none") {
 beforeEach(() => {
   location.workspace = workspace;
   delete location.item;
+  delete location.map;
+  delete location.tree;
   login("first");
   seen.length = 0;
   keys.length = 0;
@@ -1221,4 +1224,186 @@ it.each(["create", "assign", "decide", "route"])("offers departments only for a 
   expect(dialog.getByText(/organization pays for its agents/)).toHaveTextContent("personal agent’s owner pays");
   await user.click(dialog.getByRole("button", { name: title }));
   await waitFor(() => expect(actions[0]).toMatchObject({ kind, assignee: second.id }));
+});
+
+const mapAgent = { ...agent, name: "Writer <script>bad()</script>", department_ids: [department.id, second.id],
+  department_count: 2, active_runs: 1, work: [{ ...entry, root_id: item }], capabilities: ["Writing"],
+  connected: true, chat: { agent: "local", kind: "specialist" } };
+const mapLead = { ...mapAgent, ...pixel, name: "Pixel", active_runs: 0, work: [], chat: null, asks: [{ kind: "review", count: 1 }] };
+const chief = { ...mapAgent, name: "Atlas", id: agent.id.slice(0, -1) + "4", department_ids: [], department_count: 0,
+  work: [], active_runs: 0, capabilities: [], chat: { agent: "chief", kind: "nyxbot" } };
+const mapTeam = { as_of: position, partial: false, coordinator: chief.id, agents: [chief, mapLead, mapAgent],
+  departments: [department, second].map(d => ({ ...d, leader: pixel.id, person: false })) };
+
+function mapResponses(fixture: (view: string, params: URLSearchParams) => unknown) {
+  const request = globalThis.__nyxidAssistantHttpMock!;
+  globalThis.__nyxidAssistantHttpMock = args => {
+    const params = new URL(args.endpoint, "http://localhost").searchParams;
+    const data = fixture(params.get("view") ?? "", params);
+    if (data === undefined) return request(args);
+    seen.push(args.endpoint);
+    return data instanceof Response ? data : Response.json(data);
+  };
+}
+
+it("shows only agents below the coordinator and opens owned chats and work from both departments", async () => {
+  login("first", true, true);
+  role = "viewer";
+  location.map = "team";
+  location.tree = true;
+  mapResponses(view => {
+    if (view === "team") return mapTeam;
+    if (view === "waits") return { items: [{ item, to: person, kind: "decision" }] };
+  });
+  show();
+  expect(await screen.findByText("Atlas")).toBeVisible();
+  expect(await screen.findByText("Waiting for you")).toBeVisible();
+  expect(screen.getAllByText("Also in Design")).toHaveLength(2);
+  expect(screen.getByText("Review requested")).toBeVisible();
+  expect(screen.getByText("Chat unavailable here").closest("a")).toBeNull();
+  expect(screen.getByText("Atlas").closest("article")?.querySelector("a")).toHaveAttribute("href", "/assistant?agent=chief");
+  expect(screen.getByText(mapAgent.name).closest("a")?.search).toContain("item=" + item);
+  expect(screen.getByText(entry.title).closest("a")?.search).toContain("map=work");
+  await userEvent.click(screen.getByRole("button", { name: /Design/ }));
+  expect(screen.getAllByText(mapAgent.name)).toHaveLength(2);
+  expect(screen.getAllByText("Also in Editorial")).toHaveLength(2);
+  expect(screen.queryByText("Taylor")).toBeNull();
+  expect(screen.queryByText(/Create department|Edit department|Assign work/)).toBeNull();
+  expect(document.querySelector("script")).toBeNull();
+  expect(seen.some(u => /view=(work_tree|agents|departments|runs)/.test(u))).toBe(false);
+  expect(actions).toEqual([]);
+});
+
+it("marks missing team pages, keeps the cursor after a failure and handles a live update without another stream", async () => {
+  location.map = "team";
+  let fail = true;
+  let connected = true;
+  mapResponses((view, params) => {
+    if (view === "team") {
+      if (!params.has("cursor")) return { ...mapTeam, agents: [chief], next_cursor: "more" };
+      if (fail) return Response.json({ error: "unavailable" }, { status: 503 });
+      return { ...mapTeam, departments: [], agents: [mapLead, { ...mapAgent, connected }] };
+    }
+  });
+  show();
+  expect(await screen.findByText(/map is incomplete/)).toBeVisible();
+  await userEvent.click(screen.getByRole("button", { name: "Load more" }));
+  expect(await screen.findByRole("alert")).toBeVisible();
+  expect(screen.getByText(/map is incomplete/)).toBeVisible();
+  fail = false;
+  await userEvent.click(screen.getByRole("button", { name: "Load more" }));
+  expect((await screen.findAllByText(mapAgent.name))[0]).toBeVisible();
+  expect(screen.queryByText(/map is incomplete/)).toBeNull();
+  expect(screen.queryByText("Chat")).toBeNull();
+  connected = false;
+  act(() => event("changed", next));
+  expect((await screen.findAllByText("Disconnected"))[0]).toBeVisible();
+  expect(seen.filter(u => u.includes("/events?"))).toHaveLength(1);
+  act(() => event("refused"));
+  expect(await screen.findByRole("alert")).toHaveTextContent(/don’t have access/);
+  expect(screen.queryByText("Atlas")).toBeNull();
+});
+
+it("shows the goal from a child, hidden outside blockers, named waits and historical people without graph actions", async () => {
+  role = "viewer";
+  const child = item.slice(0, -1) + "4";
+  const outside = item.slice(0, -1) + "9";
+  location.map = "work";
+  location.item = child;
+  location.tree = true;
+  const root = { ...entry, asks: [], handoffs: 0, holder: editor, assignee: person };
+  mapResponses(view => view === "work_tree" ? { as_of: position, partial: false, left_out: 1,
+    root_id: item, agents: [mapAgent, mapLead], outside: [{ id: outside }], items: [root,
+      { ...root, id: child, title: "<img> Draft", key: "PR-43", parent_id: item, assignee: editor, blocked_by: [outside],
+        asks: [{ kind: "review", to: lead }], handoffs: 2 }] } : undefined);
+  show();
+  expect(await screen.findByText(/Waiting for Pixel/)).toHaveTextContent(/Handoffs · 2/);
+  expect(screen.getByText(/map is incomplete/)).toBeVisible();
+  expect(screen.getByText(/Coordinator · Writer/)).toBeVisible();
+  expect(screen.getByText("Taylor")).toBeVisible();
+  expect(screen.getByText("<img> Draft").closest("a")?.search).toContain("item=" + child);
+  expect(screen.getByText("Details unavailable").closest("a")).toBeNull();
+  expect(document.body.textContent).not.toContain(outside);
+  expect(seen.some(u => u.includes("view=work_tree") && u.includes(child))).toBe(true);
+  expect(seen.some(u => /view=(team|waits|runs|questions)/.test(u))).toBe(false);
+  expect(actions).toEqual([]);
+});
+
+it.each(["owner", "viewer"])("shows a department-free team to a %s and gates the existing create form", async current => {
+  location.map = "team";
+  role = current;
+  mapResponses(view => view === "team" ? { ...mapTeam, coordinator: null, agents: [chief], departments: [] } : undefined);
+  show();
+  expect(await screen.findByText("No department")).toBeVisible();
+  expect(screen.getByText("Atlas")).toBeVisible();
+  const button = screen.queryByRole("button", { name: "Create department" });
+  if (current === "viewer") expect(button).toBeNull();
+  else {
+    await userEvent.click(button!);
+    expect(await screen.findByRole("dialog")).toBeVisible();
+  }
+  expect(actions).toEqual([]);
+});
+
+it("does not request a map snapshot on List or when Work has no goal", async () => {
+  show();
+  await screen.findByText(entry.title);
+  expect(seen.some(u => /view=(team|waits|work_tree)/.test(u))).toBe(false);
+  cleanup();
+  client.clear();
+  location.map = "work";
+  mapResponses(view => view === "work" ? { items: [], as_of: position } : undefined);
+  show();
+  expect(await screen.findByText("No work to show yet.")).toBeVisible();
+  expect(seen.some(u => /view=(team|waits|work_tree)/.test(u))).toBe(false);
+});
+
+it("labels a historical person lead without adding a person and marks a repeated page cursor", async () => {
+  location.map = "team";
+  const legacy = { ...mapTeam.departments[0], person: true, leader: null };
+  mapResponses((view, params) => view === "team" ? {
+    ...mapTeam, coordinator: null, agents: [], departments: params.has("cursor") ? [] : [legacy], next_cursor: "again",
+  } : undefined);
+  show();
+  expect(await screen.findByText("Lead · A person")).toBeVisible();
+  expect(screen.queryByText("Taylor")).toBeNull();
+  await userEvent.click(screen.getByRole("button", { name: "Load more" }));
+  await waitFor(() => expect(screen.queryByRole("button", { name: "Load more" })).toBeNull());
+  expect(screen.getByText(/map is incomplete/)).toBeVisible();
+  expect(seen.filter(u => u.includes("view=team"))).toHaveLength(2);
+});
+
+it("retries the missing board page in place and drops the whole map on a refused next page", async () => {
+  location.map = "team";
+  let error = 503;
+  mapResponses((view, params) => {
+    if (view === "team") return mapTeam;
+    if (view === "work") return params.has("cursor") ? Response.json({ error: error === 503 ? "unavailable" : "refused" }, { status: error })
+      : { items: [entry], as_of: position, next_cursor: "again" };
+  });
+  show();
+  expect(await screen.findByText("Atlas")).toBeVisible();
+  await userEvent.click(screen.getByRole("button", { name: "Load more" }));
+  expect(await screen.findByRole("alert")).toBeVisible();
+  expect(screen.getByText("Atlas")).toBeVisible();
+  error = 403;
+  await userEvent.click(screen.getByRole("button", { name: "Retry" }));
+  await waitFor(() => expect(screen.queryByText("Atlas")).toBeNull());
+  expect(seen.filter(u => u.includes("cursor=again"))).toHaveLength(2);
+  expect(seen.filter(u => u.includes("/events?"))).toHaveLength(1);
+});
+
+it("shows the actual holder on a department assignment and links only readable blockers", async () => {
+  location.map = "work";
+  departments = [department];
+  const outside = item.slice(0, -1) + "8";
+  mapResponses(view => view === "work_tree" ? { as_of: position, partial: false, left_out: 0,
+    root_id: item, agents: [mapLead], outside: [{ id: outside, title: "Confirm date", key: "QA-2", status: "queued" }],
+    items: [{ ...entry, status: "working", holder: lead, assignee: { type: "department", id: department.id },
+      department_id: department.id, blocked_by: [outside], asks: [{ kind: "decision", to: person }], handoffs: 1 }] } : undefined);
+  show();
+  expect(await screen.findByText("Pixel · Editorial")).toBeVisible();
+  expect(await screen.findByText(/Waiting for you/)).toHaveTextContent("Decision needed");
+  expect(screen.getByText("Confirm date").closest("a")?.search).toContain("item=" + outside);
+  expect(screen.queryByText(/map is incomplete/)).toBeNull();
 });
