@@ -14,8 +14,11 @@ them.
 nyxid-client = { git = "https://github.com/ChronoAIProject/NyxID", rev = "<full commit>" }
 ```
 
-Pin a full commit. The library has no release tags, and it is not on crates.io. It needs Rust 1.93 and
-a Tokio runtime, and it depends on no web framework.
+Pin a full commit of the branch
+[`nyxid-client`](https://github.com/ChronoAIProject/NyxID/commits/nyxid-client). It holds only this
+library, so Cargo downloads a few hundred kilobytes and not all of NyxID. A commit of any other branch
+works too. The library has no release tags, and it is not on crates.io. It needs Rust 1.93 and a Tokio
+runtime, and it depends on no web framework.
 
 One feature chooses the library that checks signatures: `aws-lc-rs`, the default, or `rust-crypto`.
 The build stops unless exactly one is on. If your server also uses `jsonwebtoken` 12, give it the same
@@ -84,3 +87,15 @@ Sessions, cookies, permissions and the storage of tokens belong to your server.
 answer that the library reads. NyxID's tests compare what NyxID signs and answers with these examples,
 and the library's tests read them. A change that breaks an example breaks every product that uses the
 library. [Its README](../crates/nyxid-client/contract/README.md) says how to make one.
+
+## Publish a change
+
+After a change to `crates/nyxid-client` is on `dev`, a maintainer adds it to the branch `nyxid-client`:
+
+```bash
+git fetch origin
+git push origin "$(git subtree split -q --prefix crates/nyxid-client origin/dev):refs/heads/nyxid-client"
+```
+
+The same history always gives the same commits, so this never needs a forced push. Commits that a
+product has pinned stay on the branch.
