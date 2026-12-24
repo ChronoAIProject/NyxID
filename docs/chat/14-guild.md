@@ -93,7 +93,8 @@ Each page makes one request. There is no privileged retry.
 - `usage` calls `getUsage` with `by` (workspace, root, department or agent)
   and inclusive UTC dates `from` and `to` spanning at most 92 days. Each
   breakdown is independent. A missing amount is private. Runs of unknown
-  cost and the start of counting qualify the reported spend.
+  cost qualify the reported spend, and so does a start of counting that is
+  later than both the first date and the workspace's creation.
 - `period_use` calls `getPeriodUse` for the workspace and deployment,
   optionally including one `department`. Current rolling run and spend
   meters include their duration, ceiling, visible use and remaining room,
