@@ -12,8 +12,8 @@ use crate::{
     },
 };
 
-fn channel_filter(bot: &str) -> Document {
-    doc! {"channel_bot_id":bot,"status":{"$in":["active","pending"]}}
+fn channel_filter(bot: impl Into<bson::Bson>) -> Document {
+    doc! {"channel_bot_id":bot.into(),"status":{"$in":["active","pending"]}}
 }
 
 fn channel_allows_relay(channel: &Document) -> bool {
@@ -27,13 +27,64 @@ fn channel_allows_relay(channel: &Document) -> bool {
             })
 }
 
-fn unresolved_release(bot: &str) -> Document {
+fn unresolved_release(bot: impl Into<bson::Bson>) -> Document {
     // A preserved or uncertain remote record may still own a connection.
     // Local transport=direct alone is insufficient after a failed remote DELETE.
-    doc! {"channel_bot_id":bot,"$or":[
+    doc! {"channel_bot_id":bot.into(),"$or":[
         {"state":{"$ne":"settled"}},
         {"resolution":{"$nin":crate::services::nyxbot_gateway_release_service::accepted_resolutions_bson()}}
     ]}
+}
+
+/// Rule out busy transports on the discovery page. The single-bot
+/// checks and database-time lease still guard socket acquisition.
+pub(super) async fn blocked_on_page(
+    db: &Database,
+    ids: &[&str],
+) -> AppResult<std::collections::HashSet<String>> {
+    use futures::TryStreamExt;
+    let mut blocked = std::collections::HashSet::new();
+    let mut channels = db.collection::<Document>(CHANNELS)
+        .find(channel_filter(doc!{"$in":ids}))
+        .projection(doc!{"channel_bot_id":1,"transport":1,"pending_agent_api_key_id":1,"gateway_setup_release_id":1})
+        .await?;
+    while let Some(channel) = channels.try_next().await? {
+        if !channel_allows_relay(&channel)
+            && let Ok(id) = channel.get_str("channel_bot_id")
+        {
+            blocked.insert(id.to_owned());
+        }
+    }
+    let filter = unresolved_release(doc! {"$in":ids});
+    let mut releases = db
+        .collection::<Document>(RELEASES)
+        .find(filter)
+        .projection(doc! {"channel_bot_id":1})
+        .await?;
+    while let Some(row) = releases.try_next().await? {
+        if let Ok(id) = row.get_str("channel_bot_id") {
+            blocked.insert(id.to_owned());
+        }
+    }
+    let names: Vec<_> = ids
+        .iter()
+        .map(|id| format!("{}{id}", super::SOCKET_LEASE_PREFIX))
+        .collect();
+    let mut leases = db
+        .collection::<Document>(LEASE_COLLECTION_NAME)
+        .find(doc! {"_id":{"$in":names},"$expr":{"$gt":["$expires_at","$$NOW"]}})
+        .projection(doc! {"_id":1})
+        .await?;
+    while let Some(row) = leases.try_next().await? {
+        if let Some(id) = row
+            .get_str("_id")
+            .ok()
+            .and_then(|id| id.strip_prefix(super::SOCKET_LEASE_PREFIX))
+        {
+            blocked.insert(id.to_owned());
+        }
+    }
+    Ok(blocked)
 }
 
 pub(crate) async fn relay_allowed(db: &Database, bot: &str) -> AppResult<bool> {

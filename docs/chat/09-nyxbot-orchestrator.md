@@ -640,7 +640,10 @@ bot of the owner, resolves the matching watches at once on whichever replica
 sees it first; the atomic claim keeps the others out. A new bot is linked as
 soon as it is saved, even while its webhook is still being verified. After a
 stream reopens, every consumer re-reads what it may have missed, and the
-15-second sweep remains the backstop.
+15-second sweep remains the backstop. It reads pending targets by kind for
+the oldest page of watches, stamps the whole page for rotation and resolves
+candidates through the same live checks and claims. An unreadable watch
+rotates with its page. A failed target lookup falls back to individual checks.
 
 Browsers get the same changes over `GET /assistant/nyxagent/live` (human-only,
 server-sent events, reopened by the client): frames carry only
@@ -909,6 +912,8 @@ target boundary and recovery contract.
   connection and atomically swaps the channel and existing route, revokes the
   provider and old route keys, and captures exact gateway cleanup responsibility.
   Remote release is attempted after that transaction commits.
+  The sweep reads the platform overrides together. A failed selection retries
+  per platform and defers both directions for any platform still unreadable.
   Both directions recheck the flag, org authority and active turns before the
   swap; a busy return retries after ten minutes. At most one move is attempted
   per sweep per replica, across both directions. Gateway private events retain

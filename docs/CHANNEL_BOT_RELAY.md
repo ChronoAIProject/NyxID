@@ -834,6 +834,10 @@ See [native status and retry](CHANNEL_EVENT_GATEWAY.md#discord-transport-and-pro
 Other relay bots (including a bot whose gateway enrollment is refused) need the
 separate, default-off **`channel:discord-gateway`** flag, resolved for the bot
 owner (global/user cohorts, including org-owned bot IDs).
+Discovery rotates through active bots in ID order. It reads owner flags,
+serving readiness, transport and release state and current socket leases for
+each page. A failed selection falls back to individual checks. Every candidate
+still passes live eligibility checks and acquires its database-time lease.
 NyxID opens a Discord socket **only for relay-transport bots**. No additional
 webhook is required for ordinary chat: the first authenticated Gateway message
 promotes a `pending_webhook` bot to `active`, fenced by the current bot identity,

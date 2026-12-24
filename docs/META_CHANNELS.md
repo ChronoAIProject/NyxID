@@ -273,6 +273,9 @@ verified and encrypted before adoption. Active Messenger subscriptions are read
 periodically; they are written only when missing or pending. A bounded separate
 worker claims due work atomically across replicas, processes at most 16 bots per
 pass with four concurrent jobs, and defers failures so other due rows progress.
+The worker checks for a due bot before attempting claims. A match or a failed
+read keeps the individual atomic checks. An empty result skips only bot claims,
+leaving grant reconciliation and session cleanup in place.
 It does not block the existing channel poll or billing cleanup.
 
 Disconnect disables local dispatch and sends first, then removes only that

@@ -1882,14 +1882,45 @@ pub async fn flag_enabled_people(
         .await?
         .try_collect()
         .await?;
-    let mut people = Vec::new();
-    for row in rows {
-        match (row.org_user_id.as_deref(), row.target_kind, row.target_key) {
-            (None, FlagTargetKind::User, Some(user_id)) => people.push(user_id),
-            _ => return Ok(None),
-        }
-    }
-    Ok(Some(people))
+    Ok(personal_targets(rows.iter()))
+}
+
+fn personal_targets<'a>(
+    rows: impl Iterator<Item = &'a FeatureFlagOverride>,
+) -> Option<Vec<String>> {
+    rows.map(
+        |row| match (&row.org_user_id, row.target_kind, &row.target_key) {
+            (None, FlagTargetKind::User, Some(id)) => Some(id.clone()),
+            _ => None,
+        },
+    )
+    .collect()
+}
+
+/// The transport sweep uses built-in definitions only. Preserve platform order
+/// and widen selection for any default, global or organization enablement.
+pub(crate) async fn gateway_targets(db: &mongodb::Database) -> AppResult<Vec<Option<Vec<String>>>> {
+    let keys: Vec<_> = NYXBOT_GATEWAY_FLAGS.iter().map(|&(_, key)| key).collect();
+    let rows: Vec<FeatureFlagOverride> = db
+        .collection(COLLECTION_NAME)
+        .find(doc! {"flag_key":{"$in":with_followed(&keys)},"definition_id":null,"enabled":true})
+        .batch_size(512)
+        .await?
+        .try_collect()
+        .await?;
+    keys.into_iter()
+        .map(|key| {
+            let definition =
+                find_flag(key).ok_or_else(|| AppError::Internal("Unknown gateway flag".into()))?;
+            let followed = followed_definition(key, None);
+            if definition.default_enabled || followed.is_some_and(|d| d.default_enabled) {
+                return Ok(None);
+            }
+            Ok(personal_targets(rows.iter().filter(|row| {
+                row.flag_key == key || followed.is_some_and(|d| d.key == row.flag_key)
+            })))
+        })
+        .collect()
 }
 
 /// Share one bounded rollout read across code-declared, default-off flags.
