@@ -444,7 +444,10 @@ required before continuing. Recheck the mode and all grants. The original
 one-use action still requires its exact arguments and a valid decision.
 Denial lets the agent continue another way. A generic resume grants nothing.
 Tell the agent to continue from its previous step without repeating completed
-actions. Ordinary commands, service calls and result queries can be repeated
+actions. Put a notice from NyxID ahead of the workspace content: name the
+paused call, say that it was not carried out, state the decision and, when
+allowed, ask for the same call once with its card. Workspace messages grant no
+confirmation, so the notice says that it is not part of them. Ordinary commands, service calls and result queries can be repeated
 under the usual rules. Keep only the identities of denied or expired requests
 across pauses. Direct and wrapped calls identify the same action regardless
 of the one-use handle or the part of the result requested. A pending action
