@@ -3565,6 +3565,20 @@ async fn ordinary_userinfo(
 #[derive(Deserialize)]
 pub struct DirectoryRequest {
     checks: Vec<crate::services::organization_directory::Check>,
+    #[serde(default, deserialize_with = "directory_people")]
+    people: Option<Vec<String>>,
+}
+
+fn directory_people<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<Vec<String>>, D::Error> {
+    Vec::deserialize(d).map(Some)
+}
+
+#[derive(Serialize)]
+struct PersonAnswer {
+    subject: String,
+    active: bool,
 }
 
 #[derive(Serialize)]
@@ -3644,24 +3658,41 @@ async fn directory_response(
         }
         Err(_) => return unavailable(),
     }
-    let Ok(Json(DirectoryRequest { checks })) = body else {
+    let Ok(Json(DirectoryRequest { checks, people })) = body else {
         return invalid();
     };
-    let roles = match crate::services::organization_directory::check(&state.db, &checks).await {
-        Ok(roles) => roles,
+    let answers = match crate::services::organization_directory::check(
+        &state.db,
+        &checks,
+        people.as_deref().unwrap_or_default(),
+    )
+    .await
+    {
+        Ok(answers) => answers,
         Err(AppError::BadRequest(_)) => return invalid(),
         Err(_) => return unavailable(),
     };
     let memberships: Vec<_> = checks
         .into_iter()
-        .zip(roles)
+        .zip(answers.roles)
         .map(|(check, role)| DirectoryAnswer {
             organization_id: check.organization_id,
             subject: check.subject,
             role: role.map(|r| r.as_str()),
         })
         .collect();
-    Json(serde_json::json!({"memberships":memberships})).into_response()
+    let mut result = serde_json::json!({"memberships":memberships});
+    if let Some(people) = people {
+        let rows: Vec<_> = people
+            .into_iter()
+            .map(|subject| PersonAnswer {
+                active: answers.active.contains(&subject),
+                subject,
+            })
+            .collect();
+        result["people"] = serde_json::json!(rows);
+    }
+    Json(result).into_response()
 }
 
 /// A read that failed says nothing about the token. "Inactive" would sign its owner out.
@@ -5201,6 +5232,15 @@ mod tests {
             credentials: &str,
             checks: Value,
         ) -> (StatusCode, Value) {
+            let (status, body) = directory_raw(state, credentials, json!({"checks":checks})).await;
+            (status, serde_json::from_slice(&body).unwrap())
+        }
+
+        async fn directory_raw(
+            state: &AppState,
+            credentials: &str,
+            request: Value,
+        ) -> (StatusCode, axum::body::Bytes) {
             use tower::ServiceExt;
             let auth = base64::engine::general_purpose::STANDARD.encode(credentials);
             let response = axum::Router::new()
@@ -5213,7 +5253,7 @@ mod tests {
                     axum::http::Request::post("/oauth/organization-memberships")
                         .header(header::AUTHORIZATION, format!("Basic {auth}"))
                         .header(header::CONTENT_TYPE, "application/json")
-                        .body(axum::body::Body::from(json!({"checks":checks}).to_string()))
+                        .body(axum::body::Body::from(request.to_string()))
                         .unwrap(),
                 )
                 .await
@@ -5226,7 +5266,109 @@ mod tests {
             let body = axum::body::to_bytes(response.into_body(), 65536)
                 .await
                 .unwrap();
-            (status, serde_json::from_slice(&body).unwrap())
+            (status, body)
+        }
+
+        #[tokio::test]
+        async fn directory_people_preserves_legacy_bytes_and_checks_live_accounts_in_order() {
+            let db = crate::test_utils::connect_transaction_test_database("directory_people").await;
+            let state = test_app_state(db.clone());
+            let secret = crate::crypto::token::generate_random_token();
+            let basic = format!("client:{secret}");
+            insert_public_client(&db, "client", BASE).await;
+            db.collection::<bson::Document>(OAUTH_CLIENTS).update_one(doc!{},doc!{"$set":{
+                "client_type":"confidential","client_secret_hash":crate::crypto::token::hash_token(&secret),
+                "organization_directory_enabled":true
+            }}).await.unwrap();
+            let call = |request| directory_raw(&state, &basic, request);
+            let users = db.collection::<bson::Document>(USERS);
+            users.insert_many([
+                doc!{"_id":"person","user_type":"person","is_active":true,"email":"private@example.test"},
+                doc!{"_id":"old","is_active":true},
+                doc!{"_id":"org","user_type":"org","is_active":true},
+                doc!{"_id":"disabled","user_type":"person","is_active":false},
+                doc!{"_id":"deleting","user_type":"person","is_active":true,"platform_personal_deleting":true},
+                doc!{"_id":"other","user_type":"other","is_active":true},
+            ]).await.unwrap();
+            db.collection::<bson::Document>(SERVICE_ACCOUNTS)
+                .insert_one(doc! {"_id":"service","is_active":true})
+                .await
+                .unwrap();
+            db.collection::<crate::models::org_membership::OrgMembership>(ORG_MEMBERSHIPS)
+                .insert_one(test_membership("org", "person", OrgRole::Viewer, None))
+                .await
+                .unwrap();
+            let pair = json!({"organization_id":"org","subject":"person"});
+            let role = json!({"organization_id":"org","subject":"person","role":"viewer"});
+            let (status, bytes) = call(json!({"checks":[pair]})).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(bytes, json!({"memberships":[role]}).to_string());
+            let (status, bytes) = call(json!({"checks":[pair,pair],
+                "people":["person","disabled","org","missing","deleting","service","other","old","person"]})).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(
+                serde_json::from_slice::<Value>(&bytes).unwrap(),
+                json!({
+                    "memberships":[role,role],"people":[
+                        {"subject":"person","active":true},{"subject":"disabled","active":false},
+                        {"subject":"org","active":false},{"subject":"missing","active":false},
+                        {"subject":"deleting","active":false},{"subject":"service","active":false},
+                        {"subject":"other","active":false},{"subject":"old","active":true},
+                        {"subject":"person","active":true}
+                    ]
+                })
+            );
+            let only = json!({"checks":[],"people":["person"]});
+            users.delete_one(doc! {"_id":"person"}).await.unwrap();
+            let (status, bytes) = call(only.clone()).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(
+                serde_json::from_slice::<Value>(&bytes).unwrap(),
+                json!({"memberships":[],"people":[{"subject":"person","active":false}]})
+            );
+            let (_, empty) = call(json!({"checks":[pair],"people":[]})).await;
+            assert_eq!(
+                serde_json::from_slice::<Value>(&empty).unwrap()["people"],
+                json!([])
+            );
+            for bad in [
+                json!({"people":["person"]}),
+                json!({"checks":[],"people":[]}),
+                json!({"checks":[pair],"people":null}),
+                json!({"checks":[],"people":["   "]}),
+                json!({"checks":[],"people":["é".repeat(65)]}),
+                json!({"checks":[pair],"people":vec!["person";100]}),
+            ] {
+                assert_eq!(call(bad).await.0, StatusCode::BAD_REQUEST);
+            }
+            let (status, bytes) =
+                call(json!({"checks":[pair],"people":vec!["é".repeat(64);99]})).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(
+                serde_json::from_slice::<Value>(&bytes).unwrap()["people"]
+                    .as_array()
+                    .unwrap()
+                    .len(),
+                99
+            );
+
+            // Fail only this database's people read, after successful client and rate checks.
+            users.drop().await.unwrap();
+            db.collection::<bson::Document>("broken")
+                .insert_one(doc! {"_id":"person","zero":0})
+                .await
+                .unwrap();
+            db.run_command(doc! {"create":USERS,"viewOn":"broken",
+            "pipeline":[{"$set":{"is_active":{"$divide":[1,"$zero"]}}}]})
+                .await
+                .unwrap();
+            let (status, bytes) = call(only).await;
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(
+                bytes,
+                json!({"error":"temporarily_unavailable"}).to_string()
+            );
+            db.drop().await.unwrap();
         }
 
         #[tokio::test]

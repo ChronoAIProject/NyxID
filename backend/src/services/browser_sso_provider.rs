@@ -266,10 +266,7 @@ fn account_generation(user: &Document) -> AppResult<i64> {
 }
 
 pub(super) fn active_person(id: &str) -> Document {
-    doc! {
-        "_id": id, "is_active": true, "platform_personal_deleting": {"$ne": true},
-        "$or": [{"user_type": "person"}, {"user_type": {"$exists": false}}]
-    }
+    super::auth_service::active_person_filter(id)
 }
 
 fn source_filter(id: &str, user: &str) -> Document {
