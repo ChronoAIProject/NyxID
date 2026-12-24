@@ -1056,7 +1056,14 @@ account inventory is:
 In a private personal NyxBot user turn, `create_key_request` (Sensitive) and
 `request_key_rotation` (Destructive) prepare an [owner-only issue request](../API_KEY_ISSUANCE.md#nyxbot-key-requests).
 Use the usual action card or automatic receipt. Resolve the requested
-personal connections and exact key version before asking. Report the
+personal connections and exact key version before asking. If unclear, ask
+which services the owner wants. Use `list_my_services` with `for_key: true`
+for eligible connections and add `service_id` for stable operation IDs.
+Pass `services` with one to eight distinct entries containing `id` and
+exactly one of `all_operations: true`, `read_only: true` or a nonempty
+`endpoint_ids` list. Legacy nonempty `allowed_service_ids` means all
+operations on those connections. Report any services in
+`excluded_no_known_reads`. Never widen unavailable read access. Report the
 pending step and give the returned link. Never ask for or display the key
 in chat. The tool result is evidence of preparation only. A specialist,
 guest, channel, shared or group chat, voice task, automation, invocation

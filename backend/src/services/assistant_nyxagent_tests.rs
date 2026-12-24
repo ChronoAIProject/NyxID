@@ -9452,6 +9452,8 @@ fn owner_tool_map_names_real_operations_and_limits_lookup() {
         "nyxid__list_agent_keys",
         "nyxid__get_agent_key_operations",
         "nyxid__create_key_request",
+        "Ask which services if unclear",
+        "Use read_only:true for reads and never widen access",
         "nyxid__request_key_rotation",
         "only the owner can issue and see the key once",
         "nyxid__list_my_services",

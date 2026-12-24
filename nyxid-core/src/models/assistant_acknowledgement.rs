@@ -181,6 +181,8 @@ pub struct ActionConfirmation {
     /// Server-derived immutable publication preview, retained with the card.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image_publication: Option<ImagePublicationReview>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_request: Option<KeyRequestReview>,
     /// `read`, `change`, `sensitive` or `destructive`.
     pub risk: String,
     /// The effective access mode for the acting agent; absent when only a
@@ -189,6 +191,23 @@ pub struct ActionConfirmation {
     pub access_mode: Option<super::assistant_settings::AccessMode>,
     /// `access_mode`, `webhook` or `policy`.
     pub reason: String,
+}
+
+/// Server-resolved labels for the existing action card. No credentials or key IDs.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeyRequestReview {
+    pub name: String,
+    pub services: Vec<KeyServiceReview>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeyServiceReview {
+    pub name: String,
+    pub slug: String,
+    pub all_operations: bool,
+    pub read_only: bool,
+    pub operations: Vec<String>,
+    pub has_known_operations: bool,
 }
 
 fn default_decider() -> String {

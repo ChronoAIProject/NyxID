@@ -312,6 +312,7 @@ async fn create_in_session(
         None,
         ApiKeyPurpose::PermissionBound,
         false,
+        Default::default(),
         Some(&mut *session),
     )
     .await?;

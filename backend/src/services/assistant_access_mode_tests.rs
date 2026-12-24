@@ -648,7 +648,7 @@ async fn every_changing_account_tool_has_a_card_summary() {
         (
             "create_key_request",
             json!({"name":"Reports","allowed_service_ids":[service]}),
-            "Prepare agent key 'Reports' for 90 days. Service access: summary-service.",
+            "Prepare agent key 'Reports' for 90 days. Service access: summary-service (all operations).",
         ),
         (
             "request_key_rotation",

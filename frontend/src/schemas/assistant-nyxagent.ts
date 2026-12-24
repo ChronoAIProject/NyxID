@@ -308,9 +308,23 @@ export const nyxAgentMessageSchema = z.object({
 export const nyxAgentAccessModeSchema = z.enum(["autopilot", "nyxmode", "ask_every_time"]);
 export type NyxAgentAccessMode = z.infer<typeof nyxAgentAccessModeSchema>;
 
+export const keyServiceReviewSchema = z.object({
+  name: z.string(),
+  slug: z.string().min(1),
+  all_operations: z.boolean(),
+  read_only: z.boolean(),
+  operations: z.array(z.string().min(1)).max(256),
+  has_known_operations: z.boolean(),
+});
+export type KeyServiceReview = z.infer<typeof keyServiceReviewSchema>;
+
 /** Why an action card was raised: its risk, the access mode that asked, and which policy. */
 export const nyxAgentActionConfirmationSchema = z.object({
   mandatory: z.literal("zoho_lark_archive").nullish().catch(undefined),
+  key_request: z.object({
+    name: z.string().min(1),
+    services: z.array(keyServiceReviewSchema).max(8),
+  }).nullish(),
   image_publication: z.object({
     draft_id: z.string().uuid(), company: z.string(), company_url: z.string().url().nullish(), caption: z.string(),
     attachment_id: z.string().uuid(), conversation_id: z.string(),

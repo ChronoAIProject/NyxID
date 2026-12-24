@@ -600,3 +600,44 @@ it("shows terminal states and live expiry for automation update cards", () => {
     vi.useRealTimers();
   }
 });
+
+it("shows each service and operation limit on the existing Auto card", async () => {
+  const decide = vi.fn().mockResolvedValue(undefined);
+  const service = { name: "Mail", slug: "mail", all_operations: false, read_only: true,
+    operations: ["List drafts"], has_known_operations: true };
+  const key = { name: "Reports", services: [
+    service,
+    { ...service, name: "Files", slug: "files", read_only: false, all_operations: true, operations: [] },
+    { ...service, name: "Posts", slug: "posts", read_only: false, operations: ["Publish post"] },
+    { ...service, name: "Archive", slug: "archive", has_known_operations: false, operations: [] },
+  ] };
+  render(<NyxAgentAcknowledgementCard acknowledgement={{
+    ...acknowledgement, kind: "action", tool_name: "nyxid__create_key_request",
+    confirmation: { risk: "sensitive", access_mode: "nyxmode", reason: "access_mode", key_request: key },
+  }} accessMode="nyxmode" deciding={false} onDecision={decide} />);
+  expect(screen.getByText("Prepare the Agent Key “Reports”?")).toBeVisible();
+  expect(screen.getByText("Mail")).toBeVisible();
+  expect(screen.getByText("Read only")).toBeVisible();
+  expect(screen.getByText("All operations")).toBeVisible();
+  expect(screen.getByText("Selected operations only")).toBeVisible();
+  expect(screen.getByText("Publish post")).toBeVisible();
+  expect(screen.getByText("No access")).toBeVisible();
+  expect(screen.getByText(/Read-only access is unavailable/)).toBeVisible();
+  fireEvent.click(screen.getByRole("button", { name: "Allow" }));
+  await waitFor(() => expect(decide).toHaveBeenCalledExactlyOnceWith("allow"));
+});
+
+it("shows a rotation by key name in the decision and receipt", () => {
+  const row: NyxAgentAcknowledgement = {
+    ...acknowledgement, kind: "action", tool_name: "nyxid__request_key_rotation", summary: "old-key",
+    confirmation: { risk: "destructive", reason: "access_mode", key_request: { name: "Reports", services: [] } },
+  };
+  const decide = vi.fn();
+  const view = render(<NyxAgentAcknowledgementCard acknowledgement={row} deciding={false} onDecision={decide} />);
+  expect(screen.getByText("Prepare a replacement for “Reports”?")).toBeVisible();
+  expect(screen.getByText(/disables the old key/)).toBeVisible();
+  expect(screen.queryByText(/old-key/)).toBeNull();
+  view.rerender(<NyxAgentAcknowledgementCard acknowledgement={{ ...row, status: "used" }} deciding={false} onDecision={decide} />);
+  expect(screen.getByRole("status")).toHaveTextContent("Reports");
+  expect(screen.queryByText(/old-key/)).toBeNull();
+});

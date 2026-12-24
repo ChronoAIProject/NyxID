@@ -37,9 +37,20 @@ exact finite expiries and the existing scope-plan digest contract.
 
 The [account tools](chat/08-nyxagent-engine.md#nyxid-account-tools) reserve
 one key UUID in a secret-free assistant action receipt. A new key uses
-`proxy`, a 90-day lifetime and up to eight exact active personal service
-IDs. Omitted services grant none. There is no node, automatic connection
-or allow-all grant. Rotation names one personal general key and its exact
+`proxy`, a 90-day lifetime and one to eight distinct, executable personal
+connections from the workspace grant catalog. Ask which services to include
+when unclear. Each connection requires all operations, a
+[read-only snapshot](AGENT_OPERATION_SCOPES.md#filter-or-save-read-only-operations)
+or selected published endpoint IDs. A service with no known reads is
+shown as excluded from a read-only request. Refuse a request with no
+usable grant before asking for approval. There is no node, automatic
+connection or allow-all-services grant.
+
+The existing action card or automatic receipt and the private page show the
+key name and access per connection. Both approval and issuance bind the
+resolved connection identities and compiled operation contracts. Recheck
+them before issuance and insert the key with its operation scopes in the
+same write. Rotation names one personal general key and its exact
 state version. It preserves the old policy and expiry and retires the
 predecessor when the owner issues its replacement. Managed chat keys and
 special-purpose keys are ineligible. The separate browser action
@@ -56,9 +67,10 @@ key list and rotate the key to get a new value. No cleartext key is stored
 in a request, URL, log, audit or chat. Pending request data expires and
 completion discards the draft. Completed receipts retain safe identities.
 
-Older replicas do not know the tools or owner routes and cannot execute
-a request. Roll out the owner page and routes before relying on the links.
-Existing creation, rotation and key authentication remain unchanged.
+Existing pending requests retain their original fingerprint and access,
+including older requests without services. A replica that drops the new
+selection cannot reproduce the request fingerprint and cannot issue it.
+Deploy the review UI and server together before relying on scoped requests.
 
 ## Client behavior
 

@@ -21,6 +21,9 @@ can already use. Scopes never confer service access; they only narrow it.
   Conversation keys (managed through their agent), scheduled-invocation keys and
   permission-bound keys cannot be scoped this way. Agent Key login children and
   relay tokens inherit the parent's live map; rotation copies it.
+  [NyxBot key requests](API_KEY_ISSUANCE.md#nyxbot-key-requests) use the same
+  compiler and read classification for initial scopes. The key's first write
+  includes the reviewed map at revision one for each restricted connection.
 
 Absence means the whole service; a present empty selection denies every
 operation. Removing and re-adding a grant must not silently discard a saved

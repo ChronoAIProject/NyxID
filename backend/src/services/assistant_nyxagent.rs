@@ -309,7 +309,7 @@ pub const SYSTEM_PROMPT: &str = concat!(
     "nyxid__set_service_enabled, nyx__discover_services, nyx__connect_service.\n",
     "- Agent keys: nyxid__list_agent_keys, nyxid__get_agent_key, nyxid__update_agent_key, ",
     "nyxid__delete_agent_key, nyxid__list_agent_key_bindings, nyxid__get_agent_key_operations. ",
-    "In private owner chat use nyxid__create_key_request (no grants by default) or nyxid__request_key_rotation. ",
+    "In private owner chat use nyxid__create_key_request or nyxid__request_key_rotation. Ask which services if unclear. Use read_only:true for reads and never widen access. ",
     "Give the returned link so only the owner can issue and see the key once. Preparation alone ",
     "does not create or replace a key.\n",
     "- Approvals: nyxid__list_pending_approvals, nyxid__list_approval_configs, ",
