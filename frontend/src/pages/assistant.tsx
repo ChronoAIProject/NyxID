@@ -230,7 +230,7 @@ function AssistantWorkspacePage({
 
   const title = workspaceTitles[view];
   const sidebar = (
-    <AssistantEngineSidebar engine="direct"
+    <AssistantEngineSidebar
       conversations={conversations}
       activeConversationId={undefined}
       activeView={workspaceActiveView(view)}
@@ -268,7 +268,6 @@ function NyxAgentWorkspacePage({ view }: { readonly view: WorkspaceView }) {
       contentTitle
       sidebar={
         <AssistantEngineSidebar
-          engine="nyxagent"
           conversations={[]}
           activeConversationId={undefined}
           activeView={workspaceActiveView(view)}

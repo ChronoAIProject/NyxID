@@ -9,7 +9,7 @@
   | Account | `/nyxbot/onboarding?step=account` |
   | Data source | `/nyxbot/onboarding?step=source` |
   | Channel | `/nyxbot/onboarding?step=channel` |
-  | Previously saved registration result | `/nyxbot/onboarding?step=success` |
+  | Legacy registration result | `/nyxbot/onboarding?step=success` (redirects to Channel) |
   | Legacy link URL | `/nyxbot/onboarding?step=link` (redirects to Channel) |
 
   Missing/invalid steps normalize to Account with history replacement. Page actions push the destination URL; guards and callback cleanup replace it. Browser Back/Forward and refresh use the same route state. No step is inferred from an internal view toggle.
@@ -22,8 +22,8 @@
 - A bare `/nyxbot/onboarding` visit starts at Account, including for signed-in users. All four sign-in methods remain visible; an existing session additionally offers **Continue as [account name]**. Account continuation and sign-in returns enter Data source. Explicit `step=source` stays there, even with existing authorization; Continue resumes Channel after checking real grants. Legacy `step=link` URLs replace to Channel, and Back follows Channel → Data source → Account while preserving the account session.
 - Google service OAuth returns target `step=source` for grant verification. Legacy Channel or step-less callbacks with `provider_status=success|error` or `status` also resolve through Data source. After verifying effective grants, callbacks advance to Channel and remove consumed callback flags; missing permissions/errors remain on Data source. Initial session/grant checks show a neutral loading screen. Unauthenticated downstream URLs replace with Account; Legacy Link URLs replace with Channel. A URL cannot supply a bot ID, session or completion claim. An explicit Source URL remains there when a pending grant becomes active, until Continue. Data consent is separate from identity sign-in, and OAuth is never initiated on mount.
 - Google list (`GET /keys`), catalog (`GET /catalog/api-google`) and stored connection (`GET /keys/{id}`) queries belong exclusively to Data source and unmount when leaving that step. Plain Channel URLs do not check Google permissions or redirect based on Google query errors; visiting Channel does not claim a Google grant.
-- **Connect channel** opens NyxID's native Telegram setup at `/channel-bots/connect/telegram`. That page owns credential handling, registration and connection status. The onboarding page does not collect tokens, request third-party authorization, or poll registration status.
-- Prior saved setup links can still display verified public bot information. No new registration starts on page load.
+- **Connect channel** opens native Telegram creation at `/channel-bots/connect/telegram-new?onboarding=nyxbot` when enabled. Existing bot owners can use `/channel-bots/connect/telegram?onboarding=nyxbot`. When only token setup is enabled, the primary action opens it and explains how to create a bot with BotFather. The platform catalog controls availability.
+- Native setup owns credentials and registration. For users with NyxBot enabled, **Continue to connection setup** opens **Channels → Available bots**. The owner selects the bot and agent and verifies the messaging account. Registration alone does not authorize replies or grant access to Google services. Direct setup and chat return links retain their own destinations.
 - English, Simplified Chinese, and Traditional Chinese use the shared frontend i18next instance, with onboarding resources in the separate `onboarding` namespace. The language preference is shared with Studio, NyxBot, and the landing page. See [MULTILINGUAL.md](MULTILINGUAL.md) for detection, persistence, and translation coverage. The existing theme store and theme application hook are reused. Inherited NyxID authentication panels keep their existing translations and behavior.
 
 ## Design Reference

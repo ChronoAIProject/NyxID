@@ -20,3 +20,30 @@ for (const id of ["chatc-old", "nyxid-chat-old"]) {
     expect(requests).toEqual([]);
   });
 }
+
+test("with both engines disabled the account menu and Studio remain reachable", async ({ page }) => {
+  await page.goto("/assistant?mock=1&nyxbot=0");
+  await expect(page.getByRole("heading", { name: "Chat unavailable here" })).toBeVisible();
+  await expect(page.getByRole("button", { name: "New chat", exact: true })).toHaveCount(0);
+  await page.getByRole("button", { name: "Account menu" }).click();
+  await expect(page.getByText("Log out", { exact: true })).toBeVisible();
+  await page.keyboard.press("Escape");
+  await page.getByRole("main").getByRole("link", { name: "Open Studio" }).click();
+  await expect(page).toHaveURL(/\/dashboard(?:[?#]|$)/);
+});
+
+test("Telegram onboarding opens the NyxBot connection picker without assigning a bot", async ({ page }) => {
+  await page.goto("/assistant?mock=1&nyxbot=1");
+  await expect(page.getByRole("button", { name: "Account menu" })).toBeVisible();
+  await page.evaluate(() => window.__nyxApp!.router.navigate({
+    to: "/nyxbot/onboarding", search: { step: "channel", channel: "telegram" },
+  }));
+  await page.getByRole("link", { name: "Connect channel" }).click();
+  await page.getByLabel("Bot token", { exact: true }).fill("demo-bot-token");
+  await page.getByLabel("Bot name", { exact: true }).fill("Onboarding helper");
+  await page.getByRole("button", { name: "Connect bot", exact: true }).click();
+  await page.getByRole("button", { name: "Continue to connection setup" }).click();
+  await expect(page).toHaveURL(/panel=nyxbot&panelTab=channels/);
+  const bots = page.getByRole("list", { name: "Channel bots you can connect" });
+  await expect(bots.getByRole("button", { name: "Connect Onboarding helper" })).toBeEnabled();
+});

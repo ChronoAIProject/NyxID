@@ -276,8 +276,9 @@ Direct conversations use `direct-*` IDs and live in memory only. Existing
 links never trigger a different engine or send any message automatically.
 
 Retired `nyxid-chat-*`, `chatc-*` and unrecognized IDs display **Chat unavailable
-here** without requesting a transcript. The page offers **New chat** when
-an engine is enabled and **Go to homepage** otherwise.
+here** without requesting a transcript. The sidebar and account menu stay
+available. The page offers **New chat** when an engine is enabled. With
+both engines disabled, **Open Studio** leads to `/dashboard`.
 
 ## 会话置顶 / Conversation pins
 

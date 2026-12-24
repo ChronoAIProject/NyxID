@@ -41,7 +41,6 @@ export function AssistantEngineSidebar({
   guestAgentId,
   ...props
 }: ComponentProps<typeof AssistantSidebar> & {
-  readonly engine: "direct" | "nyxagent";
   readonly guestAgentId?: string;
 }) {
   const { t } = useUiTranslation();
@@ -222,7 +221,7 @@ export function AssistantEngineSidebar({
             return;
           }
           // Let the owning page perform its route cleanup after successful deletion.
-          if (id === props.activeConversationId) props.onNewChat();
+          if (id === props.activeConversationId) props.onNewChat?.();
         }}
       />
       {inviteToken && nyxagentEnabled ? <GroupInviteDialog token={inviteToken} onClose={closeInvite} onJoined={(group) => {closeInvite(); goTo({ g: group.id });}} /> : null}

@@ -1164,7 +1164,7 @@ export function AssistantSidebar({
     | "sandboxes";
   readonly deletingId?: string;
   readonly notice?: string;
-  readonly onNewChat: () => void;
+  readonly onNewChat?: () => void;
   readonly onSelect: (conversationId: string) => void;
   readonly onDelete: (conversationId: string) => void | Promise<void>;
   readonly onRename?: (conversationId: string, title: string) => Promise<void>;
@@ -1298,7 +1298,7 @@ export function AssistantSidebar({
             {translateUi("New chat")}
           </button>
         ) : <div className="pt-1" />
-      ) : (
+      ) : onNewChat ? (
         <div className="pb-2.5">
           {/* No loading state: "New chat" is navigation only — it issues no
               requests. The conversation is allocated lazily by the first send. */}
@@ -1310,7 +1310,7 @@ export function AssistantSidebar({
           >
             <Plus />{translateUi("New chat")}</Button>
         </div>
-      )}
+      ) : null}
 
       <GroupLabel>{translateUi("Workspace")}</GroupLabel>
       <div className="flex flex-col">
@@ -1585,7 +1585,7 @@ function SidebarRail({
   onSelect,
 }: {
   readonly conversations: readonly Conversation[];
-  readonly onNewChat: () => void;
+  readonly onNewChat?: () => void;
   readonly agents?: SidebarAgents;
   readonly groups?: SidebarGroups;
   readonly activeView: "chat" | "learn" | "plugins" | "approvals" | "automations" | "machines" | "workspaces" | "sandboxes";
@@ -1656,7 +1656,7 @@ function SidebarRail({
           </RailItem>
           {agents ? <CreateAgentMenu agents={agents} onNewCrew={groups?.onNewGroup} compact /> : null}
           {agents ? <AgentsLoadState model={agents} compact /> : null}
-          {!agents ? (
+          {!agents && onNewChat ? (
             <>
               <RailItem label={translateUi("New chat")}>
                 <button data-icon-button="" type="button" aria-label={translateUi("New chat")} onClick={onNewChat} className={RAIL_BUTTON}><Plus className="h-4 w-4" /></button>

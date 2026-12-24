@@ -17635,6 +17635,63 @@ pub(crate) mod proxy_resolution_integration_tests {
     }
 
     #[tokio::test]
+    async fn admin_proxy_injects_identity_and_delegation_without_forwarding_authorization() {
+        let Some(db) = connect_test_database("proxy_admin_identity").await else {
+            eprintln!("skipping proxy integration test: no local MongoDB available");
+            return;
+        };
+        let app = Router::new().route(
+            "/status",
+            get(|headers: axum::http::HeaderMap| async move {
+                assert!(!headers.contains_key(axum::http::header::AUTHORIZATION));
+                for name in ["x-nyxid-identity-token", "x-nyxid-delegation-token"] {
+                    assert!(!headers[name].is_empty());
+                }
+                StatusCode::OK
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let user_id = Uuid::new_v4().to_string();
+        db.collection::<crate::models::user::User>(USERS)
+            .insert_one(test_user(&user_id, UserType::Person))
+            .await
+            .unwrap();
+        crate::test_utils::set_test_approval_preference(&db, &user_id, false).await;
+        let mut service = insert_platform_service(&db, "shared-identity", &base_url).await;
+        service.identity_propagation_mode = "jwt".to_string();
+        service.identity_jwt_audience = Some("urn:shared:api".to_string());
+        service.inject_delegation_token = true;
+        service.delegation_token_scope = "proxy:*".to_string();
+        db.collection::<crate::models::downstream_service::DownstreamService>(
+            crate::models::downstream_service::COLLECTION_NAME,
+        )
+        .replace_one(doc! { "_id": &service.id }, &service)
+        .await
+        .unwrap();
+
+        let mut request = proxy_request("/status");
+        request.headers_mut().insert(
+            axum::http::header::AUTHORIZATION,
+            HeaderValue::from_static("Bearer caller"),
+        );
+        let response = super::execute_admin_proxy(
+            &test_app_state(db),
+            &access_token_auth(&user_id),
+            &service.id,
+            "status",
+            request,
+            Vec::new().into(),
+            &mut String::new(),
+        )
+        .await
+        .expect("forward to the configured service");
+        server.abort();
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
     async fn assistant_deleted_scoped_command_routes_are_unroutable() {
         use crate::crypto::jwt::generate_access_token;
 

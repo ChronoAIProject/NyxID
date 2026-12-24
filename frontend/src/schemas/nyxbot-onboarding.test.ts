@@ -101,12 +101,9 @@ describe("Nyxbot authorization boundaries", () => {
     } as never);
     expect(readNyxbotProgress("a")).toEqual({
       channel: "telegram",
-      channelUrl: null,
       googleKeyId: "g",
-      botId: "b",
-      registrationId: "aevatar-b",
     });
-    expect(readNyxbotProgress("b").botId).toBeNull();
+    expect(readNyxbotProgress("b").channel).toBeNull();
     expect(sessionStorage.getItem("nyxbot-onboarding:a")).not.toContain(
       "secret",
     );

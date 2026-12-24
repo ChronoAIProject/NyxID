@@ -164,7 +164,7 @@ beforeEach(async () => {
     if (path === "/keys/google-1") return keys[0];
     if (path === "/catalog/api-google") return catalogResponse;
     if (path === "/public/config") return publicConfig;
-    if (path === "/channel-platforms") return { platforms: [] };
+    if (path === "/channel-platforms") return { platforms: [{ platform: "telegram", enabled: true }] };
     if (path === "/user-services") return { services: userServices };
     if (path.startsWith("/providers/google-provider/connect/oauth"))
       return {
@@ -775,7 +775,7 @@ describe("Nyxbot onboarding", () => {
     await toChannel();
     expect(screen.getByRole("radio", { name: /Telegram/ })).toBeChecked();
     expect(screen.getByRole("link", { name: "Connect channel" })).toHaveAttribute(
-      "href", "/channel-bots/connect/telegram",
+      "href", "/channel-bots/connect/telegram?onboarding=nyxbot",
     );
     expect(screen.queryByLabelText("Customer bot token")).not.toBeInTheDocument();
     expect(telegram).not.toHaveBeenCalled();
@@ -783,54 +783,31 @@ describe("Nyxbot onboarding", () => {
   });
 
   it.each(["en", "zh-CN", "zh-TW"])(
-    "restores the separate result URL in %s without submitting or fetching services",
+    "prefers native creation and keeps an existing-token link in %s",
     async (language) => {
       await nyxbotI18n.changeLanguage(language);
       const t = nyxbotI18n.getFixedT(null, "onboarding");
-      window.history.replaceState(null, "", "/nyxbot/onboarding?step=success");
-      sessionStorage.setItem(
-        "nyxbot-onboarding:owner",
-        JSON.stringify({
-          channel: "telegram",
-          botId: "business-bot",
-          registrationId: "old-registration",
-          channelUrl: "https://t.me/my_shop_bot",
-        }),
-      );
-      const first = await mount();
-      await screen.findByRole("heading", { name: t("channelConnectedTitle") });
-      first.unmount();
-      client.clear();
-      router.history.destroy();
+      get.mockResolvedValueOnce({ platforms: [
+        { platform: "telegram", enabled: true },
+        { platform: "telegram-new", enabled: true },
+      ] });
       await mount();
-      const link = await screen.findByRole("link", { name: t("openTelegram") });
-      expect(link).toHaveAttribute("href", "https://t.me/my_shop_bot");
-      expect(link).toHaveAttribute("rel", "noopener noreferrer");
-      expect(router.state.location.search.step).toBe("success");
-      expect(get).not.toHaveBeenCalled();
+      expect(await screen.findByRole("link", { name: t("connectChannel") }))
+        .toHaveAttribute("href", "/channel-bots/connect/telegram-new?onboarding=nyxbot");
+      expect(screen.getByRole("link", { name: t("telegramExisting") }))
+        .toHaveAttribute("href", "/channel-bots/connect/telegram?onboarding=nyxbot");
       expect(post).not.toHaveBeenCalled();
-      expect(telegram).not.toHaveBeenCalled();
-      await userEvent.click(
-        screen.getByRole("button", { name: t("connectAnotherBot") }),
-      );
-      expect(
-        await screen.findByRole("link", { name: t("connectChannel") }),
-      ).toHaveAttribute("href", "/channel-bots/connect/telegram");
-      expect(router.state.location.search.step).toBe("channel");
-      expect(
-        screen.queryByRole("link", { name: t("openTelegram") }),
-      ).not.toBeInTheDocument();
     },
   );
   it.each([
     {},
-    { botId: "old-bot" },
+    { botId: "old-bot", registrationId: "old-registration", channelUrl: "https://t.me/my_shop_bot" },
     {
       botId: "old-bot",
       registrationId: "old-registration",
       channelUrl: "https://example.com/other_bot",
     },
-  ])("returns an incomplete result URL to the form: %j", async (progress) => {
+  ])("redirects a retired result URL to channel selection: %j", async (progress) => {
     window.history.replaceState(
       null,
       "",
@@ -870,7 +847,7 @@ describe("Nyxbot onboarding", () => {
     expect(screen.getByRole("radio", { name: /WhatsApp/ })).not.toBeChecked();
     expect(
       screen.getByRole("link", { name: "Connect channel" }),
-    ).toHaveAttribute("href", "/channel-bots/connect/telegram");
+    ).toHaveAttribute("href", "/channel-bots/connect/telegram?onboarding=nyxbot");
   });
   it.each(["referral", "saved"])(
     "disables WhatsApp setup even with a %s preselection",

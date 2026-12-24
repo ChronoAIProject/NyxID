@@ -19,7 +19,7 @@ export function OrgGuestConversationPage({ id }: { readonly id: string }) {
   }
   return (
     <AssistantShell title={t("Guest conversation")} sidebar={
-      <AssistantEngineSidebar engine="nyxagent" conversations={[]} activeConversationId={id}
+      <AssistantEngineSidebar conversations={[]} activeConversationId={id}
         guestAgentId={pages?.[0]?.conversation.agent_id}
         onNewChat={() => go()} onSelect={go} onDelete={() => undefined} />
     }>

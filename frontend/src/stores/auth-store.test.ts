@@ -318,6 +318,7 @@ describe("login", () => {
 
 describe("logout", () => {
   it("clears all state after logout", async () => {
+    localStorage.setItem("nyxid.assistant.wirelog.v1", "old data");
     const apiMock = await getApiMock();
     apiMock.post.mockResolvedValueOnce(undefined);
 
@@ -343,6 +344,7 @@ describe("logout", () => {
     expect(useAssistantDraftStore.getState().drafts).toEqual({});
     expect(localStorage.getItem("nyxid.assistant_context")).toBeNull();
     expect(localStorage.getItem("nyxid.assistant_drafts")).toBeNull();
+    expect(localStorage.getItem("nyxid.assistant.wirelog.v1")).toBeNull();
   });
 
   it("clears state even if API call fails", async () => {

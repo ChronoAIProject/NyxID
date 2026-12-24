@@ -316,7 +316,7 @@ export function DirectAssistantChatPage() {
     ? `conv:${chat.session.conversationId}`
     : "screen:direct:assistant";
   const sidebar = (
-    <AssistantEngineSidebar engine="direct"
+    <AssistantEngineSidebar
       conversations={chat.conversations}
       activeConversationId={chat.session.conversationId}
       onNewChat={createNewChat}
@@ -705,7 +705,6 @@ function NyxAgentThreadPage() {
   const { deleteConversation, renameConversation } = chat;
   const sidebar = useMemo(() => (
     <AssistantEngineSidebar
-      engine="nyxagent"
       conversations={[]}
       activeConversationId={restricted ? undefined : selectedId}
       onNewChat={restricted ? () => navigateTo({}) : () => go()}

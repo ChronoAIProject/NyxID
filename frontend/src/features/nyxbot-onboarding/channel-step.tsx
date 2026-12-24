@@ -13,13 +13,6 @@ import {
 } from "./onboarding-shell";
 import { BrandIcon } from "./brand-icon";
 
-const CHANNEL_DEFAULTS: Record<NyxbotChannel, boolean> = {
-  telegram: true,
-  whatsapp: false,
-  messenger: false,
-  instagram: false,
-};
-
 export function ChannelStep({
   channel: preferredChannel,
   referral,
@@ -35,9 +28,18 @@ export function ChannelStep({
 }) {
   const { t } = useTranslation();
   const catalog = useChannelPlatforms();
-  const CHANNEL_AVAILABILITY = { ...CHANNEL_DEFAULTS, messenger: catalog.data?.platforms.some((p) => p.platform === "messenger" && p.enabled) ?? false, instagram: catalog.data?.platforms.some((p) => p.platform === "instagram" && p.enabled) ?? false };
+  const enabled = (id: string) =>
+    catalog.data?.platforms.some((platform) => platform.platform === id && platform.enabled) ?? false;
+  const createTelegram = enabled("telegram-new");
+  const tokenTelegram = enabled("telegram");
+  const available = {
+    telegram: createTelegram || tokenTelegram,
+    whatsapp: false,
+    messenger: enabled("messenger"),
+    instagram: enabled("instagram"),
+  };
   const channel =
-    preferredChannel && CHANNEL_AVAILABILITY[preferredChannel]
+    preferredChannel && available[preferredChannel]
       ? preferredChannel
       : null;
   const managed = useManagedOnboarding("whatsapp", channel === "whatsapp");
@@ -66,7 +68,7 @@ export function ChannelStep({
               {t("reviewCap")}
             </Button>
           ) : channel === "telegram" ? (
-            <Link className="nb-primary" to="/channel-bots/connect/$platform" params={{ platform: "telegram" }}>
+            <Link className="nb-primary" to="/channel-bots/connect/$platform" params={{ platform: createTelegram ? "telegram-new" : "telegram" }} search={{ onboarding: "nyxbot" }}>
               {t("connectChannel")}
             </Link>
           ) : !channel ? (
@@ -84,7 +86,7 @@ export function ChannelStep({
         {(["telegram", "whatsapp", "messenger", "instagram"] as const).map((option) => (
           <Label
             className={
-              CHANNEL_AVAILABILITY[option]
+              available[option]
                 ? "nb-tile"
                 : "nb-tile nb-tile-unavailable"
             }
@@ -95,7 +97,7 @@ export function ChannelStep({
               type="radio"
               name="channel"
               value={option}
-              disabled={!CHANNEL_AVAILABILITY[option]}
+              disabled={!available[option]}
               checked={channel === option}
               onChange={() => {
                 onSelect(option);
@@ -105,7 +107,7 @@ export function ChannelStep({
             <strong>{t(option)}</strong>
             <span>
               {t(
-                !CHANNEL_AVAILABILITY[option]
+                !available[option]
                   ? "comingSoon"
                   : channel === option
                     ? referral === option
@@ -122,7 +124,19 @@ export function ChannelStep({
         <Link className="nb-primary" to="/channel-bots/connect/$platform" params={{ platform: channel }}>{t("Set up customer inbox")}</Link>
       </OnboardingNotice>}
       {channel === "telegram" && (
-        <OnboardingNotice>{t("telegramSetup")}</OnboardingNotice>
+        <OnboardingNotice>
+          <p>{t(createTelegram ? "telegramSetup" : "telegramTokenSetup")}</p>
+          {createTelegram && tokenTelegram && (
+            <Link
+              className="underline"
+              to="/channel-bots/connect/$platform"
+              params={{ platform: "telegram" }}
+              search={{ onboarding: "nyxbot" }}
+            >
+              {t("telegramExisting")}
+            </Link>
+          )}
+        </OnboardingNotice>
       )}
       {channel === "whatsapp" && (
         <>

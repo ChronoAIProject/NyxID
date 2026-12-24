@@ -62,7 +62,6 @@ class PolicyInputs(unittest.TestCase):
         connect = spa.split("connect-src ", 1)[1].split('"', 1)[0].split()
         self.assertEqual(set(connect), {
             "'self'", "http://localhost:8080", "ws://localhost:8080",
-            "https://api.telegram.org",
             "https://www.facebook.com", "https://connect.facebook.net", "https://graph.facebook.com",
             "https://assets.unicorn.studio", "https://storage.googleapis.com/unicornstudio-production/",
             "https://oauth.telegram.org",

@@ -23,15 +23,7 @@ export type NyxbotChannel = "telegram" | "whatsapp" | "messenger" | "instagram";
 
 export const nyxbotProgressSchema = z.object({
   channel: z.enum(["telegram", "whatsapp", "messenger", "instagram"]).nullable().default(null),
-  channelUrl: z
-    .string()
-    .regex(/^https:\/\/t\.me\/[A-Za-z0-9_]{1,64}$/)
-    .nullable()
-    .catch(null)
-    .default(null),
   googleKeyId: z.string().max(128).nullable().default(null),
-  botId: z.string().max(128).nullable().default(null),
-  registrationId: z.string().max(128).nullable().default(null),
 });
 export type NyxbotProgress = z.infer<typeof nyxbotProgressSchema>;
 

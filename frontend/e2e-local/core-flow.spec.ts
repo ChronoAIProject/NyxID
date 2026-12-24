@@ -109,9 +109,9 @@ test("password login, custom service connection, persistent readback, deletion a
     await expect(page.locator("[data-composer-textbox]")).toBeVisible();
     await page.goto("/nyxbot/onboarding?step=channel&channel=telegram");
     const setup = page.getByRole("link", { name: "Connect channel", exact: true });
-    await expect(setup).toHaveAttribute("href", "/channel-bots/connect/telegram");
+    await expect(setup).toHaveAttribute("href", /^\/channel-bots\/connect\/telegram(?:-new)?\?onboarding=nyxbot$/);
     await setup.click();
-    await expect(page).toHaveURL(/\/channel-bots\/connect\/telegram(?:\?|$)/);
+    await expect(page).toHaveURL(/\/channel-bots\/connect\/telegram(?:-new)?\?onboarding=nyxbot/);
     await expect(page.getByRole("heading", { name: /Telegram/i }).first()).toBeVisible();
     page.off("request", observe);
     expect(retired).toEqual([]);

@@ -18,6 +18,11 @@ const MFA_REQUIRED_ERROR_CODE = 2002;
 let authCheckSequence = 0;
 
 function clearAccountLocalState(): void {
+  try {
+    localStorage.removeItem("nyxid.assistant.wirelog.v1");
+  } catch {
+    // Storage may be unavailable. Always finish clearing the account.
+  }
   useServiceCardView.setState({
     accountId: undefined,
     filters: undefined,
