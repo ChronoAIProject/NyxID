@@ -96,6 +96,8 @@ import ApiProductboardIcon from "./api-productboard";
 import ApiSentryIcon from "./api-sentry";
 import ApiShippoIcon from "./api-shippo";
 import ApiSquareIcon from "./api-square";
+import ApiStripeIcon from "./api-stripe";
+import ApiN8nIcon from "./api-n8n";
 import ApiTodoistIcon from "./api-todoist";
 import ApiZoomIcon from "./api-zoom";
 
@@ -172,6 +174,7 @@ export const SPEC_CATALOG_SLUGS = [
   "api-aurinko",
   "api-ifttt",
   "api-ifttt-mcp",
+  "api-stripe",
 
   // `MANAGED_OAUTH_PROVIDER_SEEDS`
   "api-airtable",
@@ -207,6 +210,7 @@ export const SPEC_CATALOG_SLUGS = [
 type Slug = (typeof SPEC_CATALOG_SLUGS)[number];
 export const CUSTOM_SERVICE_SLUGS = [
   "api-zoho-mail",
+  "api-n8n",
   "cma",
   "cmaeg",
   "cma-trigger-github-observer-staging",
@@ -283,7 +287,9 @@ const CATALOG_ICONS = {
   aurinko: ApiAurinkoIcon,
   "api-ifttt": ApiIftttIcon,
   "api-ifttt-mcp": ApiIftttMcpIcon,
+  "api-stripe": ApiStripeIcon,
   "api-zoho-mail": ApiZohoMailIcon,
+  "api-n8n": ApiN8nIcon,
 
   "api-airtable": ApiAirtableIcon,
   "api-asana": ApiAsanaIcon,
