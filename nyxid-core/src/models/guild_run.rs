@@ -71,6 +71,9 @@ pub struct Run {
     pub repeats: u32,
     #[serde(default)]
     pub earlier_usage: Vec<EarlierUsage>,
+    /// The claim delegates spend reporting to another service for the life of this run.
+    #[serde(default)]
+    pub external_spend_reporter: bool,
 }
 
 /// Local meter identity and the totals the workspace already counted.

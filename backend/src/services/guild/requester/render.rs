@@ -12,7 +12,7 @@ pub(super) async fn question(a: &Access, w: &WorkItem, id: &AskId) -> AppResult<
         .get_ask(&a.workspace, id)
         .await
         .map_err(|e| a.error(e))?;
-    if ask.id != *id || ask.work_item_id != w.id {
+    if ask.id != *id || ask.work_item_id.as_ref() != Some(&w.id) {
         return Err(invalid());
     }
     if ask.state != AskState::Open

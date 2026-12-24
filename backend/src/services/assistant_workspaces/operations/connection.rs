@@ -76,9 +76,11 @@ pub(super) async fn connect(state: &AppState, person: Person, ws: &WorkspaceId) 
             Some(ws),
             Some(Resource::Runtime(&runtime)),
         )?;
-        put.request = put.request.json(&PutConnection {
-            scopes: vec![Scope::AgentsManage, Scope::WorkPerform, Scope::WorkCreate],
-        });
+        put.request = put.request.json(&PutConnection::new(vec![
+            Scope::AgentsManage,
+            Scope::WorkPerform,
+            Scope::WorkCreate,
+        ]));
         let response = put.send(state, person).await?;
         let connected: Connection = parse(&response)?;
         if connected.runtime_id != runtime {

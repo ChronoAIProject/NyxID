@@ -147,6 +147,8 @@ cannot trigger another refresh. Offers project eligible candidates in the
 same transaction. A matching revoked or expired run loses authority even
 if a newer item revision exists. Earlier receipts without routing fields
 remain inert. Agent asks are recorded and generate a content-free warning.
+An ask for the coordinator can have no work item. Its subject is the ask
+ID and the receipt has no item route. A routing answer may name a department.
 Routing and review asks stay open for normal workspace escalation. No answer
 or claim is made on behalf of a person.
 
@@ -310,7 +312,11 @@ and root start limits. Restore already taken messages on a repeat only for
 the same worker and the exact earlier run and message IDs. Do not take them
 twice. Each attempt retains its own billing records. Compare
 finalized local usage with the earlier runs in the claim and report only
-any missing balance alongside usage for the new run. Never repeat a debit.
+any missing balance alongside usage for the new run. A missing spend amount
+is unknown. If a matched earlier run hides that amount or uses an external
+spend reporter, omit the prior balance chain. A claim naming a spend reporter
+delegates cost for the life of that run. Keep reporting token counts and
+send zero for the worker's share of spend. Never repeat a debit.
 
 An acknowledged permanent failure closes the item. Start again after such a
 failure is a new attempt with both automatic repeats available, even if the

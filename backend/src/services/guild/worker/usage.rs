@@ -44,6 +44,12 @@ pub(super) async fn earlier(
         }) else {
             continue;
         };
+        // Earlier reports can include balances from still older claims. If
+        // any baseline is hidden or externally reported, don't reconstruct
+        // that chain from local charges and risk reporting it twice.
+        let Some(spend_micros) = r.usage.spend_micros.filter(|_| r.spend_reporter.is_none()) else {
+            return Ok(vec![]);
+        };
         result.push(EarlierUsage {
             conversation_id: local.conversation_id,
             turn_id: local.turn_id,
@@ -51,7 +57,7 @@ pub(super) async fn earlier(
             created_at: local.created_at,
             input_tokens: r.usage.input_tokens,
             output_tokens: r.usage.output_tokens,
-            spend_micros: r.usage.spend_micros,
+            spend_micros,
         });
     }
     Ok(result)
@@ -147,7 +153,9 @@ async fn evidence(
                 .ok_or_else(invalid)?;
         }
     }
-    usage.spend_micros = micros(spend)?;
+    if !row.external_spend_reporter {
+        usage.spend_micros = micros(spend)?;
+    }
     for previous in &row.earlier_usage {
         usage.spend_micros = usage.spend_micros.saturating_sub(previous.spend_micros);
         usage.input_tokens = usage.input_tokens.saturating_sub(previous.input_tokens);
