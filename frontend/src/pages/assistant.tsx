@@ -234,7 +234,7 @@ function AssistantWorkspacePage({
       conversations={conversations}
       activeConversationId={undefined}
       activeView={workspaceActiveView(view)}
-      onNewChat={directEnabled ? createNewChat : undefined}
+      onNewChat={createNewChat}
       onSelect={selectConversation}
       onDelete={deleteConversation}
     />

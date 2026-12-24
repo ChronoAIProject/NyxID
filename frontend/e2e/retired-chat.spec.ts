@@ -37,6 +37,13 @@ test("with both engines disabled the account menu and Studio remain reachable", 
   await expect(page).toHaveURL(/\/dashboard(?:[?#]|$)/);
 });
 
+test("skill links hide New chat when both engines are disabled", async ({ page }) => {
+  await page.goto("/assistant?mock=1&nyxbot=0&skill=research");
+  await expect(page.getByText("Enable NyxBot to use this template.")).toBeVisible();
+  await expect(page.getByRole("button", { name: "Account menu" })).toBeVisible();
+  await expect(page.getByRole("button", { name: "New chat", exact: true })).toHaveCount(0);
+});
+
 test("Telegram onboarding opens the NyxBot connection picker without assigning a bot", async ({ page }) => {
   await page.goto("/assistant?mock=1&nyxbot=1");
   await expect(page.getByRole("button", { name: "Account menu" })).toBeVisible();

@@ -21,7 +21,7 @@ export function UnavailableChat() {
         <AssistantEngineSidebar
           conversations={[]}
           activeConversationId={undefined}
-          onNewChat={enabled ? () => void navigate({ to: "/assistant", search: { draft: true } }) : undefined}
+          onNewChat={() => void navigate({ to: "/assistant", search: { draft: true } })}
           onSelect={(c) => void navigate({ to: "/assistant", search: { c } })}
           onDelete={async () => undefined}
         />

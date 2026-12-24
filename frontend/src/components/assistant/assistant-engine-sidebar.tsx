@@ -199,6 +199,7 @@ export function AssistantEngineSidebar({
     <>
       <AssistantSidebar
         {...props}
+        onNewChat={nyxagentEnabled || directEnabled ? props.onNewChat : undefined}
         agents={agentsModel}
         groups={groupsModel}
         notice={props.notice ?? loadError}
