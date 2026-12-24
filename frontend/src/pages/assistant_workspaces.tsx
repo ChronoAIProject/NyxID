@@ -420,7 +420,7 @@ function BoardView({ board, work, item, initial, workspace, role, places, activi
               <h2 className="flex items-center gap-2 type-section-heading">
                 <Icon className="size-4 text-primary-text" />{label(status)}<span className={secondary}>{rows.length}</span>
               </h2>
-              {rows.map((entry) => <ItemLink key={entry.id} item={entry} board={board} who={who} />)}
+              {rows.map((entry) => <ItemLink key={entry.id} item={entry} board={board} picker={picker} />)}
             </section>;
           })}
           <More query={work} />
@@ -469,16 +469,25 @@ function stopReason(reason: string) {
   }
 }
 
-function waitFor(item: Item) {
+function waitFor(item: Item, picker: Picker) {
   const wait = item.waiting_for;
+  if (wait?.type === "authorization" && wait.reason === "Waiting for you") {
+    const agent = picker.agents.rows.find((a) => a.id === item.assignee?.id);
+    if (!agent || agent.runtime_id !== picker.runtime || agent.owner.type !== "member" || !agent.owner.id) {
+      return translateUi("Decision needed");
+    }
+    return agent.owner.id === picker.member
+      ? translateUi("Waiting for you")
+      : translateUi("Waiting for {{value1}}", { value1: picker.who(agent.owner) });
+  }
   return [wait && label(wait.type), wait?.reason && stopReason(wait.reason), wait?.until && date(wait.until), ...item.holds.map(label)].filter(Boolean).join(" · ");
 }
 
-function ItemLink({ board, item, who }: { board: Board; item: Item; who: Names }) {
+function ItemLink({ board, item, picker }: { board: Board; item: Item; picker: Picker }) {
   return <Link to={route} search={{ workspace: board.workspace, item: item.id }} className={`${row} hover:bg-overlay`}>
     <div className="min-w-0 flex-1">
       <div className="flex flex-wrap items-baseline gap-x-2"><span className={secondary}>{item.key}</span><span className="type-secondary-emphasis">{item.title}</span></div>
-      <p className={`mt-1 ${secondary}`}>{[who(item.assignee), waitFor(item)].filter(Boolean).join(" · ")}</p>
+      <p className={`mt-1 ${secondary}`}>{[picker.who(item.assignee), waitFor(item, picker)].filter(Boolean).join(" · ")}</p>
     </div><ChevronRight className="size-4 shrink-0 text-text-tertiary" />
   </Link>;
 }
@@ -553,7 +562,7 @@ function Detail({ board, id, picker, writable }: { board: Board; id: string; pic
         to={route} search={{ workspace: board.workspace, item: item.id, map: "work" }}>
         <Network className="size-4" />{translateUi("Show on map")}
       </Link>
-      {waitFor(item) && <p className="mt-2 type-secondary text-primary-text">{waitFor(item)}</p>}
+      {waitFor(item, picker) && <p className="mt-2 type-secondary text-primary-text">{waitFor(item, picker)}</p>}
       {canPlan && <div className="mt-3 flex flex-wrap gap-2">
         {canStart && <Change board={board} kind="start" target={id} restart={item.status === "failed"} picker={assign} current={item.assignee} />}
         {["queued", "backlog", "working"].includes(item.status) &&
@@ -593,7 +602,7 @@ function Detail({ board, id, picker, writable }: { board: Board; id: string; pic
       </div>
       <div className="min-w-0 space-y-6">
         <Section title={translateUi("Plan parts")} query={parts} empty={translateUi("No plan parts yet.")}>
-          {parts.rows.map((part) => <ItemLink key={part.id} item={part} board={board} who={who} />)}
+          {parts.rows.map((part) => <ItemLink key={part.id} item={part} board={board} picker={picker} />)}
         </Section>
         <Section title={translateUi("Runs")} query={runs} empty={translateUi("No runs yet.")}>
           {runs.rows.map((run) => <div key={run.id} className="space-y-1">

@@ -1,5 +1,6 @@
 //! A push creates a durable candidate. MongoDB leases serialize recovery,
 //! while only a confirmed Guild lease can authorize a model turn.
+pub(crate) mod authorization;
 mod input;
 mod recovery;
 mod remote;
@@ -43,10 +44,8 @@ pub(crate) use store::ensure_indexes;
 pub(super) use store::live;
 use store::{change, defer, end, jobs};
 use tokio::sync::broadcast;
-pub(crate) use turn::{
-    admit, authorize, bind_model, check_turn, confirmation, response_started, settled,
-};
-pub(super) use turn::{latch, lost};
+pub(super) use turn::lost;
+pub(crate) use turn::{admit, authorize, bind_model, check_turn, response_started, settled};
 
 #[async_trait::async_trait]
 pub(crate) trait Engine: Send + Sync {
@@ -100,6 +99,8 @@ async fn listen(db: &Database, wake: &Wake) -> AppResult<()> {
             {"ns.coll":crate::models::guild_link::COLLECTION_NAME,"updateDescription.updatedFields.phase":{"$type":"string"}},
             {"ns.coll":COLLECTION_NAME,"updateDescription.updatedFields.reason":{"$type":"string"}},
             {"ns.coll":COLLECTION_NAME,"updateDescription.updatedFields.phase":"settled"},
+            {"ns.coll":COLLECTION_NAME,"updateDescription.updatedFields.answered":true},
+            {"ns.coll":COLLECTION_NAME,"updateDescription.updatedFields.revoked":true},
             {"ns.coll":guild_share::COLLECTION_NAME,"updateDescription.updatedFields.status":{"$exists":true}},
             {"ns.coll":COLLECTION_NAME,"updateDescription.updatedFields.response_started":{"$type":"date"}}
         ]}},
@@ -255,6 +256,9 @@ async fn drive(
     engine: &dyn Engine,
     wake: &mut broadcast::Receiver<()>,
 ) -> AppResult<()> {
+    if row.phase == "waiting" {
+        return Box::pin(authorization::resume(state, db, &row)).await;
+    }
     if row.phase == "finishing" {
         return remote::finish(state, db, &row).await;
     }
@@ -272,6 +276,9 @@ async fn drive(
             || store::share(db, &row).await?.is_none()
         {
             return end(db, &row, "ineligible").await;
+        }
+        if !registration::capability_ready(db, super::MODES_READINESS).await? {
+            return defer(db, &row, limits::SYNC_SWEEP).await;
         }
         let directory = Directory::connect(state).await.map_err(|_| invalid())?;
         if !remote::eligible(db, &row, &directory).await? {
@@ -339,6 +346,24 @@ async fn execute(
             return turn::lost(db, &row).await;
         }
         let elapsed = Utc::now() - row.sent_at.ok_or_else(invalid)?.to_chrono();
+        if row.phase == "running"
+            && row.reason.as_deref() == Some(authorization::WAIT)
+            && !abandoned
+            && !cutoff
+            && let Some(left) = row.card_at.and_then(|at| {
+                (at.to_chrono() + chrono::TimeDelta::seconds(limits::CARD_SETTLE_SECONDS)
+                    - Utc::now())
+                .to_std()
+                .ok()
+            })
+        {
+            tokio::select! {
+                _=wake.recv()=>{},
+                _=tokio::time::sleep(left)=>{},
+                ()=state.shutdown.turn_offer_due()=>cutoff=true,
+            }
+            continue;
+        }
         let reason = if row.reason.is_some() {
             row.reason.as_deref()
         } else if elapsed >= chrono::TimeDelta::minutes(limits::RUN_MINUTES.into()) {

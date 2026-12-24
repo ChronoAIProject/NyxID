@@ -387,6 +387,8 @@ pub async fn retire_full_access_confirmations(
     let ordinary = doc! {
         "kind": "action", "decider": "user", "status": "pending",
         "machine_context": bson::Bson::Null,
+        // An outstanding server continuation still needs an explicit outcome.
+        "continuation_receipt_id": bson::Bson::Null,
         "confirmation.reason": {"$nin":["org_connection","delegation"]},
         "tool_name": {"$ne": super::zoho_lark_transfer::chat::TOOL},
         "confirmation.mandatory": {"$ne": bson::to_bson(&crate::models::assistant_acknowledgement::MandatoryConfirmation::ZohoLarkArchive).expect("closed confirmation kind")},
@@ -707,13 +709,14 @@ pub async fn confirmation_needed_with_org(
     org_instruction: OrgInstructionRequirement,
 ) -> AppResult<Gate> {
     let webhook = webhook_confirmation_required(chat, facts.read_only, facts.destructive);
-    if chat.guild.is_some()
-        && (webhook
+    if chat.workspace_report()
+        && (!facts.read_only
+            || webhook
             || policy_floor
             || facts.delegation
             || org_instruction == OrgInstructionRequirement::Required)
     {
-        super::guild::worker::confirmation(db, chat).await?;
+        return Err(AppError::ApprovalUnsupported);
     }
     let effective = if chat.guest
         || (facts.class == OwnerActionClass::Read
@@ -726,6 +729,18 @@ pub async fn confirmation_needed_with_org(
     } else {
         Some(effective_access_mode(db, chat).await?)
     };
+    // A mode change cannot convert the exact paused action into an
+    // unguarded write. Redeem the original decision through its usual gate.
+    if chat.guild.is_some() && !facts.read_only && super::guild::worker::authorization::retrying() {
+        return Ok(Gate::Ask(ConfirmationNeed {
+            org_instruction,
+            class: facts.class,
+            mode: effective,
+            webhook,
+            policy: policy_floor,
+            delegation: facts.delegation,
+        }));
+    }
     if effective == Some(crate::models::assistant_settings::AccessMode::Autopilot) {
         if facts.delegation || org_instruction == OrgInstructionRequirement::Required {
             return Ok(Gate::Ask(ConfirmationNeed {
@@ -1027,7 +1042,9 @@ async fn confirm_action_inner(
     on_invalid: InvalidCard,
     automation_update: Option<crate::models::assistant_acknowledgement::AutomationUpdateReview>,
 ) -> AppResult<Option<Value>> {
-    super::guild::worker::confirmation(db, chat).await?;
+    if chat.workspace_report() {
+        return Err(AppError::ApprovalUnsupported);
+    }
     if let Some(id) = args["acknowledgement_id"].as_str() {
         if let Some(expected) = automation_update.as_ref()
             && let Some(card) = db
@@ -1520,7 +1537,7 @@ impl ChatAuthority {
     /// the same transport-independent options as every other caller.
     pub(crate) fn approval_options(&self) -> super::approval_service::ApprovalOptions {
         super::approval_service::ApprovalOptions {
-            allow_request: !self.execution_voice_task && self.guild.is_none(),
+            allow_request: !self.execution_voice_task && !self.workspace_report(),
         }
     }
 
@@ -2198,9 +2215,7 @@ async fn chat_with_override(
         .map(|a| a.for_thread(&agent, &conversation))
         .transpose()?;
     let access = bound.as_ref();
-    let confirmation_policy = if conversation.guild_run_id.is_some() {
-        Some(crate::models::trigger_schedule::ConfirmationPolicy::Changes)
-    } else if let Some(work) = conversation
+    let confirmation_policy = if let Some(work) = conversation
         .active_turn
         .as_ref()
         .and_then(|t| t.automation_work.as_ref())
@@ -3324,7 +3339,9 @@ async fn prepare_request_candidate(
     confirmation: Option<crate::models::assistant_acknowledgement::ActionConfirmation>,
     automation_update: Option<crate::models::assistant_acknowledgement::AutomationUpdateReview>,
 ) -> AppResult<AssistantAcknowledgement> {
-    super::guild::worker::confirmation(db, chat).await?;
+    if chat.workspace_report() {
+        return Err(AppError::ApprovalUnsupported);
+    }
     if request.kind != "action" && !chat.is_orchestrator() && !chat.guest && !chat.involved() {
         use super::assistant_access_policy as policy;
         let area =
@@ -3733,6 +3750,15 @@ async fn request_candidate_inner(
             super::assistant_voice::await_confirmation(db, &existing, session).await?;
         }
         return Ok((existing, false));
+    }
+    if conversation.guild_run_id.is_some() {
+        if chat.guild.is_none() {
+            return Err(AppError::AssistantTurnRequired);
+        }
+        Box::pin(super::guild::worker::authorization::request(
+            db, session, chat, &mut row,
+        ))
+        .await?;
     }
     db.collection::<AssistantAcknowledgement>(ACKS)
         .insert_one(&row)
@@ -4644,7 +4670,7 @@ pub(crate) async fn decide_in_session(
     row.decided_at = Some(now);
     row.decided_by = Some(if by_nyxbot { "orchestrator" } else { "user" }.into());
     row.reason = reason.clone();
-    if allow && row.kind == "action" {
+    if allow && row.kind == "action" && target.guild_run_id.is_none() {
         row.expires_at = now + Duration::seconds(ACTION_SECONDS);
     }
     if target.collaboration.is_some() {
@@ -4653,7 +4679,14 @@ pub(crate) async fn decide_in_session(
         }
         super::collaboration_group_service::runtime::queue_decision(db, &target, session).await?;
     }
-    row.continuation_receipt_id = if target.collaboration.is_some() {
+    row.continuation_receipt_id = if target.guild_run_id.is_some() {
+        Some(
+            Box::pin(super::guild::worker::authorization::decide(
+                db, session, &target, &row,
+            ))
+            .await?,
+        )
+    } else if target.collaboration.is_some() {
         None
     } else if row.invocation_id.is_some() {
         Box::pin(super::assistant_invocation_service::decision_in_session(
@@ -4925,6 +4958,10 @@ async fn consume_action_with_reason(
                 doc! {"$set": {"status": "used", "activity_execution": bson::to_bson(&super::assistant_activity_decision::execution(&chat)).expect("execution metadata")}},
             ).session(&mut *session).await?;
             if result.modified_count == 1 {
+                if conversation.guild_run_id.is_some() {
+                    if chat.guild.is_none(){return Err(AppError::AssistantTurnRequired)}
+                    Box::pin(super::guild::worker::authorization::consume(&db,session,&chat,&id)).await?;
+                }
                 super::assistant_activity_decision::bind(&db, &chat, "acknowledgement", &id, true, Some(session)).await?;
             }
             Ok(result.modified_count == 1)
@@ -5012,6 +5049,15 @@ pub(crate) async fn consume_action_in_session(
         .session(&mut *session)
         .await?;
     if result.modified_count == 1 {
+        if conversation.guild_run_id.is_some() {
+            if chat.guild.is_none() {
+                return Err(AppError::AssistantTurnRequired);
+            }
+            Box::pin(super::guild::worker::authorization::consume(
+                db, session, chat, id,
+            ))
+            .await?;
+        }
         super::assistant_activity_decision::bind(
             db,
             chat,

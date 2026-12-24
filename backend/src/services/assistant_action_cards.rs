@@ -157,7 +157,9 @@ async fn sources(
         .await?;
     let mut names = HashMap::new();
     while let Some(thread) = threads.try_next().await? {
-        if visible(engine::authorize_thread_read(db, &thread).await)?.is_none() {
+        if thread.guild_run_id.is_none()
+            && visible(engine::authorize_thread_read(db, &thread).await)?.is_none()
+        {
             continue;
         }
         if let Some(group) = &thread.group_id {
@@ -208,6 +210,13 @@ pub(crate) async fn list(
         let Some((thread, agent)) = sources.get(&row.conversation_id) else {
             continue;
         };
+        if thread.guild_run_id.is_some()
+            && super::guild::worker::authorization::review(db, thread, &row.id)
+                .await?
+                .is_none()
+        {
+            continue;
+        }
         let status = match tab {
             Tab::Pending if thread.credential_api_key_id != row.api_key_id => continue,
             Tab::Pending => "pending",

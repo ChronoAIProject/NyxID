@@ -956,7 +956,10 @@ the decision inside its own turn, so the turn that requested the card ends befor
 the decision. A subagent's request is resumed by NyxID: the decision (by the
 orchestrator through `nyxid__decide_permission`, or by the user on the card in the
 subagent's thread) queues a `permission_decided` event and wakes the subagent with
-an event turn; the browser sends nothing. For user-decided cards in an
+an event turn; the browser sends nothing. A [workspace card](14-guild.md#permission-modes-and-waiting-for-a-person)
+has a server continuation receipt. Its exact review link shows only the
+owner's card, with no transcript. The worker resumes it after a new claim.
+For user-decided cards in an ordinary
 orchestrator's thread (action confirmations), a successful **Allow** resumes the
 assistant: when no turn is running, the browser sends a continuation turn with `acknowledgement_id` (`Approved: this
 chat may use <service>. Continue.`, `Approved: account management for this chat.

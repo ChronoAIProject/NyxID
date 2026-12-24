@@ -26,6 +26,7 @@ pub(super) const LEASE_SECONDS: u32 = 120;
 pub(super) const HEARTBEAT_SECONDS: u64 = 40;
 pub(super) const SAFETY_SECONDS: u64 = 5;
 pub(super) const MAX_WORKERS: usize = 16;
+pub(super) const CARD_SETTLE_SECONDS: i64 = 20;
 pub(super) const METER_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
 pub(super) const MAX_PENDING: usize = 200;
 pub(super) const CAPACITY_WAIT_SECONDS: i64 = 60;

@@ -202,19 +202,19 @@ pub(crate) async fn authority_with_access(
     resolve_key_authority(db, conversation, session, snapshot, turn_admission).await
 }
 
-/// Only a synthesis admission may resolve an idle execution key. The caller
-/// must consume the same settled round in this transaction before dispatch.
+/// Only a synthesis or authorization continuation may resolve an idle execution
+/// key. Admission consumes the checkpoint in this transaction before dispatch.
 pub(super) async fn synthesis_authority(
     db: &Database,
     conversation: &AssistantConversation,
     session: &mut ClientSession,
     claim: &super::guild::worker::ClaimInput,
 ) -> AppResult<KeyAuthority> {
-    if conversation.guild_run_id.as_ref() != Some(&claim.marker.run_id)
+    if conversation.guild_run_id.as_deref() != claim.prior_run()
+        || claim.prior_run().is_none()
         || conversation.active_turn.is_some()
         || !conversation.automation_thread
-        || claim.marker.round <= 0
-        || claim.children.is_empty()
+        || (claim.checkpoint.is_none() && claim.children.is_empty())
     {
         return Err(AppError::AssistantTurnRequired);
     }

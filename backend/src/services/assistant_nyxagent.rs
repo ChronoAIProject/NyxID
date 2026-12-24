@@ -3221,8 +3221,8 @@ async fn begin_owner_turn_with_handoff(
         Some(super::guild::Start::Return(_)) => return Err(AppError::AssistantTurnRequired),
         _ => None,
     };
-    let mut row = if let Some(claim) = worker.filter(|c| c.marker.round > 0) {
-        collection.find_one(doc!{"_id":&id,"user_id":user_id,"guild_run_id":&claim.marker.run_id,"active_turn":null})
+    let mut row = if let Some(claim) = worker.filter(|c| c.prior_run().is_some()) {
+        collection.find_one(doc!{"_id":&id,"user_id":user_id,"guild_run_id":claim.prior_run(),"active_turn":null})
             .session(&mut *session).await?.ok_or_else(not_found)?
     } else if start.conversation_id.is_some() {
         conversation_for_admission(db, session, user_id, &id).await?
@@ -3442,7 +3442,7 @@ async fn begin_owner_turn_with_handoff(
         row.guest_turn = start.guest;
     }
     // Refuses destroyed agents before any write.
-    let authority = if let Some(claim) = worker.filter(|c| c.marker.round > 0) {
+    let authority = if let Some(claim) = worker.filter(|c| c.prior_run().is_some()) {
         super::assistant_agent_credential_service::synthesis_authority(db, &row, session, claim)
             .await?
     } else {
@@ -3561,7 +3561,7 @@ async fn begin_owner_turn_with_handoff(
         if start.origin != TurnOrigin::Trigger
             || start.trigger.is_some()
             || start.guest
-            || (start.conversation_id.is_some() != (claim.marker.round > 0))
+            || (start.conversation_id.is_some() != claim.prior_run().is_some())
             || start.report_to.is_some()
             || start.automation_work.is_some()
             || row.agent_owner_id.is_some()
@@ -3577,7 +3577,7 @@ async fn begin_owner_turn_with_handoff(
             user_id,
             row.agent_id.as_deref().ok_or_else(not_found)?,
             claim,
-            &id,
+            &row,
             &turn_id,
         ))
         .await?;

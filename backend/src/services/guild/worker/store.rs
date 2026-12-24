@@ -113,6 +113,9 @@ pub(super) async fn defer(db: &Database, row: &Run, delay: Duration) -> AppResul
 }
 
 pub(super) async fn end(db: &Database, row: &Run, reason: &str) -> AppResult<()> {
+    if row.reason.as_deref() == Some(authorization::WAIT) {
+        authorization::retire(db, row).await?;
+    }
     let set = doc! {"active":false,"phase":"ended","reason":reason,"sealed":null,
     "expires_at":DateTime::from_chrono(Utc::now()+limits::RECEIPT_TTL),"lease_until":null,"due_at":null};
     if !row.has_children && row.round == 0 {

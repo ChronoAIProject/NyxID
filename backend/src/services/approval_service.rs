@@ -669,13 +669,10 @@ pub async fn evaluate_for_chat(
         api_key_id,
     )
     .await;
-    if let Some(chat) = chat.filter(|c| c.guild.is_some())
-        && matches!(
-            &outcome,
-            Err(AppError::ApprovalUnsupported) | Ok(ApprovalOutcome::NeedsApproval(_))
-        )
+    if chat.is_some_and(acks::ChatAuthority::workspace_report)
+        && matches!(&outcome, Ok(ApprovalOutcome::NeedsApproval(_)))
     {
-        super::guild::worker::confirmation(db, chat).await?;
+        return Err(AppError::ApprovalUnsupported);
     }
     let outcome = outcome?;
     super::assistant_model_observer::evaluated_policy(actor, service_id, &outcome).await?;

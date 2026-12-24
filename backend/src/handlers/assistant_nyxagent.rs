@@ -1378,6 +1378,40 @@ pub async fn history(
     if query.before_seq.is_some_and(|seq| seq <= 0) {
         return Err(AppError::BadRequest("Invalid before_seq".into()));
     }
+    if let Some(card) = query.card
+        && query.before_seq.is_none()
+        && let Some(mut thread) = state
+            .db
+            .collection::<crate::models::assistant_conversation::AssistantConversation>(
+                crate::models::assistant_conversation::COLLECTION_NAME,
+            )
+            .find_one(doc! {"_id":&id,"user_id":&user_id,"guild_run_id":{"$type":"string"}})
+            .await?
+    {
+        super::login_client_context::require_first_party_human(&auth)?;
+        let card = Box::pin(crate::services::guild::worker::authorization::review(
+            &state.db,
+            &thread,
+            &card.to_string(),
+        ))
+        .await?
+        .ok_or_else(|| AppError::NotFound("Card not found".into()))?;
+        thread.active_turn = None;
+        let mut conversation = ConversationResponse::from_row(thread, false);
+        conversation.message_count = 0;
+        conversation.pending_acknowledgements = u32::from(card.status == "pending");
+        conversation.project_model(&state.db, &user_id).await?;
+        return Ok(Json(HistoryResponse {
+            conversation,
+            acknowledgements: vec![card.into()],
+            messages: vec![],
+            cma_operations: vec![],
+            approval_history: vec![],
+            approvals: vec![],
+            waiting: vec![],
+            before_seq: None,
+        }));
+    }
     let (mut conversation, mut rows) =
         engine::history_page(&state.db, &user_id, &id, limit + 1, query.before_seq).await?;
     let more = rows.len() > limit as usize;
@@ -2196,6 +2230,7 @@ pub async fn decide_acknowledgement(
         .await?
     {
         if card.authored_skill.is_some()
+            || card.continuation_receipt_id.is_some()
             || card.machine_context.is_some()
             || acknowledgements::mandatory_confirmation(&card).is_some()
         {

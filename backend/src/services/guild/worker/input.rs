@@ -10,9 +10,18 @@ use serde_json::{Value, json};
 #[derive(Clone)]
 pub(crate) struct ClaimInput {
     pub marker: Execution,
+    pub checkpoint: Option<String>,
     pub guidance: Vec<String>,
     pub events: Vec<String>,
     pub children: Vec<requester::Batch>,
+}
+
+impl ClaimInput {
+    pub(crate) fn prior_run(&self) -> Option<&str> {
+        self.checkpoint
+            .as_deref()
+            .or_else(|| (self.marker.round > 0).then_some(self.marker.run_id.as_str()))
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -26,7 +35,7 @@ pub(super) fn briefing(b: &Briefing) -> Brief {
     let w = &b.work_item;
     Brief {
         work: json!({"title":w.title,"goal":w.goal,"criteria":w.acceptance_criteria,"input":w.input,
-        "creator":w.created_by,"related":b.related,"continuation":b.continuation,
+        "creator":w.created_by,"related":b.related,
         "department_guidance":b.department.as_ref().map(|d|&d.instructions)}),
         messages: b
             .guidance
@@ -228,12 +237,22 @@ pub(super) async fn start(
         }
     }
     brief.messages.sort_by(|a, b| a.id.cmp(&b.id));
-    let text = stage(row, brief.work, &brief.messages, &updates)?;
+    let mut text = stage(row, brief.work, &brief.messages, &updates)?;
+    let checkpoint = if row.resumed_card.is_some() {
+        text.insert_str(0, &authorization::context(db, row).await?);
+        if text.len() > limits::MAX_INPUT_BYTES {
+            return Err(invalid());
+        }
+        Some(row.checkpoint.clone().ok_or_else(invalid)?)
+    } else {
+        None
+    };
     let claim = ClaimInput {
+        checkpoint,
         marker: Execution {
             run_id: row.id.clone(),
             worker_epoch: row.epoch,
-            round: 0,
+            round: row.round,
             share_generation: row.generation,
         },
         children: vec![],

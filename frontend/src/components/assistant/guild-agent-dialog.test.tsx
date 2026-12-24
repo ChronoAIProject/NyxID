@@ -44,7 +44,7 @@ it("requires consent before sharing and starts a specialist with no tools", asyn
   const toggle = await screen.findByRole("switch");
   expect(toggle).not.toBeChecked();
   await user.click(toggle);
-  expect(screen.getByText(/Ask every time still requires a card/)).toBeVisible();
+  expect(screen.getByText(/uses its usual permission mode and pauses for your action cards/)).toBeVisible();
   expect(screen.getByText(/You pay for its runs/)).toBeVisible();
   expect(screen.getByRole("dialog")).not.toHaveTextContent(/guild/i);
   expect(screen.getByText(/The workspace keeps work history/)).toBeVisible();

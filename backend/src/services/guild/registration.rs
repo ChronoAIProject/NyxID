@@ -525,6 +525,10 @@ async fn apply(tx: &mut ClientSession, change: &Change<'_>) -> AppResult<()> {
             row.workspace_id.clone_from(&target.workspace_id);
             row.member_id.clone_from(&target.member_id);
         }
+        if row.desired {
+            super::worker::authorization::invalidate(db, tx, doc! {"user_id":owner,"agent_id":id})
+                .await?;
+        }
         row.generation += 1;
         row.desired = true;
         row.tools = target.tools;
@@ -555,10 +559,10 @@ async fn apply(tx: &mut ClientSession, change: &Change<'_>) -> AppResult<()> {
             "has_description":change.target.as_ref().is_some_and(|t|t.description.is_some()),
             "show_skills":change.target.as_ref().is_some_and(|t|t.show_skills),
             "show_model":change.target.as_ref().is_some_and(|t|t.show_model),
-            "shared":change.target.is_some(), "tools":tools, "policy_version":1,
+            "shared":change.target.is_some(), "tools":tools, "policy_version":2,
             "child_without_card":tools == Tools::ReadAndCreate, "same_owner_only":true,
             "held_parent_only":true, "creation_class":"change", "ask_every_time_wins":true,
-            "card_required_fails_run":true, "other_changes_floor":"changes",
+            "confirmation":"agent_mode", "card_required":"authorization_pause",
             "max_depth":limits::MAX_DEPTH, "max_children":limits::CHILDREN_PER_PARENT,
             "max_descendants":limits::DESCENDANTS_PER_ROOT, "starts_per_root":limits::STARTS_PER_ROOT,
             "starts_per_hour":limits::STARTS_PER_HOUR, "starts_per_day":limits::STARTS_PER_DAY,
@@ -584,6 +588,9 @@ pub(crate) async fn revoke_in_session(
     if let Some(id) = agent {
         filter.insert("agent_id", id);
     }
+    let mut pending = filter.clone();
+    pending.remove("desired");
+    super::worker::authorization::invalidate(db, tx, pending).await?;
     db.collection::<Share>(COLLECTION_NAME)
         .update_many(
             filter,

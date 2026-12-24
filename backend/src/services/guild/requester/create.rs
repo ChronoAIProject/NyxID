@@ -163,7 +163,6 @@ pub(crate) async fn reserve(
         .await?
             == AccessMode::AskEveryTime
         {
-            worker::latch(db, &run, "confirmation_required").await?;
             return Err(AppError::ApprovalUnsupported);
         }
         let depth = ancestry(&access, &link, &run).await?;
@@ -357,7 +356,6 @@ pub(super) async fn send(
         .await?
             == AccessMode::AskEveryTime
         {
-            worker::latch(db, &run, "confirmation_required").await?;
             return Err(invalid());
         }
         ancestry(&access, row, &run).await?;

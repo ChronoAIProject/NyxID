@@ -447,7 +447,7 @@ async fn lost_delivery_settles_once_and_never_replays_as_another_turn() {
             };
             gate("proxy.uuid").await.unwrap();
             assert!(gate("mcp").await.is_err());
-            assert!(worker::confirmation(&c.state.db, &auth).await.is_err());
+            assert!(!auth.approval_options().allow_request);
             c.state
                 .db
                 .collection::<Document>(assistant_conversation::COLLECTION_NAME)

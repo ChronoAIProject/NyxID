@@ -1,0 +1,511 @@
+//! An owner decision wakes the paused item. Only a fresh claim can consume it.
+use super::*;
+use crate::models::assistant_acknowledgement::{
+    AssistantAcknowledgement as Card, COLLECTION_NAME as ACKS,
+};
+use crate::services::{assistant_acknowledgement_service as acks, assistant_links::AssistantPage};
+use mongodb::ClientSession;
+
+pub(in crate::services::guild) const WAIT: &str = "authorization";
+
+/// A signed reassignment/closure or withdrawal wakes an idle checkpoint
+/// for cleanup. Do not replace the lease of a running settlement.
+pub(in crate::services::guild) async fn invalidate(
+    db: &Database,
+    tx: &mut ClientSession,
+    mut filter: Document,
+) -> AppResult<()> {
+    filter.extend(doc! {"reason":WAIT,"revoked":{"$ne":true}});
+    jobs(db)
+        .update_many(
+            filter,
+            vec![doc! {"$set":{
+                "revoked":true,
+                "phase":{"$cond":[{"$eq":["$phase","ended"]},"waiting","$phase"]},
+                "due_at":"$$NOW"
+            }}],
+        )
+        .session(tx)
+        .await?;
+    Ok(())
+}
+
+pub(super) async fn claim_refused(db: &Database, row: &Run) -> AppResult<()> {
+    // An old, delayed offer must not invalidate a newer authorization.
+    jobs(db)
+        .update_many(
+            doc! {
+                "workspace_id":&row.workspace_id,"runtime_id":&row.runtime_id,"item":&row.item,
+                "remote_id":&row.remote_id,"reason":WAIT,"sequence":{"$lt":row.sequence},
+                "phase":{"$in":["waiting","ended"]}
+            },
+            doc! {"$set":{"revoked":true,"phase":"waiting"},"$currentDate":{"due_at":true}},
+        )
+        .await?;
+    Ok(())
+}
+
+pub(super) async fn retire(db: &Database, row: &Run) -> AppResult<()> {
+    turn::cleanup(db, row).await?;
+    db.collection::<Card>(ACKS)
+        .update_one(
+            doc! {
+                "_id":&row.card,"user_id":&row.user_id,"continuation_receipt_id":&row.id,
+                "status":{"$in":["pending","allowed"]}
+            },
+            doc! {"$set":{"status":"expired","expiry_reason":"stale"}},
+        )
+        .await?;
+    Ok(())
+}
+
+pub(crate) async fn request(
+    db: &Database,
+    tx: &mut ClientSession,
+    chat: &acks::ChatAuthority,
+    card: &mut Card,
+) -> AppResult<()> {
+    let Some(super::super::Authority::Worker(m)) = &chat.guild else {
+        return Err(invalid());
+    };
+    let turn = chat.turn_id.as_deref().ok_or_else(invalid)?;
+    if card.decider != "user"
+        || card.creation_turn_id.as_deref() != Some(turn)
+        || !registration::capability_ready(db, super::super::MODES_READINESS).await?
+    {
+        return Err(AppError::ApprovalUnsupported);
+    }
+    // The run and card commit together. The reason also fences all further
+    // tool calls on this turn and prevents publication of a partial reply.
+    let mut filter = turn::execution(m, &chat.user_id, &chat.conversation_id, turn);
+    filter.extend(doc! {"agent_id":&chat.agent_id,"card":null});
+    let run = jobs(db)
+        .find_one_and_update(filter, doc! {"$set":{"card":&card.id,"reason":WAIT,
+            "pending_call":CALL.try_with(|c| c.identity.clone()).ok()},"$currentDate":{"card_at":true}})
+        .session(&mut *tx)
+        .await?
+        .ok_or_else(invalid)?;
+    if store::share(db, &run).await?.is_none() || store::revoked(db, &run).await? {
+        return Err(invalid());
+    }
+    card.continuation_receipt_id = Some(run.id);
+    // A worker can still be busy when the owner answers. Admission of
+    // the continuation starts the short action window.
+    card.expires_at = card.created_at + limits::RECEIPT_TTL;
+    Ok(())
+}
+
+pub(crate) async fn decide(
+    db: &Database,
+    tx: &mut ClientSession,
+    thread: &AssistantConversation,
+    card: &Card,
+) -> AppResult<String> {
+    let id = thread.guild_run_id.as_ref().ok_or_else(invalid)?;
+    if card.continuation_receipt_id.as_ref() != Some(id)
+        || card.api_key_id != thread.credential_api_key_id
+    {
+        return Err(invalid());
+    }
+    // A decision may win before pauseRun returns. Neither worker may
+    // overwrite the other's wake or steal its in-flight lease.
+    let row=jobs(db).find_one_and_update(doc!{
+        "_id":id,"user_id":&card.user_id,"agent_id":&thread.agent_id,
+        "conversation_id":&card.conversation_id,"turn_id":&card.creation_turn_id,
+        "reason":WAIT,"card":&card.id,"answered":{"$ne":true},"revoked":{"$ne":true},
+        "$or":[{"phase":"waiting"},{"$expr":{"$and":[{"$gt":["$remote_until","$$NOW"]},{"$gt":["$deadline","$$NOW"]}]}}],
+        "phase":{"$in":["running","settled","finishing","waiting"]}
+    },vec![doc!{"$set":{"answered":true,"due_at":{"$cond":[{"$eq":["$phase","waiting"]},"$$NOW","$due_at"]}}}])
+        .session(&mut *tx).await?.ok_or_else(invalid)?;
+    if store::share(db, &row).await?.is_none() || store::revoked(db, &row).await? {
+        return Err(invalid());
+    }
+    Ok(id.clone())
+}
+
+pub(super) fn pause(state: &AppState, row: &Run, usage: Option<Usage>) -> AppResult<Pause> {
+    row.card.as_ref().ok_or_else(invalid)?;
+    Ok(Pause {
+        until: WaitFor::Authorization {
+            reason: "Waiting for you".into(),
+            // The workspace may have other readers. The signed-in person's
+            // approvals list resolves the private review link locally.
+            url: Some(AssistantPage::Approvals.url(&state.config.frontend_url)),
+        },
+        continuation: Some(row.id.clone()),
+        usage,
+    })
+}
+
+pub(super) async fn parked(db: &Database, row: &Run) -> AppResult<()> {
+    let mut filter = store::local(row);
+    filter.extend(doc! {"phase":"finishing","reason":WAIT,"card":&row.card});
+    let result=jobs(db).update_one(filter,vec![doc!{"$set":{
+        "phase":"waiting","active":false,"lease_until":null,"sealed":null,
+        "due_at":{"$cond":[{"$or":["$answered","$revoked"]},"$$NOW",{"$add":["$$NOW",limits::RECEIPT_TTL.num_milliseconds()]}]}
+    }}]).await?;
+    if result.matched_count != 1 {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
+fn card_filter(prior: &Run) -> AppResult<Document> {
+    Ok(doc! {
+        "_id":prior.card.as_ref().ok_or_else(invalid)?,
+        "user_id":&prior.user_id,"conversation_id":&prior.conversation_id,
+        "creation_turn_id":&prior.turn_id,"requester_agent_id":&prior.agent_id,
+        "continuation_receipt_id":&prior.id,"decider":"user","decided_by":"user"
+    })
+}
+
+pub(super) async fn resume(state: &AppState, db: &Database, row: &Run) -> AppResult<()> {
+    if row.resume_sent
+        || !row.answered
+        || store::revoked(db, row).await?
+        || store::share(db, row).await?.is_none()
+    {
+        return turn::lost(db, row).await;
+    }
+    if !registration::capability_ready(db, super::super::MODES_READINESS).await? {
+        return defer(db, row, limits::SYNC_SWEEP).await;
+    }
+    let directory = Directory::connect(state).await.map_err(|_| invalid())?;
+    if !remote::eligible(db, row, &directory).await? {
+        return turn::lost(db, row).await;
+    }
+    let held = remote::held(row)?;
+    let item = WorkItemId::try_from(row.item.clone()).map_err(|_| invalid())?;
+    let body = Resume {
+        run_id: Some(held.run_id),
+        note: "The owner reviewed the request.".into(),
+    };
+    store::owned(db, row).await?;
+    match directory
+        .client
+        .resume_work_item(
+            &held.workspace_id,
+            &item,
+            &body,
+            &format!("decision-{}", row.id),
+        )
+        .await
+    {
+        Ok(work) if work.id == item && work.workspace_id == held.workspace_id => {}
+        Err(error) => {
+            directory.rejected(&error);
+            if let Some(wait) = remote::delay(&error) {
+                return defer(db, row, wait).await;
+            }
+            if remote::ends(&error) {
+                return turn::lost(db, row).await;
+            }
+            // A person can already have resumed the item. Only a matching
+            // new claim with our checkpoint can still use the decision.
+        }
+        _ => return Err(invalid()),
+    }
+    // Keep the checkpoint and any child links until admission. No polling.
+    change(
+        db,
+        row,
+        doc! {"lease_until":null,"phase":"waiting",
+        "due_at":DateTime::from_chrono(Utc::now()+limits::RECEIPT_TTL),"resume_sent":true},
+    )
+    .await?;
+    Ok(())
+}
+
+pub(super) async fn prepare(db: &Database, row: &Run, prior: &Run) -> AppResult<Run> {
+    let valid = prior.answered
+        && !prior.revoked
+        && prior.reason.as_deref() == Some(WAIT)
+        && prior.user_id == row.user_id
+        && prior.runtime_id == row.runtime_id
+        && prior.generation == row.generation
+        && prior.agent_id == row.agent_id
+        && prior.remote_id == row.remote_id
+        && prior.root == row.root
+        && row.checkpoint.as_ref() == Some(&prior.id);
+    if !valid {
+        return change(db, row, doc! {"reason":recovery::ACTIONS}).await;
+    }
+    change(
+        db,
+        row,
+        doc! {"conversation_id":&prior.conversation_id,"round":prior.round,
+        "resumed_card":&prior.card},
+    )
+    .await
+}
+
+pub(super) async fn context(db: &Database, row: &Run) -> AppResult<String> {
+    let prior = jobs(db)
+        .find_one(doc! {"_id":&row.checkpoint,"reason":WAIT,"answered":true,
+        "card":&row.resumed_card,"conversation_id":&row.conversation_id,"revoked":{"$ne":true}})
+        .await?
+        .ok_or_else(invalid)?;
+    let decision = db
+        .collection::<Card>(ACKS)
+        .find_one(card_filter(&prior)?)
+        .await?
+        .ok_or_else(invalid)?;
+    let allowed = decision.status == "allowed"
+        && decision.decided_by.as_deref() == Some("user")
+        && decision.expires_at > Utc::now();
+    let instruction = if allowed && decision.kind != "action" {
+        "The owner granted the requested access. Check that it is still available and continue under the normal permissions."
+    } else if allowed {
+        "The owner allowed the pending request. Retry only the exact pending action once with this acknowledgement_id if it still applies."
+    } else {
+        "The request was denied or expired. Do not retry it. Continue another way if possible."
+    };
+    Ok(format!(
+        "Continue the same workspace task from its last step. Do not repeat earlier actions. {instruction} Request {}. {}\n",
+        decision.id,
+        acks::decision_narration(allowed)
+    ))
+}
+
+// Consume the old checkpoint with admission. A failure rolls back both the
+// thread binding and any movement of undelivered child results.
+pub(super) async fn admit(
+    db: &Database,
+    tx: &mut ClientSession,
+    row: &Run,
+    conversation: &AssistantConversation,
+) -> AppResult<bool> {
+    let thread = &conversation.id;
+    let prior=jobs(db).find_one_and_update(doc!{
+        "_id":&row.checkpoint,"phase":{"$in":["ended","waiting"]},"reason":WAIT,
+        "answered":true,"revoked":{"$ne":true},"card":&row.resumed_card,"user_id":&row.user_id,
+        "generation":row.generation,"workspace_id":&row.workspace_id,"item":&row.item,"runtime_id":&row.runtime_id,
+        "remote_id":&row.remote_id,"agent_id":&row.agent_id,"conversation_id":thread,"fence":{"$lt":row.fence}
+    },doc!{"$set":{"reason":"continued","phase":"ended","lease_until":null,"due_at":null,
+        "expires_at":DateTime::from_chrono(Utc::now()+limits::RECEIPT_TTL)}}).session(&mut *tx).await?.ok_or_else(invalid)?;
+    let mut filter = card_filter(&prior)?;
+    filter.insert("api_key_id", &conversation.credential_api_key_id);
+    let cards = db.collection::<Card>(ACKS);
+    let decision = cards
+        .find_one(filter.clone())
+        .session(&mut *tx)
+        .await?
+        .ok_or_else(invalid)?;
+    let mut refused = prior.refused_calls;
+    // A new pause supersedes an unused one-turn authorization. Consumed
+    // actions have already cleared both fields and can be requested normally.
+    if let Some(unused) = prior.approved_call {
+        cards.update_one(doc!{
+            "_id":prior.resumed_card.as_ref().ok_or_else(invalid)?,
+            "user_id":&prior.user_id,"conversation_id":thread,"kind":"action","status":"allowed"
+        },doc!{"$set":{"status":"expired","expiry_reason":"stale"}}).session(&mut *tx).await?;
+        refused.push(unused);
+    }
+    let now = Utc::now();
+    let mut pending = None;
+    if decision.status == "allowed" && decision.expires_at > now {
+        if decision.kind == "action" {
+            filter.extend(doc!{"status":"allowed","kind":"action","expires_at":{"$gt":DateTime::from_chrono(now)}});
+            let expires =
+                DateTime::from_chrono(now + chrono::TimeDelta::seconds(acks::ACTION_SECONDS));
+            if cards
+                .update_one(filter, doc! {"$set":{"expires_at":expires}})
+                .session(&mut *tx)
+                .await?
+                .matched_count
+                != 1
+            {
+                return Err(invalid());
+            }
+            pending = prior.pending_call;
+        }
+    } else if matches!(decision.status.as_str(), "denied" | "expired" | "allowed") {
+        if let Some(identity) = prior.pending_call {
+            refused.push(identity);
+        }
+    } else {
+        return Err(invalid());
+    }
+    let mut child_turns = prior.child_turns;
+    if prior.has_children || prior.round > 0 {
+        child_turns.extend(prior.previous_turns);
+        child_turns.push(prior.turn_id.ok_or_else(invalid)?);
+    }
+    if jobs(db)
+        .update_one(
+            store::live(&row.id, row.epoch, row.generation),
+            doc! {"$set":{"refused_calls":&refused,"approved_call":pending,"child_turns":child_turns}},
+        )
+        .session(&mut *tx)
+        .await?
+        .matched_count
+        != 1
+    {
+        return Err(invalid());
+    }
+    if prior.has_children || prior.round > 0 {
+        db.collection::<Document>(crate::models::guild_link::COLLECTION_NAME)
+            .update_many(
+                doc! {"parent.run":&prior.id,"user_id":&row.user_id,"conversation_id":thread},
+                doc! {"$set":{"parent.run":&row.id}},
+            )
+            .session(&mut *tx)
+            .await?;
+    }
+    Ok(prior.has_children)
+}
+
+pub(crate) async fn consume(
+    db: &Database,
+    tx: &mut ClientSession,
+    chat: &acks::ChatAuthority,
+    id: &str,
+) -> AppResult<()> {
+    let Some(super::super::Authority::Worker(m)) = &chat.guild else {
+        return Err(invalid());
+    };
+    let mut filter = turn::execution(
+        m,
+        &chat.user_id,
+        &chat.conversation_id,
+        chat.turn_id.as_deref().ok_or_else(invalid)?,
+    );
+    filter.extend(doc! {"resumed_card":id,"agent_id":&chat.agent_id});
+    let run = jobs(db)
+        .find_one_and_update(
+            filter,
+            doc! {"$set":{"resumed_card":null,"approved_call":null}},
+        )
+        .session(&mut *tx)
+        .await?
+        .ok_or_else(invalid)?;
+    if store::share(db, &run).await?.is_none() || store::revoked(db, &run).await? {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
+/// The owner can review exactly this card, without reading work input, past
+/// messages, tool results or the execution key.
+pub(crate) async fn review(
+    db: &Database,
+    thread: &AssistantConversation,
+    id: &str,
+) -> AppResult<Option<Card>> {
+    if thread.guild_run_id.is_none() {
+        return Ok(None);
+    }
+    let Some(card) = db
+        .collection::<Card>(ACKS)
+        .find_one(doc! {
+            "_id":id,"user_id":&thread.user_id,"conversation_id":&thread.id,
+            "requester_agent_id":&thread.agent_id,"decider":"user"
+        })
+        .await?
+    else {
+        return Ok(None);
+    };
+    let Some(receipt) = &card.continuation_receipt_id else {
+        return Ok(None);
+    };
+    let mut filter = doc! {
+        "_id":receipt,"user_id":&thread.user_id,"agent_id":&thread.agent_id,
+        "conversation_id":&thread.id,"card":id,"turn_id":&card.creation_turn_id
+    };
+    // History proves the decision against its original receipt. It never
+    // authorizes a new decision or exposes the worker's transcript.
+    if card.decided_by.as_deref() == Some("user")
+        && matches!(
+            card.status.as_str(),
+            "allowed" | "used" | "denied" | "expired"
+        )
+    {
+        filter.insert("answered", true);
+        return Ok(jobs(db)
+            .clone_with_type::<Document>()
+            .find_one(filter)
+            .projection(doc! {"_id":1})
+            .await?
+            .map(|_| card));
+    }
+    if card.status != "pending"
+        || thread.guild_run_id.as_ref() != Some(receipt)
+        || card.api_key_id != thread.credential_api_key_id
+    {
+        return Ok(None);
+    }
+    filter.extend(doc! {"reason":WAIT,"revoked":{"$ne":true}});
+    let Some(row) = jobs(db).find_one(filter).await? else {
+        return Ok(None);
+    };
+    if store::share(db, &row).await?.is_none() || store::revoked(db, &row).await? {
+        return Ok(None);
+    }
+    Ok(Some(card))
+}
+
+// A call's digest is descriptive only. The card, checkpoint, share and
+// dispatch fences are all in storage. Direct and wrapped calls use the
+// same identity, excluding the one-use handle.
+pub(crate) struct Call {
+    identity: String,
+    retry: bool,
+}
+
+tokio::task_local! {
+    pub(crate) static CALL: Call;
+}
+
+pub(crate) fn retrying() -> bool {
+    CALL.try_with(|c| c.retry).unwrap_or(false)
+}
+
+/// Only a refused request or an outstanding decision constrains the call.
+/// Normal repeats use the same gates as chat and never write the run.
+pub(crate) async fn dispatch(
+    db: &Database,
+    chat: &acks::ChatAuthority,
+    identity: String,
+    card: Option<&str>,
+) -> AppResult<Call> {
+    let Some(super::super::Authority::Worker(m)) = &chat.guild else {
+        return Err(invalid());
+    };
+    let mut filter = turn::execution(
+        m,
+        &chat.user_id,
+        &chat.conversation_id,
+        chat.turn_id.as_deref().ok_or_else(invalid)?,
+    );
+    filter.extend(doc! {"agent_id":&chat.agent_id,"refused_calls":{"$ne":&identity}});
+    let refused = || {
+        AppError::Conflict(
+            "This workspace request was declined, expired or needs its original approval.".into(),
+        )
+    };
+    let row = jobs(db)
+        .clone_with_type::<Document>()
+        .find_one(filter)
+        .projection(doc! {"approved_call":1,"resumed_card":1})
+        .await?
+        .ok_or_else(refused)?;
+    let retry = row.get_str("approved_call").ok() == Some(identity.as_str());
+    if retry {
+        let id = row.get_str("resumed_card").map_err(|_| refused())?;
+        if card != Some(id)
+            || db
+                .collection::<Document>(ACKS)
+                .find_one(doc! {
+                    "_id":id,"user_id":&chat.user_id,"conversation_id":&chat.conversation_id,
+                    "api_key_id":&chat.api_key_id,"status":"allowed","decided_by":"user",
+                    "kind":"action","expires_at":{"$gt":DateTime::now()}
+                })
+                .projection(doc! {"_id":1})
+                .await?
+                .is_none()
+        {
+            return Err(refused());
+        }
+    }
+    Ok(Call { retry, identity })
+}
