@@ -14,13 +14,13 @@ pub(crate) struct Plan {
     pub organization_id: Option<String>,
     pub goal: String,
     pub coordinator: String,
-    pub(super) agents: Vec<Agent>,
-    pub(super) departments: Vec<Department>,
+    pub(in crate::services::assistant_workspaces) agents: Vec<Agent>,
+    pub(in crate::services::assistant_workspaces) departments: Vec<Department>,
 }
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct Department {
+pub(in crate::services::assistant_workspaces) struct Department {
     pub name: String,
     pub lead: String,
     pub agents: Vec<String>,
@@ -28,7 +28,7 @@ pub(super) struct Department {
 
 #[derive(Serialize, Deserialize, PartialEq, Eq, Clone, Copy)]
 #[serde(rename_all = "snake_case")]
-pub(super) enum Kind {
+pub(in crate::services::assistant_workspaces) enum Kind {
     Nyxbot,
     Specialist,
     NewSpecialist,
@@ -38,7 +38,7 @@ pub(super) enum Kind {
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct Agent {
+pub(in crate::services::assistant_workspaces) struct Agent {
     #[serde(rename = "ref")]
     pub reference: String,
     pub kind: Kind,
@@ -61,7 +61,7 @@ pub(super) struct Agent {
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct Service {
+pub(in crate::services::assistant_workspaces) struct Service {
     pub id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub endpoint_ids: Option<Vec<String>>,
@@ -73,6 +73,8 @@ pub(crate) struct Edit {
     pub version: i64,
     pub digest: String,
     pub plan: Plan,
+    #[serde(default)]
+    pub daily_starts: Option<u32>,
 }
 
 #[derive(Deserialize)]
@@ -104,7 +106,10 @@ fn distinct(items: &[String]) -> bool {
 }
 
 // Paths contain only schema labels and array indices, never input keys or values.
-pub(super) fn issue(path: impl Into<String>, reason: &'static str) -> Error {
+pub(in crate::services::assistant_workspaces) fn issue(
+    path: impl Into<String>,
+    reason: &'static str,
+) -> Error {
     Error::Plan {
         path: path.into(),
         reason,
@@ -113,6 +118,31 @@ pub(super) fn issue(path: impl Into<String>, reason: &'static str) -> Error {
 
 // Walk only the failed branch of the same schema used by native dispatch.
 pub(crate) fn invalid_shape(name: &str, args: &Value) -> Value {
+    let (path, reason) = shape_error(args, &tool_schema(name));
+    json!({"error":"invalid","path":path,"reason":reason})
+}
+
+// Parse the typed request first (including duplicate field rejection). Only
+// inspect a rejected document to locate a schema-owned label, never the
+// decoder message, an unknown key, or any supplied text.
+impl Edit {
+    pub(crate) fn parse(raw: &serde_json::value::RawValue) -> Result<Self> {
+        serde_json::from_str(raw.get()).map_err(|_| {
+            let value: Value = serde_json::from_str(raw.get()).unwrap_or_default();
+            let mut spec = tool_schema("revise_workspace");
+            let fields = &mut spec["properties"];
+            fields.as_object_mut().unwrap().remove("proposal_id");
+            fields["daily_starts"] = json!({"type":"integer","minimum":1,"maximum":100000});
+            fields["plan"]["properties"]["agents"]["items"]["properties"]["mode"]["enum"] =
+                json!(["nyxmode", "ask_every_time", "autopilot"]);
+            spec["required"] = json!(["version", "digest", "plan"]);
+            let (path, reason) = shape_error(&value, &spec);
+            issue(if path.is_empty() { "plan".into() } else { path }, reason)
+        })
+    }
+}
+
+fn shape_error(args: &Value, spec: &Value) -> (String, &'static str) {
     fn locate(value: &Value, spec: &Value, path: &str) -> (String, &'static str) {
         use crate::services::assistant_team_tools::matches_spec;
         let field = |key: &str| {
@@ -155,12 +185,15 @@ pub(crate) fn invalid_shape(name: &str, args: &Value) -> Value {
         }
         (path.into(), "invalid_value")
     }
-    let (path, reason) = locate(args, &tool_schema(name), "");
-    json!({"error":"invalid","path":path.strip_prefix("plan.").unwrap_or(&path),"reason":reason})
+    let (path, reason) = locate(args, spec, "");
+    (
+        path.strip_prefix("plan.").unwrap_or(&path).to_string(),
+        reason,
+    )
 }
 
 impl Plan {
-    pub(super) fn validate(&self, human: bool) -> Result<()> {
+    pub(in crate::services::assistant_workspaces) fn validate(&self, human: bool) -> Result<()> {
         if serde_json::to_vec(self).map_err(|_| Error::Invalid)?.len() > 65536 {
             return Err(issue("plan", "too_large"));
         }
@@ -241,6 +274,7 @@ impl Plan {
                         return Err(bad("name", "invalid_name"));
                     }
                 }
+                Kind::Connected if a.id.is_none() && a.name.is_none() => {}
                 _ => {
                     let id = a.id.as_deref().unwrap_or_default();
                     if a.name.is_some() {
@@ -356,4 +390,20 @@ pub(crate) fn tool_schema(name: &str) -> Value {
             json!(["proposal_id", "version", "digest", "plan"]),
         )
     }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Create {
+    pub version: i64,
+    pub digest: String,
+    pub confirm_coordinator: bool,
+    pub start_goal: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct JobRequest {
+    pub version: i64,
+    pub digest: String,
 }

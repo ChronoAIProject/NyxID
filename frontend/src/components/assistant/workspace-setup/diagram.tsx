@@ -56,6 +56,7 @@ function differences(card: Proposal, previous?: Proposal) {
     coordinator: t("Coordinator"), agents: t("Agents"),
   };
   const changes: string[] = [];
+  if (previous && previous.daily_starts !== card.daily_starts) changes.push(t("Daily limit"));
   for (const field of card.changes) {
     if (previous && field === "departments") {
       const count = changes.length;

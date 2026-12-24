@@ -29,4 +29,40 @@ pub struct Proposal {
     pub created_at: DateTime<Utc>,
     #[serde(with = "bson::serde_helpers::chrono_datetime_as_bson_datetime")]
     pub expires_at: DateTime<Utc>,
+    /// The immutable digest still covers the original expiry when TTL is extended.
+    #[serde(
+        default,
+        with = "super::bson_datetime::optional",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub draft_expires_at: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub creation: Option<Creation>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Creation {
+    pub nonce: String,
+    pub session_id: String,
+    pub start_goal: bool,
+    pub steps: Vec<Step>,
+    pub epoch: i64,
+    pub due_at: bson::DateTime,
+    pub paused: bool,
+    /// Terminal jobs leave the pending index, including owner stops.
+    pub complete: bool,
+    #[serde(default)]
+    pub stopped: bool,
+    pub notified: bool,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Step {
+    pub kind: String,
+    pub index: Option<i32>,
+    pub key: String,
+    pub attempted_at: Option<bson::DateTime>,
+    pub revision: Option<i64>,
+    pub result: Option<String>,
+    pub reason: Option<String>,
 }

@@ -452,7 +452,7 @@ or authority for blanket deletion.
 
 | Group | Ownership / action | Retained or shared state |
 | --- | --- | --- |
-| Workspace setup proposals | `workspace_proposals` uses the person's `user_id` with an owner-first `(user_id, _id)` index. | Erasure fences edits and decisions and removes the pointer and every encrypted revision. All expire after seven days. |
+| Workspace setup proposals | `workspace_proposals` uses the person's `user_id` with an owner-first `(user_id, _id)` index. | Erasure fences edits and decisions and removes the pointer and every encrypted revision. Drafts expire after seven days. Creation keeps the approved version and receipts through interruptions and for seven days after completion or an owner stop. |
 | Workspace requests | `guild_links` uses the person’s `user_id` with an owner-first `(user_id, _id)` index. | Erasure closes creation and removes private routes, sealed create requests and pending input. Terminal links expire after 90 days. |
 | Workspace runs | `guild_runs` uses the person’s `user_id` with an owner-first `(user_id, _id)` index. | Erasure closes work admission. Remove attempts and sealed retry bodies under the same barrier. Terminal attempts expire after 90 days. |
 | Workspace registration | `guild_shares` uses the person’s `user_id` with an owner-first `(user_id, _id)` index. | Disable or erasure revokes the choice in the account transaction. Local cleanup and orphan removal wait for confirmed remote archive, disconnection or membership removal after any attempted publication. The workspace retains its own history. |

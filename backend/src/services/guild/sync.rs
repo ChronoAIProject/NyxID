@@ -223,7 +223,7 @@ async fn settle(db: &Database, row: &Share, result: Result<Outcome, Unavailable>
     Ok(())
 }
 
-async fn one(state: &AppState, runtime: &str) -> AppResult<bool> {
+pub(super) async fn one(state: &AppState, runtime: &str) -> AppResult<bool> {
     let db = transaction_service::durable_database(&state.db);
     let Some(row) = claim(&db, runtime).await? else {
         return Ok(false);

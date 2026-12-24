@@ -42,8 +42,9 @@ async fn proposal(
     let Ok(person) = Person::authenticated(&auth) else {
         return reply(Err(Error::Refused));
     };
-    let Ok(request) = request else {
-        return reply(Err(Error::Invalid));
+    let request = match request {
+        Ok(r) => r,
+        Err(e) => return reply(Err(e)),
     };
     reply(Box::pin(setup::human(&state, person, id, request)).await)
 }
@@ -86,15 +87,15 @@ pub async fn edit_proposal(
     State(state): State<AppState>,
     auth: AuthUser,
     Path(id): Path<String>,
-    payload: Result<Json<setup::Edit>, JsonRejection>,
+    payload: Result<Json<Box<serde_json::value::RawValue>>, JsonRejection>,
 ) -> Response {
     proposal(
         state,
         auth,
         &id,
         payload
-            .map(|Json(body)| Request::Edit(body))
-            .map_err(|_| Error::Invalid),
+            .map_err(|_| Error::Invalid)
+            .and_then(|Json(raw)| setup::Edit::parse(&raw).map(Request::Edit)),
     )
     .await
 }
@@ -130,6 +131,57 @@ pub async fn approve_proposal(
     )
     .await
 }
+pub async fn create_proposal(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path(id): Path<String>,
+    payload: Result<Json<setup::Create>, JsonRejection>,
+) -> Response {
+    proposal(
+        state,
+        auth,
+        &id,
+        payload
+            .map(|Json(body)| Request::Create(body))
+            .map_err(|_| Error::Invalid),
+    )
+    .await
+}
+pub async fn resume_proposal(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path(id): Path<String>,
+    payload: Result<Json<setup::JobRequest>, JsonRejection>,
+) -> Response {
+    proposal(
+        state,
+        auth,
+        &id,
+        payload
+            .map(|Json(body)| Request::Resume(body))
+            .map_err(|_| Error::Invalid),
+    )
+    .await
+}
+pub async fn stop_proposal(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path(id): Path<String>,
+    payload: Result<Json<setup::JobRequest>, JsonRejection>,
+) -> Response {
+    proposal(
+        state,
+        auth,
+        &id,
+        payload
+            .map(|Json(body)| Request::Stop(body))
+            .map_err(|_| Error::Invalid),
+    )
+    .await
+}
+pub async fn pending(State(state): State<AppState>, auth: AuthUser) -> Response {
+    proposal(state, auth, "", Ok(Request::Pending)).await
+}
 fn private(response: Response) -> Response {
     crate::mw::browser_cookies::private_response(response)
 }
@@ -141,7 +193,16 @@ fn reply(result: Result<Value, Error>) -> Response {
     };
     let (status, key) = match error {
         Error::Reason(status, reason) => (status, reason),
-        Error::Invalid | Error::Plan { .. } => (StatusCode::BAD_REQUEST, "invalid"),
+        Error::Plan { path, reason } => {
+            return private(
+                (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({"error":"invalid","path":path,"reason":reason})),
+                )
+                    .into_response(),
+            );
+        }
+        Error::Invalid => (StatusCode::BAD_REQUEST, "invalid"),
         Error::Refused => (StatusCode::FORBIDDEN, "refused"),
         Error::Missing => (StatusCode::NOT_FOUND, "missing"),
         Error::Conflict => (StatusCode::CONFLICT, "conflict"),
@@ -240,6 +301,42 @@ mod tests {
     use super::*;
     use crate::services::assistant_workspaces::stream::Notice;
     use guild_client::contract::common::Sequence;
+
+    #[tokio::test]
+    async fn human_plan_errors_match_tools_and_never_echo_input() {
+        let body = json!({"version":1,"digest":"test","plan":{
+            "name":"Test","key_prefix":"TEST","goal":"Go","coordinator":"lead",
+            "agents":[{"ref":"lead","kind":"connected","job":"Lead","private-text":true}],
+            "departments":[]}});
+        let raw = serde_json::value::to_raw_value(&body).unwrap();
+        let bad = setup::Edit::parse(&raw).err().unwrap();
+        assert_eq!(
+            bad,
+            Error::Plan {
+                path: "agents[0]".into(),
+                reason: "unknown_field"
+            }
+        );
+        for (path, reason) in [
+            ("plan", "draft_limit"),
+            ("version", "version_limit"),
+            ("agents[1].services[0]", "unknown_service"),
+            ("departments[0].lead", "is_coordinator"),
+        ] {
+            let response = reply(Err(Error::Plan {
+                path: path.into(),
+                reason,
+            }));
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            let bytes = axum::body::to_bytes(response.into_body(), 4096)
+                .await
+                .unwrap();
+            assert_eq!(
+                serde_json::from_slice::<Value>(&bytes).unwrap(),
+                json!({"error":"invalid","path":path,"reason":reason})
+            );
+        }
+    }
 
     #[tokio::test]
     async fn every_notice_has_data_so_browsers_deliver_it() {

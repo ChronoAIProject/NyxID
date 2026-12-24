@@ -1,3 +1,4 @@
+import { PendingSetups } from "@/components/assistant/workspace-setup/progress";
 import { lazy, Suspense, useState, type ReactNode } from "react";
 import { InvitationLanding, InvitationManager } from "@/components/assistant/workspace-invitations";
 import { DepartmentRouting, Departments, DirectoryStatus } from "@/components/assistant/workspace-departments";
@@ -139,6 +140,7 @@ export function WorkspacesPage() {
   useUiTranslation();
   const user = useAuthStore((s) => s.user?.id);
   const enabled = useFeature(FEATURE_FLAG.ASSISTANT_WORKSPACES);
+  const setup = useFeature(FEATURE_FLAG.ASSISTANT_WORKSPACE_SETUP);
   const { workspace, item } = useSearch({ from: "/assistantLayout/assistant/workspaces" });
   if (!user || !enabled) return <p role="status" className={secondary}>{translateUi("Workspaces are not enabled for this account.")}</p>;
   const session = { user, revision: getAssistantIdentityRevision() };
@@ -147,6 +149,11 @@ export function WorkspacesPage() {
     return <><Back>{translateUi("Workspaces")}</Back><p role="alert">{translateUi("This workspace or work item could not be found.")}</p></>;
   }
   return <div className="mx-auto w-full max-w-5xl space-y-6 [overflow-wrap:anywhere]">
+    {setup && <PendingSetups key={JSON.stringify([user,session.revision,workspace])} owner={user} revision={session.revision} workspace={workspace} />}
+    {setup && workspace && <details className={secondary}>
+      <summary className="cursor-pointer type-action-link">{translateUi("Connect a personal runner")}</summary>
+      <p className="mt-2">{translateUi("On the device running your agent, sign in with the personal agent key you chose. Select this workspace and start listening for assignments. Keep the key on the device.")}</p>
+    </details>}
     {workspace ? <Workspace key={JSON.stringify([user,session.revision,workspace])} board={{ ...session, workspace }} item={item} /> : <Directory key={JSON.stringify(session)} session={session} />}
   </div>;
 }

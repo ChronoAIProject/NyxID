@@ -10346,9 +10346,27 @@ Responses are private and uncached.
 | GET `/inventory` | The same agents, services with operations, skills, machines, models and organizations as the inspect tool. |
 | GET `?conversation_id=…` | `proposals` lists up to 50 newest unexpired references with proposal_id, conversation_id, turn_id, version, digest, status and expires_at. |
 | GET `/{id}` | Current card. Optional `?version=…` selects an immutable earlier version. |
-| POST `/{id}/edit` | Supply version, digest and complete plan. Returns the revised card. |
+| POST `/{id}/edit` | Supply version, digest, complete plan and optional daily_starts (1–100000, initially 30). Returns the revised card. |
 | POST `/{id}/confirm` | Supply version, digest and agent_ref. Confirms access for that row. |
-| POST `/{id}/approve` | Supply version, digest and confirm_coordinator set to true. Returns the approved card. |
+| POST `/{id}/approve` | Supply version, digest and confirm_coordinator set to true. Records approval only, permanently inert. |
+| POST `/{id}/create` | Supply version, digest, confirm_coordinator true and required boolean start_goal. Requires create_ready and all agent confirmations. |
+| POST `/{id}/resume` | Supply version and digest. The same owner retries eligible paused steps with the original choice. |
+| POST `/{id}/stop` | Supply version and digest. The same owner permanently stops a running or paused setup. Returns the stopped card. |
+| GET `/pending` | Up to 50 pending creations for this owner. Returns references with progress only. |
+
+An open draft prepared before creation became available has
+`refresh_required` while the capability is active. Save a new version and
+review it before creating. A reference with `creating` has a creation job.
+The card exposes `daily_starts`, `create_ready` and optional `progress` with
+status (running, paused, complete or stopped), start_goal, workspace_id
+and ordered steps (kind, index, status and safe reason). References include
+this status as `setup_status`, null before creation. Changed or unknown
+steps need human review and are excluded from retries. Stop preserves
+completed work and reports any uncertain dispatch. It removes the job from
+pending, revokes its lease and retains the result for seven days. Repeating
+Stop with the same decision is safe. A stopped job cannot resume.
+Connected rows can omit id
+when waiting for a key request. A live selected key has a runner note.
 
 The plan is at most 64 KiB and contains name, key_prefix, optional
 organization_id, goal, coordinator, agents and departments. An agent has
@@ -10372,7 +10390,10 @@ return 412. Each chat admits eight open drafts and each draft has up to
 32 versions. Blocked decisions return
 409. Expired records return 410 until removal. Missing or other owners'
 records return 404. Invalid input returns 400, refusal 403 and unavailability
-503. Errors carry only an `error` code.
+503. Errors carry an `error` code. Plan validation returns 400 with
+`error: invalid`, a `path` made only of schema names and array indexes, and
+the same closed `reason` as the draft tools. This includes `draft_limit` at
+`plan` and `version_limit` at `version`. No submitted text is echoed.
 
 ## Personal workspace sharing
 

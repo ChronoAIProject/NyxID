@@ -1,4 +1,4 @@
-import { useState, type ReactNode } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 import { Plus, X } from "lucide-react";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
@@ -7,11 +7,11 @@ import { Label } from "@/components/ui/label";
 import { ASSISTANT_AGENT_NAME } from "@/schemas/assistant-nyxagent";
 import { useAppForm } from "@/components/ui/form";
 import { SheetTitle } from "@/components/ui/sheet";
-import { useInventory, type Scope } from "@/hooks/use-workspace-setup";
+import { PlanIssue, useInventory, type Scope } from "@/hooks/use-workspace-setup";
 import { translateUi as t } from "@/i18n/use-ui-translation";
 import type { Inventory, Plan, PlanAgent, Proposal } from "@/schemas/workspace-setup";
 import { AssistantButton as Button } from "../ui/button";
-import { kindName, reasonText } from "./labels";
+import { failure, kindName, reasonText } from "./labels";
 import { Problem } from "./common";
 import { Modes } from "./review";
 
@@ -22,18 +22,37 @@ function toggle(ids: string[], id: string) {
   return ids.includes(id) ? ids.filter(value => value !== id) : [...ids, id];
 }
 
-function Additions({ agent, inventory, update }: {
+function Additions({ agent, inventory, update, problem }: {
+  problem?: PlanIssue;
   agent: PlanAgent; inventory: Inventory; update: (a: PlanAgent) => void;
 }) {
   const existing = inventory.agents.find(a => a.id === agent.id)?.existing;
   const skills = inventory.skills.filter(s => !existing?.skills.some(x => x.id === s.id));
   const machines = inventory.machines.filter(m => !existing?.machines.some(x => x.id === m.id));
   const services = inventory.services.filter(s => !existing?.services.some(x => x.id === s.id));
-  return <details>
+  const hint = (key: string) => problem && (problem.path.endsWith("." + key) || problem.path.includes("." + key + ".")) && <span role="alert" className="block text-ask">{failure(problem)}</span>;
+  const missing = (key: "machine_ids" | "skill_ids", available: { id: string }[]) =>
+    agent[key].map((id, i) => !available.some(item => item.id === id) && <div key={id}>
+      {hint(key + "[" + i + "]")}
+      <Button variant="quiet" onClick={() => update({ ...agent, [key]: toggle(agent[key], id) })}>
+        {t("Remove unavailable selection")}
+      </Button>
+    </div>);
+  return <details open={problem ? true : undefined}>
     <summary className="cursor-pointer py-2 type-body-strong">{t("Additional access")}</summary>
     <p className="mb-2 type-secondary text-muted-foreground">{t("Existing access stays in place. Review the new draft before confirming.")}</p>
     {agent.kind !== "nyxbot" && <>
-      <p className="type-secondary-emphasis">{t("Services")}</p>
+      <p className="type-secondary-emphasis">{t("Services")}</p>{hint("services")}
+      {agent.services.map((grant,i) => {
+        const service = services.find(s => s.id === grant.id);
+        if (service && !grant.endpoint_ids?.some(id => !service.operations.some(op => op.id === id))) return null;
+        return <div key={grant.id}>
+          {!service && hint("services[" + i + "]")}
+          <Button variant="quiet" onClick={() => update({ ...agent, services: agent.services.filter(s => s.id !== grant.id) })}>
+            {t("Remove unavailable selection")}
+          </Button>
+        </div>;
+      })}
       {services.map(service => {
         const grant = agent.services.find(s => s.id === service.id);
         const change = (all: boolean, ids: string[] = []) => {
@@ -44,6 +63,7 @@ function Additions({ agent, inventory, update }: {
         const all = !!grant && !grant.endpoint_ids;
         return <fieldset key={service.id} className="min-w-0 py-1">
           <Label asChild><legend>{service.name}</legend></Label>
+          {grant && hint("services[" + agent.services.indexOf(grant) + "]")}
           <Label className={check}><input type="checkbox" checked={all} onChange={() => change(!all)} />{t("All operations")}</Label>
           {service.operations.map(op => <Label className={check} key={op.id}>
             <input type="checkbox" disabled={all} checked={all || !!grant?.endpoint_ids?.includes(op.id)}
@@ -53,17 +73,19 @@ function Additions({ agent, inventory, update }: {
         </fieldset>;
       })}
       {!services.length && t("None")}
-      <p className="mt-2 type-secondary-emphasis">{t("Machines")}</p>
+      <p className="mt-2 type-secondary-emphasis">{t("Machines")}</p>{hint("machine_ids")}
+      {missing("machine_ids", machines)}
       {machines.map(m => <Label className={check} key={m.id}>
         <input type="checkbox" checked={agent.machine_ids.includes(m.id)}
-          onChange={() => update({ ...agent, machine_ids: toggle(agent.machine_ids, m.id) })} />{m.name}
+          onChange={() => update({ ...agent, machine_ids: toggle(agent.machine_ids, m.id) })} />{m.name}{hint("machine_ids[" + agent.machine_ids.indexOf(m.id) + "]")}
       </Label>)}
       {!machines.length && t("None")}
     </>}
-    <p className="mt-2 type-secondary-emphasis">{t("Skills")}</p>
+    <p className="mt-2 type-secondary-emphasis">{t("Skills")}</p>{hint("skill_ids")}
+    {missing("skill_ids", skills)}
     {skills.map(s => <Label className={check} key={s.id}>
       <input type="checkbox" checked={agent.skill_ids.includes(s.id)}
-        onChange={() => update({ ...agent, skill_ids: toggle(agent.skill_ids, s.id) })} />{s.name} · {s.version}
+        onChange={() => update({ ...agent, skill_ids: toggle(agent.skill_ids, s.id) })} />{s.name} · {s.version}{hint("skill_ids[" + agent.skill_ids.indexOf(s.id) + "]")}
     </Label>)}
     {!skills.length && t("None")}
   </details>;
@@ -82,7 +104,7 @@ function validReporting(plan: Plan) {
 function validate(plan: Plan) {
   if (!plan.name.trim() || !plan.goal.trim() || plan.agents.some(a => !a.job.trim()))
     return t("Enter a name, goal and a job for each agent.");
-  const handles = plan.agents.filter(a => !a.id).map(a => a.name?.toLowerCase() ?? "");
+  const handles = plan.agents.filter(a => !a.id && a.kind !== "connected").map(a => a.name?.toLowerCase() ?? "");
   if (handles.some(name => !ASSISTANT_AGENT_NAME.test(name)) || new Set(handles).size !== handles.length)
     return t("Use a unique handle of 1–32 letters, numbers or hyphens. Start with a letter or number.");
   const names = plan.departments.map(d => d.name.trim().toLowerCase());
@@ -91,18 +113,33 @@ function validate(plan: Plan) {
   if (!validReporting(plan)) return t("Leads cannot report to each other in a loop.");
 }
 
-export function Editor({ card, scope, initial, save, pending, error }: {
-  card: Proposal; scope: Scope; initial?: string; save: (plan: Plan) => void; pending: boolean; error?: ReactNode;
+export function Editor({ card, scope, initial, save, pending, error, issue }: {
+  card: Proposal; scope: Scope; initial?: string; issue?: Error | null; save: (plan: Plan, daily?: number) => void; pending: boolean; error?: ReactNode;
 }) {
   const query = useInventory(scope);
   const form = useAppForm<Plan>({ defaultValues: card.plan });
   const plan = form.watch();
-  const [selected, select] = useState(initial ?? plan.coordinator);
+  const [choice, setChoice] = useState<{ ref: string; issue?: Error | null }>({ ref: initial ?? plan.coordinator });
+  const [daily, setDaily] = useState(String(card.daily_starts ?? 30));
+  const invalid = issue instanceof PlanIssue ? issue : undefined;
+  const badIndex = invalid?.path.match(/^agents\[(\d+)\]/)?.[1];
+  const affected = badIndex === undefined ? undefined : plan.agents[Number(badIndex)]?.ref;
+  const selected = choice.issue !== issue && affected ? affected : choice.ref;
+  const select = (ref: string) => setChoice({ ref, issue });
+  useEffect(() => {
+    if (!invalid) return;
+    const timer = setTimeout(() => document.querySelector<HTMLElement>('[role="dialog"] [role="alert"]')?.scrollIntoView?.({ block:"nearest" }), 0);
+    return () => clearTimeout(timer);
+  }, [invalid, affected]);
+  const hint = (...fields: string[]) => invalid && fields.some(field => invalid.path === field || invalid.path.startsWith(field + "[")) &&
+    <p role="alert" className="type-secondary text-ask">{failure(invalid)}</p>;
   const inventory = query.data;
   if (query.error) return <><SheetTitle>{t("Edit proposal")}</SheetTitle><Problem error={query.error} retry={() => void query.refetch()} /></>;
   if (!inventory) return <SheetTitle>{t("Loading…")}</SheetTitle>;
   const { agents, departments, coordinator } = plan;
-  const agent = agents.find(a => a.ref === selected)!;
+  const agent = agents.find(a => a.ref === selected) ?? agents.find(a => a.ref === coordinator)!;
+  const prefix = "agents[" + agents.indexOf(agent) + "]";
+  const accessIssue = invalid && ["services","skill_ids","machine_ids"].some(key => invalid.path.startsWith(prefix + "." + key)) ? invalid : undefined;
   const source = inventory.agents.find(a => a.id === agent.id);
   const resolved = card.agents.find(a => a.ref === agent.ref && a.id === agent.id);
   const external = agent.kind === "connected" || agent.kind === "cma";
@@ -146,11 +183,28 @@ export function Editor({ card, scope, initial, save, pending, error }: {
         ...data, name: data.name.trim(), goal: data.goal.trim().replace(/[\r\n\t]+/g, " "),
         agents: data.agents.map(a => ({ ...a, job: a.job.trim() })),
         departments: data.departments.map(d => ({ ...d, name: d.name.trim() })),
-      });
+      }, card.daily_starts !== undefined ? Number(daily) : undefined);
     })}>
       <fieldset disabled={pending} className="mt-4 min-w-0 space-y-4 type-body">
         <Label className="block">{t("Workspace name")}<Input className={field} maxLength={100} {...form.register("name")} /></Label>
+        {hint("name")}
+        <Label className="block">{t("Key prefix")}<Input className={field} maxLength={10} {...form.register("key_prefix")} /></Label>
+        {hint("key_prefix")}
+        {(plan.organization_id || inventory.organizations.length > 0) && <Label className="block">{t("People with access")}
+          <NativeSelect className={field} value={plan.organization_id ?? ""} onChange={e => form.setValue("organization_id", e.target.value || null)}>
+            <option value="">{t("Only you")}</option>
+            {plan.organization_id && !inventory.organizations.some(o => o.id === plan.organization_id) &&
+              <option value={plan.organization_id} disabled>{card.audience.name}</option>}
+            {inventory.organizations.map(o => <option key={o.id} value={o.id}>{o.name}</option>)}
+          </NativeSelect>
+        </Label>}
+        {hint("organization_id")}
+        {card.daily_starts !== undefined && <Label className="block">{t("Starts in 24 hours")}
+          <Input className={field} type="number" required min={1} max={100000} step={1} value={daily} onChange={e => setDaily(e.target.value)} />
+        </Label>}
+        {hint("daily_starts")}
         <Label className="block">{t("Goal")}<Textarea className={field} maxLength={2000} {...form.register("goal")} /></Label>
+        {hint("goal")}
         <Label className="block">{t("Coordinator")}
           <NativeSelect className={field} value={coordinator} onChange={e => {
             const ref = e.target.value;
@@ -160,6 +214,7 @@ export function Editor({ card, scope, initial, save, pending, error }: {
             })));
           }}>{options(agents)}</NativeSelect>
         </Label>
+        {hint("coordinator")}
         <p className="type-secondary text-muted-foreground">{t("The coordinator works outside departments.")}</p>
         <div className="space-y-2 border-t border-line pt-4">
           <h3 className="type-section-heading">{t("Agents")}</h3>
@@ -181,13 +236,17 @@ export function Editor({ card, scope, initial, save, pending, error }: {
           <NativeSelect className={field} value="" aria-label={t("Replace agent")} onChange={e => choose(e.target.value, agent)}>
             <option value="" disabled>{t("Replace agent")}</option>{choices()}
           </NativeSelect>
-          {!agent.id && <Label className="block">{t("Agent handle")}
+          {hint(prefix, prefix+".id", prefix+".kind", prefix+".ref")}
+          {agent.kind === "connected" && !agent.id && <p className="type-secondary text-ask">{t("Choose a live personal agent key or ask NyxBot to request one.")}</p>}
+          {!agent.id && agent.kind !== "connected" && <Label className="block">{t("Agent handle")}
             <Input className={field} value={agent.name ?? ""} maxLength={32} onChange={e => update({ ...agent, name: e.target.value })} />
           </Label>}
+          {hint(prefix+".name")}
           {agent.kind === "cma" && <p className="type-secondary text-ask">{t("CMA cannot take workspace assignments yet.")}</p>}
           {source && !source.ready && <p className="type-secondary text-ask">{reasonText(source.reason)}</p>}
           <Label className="block">{t("Agent job")}<Input className={field} value={agent.job} maxLength={240}
             onChange={e => update({ ...agent, job: e.target.value })} /></Label>
+          {hint(prefix+".job")}
           {!external && <>
             <Label className="block">{t("Model")}
               <NativeSelect className={field} value={agent.model ?? ""} onChange={e => update({ ...agent, model: e.target.value || undefined })}>
@@ -196,8 +255,10 @@ export function Editor({ card, scope, initial, save, pending, error }: {
                 {inventory.models.map(m => <option key={m.id} value={m.id}>{m.name}</option>)}
               </NativeSelect>
             </Label>
+            {hint(prefix+".model")}
             <Modes value={agent.mode ?? source?.mode ?? resolved?.mode ?? "nyxmode"} choose={mode => update({ ...agent, mode })} />
-            <Additions agent={agent} inventory={inventory} update={update} />
+            {hint(prefix+".mode")}
+            <Additions problem={accessIssue} agent={agent} inventory={inventory} update={update} />
           </>}
         </div>
         <h3 className="type-section-heading">{t("Departments")}</h3>
@@ -205,6 +266,7 @@ export function Editor({ card, scope, initial, save, pending, error }: {
           <Label asChild><legend className="sr-only">{t("Department {{number}}", { number: i + 1 })}</legend></Label>
           <Label className="block">{t("Department name")}<Input className={field} value={d.name} maxLength={100}
             onChange={e => changeDepartment(i, { name: e.target.value })} /></Label>
+          {hint("departments["+i+"].name")}
           <Label className="block">{t("Lead")}
             <NativeSelect className={field} value={d.lead} onChange={e => {
               const lead = e.target.value;
@@ -215,6 +277,7 @@ export function Editor({ card, scope, initial, save, pending, error }: {
               <option value="" disabled>{t("Choose a lead")}</option>{options(agents.filter(a => a.ref !== coordinator))}
             </NativeSelect>
           </Label>
+          {hint("departments["+i+"].lead","departments["+i+"].agents")}
           {agents.filter(a => a.ref !== coordinator && a.ref !== d.lead).map(a =>
             <Label className={check} key={a.ref}>
               <input type="checkbox" checked={d.agents.includes(a.ref)}
@@ -226,10 +289,10 @@ export function Editor({ card, scope, initial, save, pending, error }: {
           onClick={() => form.setValue("departments", [...departments, { name: "", lead: "", agents: [] }])}>
           <Plus />{t("Add department")}
         </Button>}
-        {error}
+        {(!invalid || !/^(agents|departments)\[|^(name|goal|coordinator|key_prefix|organization_id|daily_starts)$/.test(invalid.path)) && error}
         {problem && <p role="alert" className="type-secondary text-ask">{problem}</p>}
         <p className="type-secondary text-muted-foreground">{t("Saving creates a new draft and clears every confirmation.")}</p>
-        <Button type="submit" disabled={!!problem || !form.formState.isDirty}>{t("Save new draft")}</Button>
+        <Button type="submit" disabled={!!problem || (!form.formState.isDirty && daily === String(card.daily_starts ?? 30))}>{t("Save new draft")}</Button>
       </fieldset>
     </form>
   </>;

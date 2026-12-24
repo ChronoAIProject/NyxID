@@ -16,6 +16,11 @@ pub(crate) use config::tests::configured;
 pub(crate) use limits::{MAX_LIVE_INPUTS, MAX_PUSH_BYTES, PUSH_TIMEOUT};
 pub(crate) use sync::spawn;
 
+#[cfg(test)]
+pub(crate) async fn publish_one(state: &crate::AppState) -> crate::errors::AppResult<bool> {
+    sync::one(state, &state.guild.as_ref().unwrap().runtime_id).await
+}
+
 pub(crate) async fn ensure_indexes(db: &mongodb::Database) -> mongodb::error::Result<()> {
     requester::ensure_indexes(db).await?;
     receipts::ensure_indexes(db).await?;

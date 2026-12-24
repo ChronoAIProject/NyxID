@@ -166,8 +166,9 @@ owner started with their own message. With
 [execution permissions](../EXECUTION_PERMISSIONS.md) on, that includes a turn
 whose task is the owner's private message. A task from a channel, a group or
 an invocation is refused. Only a live first-party human
-session for the owner can confirm or approve. These decisions create no
-workspace, agent, grant, department, share or goal.
+session for the owner can confirm or approve. A record-only approval never starts work.
+Creation requires the separate serving capability `assistant:workspace-create-v1`
+and a version prepared with it active. Use the same personal flag.
 
 The [proposal routes](../API.md#workspace-setup-proposals) use a closed plan.
 The team contains 1–32 personal agents. The coordinator sits above up to
@@ -179,9 +180,12 @@ owner pays and assigners receive no grants. Organization destinations come
 only from the same directory decision as the workspace page. An organization
 destination does not authorize sharing someone else's agent.
 
-Resolve IDs against live personal authority. A key identifies a connected
-agent but proves no worker. Show **Cannot take work yet** with a reason for
-such an agent, a CMA agent without assignment support, or any blocked worker.
+Resolve IDs against live personal authority. A connected agent uses a live ordinary
+personal key chosen by ID. Register it in the owner's private stream runtime
+with owner-only access and bind only that ID. Never issue, accept or forward a
+key value. The agent starts when its runner connects. Missing keys point to the
+private key request. Show **Cannot take work yet** for those rows, CMA or
+another blocked worker. Connected and CMA rows take no settings.
 Keep existing modes unless the person edits them. New specialists default
 explicitly to Auto even when NyxBot uses Full access. Only the person may
 select Full access. Explain before saving that incoming work proceeds without
@@ -205,7 +209,37 @@ Only a current review can be confirmed or approved.
 Require each ready agent's access confirmation and
 explicit coordinator confirmation. Approval closes editing. No message or
 model tool can decide or apply. The decision, erasure fence and metadata-only
-audit commit together. All versions expire seven days after the first draft.
+audit commit together. Drafts expire seven days after the first draft.
+Create binds the reviewed version, explicit start choice and daily starts
+(default 30 over 24 hours). The server sets the limit when creating the workspace,
+verifies it before the goal, and never adopts an existing workspace. The
+coordinator can read all work. Personal agents charge their owner, including
+in an organization workspace. Organization agents charge their organization
+and are outside this personal setup flow.
+
+Creation keeps the approved version and progress through interruptions.
+An expiring single-writer lease fences each receipt. Recheck the owner's
+live session, flags, approved version and relevant grants before each action.
+Only identifiers are stored for authority. Use a freshly minted credential
+per request. The owner can resume with another live session. Connect NyxID,
+configure the approved personal agents, use ordinary Share and wait for
+publication, bind connected agents, create departments, appoint the coordinator,
+verify limits and optionally start one goal last. Independent steps continue
+past a blocked agent. Never undo by deletion. Use the same request identity
+and payload for up to seven days. After that require positive readback for
+an uncertain write and stop if the outcome cannot be proved. Queue a single
+result in the originating private chat. The owner can stop a running or paused
+job. Stop advances the epoch, clears the session, preserves receipts, removes
+the job from pending and records a metadata-only audit in one transaction.
+The final dispatch check and every local commit require an intact lease.
+A request already sent can finish. Report uncertain results for verification.
+Never retry a changed or unknown step. Completed and stopped records expire
+after seven days.
+
+Create and Resume start a worker immediately. It keeps the lease while
+checking publication about every three seconds and releases it on drain.
+Every 15 seconds the recovery sweep looks for a due job using the creation
+index. Only a hit requires a serving-readiness check and a claim attempt.
 The owner export includes version and decision metadata. Erasure removes
 the entire record set.
 

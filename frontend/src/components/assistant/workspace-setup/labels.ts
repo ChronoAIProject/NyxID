@@ -1,3 +1,4 @@
+import { PlanIssue } from "@/hooks/use-workspace-setup";
 import { translateUi as t } from "@/i18n/use-ui-translation";
 import type { Proposal, PlanAgent, ResolvedAgent } from "@/schemas/workspace-setup";
 
@@ -13,6 +14,7 @@ export function kindName(kind: PlanAgent["kind"]) {
 
 export function reasonText(reason: ResolvedAgent["reason"]) {
   switch (reason) {
+    case "Choose a live personal agent key or ask NyxBot to request one.": return t("Choose a live personal agent key or ask NyxBot to request one.");
     case "An agent key has no verified workspace worker.": return t("This connection has no verified workspace worker.");
     case "CMA cannot take workspace assignments yet.": return t("CMA cannot take workspace assignments yet.");
     case "Workspace agents are unavailable for this account.": return t("Workspace agents are unavailable for this account.");
@@ -31,4 +33,48 @@ export function payerName(card: Proposal, owner: string, id: string) {
 
 export function draft(version: number) {
   return t("Draft {{version}}", { version });
+}
+
+export function failure(error: Error) {
+  if (error instanceof PlanIssue) {
+    switch (error.reason) {
+      case "draft_limit": return t("This chat already has eight open drafts. Edit one of them.");
+      case "version_limit": return t("This draft has 32 versions. Ask NyxBot for a new proposal.");
+      case "invalid_selection": return t("Choose each available item only once.");
+      case "missing_field": return t("Fill in this field.");
+      case "unknown_field": case "unexpected_field": return t("Remove the unsupported field.");
+      case "person_only": return t("Only you can choose this mode.");
+      case "too_large": return t("Shorten the plan or remove some agents.");
+      case "unknown_service": return t("This service is unavailable. Choose another service.");
+      case "unknown_machine": return t("Choose a machine you can still use.");
+      case "unknown_skill": return t("Choose an available skill.");
+      case "unknown_model": return t("Choose an available model.");
+      case "unknown_agent": case "agent_kind": return t("Choose an agent you can still use.");
+      case "name_taken": return t("Another agent already uses this name.");
+      case "unknown_organization": return t("Choose an organization where you can create a workspace.");
+      case "invalid_prefix": return t("Use 2–10 uppercase letters or digits, starting with a letter.");
+      case "cycle": return t("Leads cannot report to each other in a loop.");
+      case "is_coordinator": return t("The coordinator works outside departments.");
+      case "duplicate_ref": return t("Choose this agent only once here.");
+      case "unknown_ref": case "invalid_ref": return t("Choose an agent from this plan.");
+      case "unsupported_settings": return t("This agent cannot accept these settings.");
+      case "unknown_operation": case "invalid_operation": return t("Choose an available operation.");
+      case "scopes_disabled": return t("Operation selection is unavailable for this account.");
+      case "already_granted": return t("The agent already has this access. Remove the addition.");
+      case "invalid_goal": return t("Enter a goal of up to 2,000 characters.");
+      case "invalid_job": return t("Enter a one-line job of up to 240 characters.");
+      case "invalid_name": return t("Enter a valid, unique name.");
+      case "invalid_count": return error.path === "daily_starts" ? t("Enter a whole number from 1 to 100,000.") : t("Select fewer items.");
+      default: return t("Check this field and try again.");
+    }
+  }
+  switch (error.message) {
+    case "412": return t("The draft or its permissions changed. Reload and review the latest version, or ask NyxBot to revise it.");
+    case "410": return t("This draft expired. Ask NyxBot for a new proposal.");
+    case "403": return t("You no longer have access to this proposal.");
+    case "404": return t("This proposal is no longer available.");
+    case "409": return t("Approval is blocked. Check the agents and their access.");
+    case "400": return t("Check the names, agents and permissions in this draft.");
+    default: return t("Workspace proposals are temporarily unavailable.");
+  }
 }

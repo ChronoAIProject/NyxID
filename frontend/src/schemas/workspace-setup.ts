@@ -36,7 +36,7 @@ const access = resources.extend({
   all_nodes: z.boolean().optional(), mode: mode.optional(), model: z.string().optional(),
 });
 const availability = z.object({
-  ready: z.boolean(), reason: z.string().nullish(), mode: mode.nullish(), model: z.string().nullish(),
+  note: z.string().optional(), ready: z.boolean(), reason: z.string().nullish(), mode: mode.nullish(), model: z.string().nullish(),
 });
 export const inventory = resources.extend({
   agents: z.array(named.extend({
@@ -48,12 +48,24 @@ const resolved = availability.extend({
   ref, kind, name: id, job: id, id: id.nullable(), existing: access, added: access,
   assigners: z.array(ref), payer: id,
 });
+const progress = z.object({
+  status: z.enum(["running","paused","complete","stopped"]), start_goal: z.boolean(),
+  workspace_id: z.string().regex(/^wsp_[0-7][0-9a-hjkmnp-tv-z]{25}$/).nullable(),
+  steps: z.array(z.object({
+    kind: z.enum(["workspace","connection","agent","consent","share","runtime","connect_runtime","register","bind","department","coordinator","limits","goal"]),
+    index: z.number().int().min(0).max(31).nullable(), status: z.enum(["done","running","pending","blocked"]),
+    reason: z.enum(["unknown","limit","changed","access","conflict","publishing","unavailable"]).nullish(),
+  })).max(128),
+});
 const reference = z.object({
+  creating: z.boolean().optional(), progress: progress.optional(),
   proposal_id: z.uuid(), conversation_id: id, turn_id: id, version, digest: id,
   status: z.enum(["draft", "approved"]), expires_at: z.iso.datetime({ offset: true }),
 });
 export const proposalList = z.object({ proposals: z.array(reference) });
 export const proposal = reference.extend({
+  needs_review: z.boolean().optional(), changed_agents: z.array(ref).optional(),
+  refresh_required: z.boolean().optional(), create_ready: z.boolean().optional(), daily_starts: z.number().int().positive().optional(),
   current_version: version, plan, agents: z.array(resolved), changes: z.array(plan.keyof()),
   audience: named, payer: id, confirmed_agents: z.array(ref), can_approve: z.boolean(),
 }).refine(card => {
