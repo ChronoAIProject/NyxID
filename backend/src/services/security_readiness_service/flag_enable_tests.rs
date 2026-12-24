@@ -231,6 +231,60 @@ async fn recorded_clear_that_enables_preserves_cohort_prerequisites_and_disable_
 }
 
 #[tokio::test]
+async fn clearing_a_deny_needs_readiness_when_the_followed_flag_is_on() {
+    let (flag, guild) = (
+        flags::WORKSPACE_SETUP_FLAG_KEY,
+        flags::ASSISTANT_GUILD_FLAG_KEY,
+    );
+    let (db, actor, org, sibling) = fixture().await;
+    let targets = [
+        (FlagTargetKind::Global, None),
+        (FlagTargetKind::Org, Some(org)),
+        (FlagTargetKind::User, Some(actor.user_id.clone())),
+    ];
+    let readiness = crate::services::assistant_workspaces::setup::READINESS;
+    remove_test_replica_capability(&db, &sibling, readiness).await;
+    for followed in [false, true] {
+        let person = Some(actor.user_id.clone());
+        set(
+            &db,
+            &actor,
+            guild,
+            FlagTargetKind::User,
+            person,
+            Some(followed),
+        )
+        .await
+        .unwrap();
+        for (kind, id) in &targets {
+            set(&db, &actor, flag, *kind, id.clone(), Some(false))
+                .await
+                .unwrap();
+            let cleared = set(&db, &actor, flag, *kind, id.clone(), None).await;
+            if followed {
+                assert!(
+                    matches!(cleared, Err(AppError::SecurityReadinessUnavailable)),
+                    "{kind:?}"
+                );
+            } else {
+                cleared.unwrap();
+            }
+        }
+        if followed {
+            db.collection::<SecurityReplica>(COLLECTION_NAME)
+                .replace_one(doc! {"_id":&sibling.id}, &sibling)
+                .await
+                .unwrap();
+            for (kind, id) in &targets {
+                set(&db, &actor, flag, *kind, id.clone(), None)
+                    .await
+                    .unwrap();
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn legacy_override_writers_use_recorded_serving_support_for_all_targets() {
     let (db, actor, org, sibling) = fixture().await;
     let flag = flags::ASSISTANT_LIVE_TURN_GATE_FLAG_KEY;

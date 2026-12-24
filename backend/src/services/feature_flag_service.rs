@@ -833,6 +833,40 @@ pub fn find_flag(key: &str) -> Option<&'static FeatureFlagDef> {
     FEATURE_FLAGS.iter().find(|f| f.key == key)
 }
 
+/// Flags that take their default from another flag. Whoever has the second one
+/// also has the first, until an override of the first says otherwise. Every
+/// workspace feature belongs here, so people who try workspaces get new parts
+/// without another switch.
+const FOLLOWED_FLAGS: &[(&str, &str)] = &[
+    (WORKSPACES_FLAG_KEY, ASSISTANT_GUILD_FLAG_KEY),
+    (WORKSPACE_SETUP_FLAG_KEY, ASSISTANT_GUILD_FLAG_KEY),
+];
+
+/// The flag that decides the default of `key`. It follows no flag itself.
+pub fn followed_flag(key: &str) -> Option<&'static str> {
+    FOLLOWED_FLAGS
+        .iter()
+        .find(|(follower, _)| *follower == key)
+        .map(|(_, followed)| *followed)
+}
+
+/// What `key` follows, unless it is a runtime definition with the same name.
+fn followed_definition(key: &str, id: Option<&str>) -> Option<&'static FeatureFlagDef> {
+    id.is_none()
+        .then(|| followed_flag(key).and_then(find_flag))?
+}
+
+/// The flags whose overrides decide `keys`.
+fn with_followed<'a>(keys: &[&'a str]) -> Vec<&'a str> {
+    let mut all = keys.to_vec();
+    for followed in keys.iter().filter_map(|key| followed_flag(key)) {
+        if !all.contains(&followed) {
+            all.push(followed);
+        }
+    }
+    all
+}
+
 /// A resolved definition. Built-in definitions have no runtime creator.
 #[derive(Clone, Debug)]
 pub struct FlagDefinition {
@@ -1104,7 +1138,17 @@ fn resolve_definitions_from_overrides<'a>(
 ) -> Vec<String> {
     let mut enabled_keys = Vec::new();
     for (key, default_enabled, definition_id) in definitions {
-        let mut enabled = default_enabled;
+        let mut enabled = match followed_definition(key, definition_id) {
+            Some(followed) => !resolve_definitions_from_overrides(
+                [(followed.key, followed.default_enabled, None)],
+                platform,
+                org,
+                member_user_id,
+                role,
+            )
+            .is_empty(),
+            None => default_enabled,
+        };
         if let Some(v) = pick_override(platform, key, FlagTargetKind::Global, None, definition_id) {
             enabled = v;
         }
@@ -1251,7 +1295,17 @@ pub(crate) fn resolve_personal_definitions<'a>(
     let mut enabled_keys = Vec::new();
     for (key, default_enabled, definition_id) in definitions {
         let mut enabled = pick_override(platform, key, FlagTargetKind::Global, None, definition_id)
-            .unwrap_or(default_enabled);
+            .unwrap_or_else(|| match followed_definition(key, definition_id) {
+                Some(followed) => !resolve_personal_definitions(
+                    [(followed.key, followed.default_enabled, None)],
+                    platform,
+                    org_rows,
+                    memberships,
+                    user_id,
+                )
+                .is_empty(),
+                None => default_enabled,
+            });
         if let Some(org_value) =
             resolve_org_membership_override(org_rows, key, memberships, user_id, definition_id)
         {
@@ -1322,7 +1376,8 @@ pub async fn resolve_enabled_features(
     ))
 }
 
-/// A cleared deny must pass readiness if it restores an enabled parent.
+/// A cleared deny must pass readiness if it restores an enabled parent. For a
+/// flag that follows another one, the overrides of both decide.
 pub(super) async fn clear_enables_inherited_override(
     db: &mongodb::Database,
     session: &mut mongodb::ClientSession,
@@ -1332,18 +1387,32 @@ pub(super) async fn clear_enables_inherited_override(
 ) -> AppResult<bool> {
     use crate::models::org_membership::{COLLECTION_NAME as MEMBERS, OrgMembership};
     let rows = db.collection::<FeatureFlagOverride>(COLLECTION_NAME);
-    let global = rows
-        .find_one(
-            doc! {"flag_key":key,"definition_id":null,"org_user_id":null,
-            "target_kind":"global","enabled":true},
-        )
-        .session(&mut *session)
-        .await?
-        .is_some();
+    let keys = with_followed(&[key]);
+    let follows = keys.len() > 1;
     if kind != FlagTargetKind::User {
-        return Ok(kind == FlagTargetKind::Org && global);
+        let mut filter = doc! {"flag_key":{"$in":&keys},"definition_id":null,"enabled":true};
+        if !follows {
+            if kind != FlagTargetKind::Org {
+                return Ok(false);
+            }
+            filter.extend(doc! {"org_user_id":null,"target_kind":"global"});
+        }
+        return Ok(rows
+            .find_one(filter)
+            .session(&mut *session)
+            .await?
+            .is_some());
     }
     let actor = target.ok_or_else(|| AppError::BadRequest("Missing user target".into()))?;
+    let mut cursor = rows
+        .find(
+            doc! {"flag_key":{"$in":&keys},"definition_id":null,"org_user_id":null,
+            "$or":[{"target_kind":"global"},{"target_kind":"user","target_key":actor}]},
+        )
+        .session(&mut *session)
+        .await?;
+    let platform: Vec<FeatureFlagOverride> = cursor.stream(&mut *session).try_collect().await?;
+    let default_enabled = find_flag(key).is_some_and(|flag| flag.default_enabled);
     let mut cursor = db
         .collection::<OrgMembership>(MEMBERS)
         .find(doc! {"member_user_id":actor,"revoked_at":null})
@@ -1351,11 +1420,18 @@ pub(super) async fn clear_enables_inherited_override(
         .await?;
     let memberships: Vec<OrgMembership> = cursor.stream(&mut *session).try_collect().await?;
     if memberships.is_empty() {
-        return Ok(global);
+        return Ok(!resolve_personal_definitions(
+            [(key, default_enabled, None)],
+            &platform,
+            &[],
+            &[],
+            actor,
+        )
+        .is_empty());
     }
     let orgs: Vec<_> = memberships.iter().map(|m| &m.org_user_id).collect();
     let mut cursor = rows
-        .find(doc! {"flag_key":key,"definition_id":null,"org_user_id":{"$in":orgs}})
+        .find(doc! {"flag_key":{"$in":&keys},"definition_id":null,"org_user_id":{"$in":orgs}})
         .session(&mut *session)
         .await?;
     let mut by_org: HashMap<String, Vec<FeatureFlagOverride>> = HashMap::new();
@@ -1366,8 +1442,14 @@ pub(super) async fn clear_enables_inherited_override(
     }
     Ok(memberships.iter().any(|m| {
         let overrides = by_org.get(&m.org_user_id).map_or(&[][..], Vec::as_slice);
-        !resolve_definitions_from_overrides([(key, global, None)], &[], overrides, actor, m.role)
-            .is_empty()
+        !resolve_definitions_from_overrides(
+            [(key, default_enabled, None)],
+            &platform,
+            overrides,
+            actor,
+            m.role,
+        )
+        .is_empty()
     }))
 }
 
@@ -1469,7 +1551,7 @@ pub(crate) async fn personal_batch(
     let rows: Vec<FeatureFlagOverride> = db
         .collection(COLLECTION_NAME)
         .find(doc! {
-            "org_user_id":{"$in":scopes},"definition_id":null,"flag_key":{"$in":keys},
+            "org_user_id":{"$in":scopes},"definition_id":null,"flag_key":{"$in":with_followed(keys)},
             "$or":[{"target_kind":{"$ne":"user"}},{"target_key":{"$in":owners}}]
         })
         .await?
@@ -1792,18 +1874,24 @@ pub(super) async fn warn_if_flag_in_effect_unready(
 /// Who a flag can be on for, so background work can skip a flag nobody has
 /// turned on and narrow one piloted on a few people: `None` when it may be on
 /// for anyone (on by default, or enabled globally or for an org), else exactly
-/// the people with a personal enabling override (empty: nobody).
+/// the people with a personal enabling override (empty: nobody). A flag that
+/// follows another one can be on for the people of both.
 pub async fn flag_enabled_people(
     db: &mongodb::Database,
     flag_key: &str,
 ) -> AppResult<Option<Vec<String>>> {
     let definition = get_definition(db, flag_key).await?;
-    if definition.default_enabled {
+    let followed = followed_definition(flag_key, definition.id.as_deref());
+    if definition.default_enabled || followed.is_some_and(|flag| flag.default_enabled) {
         return Ok(None);
     }
+    let keys = match followed {
+        Some(followed) => vec![flag_key, followed.key],
+        None => vec![flag_key],
+    };
     let rows: Vec<FeatureFlagOverride> = db
         .collection::<FeatureFlagOverride>(COLLECTION_NAME)
-        .find(doc! { "flag_key": flag_key, "definition_id": definition.id, "enabled": true })
+        .find(doc! { "flag_key": {"$in": keys}, "definition_id": definition.id, "enabled": true })
         .await?
         .try_collect()
         .await?;
@@ -1852,7 +1940,7 @@ async fn personal_flags_enabled_inner(
         .collection::<FeatureFlagOverride>(COLLECTION_NAME)
         .aggregate(vec![
             doc! {"$match": {
-                "flag_key":{"$in":keys}, "definition_id":null,
+                "flag_key":{"$in":with_followed(keys)}, "definition_id":null,
                 "$or":[
                     {"org_user_id":{"$ne":null},"$or":[
                         {"target_kind":{"$in":["org","role"]}},
@@ -3387,6 +3475,158 @@ mod tests {
         assert!(enabled(&[], std::slice::from_ref(&allow)));
         assert!(!enabled(&[personal], std::slice::from_ref(&allow)));
         assert!(!enabled(&[], &[allow, deny]));
+    }
+
+    #[test]
+    fn every_workspace_flag_follows_guild_and_no_chain_exists() {
+        // Previews of Activity and Artifacts, which belong to the chat.
+        let others = [
+            ASSISTANT_GUILD_FLAG_KEY,
+            ASSISTANT_WORKSPACE_PREVIEW_FLAG_KEY,
+        ];
+        for flag in FEATURE_FLAGS.iter().filter(|flag| {
+            flag.key.starts_with("assistant:workspace") || flag.key.starts_with("assistant:guild")
+        }) {
+            let follows = (!others.contains(&flag.key)).then_some(ASSISTANT_GUILD_FLAG_KEY);
+            assert_eq!(followed_flag(flag.key), follows, "{}", flag.key);
+        }
+        for (follower, followed) in FOLLOWED_FLAGS {
+            assert!(!find_flag(follower).unwrap().default_enabled);
+            assert!(find_flag(followed).is_some() && followed_flag(followed).is_none());
+        }
+        assert_eq!(
+            with_followed(&[WORKSPACES_FLAG_KEY, "example_ui", WORKSPACE_SETUP_FLAG_KEY]),
+            [
+                WORKSPACES_FLAG_KEY,
+                "example_ui",
+                WORKSPACE_SETUP_FLAG_KEY,
+                ASSISTANT_GUILD_FLAG_KEY
+            ]
+        );
+    }
+
+    #[test]
+    fn a_following_flag_takes_the_value_of_the_other_until_it_has_its_own() {
+        use FlagTargetKind::{Global, Org, User};
+        let (guild, pages) = (ASSISTANT_GUILD_FLAG_KEY, WORKSPACES_FLAG_KEY);
+        let me = Some("user-1");
+        let row = |org, flag, kind, key, on| override_row(org, flag, kind, key, on);
+        // The rows, and whether the page is on.
+        for (case, (rows, on)) in [
+            (vec![], false),
+            (vec![row(None, guild, User, me, true)], true),
+            (vec![row(None, guild, User, Some("other"), true)], false),
+            (vec![row(None, guild, Global, None, true)], true),
+            (vec![row(Some("org"), guild, Org, None, true)], true),
+            (
+                vec![
+                    row(None, guild, Global, None, true),
+                    row(None, guild, User, me, false),
+                ],
+                false,
+            ),
+            // Its own value wins, also one that is less specific.
+            (
+                vec![
+                    row(None, guild, User, me, true),
+                    row(None, pages, Global, None, false),
+                ],
+                false,
+            ),
+            (
+                vec![
+                    row(None, guild, User, me, true),
+                    row(None, pages, Global, None, false),
+                    row(None, pages, User, me, true),
+                ],
+                true,
+            ),
+            (
+                vec![
+                    row(None, guild, User, me, true),
+                    row(None, pages, User, me, false),
+                ],
+                false,
+            ),
+            (vec![row(None, pages, User, me, true)], true),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let (org, platform): (Vec<_>, Vec<_>) =
+                rows.into_iter().partition(|row| row.org_user_id.is_some());
+            let member = [("org".to_owned(), OrgRole::Member)];
+            let personal = resolve_personal_from_overrides(&platform, &org, &member, "user-1");
+            let in_org = resolve_from_overrides(&platform, &org, "user-1", OrgRole::Member);
+            for enabled in [personal, in_org] {
+                assert_eq!(enabled.iter().any(|key| key == pages), on, "case {case}");
+            }
+        }
+        // A runtime definition of the same name follows nothing.
+        let platform = [row(None, guild, User, me, true)];
+        assert!(
+            resolve_personal_definitions(
+                [(pages, false, Some("runtime"))],
+                &platform,
+                &[],
+                &[],
+                "user-1",
+            )
+            .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn every_reader_sees_the_followed_flag() {
+        let db = connect_test_database("feature_flag_followed")
+            .await
+            .unwrap();
+        let rows = db.collection::<FeatureFlagOverride>(COLLECTION_NAME);
+        let (guild, setup) = (ASSISTANT_GUILD_FLAG_KEY, WORKSPACE_SETUP_FLAG_KEY);
+        let user = |flag, id, on| override_row(None, flag, FlagTargetKind::User, Some(id), on);
+        rows.insert_many([
+            user(guild, "both", true),
+            user(guild, "denied", true),
+            user(setup, "denied", false),
+            user(setup, "own", true),
+        ])
+        .await
+        .unwrap();
+        for (person, on) in [
+            ("both", true),
+            ("denied", false),
+            ("own", true),
+            ("none", false),
+        ] {
+            assert_eq!(
+                personal_flag_enabled(&db, person, setup).await.unwrap(),
+                on,
+                "{person}"
+            );
+            let shared = personal_flags_enabled(&db, person, &[setup]).await.unwrap();
+            assert_eq!(shared.len(), usize::from(on), "{person}");
+            let batch = personal_batch(&db, &[person], &[setup]).await.unwrap();
+            assert_eq!(batch.contains(person), on, "{person}");
+        }
+        let mut people = flag_enabled_people(&db, setup).await.unwrap().unwrap();
+        people.sort();
+        assert_eq!(
+            people,
+            ["both", "denied", "own"],
+            "everyone it can be on for"
+        );
+        rows.insert_one(override_row(
+            None,
+            guild,
+            FlagTargetKind::Global,
+            None,
+            true,
+        ))
+        .await
+        .unwrap();
+        assert_eq!(flag_enabled_people(&db, setup).await.unwrap(), None);
+        assert!(personal_flag_enabled(&db, "none", setup).await.unwrap());
+        db.drop().await.unwrap();
     }
 
     #[test]

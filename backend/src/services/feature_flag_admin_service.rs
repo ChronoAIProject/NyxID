@@ -430,6 +430,7 @@ async fn mutate_in_session(
                 key,
                 flags::ORG_AGENT_ACCESS_FLAG_KEY
                     | flags::ASSISTANT_GUILD_FLAG_KEY
+                    | flags::WORKSPACE_SETUP_FLAG_KEY
                     | super::org_service_approvers::FLAG
                     | super::assistant_model_policy::FLAG
             ) && enabled.is_none()
