@@ -586,6 +586,55 @@ async fn an_answer_must_be_about_the_question() {
     assert_eq!(nyxid.profile(&access).await.unwrap().organizations, None);
 }
 
+/// A name is only for people to read.
+#[tokio::test]
+async fn a_name_never_decides_who_gets_in() {
+    let stand_in = StandIn::start().await;
+    let nyxid = stand_in.nyxid();
+    for name in [json!(7), json!(["A"]), json!({ "first": "A" }), Value::Null] {
+        let named = |path: &str| {
+            let mut example = example(path);
+            example["name"] = name.clone();
+            example
+        };
+        let token = Key::first().sign(&named("/access/person"));
+        let token = nyxid
+            .access_token(&Accepted::clients(["app"]), &token)
+            .await
+            .unwrap();
+        assert_eq!((token.subject.as_str(), &token.name), (PERSON, &None));
+
+        stand_in.answer(
+            "/oauth/introspect",
+            200,
+            named("/introspection/access_token"),
+        );
+        let live = nyxid.confirm(&client(), &token).await.unwrap();
+        assert_eq!((live.subject.as_str(), live.name), (PERSON, None), "{name}");
+
+        let identity = Key::first().sign(&named("/identity/person"));
+        let identity = nyxid.identity(&[service()], &identity).await.unwrap();
+        let identity = identity.repeatable();
+        assert_eq!(
+            (identity.subject.as_str(), identity.name),
+            (PERSON, None),
+            "{name}"
+        );
+
+        let mut userinfo = named("/userinfo");
+        userinfo["org_memberships"][0]["name"] = name.clone();
+        stand_in.answer("/oauth/userinfo", 200, &userinfo);
+        let profile = nyxid.profile(&token).await.unwrap();
+        assert_eq!((profile.subject.as_str(), profile.name), (PERSON, None));
+        let organizations = profile.organizations.unwrap();
+        assert_eq!(
+            organizations.len(),
+            userinfo["org_memberships"].as_array().unwrap().len()
+        );
+        assert_eq!(organizations[0].organization_name, None, "{name}");
+    }
+}
+
 #[tokio::test]
 async fn memberships_keep_their_order() {
     let stand_in = StandIn::start().await;
