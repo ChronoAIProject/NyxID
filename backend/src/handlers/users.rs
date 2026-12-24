@@ -2129,6 +2129,7 @@ pub async fn get_analytics_consent(
     State(state): State<AppState>,
     auth_user: AuthUser,
     tele: TelemetryContext,
+    request_headers: HeaderMap,
 ) -> AppResult<(HeaderMap, Json<AnalyticsConsentResponse>)> {
     use crate::telemetry::web_pageview::SessionAuthority;
 
@@ -2155,6 +2156,18 @@ pub async fn get_analytics_consent(
             )
         {
             response.web_pageview_session = Some(issuer.offer(chrono::Utc::now()));
+            use crate::services::job_health::analytics::{Stage, Stream};
+            if request_headers
+                .get("x-nyxid-web-pageview")
+                .is_some_and(|value| value == "1")
+            {
+                state.jobs.analytics.record(Stream::Pageview, Stage::Offer);
+            } else {
+                state
+                    .jobs
+                    .analytics
+                    .record(Stream::Pageview, Stage::EligiblePreference);
+            }
         }
         response.web_pageviews = Some(choice);
     }
@@ -2513,8 +2526,42 @@ pub async fn capture_analytics(
     tele: TelemetryContext,
     Json(body): Json<ClientAnalyticsRequest>,
 ) -> AppResult<axum::http::StatusCode> {
-    super::login_client_context::require_first_party_human(&auth_user)?;
+    use crate::services::job_health::analytics::{Stage, Stream};
+    let stream = match &body.event {
+        ClientAnalyticsEvent::WebPageview(_) => Stream::Pageview,
+        ClientAnalyticsEvent::Custom(_) => Stream::Custom,
+    };
+    let metrics = &state.jobs.analytics;
+    metrics.record(stream, Stage::Received);
     let actor = auth_user.user_id.to_string();
+    let event = prepare_analytics_event(&state, &auth_user, &tele, &actor, body);
+    match event {
+        Ok(Some(event)) => {
+            if state.telemetry.is_none() {
+                metrics.record(stream, Stage::AdmissionDropped);
+            }
+            emit_event(state.telemetry.as_deref(), &actor, None, &tele, event).await;
+            Ok(axum::http::StatusCode::NO_CONTENT)
+        }
+        Ok(None) => {
+            metrics.record(stream, Stage::Rejected);
+            Ok(axum::http::StatusCode::NO_CONTENT)
+        }
+        Err(error) => {
+            metrics.record(stream, Stage::Rejected);
+            Err(error)
+        }
+    }
+}
+
+fn prepare_analytics_event(
+    state: &AppState,
+    auth_user: &AuthUser,
+    tele: &TelemetryContext,
+    actor: &str,
+    body: ClientAnalyticsRequest,
+) -> AppResult<Option<TelemetryEvent>> {
+    super::login_client_context::require_first_party_human(auth_user)?;
     if body.account_id != actor {
         return Err(AppError::Forbidden("Analytics account changed".into()));
     }
@@ -2531,19 +2578,19 @@ pub async fn capture_analytics(
             use crate::telemetry::web_pageview::SessionAuthority;
 
             let Some(authority) = SessionAuthority::for_request(
-                &auth_user,
-                &tele,
-                &actor,
+                auth_user,
+                tele,
+                actor,
                 &revision,
                 &event.props.pageview_revision,
                 state.auth_device_hmac_key.as_slice(),
             ) else {
-                return Ok(axum::http::StatusCode::NO_CONTENT);
+                return Ok(None);
             };
             let Some(pageview) =
                 authority.verify(&event.props, &state.config.frontend_url, chrono::Utc::now())?
             else {
-                return Ok(axum::http::StatusCode::NO_CONTENT);
+                return Ok(None);
             };
             TelemetryEvent::WebPageview {
                 pageview,
@@ -2552,8 +2599,7 @@ pub async fn capture_analytics(
             }
         }
     };
-    emit_event(state.telemetry.as_deref(), &actor, None, &tele, event).await;
-    Ok(axum::http::StatusCode::NO_CONTENT)
+    Ok(Some(event))
 }
 
 #[cfg(test)]

@@ -100,6 +100,63 @@ measure requests. Keep them separate from consented PostHog pageviews and
 sessions. NyxID sends no anonymous hit records to PostHog and does not import
 or link them after opt-in.
 
+## Operational analytics monitoring
+
+The independently bound private job-health metrics listener reports
+process-local counters. The optional vendor relay and authorized product
+requests do not depend on scraping, alerting or reporting. These families
+add no user, organization, client, provider, tier, credential, IP, route or
+payload labels. Counters reset on restart.
+
+`nyxid_analytics_enabled` is one when this replica initialized its vendor
+relay. `nyxid_analytics_pipeline_total` has two streams, `pageview` and
+`custom`, and the following fixed stages.
+
+| Stage | Observation |
+| --- | --- |
+| `offer` | A browser pageview permission read marked with `X-NyxID-Web-Pageview: 1` passed all existing offer gates. The marker grants no authority. |
+| `eligible_preference` | An unmarked preference read met the same gates. This can come from ordinary custom event admission and is a denominator for continued eligible browser traffic, without counting people or visits. |
+| `received`, `rejected` | The authenticated relay decoded a typed envelope, and handler validation or session-proof checks may refuse it. Malformed envelopes, HTTP authentication errors and rate limits can stop earlier and appear in the HTTP relay operation family. |
+| `admission_dropped`, `queued` | In-process admission, live consent, event construction and queue capacity determined whether the event was enqueued. |
+| `dispatch_dropped`, `dispatch` | The final consent and durable dispatch checks gate the network attempt. |
+| `accepted`, `http_failed`, `transport_uncertain` | The endpoint answered 2xx, answered another status, or the network result is uncertain. 2xx is HTTP acceptance. |
+| `settlement_uncertain` | The dispatch receipt could not be settled in NyxID. This can overlap a successful HTTP response. |
+
+Both offer stages apply only to pageviews. Received/rejected represent relay
+ingress. Custom admission and dispatch also include existing server events.
+Stages are observations of one process and must not be added to each other.
+Queue and consent drops can be expected. Isolate delivery failures from
+permission behavior during diagnosis.
+
+[The alert rules and operator queries](../monitoring/README.md) use held
+windows and minimum volume. They distinguish silence before requests reach the
+API, rejection, admission loss, queue-to-acceptance loss and HTTP/transport
+failures. Total producer loss requires continuing eligible unmarked reads,
+custom HTTP acceptance, historically observed pageviews and current zero
+marked offers and typed receipts. A quiet or disabled relay and absent scrape
+series produce no traffic-based warning. Verify scrape health separately.
+HTTP acceptance cannot establish project arrival. Reconcile aggregate project
+events after ingestion delay using a closed UTC window.
+
+`nyxid_product_http_operations_total` counts response headers by registered
+operation family and HTTP outcome. Operation groups cover registration,
+verification, login, MFA, keys, connected services, MCP, proxy, inference,
+assistant, SSH, nodes, approvals, organizations, billing and the analytics
+relay. Unclassified API routes use `api`. Preflight and unmatched requests do
+not populate these groups. A stream may fail after sending 2xx headers.
+MFA challenges, protocol-level failures and application outcomes inside a
+successful HTTP response require their own signals.
+
+`nyxid_product_milestones_total` counts the selected authoritative server
+milestones reached in an instrumented HTTP request, independently of optional
+analytics consent. It records fixed categories, including persisted signup
+and verification, issued login, MFA outcomes, key and service changes, MCP
+session start, SSH opening, node registration, approval decisions and proxy
+upstream response outcomes. Detached tasks may be outside that scope. Use the
+existing assistant phase metrics for worker observations and the restricted
+billing cohort report for actual funding and purchases. None of these
+counters measure distinct customers or store visit history.
+
 ## Server configuration
 
 `NYXID_TELEMETRY_DSN` selects the operator's PostHog ingestion project; `NYXID_TELEMETRY_HOST` selects its ingest host. The built-in default is `https://us.i.posthog.com`. `NYXID_SHARE_ANALYTICS` is an alternative operator configuration. Without a configured backend destination no product event dispatches. A configured destination never grants account or device permission. Public configuration may describe availability to clients; it supplies no consent authority.

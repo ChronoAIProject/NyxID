@@ -165,3 +165,20 @@ pub async fn get_free_grants(
         admin_usage_service::free_grants::report(&state.db, query, Utc::now()).await?,
     ))
 }
+
+/// Bounded observed activation, repeat usage, funding and purchase cohorts.
+#[utoipa::path(get, path = "/api/v1/admin/usage/cohorts", tag = "Admin", responses((status = 200, body = admin_usage_service::cohorts::Response)), security(("bearer_auth" = [])))]
+pub async fn get_cohorts(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Query(_query): Query<admin_usage_service::cohorts::Query>,
+) -> AppResult<(
+    [(axum::http::header::HeaderName, &'static str); 1],
+    Json<admin_usage_service::cohorts::Response>,
+)> {
+    require_admin_usage_read(&state, &auth, "admin.usage.cohorts").await?;
+    Ok((
+        [(axum::http::header::CACHE_CONTROL, "no-store")],
+        Json(admin_usage_service::cohorts::report(&state.db, Utc::now()).await?),
+    ))
+}

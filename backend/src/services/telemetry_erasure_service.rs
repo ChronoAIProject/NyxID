@@ -1367,7 +1367,8 @@ mod tests {
         let mut config = test_app_config();
         config.telemetry_dsn = Some("test-ingest".into());
         config.telemetry_host = Some(clients.0.values().next().unwrap().api_host.clone());
-        let telemetry = TelemetryClient::from_config(&config, Some(db.clone())).unwrap();
+        let telemetry =
+            TelemetryClient::from_config(&config, Some(db.clone()), Default::default()).unwrap();
         let root = crate::test_utils::with_manual_clock(async {
             telemetry
                 .track(

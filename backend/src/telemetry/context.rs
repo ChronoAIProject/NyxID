@@ -108,6 +108,35 @@ pub async fn emit_event(
     ctx: &TelemetryContext,
     event: TelemetryEvent,
 ) {
+    // Recognize server milestone types before the optional vendor permission gate.
+    // The private counter receives a closed label, without event properties or identity.
+    use crate::services::job_health::{product::Milestone, requests::CURRENT};
+    let milestone = match &event {
+        TelemetryEvent::UserSignedUp { .. } => Some(Milestone::Signup),
+        TelemetryEvent::UserEmailVerified => Some(Milestone::EmailVerified),
+        TelemetryEvent::AuthLoggedIn { .. } => Some(Milestone::Login),
+        TelemetryEvent::MfaChallengeSucceeded { .. } => Some(Milestone::MfaSucceeded),
+        TelemetryEvent::MfaChallengeFailed { .. } => Some(Milestone::MfaFailed),
+        TelemetryEvent::KeyCreated { .. } | TelemetryEvent::ApiKeyCreated { .. } => {
+            Some(Milestone::KeyCreated)
+        }
+        TelemetryEvent::KeyDeleted { .. } | TelemetryEvent::ApiKeyDeleted { .. } => {
+            Some(Milestone::KeyDeleted)
+        }
+        TelemetryEvent::ServiceConnected { .. } => Some(Milestone::ServiceConnected),
+        TelemetryEvent::ServiceDisconnected { .. } => Some(Milestone::ServiceDisconnected),
+        TelemetryEvent::McpSessionStarted { .. } => Some(Milestone::McpStarted),
+        TelemetryEvent::SshTunnelOpened { .. } => Some(Milestone::SshOpened),
+        TelemetryEvent::NodeRegistered { .. } => Some(Milestone::NodeRegistered),
+        TelemetryEvent::ApprovalDecided { .. } => Some(Milestone::ApprovalDecided),
+        TelemetryEvent::ProxySuccess { .. } => Some(Milestone::ProxyUpstreamSuccess),
+        TelemetryEvent::ProxyError { .. } => Some(Milestone::ProxyError),
+        _ => None,
+    };
+    if let Some(milestone) = milestone {
+        let _ = CURRENT.try_with(|request| request.milestone(milestone));
+    }
+
     let Some(client) = client else {
         return;
     };

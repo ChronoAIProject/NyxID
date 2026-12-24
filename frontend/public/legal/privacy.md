@@ -188,6 +188,13 @@ Events can be keyed to the NyxID account UUID, which is a pseudonymous personal 
 
 **Anonymous public page hits.** The frontend server can count successful requests for published public pages. The hit record contains only a predefined page and language label. It excludes IP addresses, user agents, referrers, cookies, account information, raw links and precise timestamps. These counts stay separate from security records and from PostHog sessions. NyxID does not send the hit records to PostHog or link earlier hits to your account if you opt in.
 
+**Operational totals and usage reports.** NyxID can count totals for broad
+operations, such as sign-ins and request outcomes, to monitor reliability.
+These counters contain no account or device labels. Authorized operators can
+also see grouped activity, funding and purchase results from existing usage
+and billing records. The report omits small groups and provides no account
+list. These operational totals and reports stay within NyxID.
+
 Withdrawing permission stops new reports and pending exports; reports NyxID has already received remain for up to 30 days unless the account is deleted, and exported vendor copies expire under vendor retention.
 
 Updated analytics permission (policy 2) optionally includes automatic crash and error diagnostics. It requires a new account acknowledgement and a policy-2 device choice; existing policy-1 permission continues to cover categorical usage analytics only. Choosing Not now keeps the existing choice. Diagnostics include app version/build, coarse system/runtime versions, finite error categories and sanitized code locations. They exclude messages, raw stacks, URLs, function names, credentials, email, device names, IP and user agent. Reports remain linked to the account only in NyxID and are retained for up to 30 days. Account deletion removes that local link. Optional Sentry exports contain no account/user/IP/UA/cookie identifiers and expire under project retention of 30 days or less.

@@ -77,6 +77,69 @@ both pages and resolves a new current relative window. The UI labels stale
 refreshes and shows readable UTC boundaries. Authorization loss clears totals,
 chart data and breakdown details. The report is absent from the NyxBot tab.
 
+## Observed usage cohorts
+
+`GET /api/v1/admin/usage/cohorts` is a restricted read using the existing
+Admin, Operator, or Usage Viewer authorization and privileged-session checks.
+It accepts no query filters and responds with `Cache-Control: no-store`. It
+reads one bounded MongoDB snapshot, with a 20-second database maximum, a
+22-second query deadline, at most 20,000 cohort owners and one concurrent
+report per API process. A report that cannot finish within those limits is
+unavailable rather than truncated. There are no account drill-downs or
+identifiers in the response.
+
+The report uses the most recent UTC Monday-to-Monday creation cohort with
+14 complete follow-up days for every entrant. It includes currently active
+personal and organization owners with an explicit account type, excludes
+deleting accounts and legacy admin/operator flags, and keeps personal and
+organization aggregates separate. The week starts at most 28 days before the
+report, within the meter's normal 30-day minimum raw retention. Current
+owner status, late financial corrections and missing or unmetered activity
+can limit coverage. No live product audit rows or optional PostHog events
+supply inputs.
+
+- **Observed activation and retention.** The first positive, forwarded,
+  finalized core platform meter row before day 7 is observed activation.
+  Another qualifying row during days 7 through 13 is observed repeat usage.
+  The report excludes guest, failed and explicitly incomplete pooled attempts,
+  passive runtime allocation and resale rows. A historical finalized row
+  without a transport completion flag describes metered activity, so it
+  cannot certify an entire streamed product response. For a person, both
+  actor and financial owner must match. For an organization, it counts
+  activity billed to that organization and does not copy events or payments
+  to members.
+- **Funding.** Settled grant or allowance consumption is free-funded usage.
+  Positive settled wallet funding is wallet-funded usage. Both types produce
+  mixed funding. Missing or ambiguous funding on any qualifying row yields
+  unknown. A wallet debit alone cannot establish where the owner's credits
+  originally came from. Wallet existence, plan, default Lago subscription,
+  and promotional issuance alone do not classify actual usage.
+- **Purchase and conversion.** Count evidence once per financial owner using
+  Stripe purchase settlement or a Lago paid-credit receipt dated inside the
+  follow-up window. Stripe requires a matching live purchase, credit
+  availability and net retained payment with confirmed reversal totals.
+  Test-mode purchases are excluded. Full refunds and terminal adverse
+  disputes are separated from unsettled or contested purchases. Legacy and
+  v2 Lago `wallet_credited` receipts establish provider-reported credit
+  evidence only. They can be delayed, duplicated or missing, and their
+  balance snapshots have no revenue meaning. Checkout initiation, opening
+  balances, grants and subscription IDs are excluded. The conversion
+  classification compares early first usage with the earliest qualifying
+  ledger payment observation, independently of the strongest purchase
+  evidence label. No observed purchase means the report lacks qualifying
+  evidence for that window. It does not establish a free customer.
+- **Suppression.** Each output cell is a disjoint intersection of owner kind,
+  activity, funding, purchase and conversion. Counts below ten distinct
+  owners are omitted. Returned counts are rounded down to a multiple of ten.
+  No marginal counts, population totals or overlapping filter slices are
+  published, so the response cannot expose a suppressed cell by subtraction.
+  Cells can be absent because of limited volume. Use the output as bounded
+  aggregate evidence, with no attempt to compute exact population rates
+  from partial cells.
+
+The report is read-only for meter, ledger and payment data. It does not write
+analytics records or send information to PostHog.
+
 ## Design and library decision
 
 Fable 5.1 was consulted on 2026-09-23 using a tool-free consultation. It recommended

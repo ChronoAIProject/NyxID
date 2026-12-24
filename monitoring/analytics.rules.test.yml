@@ -1,0 +1,284 @@
+rule_files: [analytics.rules.yml]
+evaluation_interval: 1m
+tests:
+  - name: producer disappears while eligible and custom traffic continue
+    interval: 1m
+    input_series:
+      - series: "nyxid_analytics_enabled{job=\"api\",instance=\"a\"}"
+        values: "1x150"
+      - series: "nyxid_analytics_pipeline_total{job=\"api\",instance=\"a\",stream=\"pageview\",stage=\"eligible_preference\"}"
+        values: "0+4x150"
+      - series: "nyxid_analytics_pipeline_total{job=\"api\",instance=\"a\",stream=\"custom\",stage=\"accepted\"}"
+        values: "0+4x150"
+      - series: "nyxid_analytics_pipeline_total{job=\"api\",instance=\"a\",stream=\"pageview\",stage=\"accepted\"}"
+        values: "0+4x60 240x89"
+      - series: "nyxid_analytics_pipeline_total{job=\"api\",instance=\"a\",stream=\"pageview\",stage=\"offer\"}"
+        values: "0+4x60 240x89"
+      - series: "nyxid_analytics_pipeline_total{job=\"api\",instance=\"a\",stream=\"pageview\",stage=\"received\"}"
+        values: "0+4x60 240x89"
+    alert_rule_test:
+      - eval_time: 80m
+        alertname: NyxIDPageviewProducerMissing
+        exp_alerts: []
+      - eval_time: 100m
+        alertname: NyxIDPageviewProducerMissing
+        exp_alerts:
+          - exp_labels:
+              job: api
+              severity: warning
+              stream: pageview
+              stage: eligible_preference
+            exp_annotations:
+              summary: "NyxID eligible browser traffic and custom delivery continue without pageview production"
+      - eval_time: 100m
+        alertname: NyxIDPageviewRelayMissing
+        exp_alerts: []
+  - name: typed receive absent with marked offers and other accepted events
+    interval: 1m
+    input_series:
+      - series: "nyxid_analytics_enabled{job=\"api\",instance=\"a\"}"
+        values: "1x65"
+      - series: "nyxid_analytics_pipeline_total{job=\"api\",instance=\"a\",stream=\"pageview\",stage=\"offer\"}"
+        values: "0+4x65"
+      - series: "nyxid_analytics_pipeline_total{job=\"api\",instance=\"a\",stream=\"pageview\",stage=\"received\"}"
+        values: "0x65"
+      - series: "nyxid_analytics_pipeline_total{job=\"api\",instance=\"a\",stream=\"custom\",stage=\"accepted\"}"
+        values: "0+6x65"
+    alert_rule_test:
+      - eval_time: 15m
+        alertname: NyxIDPageviewRelayMissing
+        exp_alerts: []
+      - eval_time: 35m
+        alertname: NyxIDPageviewRelayMissing
+        exp_alerts:
+          - exp_labels:
+              job: api
+              severity: warning
+              stream: pageview
+              stage: offer
+            exp_annotations:
+              summary: "NyxID issues eligible pageview offers without receiving typed pageviews"
+  - name: authorized relay drops, queue loss, and settlement failure remain distinct
+    interval: 1m
+    input_series:
+      - series: "nyxid_analytics_enabled{job=\"api\",instance=\"a\"}"
+        values: "1x65"
+      - series: "nyxid_analytics_pipeline_total{job=\"api\",instance=\"a\",stream=\"pageview\",stage=\"received\"}"
+        values: "0+6x65"
+      - series: "nyxid_analytics_pipeline_total{job=\"api\",instance=\"a\",stream=\"pageview\",stage=\"admission_dropped\"}"
+        values: "0+6x25 150x39"
+      - series: "nyxid_analytics_pipeline_total{job=\"api\",instance=\"a\",stream=\"pageview\",stage=\"queued\"}"
+        values: "0x25 6+6x39"
+      - series: "nyxid_analytics_pipeline_total{job=\"api\",instance=\"a\",stream=\"pageview\",stage=\"accepted\"}"
+        values: "0x65"
+      - series: "nyxid_analytics_pipeline_total{job=\"api\",instance=\"a\",stream=\"custom\",stage=\"accepted\"}"
+        values: "0+2x65"
+      - series: "nyxid_analytics_pipeline_total{job=\"api\",instance=\"a\",stream=\"custom\",stage=\"settlement_uncertain\"}"
+        values: "0+1x65"
+    alert_rule_test:
+      - eval_time: 15m
+        alertname: NyxIDPageviewAdmissionLoss
+        exp_alerts: []
+      - eval_time: 24m
+        alertname: NyxIDPageviewAdmissionLoss
+        exp_alerts:
+          - exp_labels:
+              job: api
+              severity: warning
+              stream: pageview
+              stage: admission_dropped
+            exp_annotations:
+              summary: "NyxID drops pageviews before enqueue"
+      - eval_time: 25m
+        alertname: NyxIDPageviewDispatchLoss
+        exp_alerts: []
+      - eval_time: 50m
+        alertname: NyxIDPageviewDispatchLoss
+        exp_alerts:
+          - exp_labels:
+              job: api
+              severity: warning
+              stream: pageview
+              stage: queued
+            exp_annotations:
+              summary: "NyxID queued pageviews receive no successful ingest HTTP response"
+      - eval_time: 25m
+        alertname: NyxIDAnalyticsSettlementUncertain
+        exp_alerts:
+          - exp_labels:
+              job: api
+              severity: warning
+              stream: custom
+              stage: settlement_uncertain
+            exp_annotations:
+              summary: "NyxID analytics dispatch settlement requires reconciliation"
+  - name: transport failure across two instances survives a counter reset
+    interval: 1m
+    input_series:
+      - series: "nyxid_analytics_enabled{job=\"api\",instance=\"a\"}"
+        values: "1x60"
+      - series: "nyxid_analytics_enabled{job=\"api\",instance=\"b\"}"
+        values: "1x60"
+      - series: "nyxid_analytics_pipeline_total{job=\"api\",instance=\"a\",stream=\"pageview\",stage=\"dispatch\"}"
+        values: "0+6x60"
+      - series: "nyxid_analytics_pipeline_total{job=\"api\",instance=\"b\",stream=\"pageview\",stage=\"dispatch\"}"
+        values: "0+6x19 0+6x40"
+      - series: "nyxid_analytics_pipeline_total{job=\"api\",instance=\"a\",stream=\"pageview\",stage=\"http_failed\"}"
+        values: "0+3x60"
+      - series: "nyxid_analytics_pipeline_total{job=\"api\",instance=\"b\",stream=\"pageview\",stage=\"http_failed\"}"
+        values: "0+3x19 0+3x40"
+      - series: "nyxid_analytics_pipeline_total{job=\"api\",instance=\"a\",stream=\"pageview\",stage=\"transport_uncertain\"}"
+        values: "0+1x60"
+      - series: "nyxid_analytics_pipeline_total{job=\"api\",instance=\"b\",stream=\"pageview\",stage=\"transport_uncertain\"}"
+        values: "0+1x19 0+1x40"
+      - series: "nyxid_analytics_pipeline_total{job=\"api\",instance=\"a\",stream=\"custom\",stage=\"dispatch\"}"
+        values: "0+5x60"
+      - series: "nyxid_analytics_pipeline_total{job=\"api\",instance=\"a\",stream=\"custom\",stage=\"accepted\"}"
+        values: "0+5x60"
+    alert_rule_test:
+      - eval_time: 8m
+        alertname: NyxIDAnalyticsIngestFailures
+        exp_alerts: []
+      - eval_time: 25m
+        alertname: NyxIDAnalyticsIngestFailures
+        exp_alerts:
+          - exp_labels:
+              job: api
+              severity: warning
+              stream: pageview
+            exp_annotations:
+              summary: "NyxID optional analytics ingest fails or is uncertain above 20 percent"
+    promql_expr_test:
+      - expr: "round(nyxid:analytics_pipeline:increase15m{stage=\"dispatch\",stream=\"pageview\"})"
+        eval_time: 25m
+        exp_samples:
+          - labels: "{job=\"api\",stage=\"dispatch\",stream=\"pageview\"}"
+            value: 174
+  - name: quiet enabled zero counters produce no alerts
+    interval: 1m
+    input_series:
+      - series: "nyxid_analytics_enabled{job=\"api\",instance=\"a\"}"
+        values: "1x60"
+      - series: "nyxid_analytics_pipeline_total{job=\"api\",instance=\"a\",stream=\"pageview\",stage=\"offer\"}"
+        values: "0x60"
+      - series: "nyxid_analytics_pipeline_total{job=\"api\",instance=\"a\",stream=\"pageview\",stage=\"received\"}"
+        values: "0x60"
+      - series: "nyxid_analytics_pipeline_total{job=\"api\",instance=\"a\",stream=\"pageview\",stage=\"queued\"}"
+        values: "0x60"
+      - series: "nyxid_analytics_pipeline_total{job=\"api\",instance=\"a\",stream=\"pageview\",stage=\"accepted\"}"
+        values: "0x60"
+      - series: "nyxid_analytics_pipeline_total{job=\"api\",instance=\"a\",stream=\"pageview\",stage=\"eligible_preference\"}"
+        values: "0x60"
+      - series: "nyxid_analytics_pipeline_total{job=\"api\",instance=\"a\",stream=\"pageview\",stage=\"dispatch\"}"
+        values: "0x60"
+      - series: "nyxid_analytics_pipeline_total{job=\"api\",instance=\"a\",stream=\"pageview\",stage=\"admission_dropped\"}"
+        values: "0x60"
+      - series: "nyxid_analytics_pipeline_total{job=\"api\",instance=\"a\",stream=\"pageview\",stage=\"http_failed\"}"
+        values: "0x60"
+      - series: "nyxid_analytics_pipeline_total{job=\"api\",instance=\"a\",stream=\"pageview\",stage=\"transport_uncertain\"}"
+        values: "0x60"
+      - series: "nyxid_analytics_pipeline_total{job=\"api\",instance=\"a\",stream=\"pageview\",stage=\"settlement_uncertain\"}"
+        values: "0x60"
+    alert_rule_test:
+      - eval_time: 40m
+        alertname: NyxIDPageviewProducerMissing
+        exp_alerts: []
+      - eval_time: 40m
+        alertname: NyxIDPageviewRelayMissing
+        exp_alerts: []
+      - eval_time: 40m
+        alertname: NyxIDPageviewAdmissionLoss
+        exp_alerts: []
+      - eval_time: 40m
+        alertname: NyxIDPageviewDispatchLoss
+        exp_alerts: []
+      - eval_time: 40m
+        alertname: NyxIDAnalyticsIngestFailures
+        exp_alerts: []
+      - eval_time: 40m
+        alertname: NyxIDAnalyticsSettlementUncertain
+        exp_alerts: []
+  - name: disabled telemetry and absent enabled signal produce no alert
+    interval: 1m
+    input_series:
+      - series: "nyxid_analytics_enabled{job=\"api\",instance=\"a\"}"
+        values: "0x60"
+      - series: "nyxid_analytics_pipeline_total{job=\"api\",instance=\"a\",stream=\"pageview\",stage=\"offer\"}"
+        values: "0+4x60"
+      - series: "nyxid_analytics_pipeline_total{job=\"api\",instance=\"a\",stream=\"pageview\",stage=\"received\"}"
+        values: "0x60"
+      - series: "nyxid_analytics_pipeline_total{job=\"api\",instance=\"a\",stream=\"pageview\",stage=\"queued\"}"
+        values: "0+4x60"
+      - series: "nyxid_analytics_pipeline_total{job=\"api\",instance=\"a\",stream=\"pageview\",stage=\"accepted\"}"
+        values: "0x60"
+    alert_rule_test:
+      - eval_time: 40m
+        alertname: NyxIDPageviewProducerMissing
+        exp_alerts: []
+      - eval_time: 40m
+        alertname: NyxIDPageviewRelayMissing
+        exp_alerts: []
+      - eval_time: 40m
+        alertname: NyxIDPageviewAdmissionLoss
+        exp_alerts: []
+      - eval_time: 40m
+        alertname: NyxIDPageviewDispatchLoss
+        exp_alerts: []
+      - eval_time: 40m
+        alertname: NyxIDAnalyticsIngestFailures
+        exp_alerts: []
+      - eval_time: 40m
+        alertname: NyxIDAnalyticsSettlementUncertain
+        exp_alerts: []
+  - name: truly absent typed receipt series do not assert pipeline loss
+    interval: 1m
+    input_series:
+      - series: "nyxid_analytics_enabled{job=\"api\",instance=\"a\"}"
+        values: "1x60"
+      - series: "nyxid_analytics_pipeline_total{job=\"api\",instance=\"a\",stream=\"pageview\",stage=\"offer\"}"
+        values: "0+4x60"
+    alert_rule_test:
+      - eval_time: 40m
+        alertname: NyxIDPageviewProducerMissing
+        exp_alerts: []
+      - eval_time: 40m
+        alertname: NyxIDPageviewRelayMissing
+        exp_alerts: []
+      - eval_time: 40m
+        alertname: NyxIDPageviewAdmissionLoss
+        exp_alerts: []
+      - eval_time: 40m
+        alertname: NyxIDPageviewDispatchLoss
+        exp_alerts: []
+      - eval_time: 40m
+        alertname: NyxIDAnalyticsIngestFailures
+        exp_alerts: []
+      - eval_time: 40m
+        alertname: NyxIDAnalyticsSettlementUncertain
+        exp_alerts: []
+
+  - name: rejected typed pageviews while custom events succeed
+    interval: 1m
+    input_series:
+      - series: 'nyxid_analytics_enabled{job="api",instance="a"}'
+        values: '1x60'
+      - series: 'nyxid_analytics_pipeline_total{job="api",instance="a",stream="pageview",stage="rejected"}'
+        values: '0+6x60'
+      - series: 'nyxid_analytics_pipeline_total{job="api",instance="a",stream="pageview",stage="queued"}'
+        values: '0x60'
+      - series: 'nyxid_analytics_pipeline_total{job="api",instance="a",stream="custom",stage="accepted"}'
+        values: '0+2x60'
+    alert_rule_test:
+      - eval_time: 8m
+        alertname: NyxIDPageviewRejected
+        exp_alerts: []
+      - eval_time: 30m
+        alertname: NyxIDPageviewRejected
+        exp_alerts:
+          - exp_labels:
+              job: api
+              severity: warning
+              stream: pageview
+              stage: rejected
+            exp_annotations:
+              summary: "NyxID rejects typed pageviews and admits none"

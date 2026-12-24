@@ -1,9 +1,11 @@
 //! Process-local health of the scheduled workers on this replica.
+pub(crate) mod analytics;
 pub(crate) mod assistant;
 pub(crate) mod capacity;
 mod histogram;
 mod memory;
 pub(crate) mod metrics;
+pub(crate) mod product;
 pub(crate) mod requests;
 
 use chrono::{DateTime, Utc};
@@ -196,6 +198,7 @@ pub(crate) fn checkpoint(ok: bool) {
 
 pub(crate) struct Jobs {
     pub(crate) requests: Arc<requests::Requests>,
+    pub(crate) analytics: Arc<analytics::Analytics>,
     pub(crate) capacity: capacity::Capacity,
     pub(crate) assistant: Arc<assistant::Assistant>,
     pub(crate) turn_sweep: Job,
@@ -209,6 +212,7 @@ impl Jobs {
     pub(crate) fn new(config: &AppConfig) -> Self {
         Self {
             requests: Default::default(),
+            analytics: Default::default(),
             capacity: Default::default(),
             assistant: Default::default(),
             turn_sweep: Job::new(true),

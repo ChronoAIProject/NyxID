@@ -1248,7 +1248,9 @@ A browser cookie session also receives `web_pageviews: { "account_id": "...",
 choice. Both account permissions, browser usage opt-in and the configured
 analytics destination are required for `web_pageview_session: { "token": "...",
 "epoch": "..." }`. DNT and GPC suppress the offer. The proof binds both
-revisions to the browser login.
+revisions to the browser login. The pageview producer marks its permission
+read with `X-NyxID-Web-Pageview: 1` for operational observation. The marker
+does not grant permission.
 
 #### PUT /api/v1/users/me/preferences/analytics/web-pageviews
 
@@ -8099,6 +8101,18 @@ platform records without provable attribution. See the full
 **Errors:** `400` invalid window or model filter; `403` without Admin, Operator,
 or `nyxid:admin:usage:read` access; `503` (`12200`) when the bounded report
 times out.
+
+#### GET /api/v1/admin/usage/cohorts
+
+Returns the latest fully observed UTC registration-week cohort as disjoint,
+privacy-suppressed aggregate cells. Authorization uses existing admin usage
+read access and privileged-session enforcement. The response has
+`cohort_start`, `cohort_end`, `minimum_cell_size` and `cells`. Each cell has
+`account_kind`, `activity`, `funding`, `purchase`, `conversion` and `owners`.
+Owners are rounded down to a multiple of ten after suppressing small groups.
+The response is `no-store`. Unknown parameters return 400, and query
+capacity or deadline exhaustion returns 503. See
+[observed usage cohorts](BILLING_ANALYTICS.md#observed-usage-cohorts).
 
 #### GET /api/v1/admin/usage/identities
 

@@ -576,6 +576,12 @@ Legacy derivation couples pairing and other domains to encryption/JWT sources. A
 
 ## Product analytics and vendor erasure
 
+The [operational analytics counters](TELEMETRY.md#operational-analytics-monitoring)
+use the existing private `METRICS_BIND_ADDR` listener. No vendor key is needed
+for HTTP product metrics. The analytics-enabled gauge describes the optional
+relay separately. Keep the listener private and use a distinct Prometheus
+scrape job for each deployment.
+
 The production frontend's [anonymous public page-hit report](TELEMETRY.md#anonymous-public-page-hits)
 uses the frontend nginx log and generated label inventory. This measurement is
 independent of the PostHog destination and requires no additional environment variable.

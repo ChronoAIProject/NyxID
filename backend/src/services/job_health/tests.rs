@@ -308,16 +308,16 @@ async fn metrics_initialize_all_jobs_and_states_and_reset_on_restart() {
             .lines()
             .filter(|line| line.starts_with("# HELP "))
             .count(),
-        21
+        25
     );
     let types: Vec<_> = initial
         .lines()
         .filter(|line| line.starts_with("# TYPE "))
         .collect();
-    assert_eq!(types.len(), 21);
+    assert_eq!(types.len(), 25);
     assert_eq!(
         types.iter().filter(|line| line.ends_with(" gauge")).count(),
-        8
+        9
     );
     for family in ["refusals_total", "exhausted_total", "wait_seconds_total"] {
         let name = format!("nyxid_assistant_capacity_{family}");
@@ -340,6 +340,12 @@ async fn metrics_initialize_all_jobs_and_states_and_reset_on_restart() {
                 assert!(
                     if identity.starts_with("nyxid_assistant_phase_seconds_") {
                         matches!(name, "phase" | "le")
+                    } else if identity.starts_with("nyxid_analytics_pipeline_total") {
+                        matches!(name, "stream" | "stage")
+                    } else if identity.starts_with("nyxid_product_http_operations_total") {
+                        matches!(name, "operation" | "outcome")
+                    } else if identity.starts_with("nyxid_product_milestones_total") {
+                        name == "milestone"
                     } else {
                         matches!(name, "worker" | "state" | "origin")
                     },
@@ -347,7 +353,10 @@ async fn metrics_initialize_all_jobs_and_states_and_reset_on_restart() {
                 );
             }
         } else {
-            assert_eq!(identity, "nyxid_draining");
+            assert!(matches!(
+                identity,
+                "nyxid_draining" | "nyxid_analytics_enabled"
+            ));
         }
     }
     assert_eq!(
@@ -355,7 +364,7 @@ async fn metrics_initialize_all_jobs_and_states_and_reset_on_restart() {
             .lines()
             .filter(|line| !line.starts_with('#'))
             .count(),
-        58 + 20 * 20
+        58 + 20 * 20 + 1 + 22 + 17 * 7 + 15
     );
     assert_eq!(sample(&initial, "nyxid_draining"), 0.0);
     for (job, status) in jobs.snapshot() {

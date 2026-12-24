@@ -6,6 +6,7 @@ use serde_json::{Value, json};
 use sha2::Sha256;
 use uuid::{Uuid, Variant, Version};
 
+use crate::crypto::hmac_keys::HmacKeyInit;
 use crate::errors::{AppError, AppResult};
 use crate::mw::auth::{AuthMethod, AuthUser};
 

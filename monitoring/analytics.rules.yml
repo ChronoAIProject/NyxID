@@ -1,0 +1,85 @@
+groups:
+  - name: nyxid-product-analytics
+    interval: 1m
+    rules:
+      - record: nyxid:analytics_pipeline:increase15m
+        expr: |
+          sum by (job, stream, stage) (
+            increase(nyxid_analytics_pipeline_total[15m])
+            and on (job, instance) (nyxid_analytics_enabled == 1)
+          )
+      - alert: NyxIDPageviewProducerMissing
+        expr: |
+          (nyxid:analytics_pipeline:increase15m{stream="pageview",stage="eligible_preference"} >= 20)
+          and on (job) (nyxid:analytics_pipeline:increase15m{stream="custom",stage="accepted"} >= 20)
+          and on (job) (sum by (job) (increase(nyxid_analytics_pipeline_total{stream="pageview",stage="accepted"}[1h] offset 1h)) >= 20)
+          and on (job) (nyxid:analytics_pipeline:increase15m{stream="pageview",stage="offer"} == 0)
+          and on (job) (nyxid:analytics_pipeline:increase15m{stream="pageview",stage="received"} == 0)
+          and on (job) (max by (job) (nyxid_analytics_enabled) == 1)
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "NyxID eligible browser traffic and custom delivery continue without pageview production"
+      - alert: NyxIDPageviewRelayMissing
+        expr: |
+          (nyxid:analytics_pipeline:increase15m{stream="pageview",stage="offer"} >= 20)
+          and on (job) (nyxid:analytics_pipeline:increase15m{stream="pageview",stage="received"} == 0)
+          and on (job) (max by (job) (nyxid_analytics_enabled) == 1)
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "NyxID issues eligible pageview offers without receiving typed pageviews"
+      - alert: NyxIDPageviewRejected
+        expr: |
+          (nyxid:analytics_pipeline:increase15m{stream="pageview",stage="rejected"} >= 20)
+          and on (job) (nyxid:analytics_pipeline:increase15m{stream="pageview",stage="queued"} == 0)
+          and on (job) (max by (job) (nyxid_analytics_enabled) == 1)
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "NyxID rejects typed pageviews and admits none"
+      - alert: NyxIDPageviewAdmissionLoss
+        expr: |
+          (nyxid:analytics_pipeline:increase15m{stream="pageview",stage="admission_dropped"} >= 20)
+          and on (job) (nyxid:analytics_pipeline:increase15m{stream="pageview",stage="queued"} == 0)
+          and on (job) (max by (job) (nyxid_analytics_enabled) == 1)
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "NyxID drops pageviews before enqueue"
+      - alert: NyxIDPageviewDispatchLoss
+        expr: |
+          (nyxid:analytics_pipeline:increase15m{stream="pageview",stage="queued"} >= 20)
+          and on (job) (nyxid:analytics_pipeline:increase15m{stream="pageview",stage="accepted"} == 0)
+          and on (job) (max by (job) (nyxid_analytics_enabled) == 1)
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "NyxID queued pageviews receive no successful ingest HTTP response"
+      - alert: NyxIDAnalyticsIngestFailures
+        expr: |
+          (
+            sum by (job, stream) (nyxid:analytics_pipeline:increase15m{stage=~"http_failed|transport_uncertain"})
+            / on (job, stream) nyxid:analytics_pipeline:increase15m{stage="dispatch"}
+          ) > 0.2
+          and on (job, stream) (nyxid:analytics_pipeline:increase15m{stage="dispatch"} >= 20)
+          and on (job) (max by (job) (nyxid_analytics_enabled) == 1)
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "NyxID optional analytics ingest fails or is uncertain above 20 percent"
+      - alert: NyxIDAnalyticsSettlementUncertain
+        expr: |
+          (nyxid:analytics_pipeline:increase15m{stage="settlement_uncertain"} >= 3)
+          and on (job) (max by (job) (nyxid_analytics_enabled) == 1)
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "NyxID analytics dispatch settlement requires reconciliation"

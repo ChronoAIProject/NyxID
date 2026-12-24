@@ -36,7 +36,10 @@ use tokio::sync::{
     mpsc::{self, Sender},
 };
 
-use crate::config::AppConfig;
+use crate::{
+    config::AppConfig,
+    services::job_health::analytics::{Analytics, Stage, Stream},
+};
 
 /// Compiled-in public DSN used when `NYXID_SHARE_ANALYTICS=true` is set
 /// (self-hoster community contribution). Points at a separate PostHog
@@ -62,6 +65,7 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
 #[derive(Clone)]
 pub struct TelemetryClient {
     admission_slots: Arc<Semaphore>,
+    metrics: Arc<Analytics>,
     db: Option<mongodb::Database>,
     #[cfg(test)]
     dsn: String,
@@ -93,7 +97,11 @@ impl TelemetryClient {
     /// 2. `NYXID_SHARE_ANALYTICS=true` → compiled-in public DSN
     ///    pointing at the share-back project
     /// 3. Neither → `None`
-    pub fn from_config(cfg: &AppConfig, db: Option<mongodb::Database>) -> Option<Arc<Self>> {
+    pub(crate) fn from_config(
+        cfg: &AppConfig,
+        db: Option<mongodb::Database>,
+        metrics: Arc<Analytics>,
+    ) -> Option<Arc<Self>> {
         let (dsn, host) = if let Some(dsn) = cfg
             .telemetry_dsn
             .as_ref()
@@ -145,10 +153,13 @@ impl TelemetryClient {
             dsn_for_loop,
             host_for_loop,
             db.clone(),
+            metrics.clone(),
         ));
+        metrics.enable();
 
         Some(Arc::new(Self {
             admission_slots: Arc::new(Semaphore::new(CHANNEL_CAPACITY)),
+            metrics,
             db,
             #[cfg(test)]
             dsn,
@@ -170,7 +181,14 @@ impl TelemetryClient {
         ctx: &TelemetryContext,
         api_key_id: Option<&str>,
     ) {
+        let stream = if matches!(&event, TelemetryEvent::WebPageview { .. }) {
+            Stream::Pageview
+        } else {
+            Stream::Custom
+        };
+        let dropped = || self.metrics.record(stream, Stage::AdmissionDropped);
         let Ok(_admission_slot) = self.admission_slots.try_acquire() else {
+            dropped();
             return;
         };
         if !ctx.analytics_allowed
@@ -178,9 +196,11 @@ impl TelemetryClient {
             || self.tx.is_closed()
             || self.tx.capacity() == 0
         {
+            dropped();
             return;
         }
         let Some(db) = self.db.as_ref() else {
+            dropped();
             return;
         };
         let pageview_revision = match &event {
@@ -197,12 +217,14 @@ impl TelemetryClient {
             )
             .await
         else {
+            dropped();
             return;
         };
         if let TelemetryEvent::ClientOriginated { revision, .. }
         | TelemetryEvent::WebPageview { revision, .. } = &event
             && revision != &consent_revision
         {
+            dropped();
             return;
         }
         let event_name = event.name();
@@ -210,6 +232,7 @@ impl TelemetryClient {
         let (mut props, timestamp) = match &event {
             TelemetryEvent::WebPageview { pageview, .. } => {
                 let Some(capture) = pageview.properties(admitted_at) else {
+                    dropped();
                     return;
                 };
                 capture
@@ -258,7 +281,13 @@ impl TelemetryClient {
         // `try_send` is the "drop on full" path we want. Failure to send
         // is intentionally silent — telemetry is never allowed to surface
         // errors to users or block the request path.
-        let _ = self.tx.try_send(job);
+        match self.tx.try_reserve() {
+            Ok(permit) => {
+                self.metrics.record(stream, Stage::Queued);
+                permit.send(job);
+            }
+            Err(_) => dropped(),
+        }
     }
 }
 
@@ -271,10 +300,18 @@ async fn drain_loop(
     dsn: String,
     host: String,
     db: Option<mongodb::Database>,
+    metrics: Arc<Analytics>,
 ) {
     let url = format!("{host}/capture/");
     while let Some(job) = rx.recv().await {
+        let stream = if job.pageview_revision.is_some() {
+            Stream::Pageview
+        } else {
+            Stream::Custom
+        };
+        let dropped = || metrics.record(stream, Stage::DispatchDropped);
         let Some(db) = db.as_ref() else {
+            dropped();
             continue;
         };
         let live_revision = crate::services::analytics_consent_service::permitted_relay_revision(
@@ -284,6 +321,7 @@ async fn drain_loop(
         )
         .await;
         if live_revision.as_deref() != Some(&job.consent_revision) {
+            dropped();
             continue;
         }
         let Some(dispatch_id) = crate::services::analytics_dispatch_service::begin(
@@ -294,6 +332,7 @@ async fn drain_loop(
         )
         .await
         else {
+            dropped();
             continue;
         };
         let body = json!({
@@ -307,14 +346,24 @@ async fn drain_loop(
         // Best-effort. 4xx = shape bug, don't retry. 5xx = transient,
         // don't block other events either; next event will retry the
         // underlying connection implicitly.
+        metrics.record(stream, Stage::Dispatch);
         let result = http.post(&url).json(&body).send().await;
         let accepted = result
             .as_ref()
             .is_ok_and(|response| response.status().is_success());
+        metrics.record(
+            stream,
+            match &result {
+                Ok(_) if accepted => Stage::Accepted,
+                Ok(_) => Stage::HttpFailed,
+                Err(_) => Stage::TransportUncertain,
+            },
+        );
         if crate::services::analytics_dispatch_service::settle(db, &dispatch_id, accepted)
             .await
             .is_err()
         {
+            metrics.record(stream, Stage::SettlementUncertain);
             tracing::warn!(
                 "Analytics dispatch settlement unconfirmed; erasure reconciliation required"
             );
@@ -362,6 +411,7 @@ mod tests {
         TelemetryClient {
             admission_slots: Arc::new(Semaphore::new(CHANNEL_CAPACITY)),
             db: Some(db),
+            metrics: Default::default(),
             dsn: "test-dsn".to_string(),
             host: "https://telemetry.example.com".to_string(),
             environment: "staging",
@@ -433,7 +483,7 @@ mod tests {
     fn from_config_returns_none_when_telemetry_is_hard_off() {
         let cfg = test_app_config();
 
-        assert!(TelemetryClient::from_config(&cfg, None).is_none());
+        assert!(TelemetryClient::from_config(&cfg, None, Default::default()).is_none());
     }
 
     #[tokio::test]
@@ -443,8 +493,8 @@ mod tests {
         cfg.telemetry_host = Some("https://telemetry.example.com/capture/".to_string());
         cfg.environment = "production".to_string();
 
-        let client =
-            TelemetryClient::from_config(&cfg, None).expect("configured DSN should enable");
+        let client = TelemetryClient::from_config(&cfg, None, Default::default())
+            .expect("configured DSN should enable");
 
         assert_eq!(client.dsn, "phc_self_hosted");
         assert_eq!(client.host, "https://telemetry.example.com");
@@ -460,8 +510,8 @@ mod tests {
         cfg.share_analytics = true;
         cfg.environment = "staging".to_string();
 
-        let client =
-            TelemetryClient::from_config(&cfg, None).expect("share analytics should enable");
+        let client = TelemetryClient::from_config(&cfg, None, Default::default())
+            .expect("share analytics should enable");
 
         assert_eq!(client.dsn, NYXID_PUBLIC_TELEMETRY_DSN);
         assert_eq!(client.host, NYXID_PUBLIC_TELEMETRY_HOST);
@@ -475,8 +525,8 @@ mod tests {
         cfg.telemetry_host = None;
         cfg.environment = "qa".to_string();
 
-        let client =
-            TelemetryClient::from_config(&cfg, None).expect("configured DSN should enable");
+        let client = TelemetryClient::from_config(&cfg, None, Default::default())
+            .expect("configured DSN should enable");
 
         assert_eq!(client.host, DEFAULT_HOST);
         assert_eq!(client.environment, "development");
@@ -1099,6 +1149,7 @@ mod tests {
                 "test-dsn".into(),
                 host.clone(),
                 dispatch_db,
+                Default::default(),
             )
             .await;
         }
@@ -1129,9 +1180,18 @@ mod tests {
             "test-dsn".into(),
             host.clone(),
             Some(remote_db),
+            Default::default(),
         )
         .await;
-        drain_loop(rx, Client::new(), "test-dsn".into(), host, Some(db)).await;
+        drain_loop(
+            rx,
+            Client::new(),
+            "test-dsn".into(),
+            host,
+            Some(db),
+            Default::default(),
+        )
+        .await;
         let capture = received.try_recv().expect("exactly one permitted capture");
         assert_eq!(capture["event"], "key.created");
         assert_eq!(capture["distinct_id"], sentinel);

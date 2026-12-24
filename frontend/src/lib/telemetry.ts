@@ -122,7 +122,10 @@ function relay(event: UiEvent | WebPageviewRoute): Promise<void> {
     };
     guard();
     const permission = await apiClient<RelayPermission>(
-      '/users/me/preferences/analytics', { ...requestOptions, authorityGuard: guard },
+      '/users/me/preferences/analytics', {
+        ...requestOptions, authorityGuard: guard,
+        ...(isPageview && { headers: { 'X-NyxID-Web-Pageview': '1' } }),
+      },
     );
     guard();
     if (permission.account_id !== accountId || !permission.revision) return;

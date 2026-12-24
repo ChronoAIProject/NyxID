@@ -1,0 +1,171 @@
+use super::*;
+use crate::test_utils::connect_transaction_test_database;
+use chrono::TimeZone;
+
+fn now() -> DateTime<Utc> {
+    Utc.with_ymd_and_hms(2026, 12, 24, 12, 0, 0).unwrap()
+}
+
+#[test]
+fn fixed_week_and_complete_follow_up_stay_within_raw_retention() {
+    let (start, end) = window(now());
+    assert_eq!(start.to_rfc3339(), "2026-11-30T00:00:00+00:00");
+    assert_eq!(end.to_rfc3339(), "2026-12-07T00:00:00+00:00");
+    assert_eq!(window(now() + Duration::days(3)), (start, end));
+    assert_eq!(
+        window(now() + Duration::days(4)),
+        (end, end + Duration::days(7))
+    );
+    assert!(now() - start < Duration::days(30));
+    assert!(serde_json::from_value::<Query>(serde_json::json!({"owners":"forbidden"})).is_err());
+}
+
+#[tokio::test]
+async fn usage_and_purchase_cohorts_are_disjoint_bounded_and_privacy_suppressed() {
+    let db = connect_transaction_test_database("admin_usage_cohorts").await;
+    let (start, _) = window(now());
+    let date = |days| bson::DateTime::from_chrono(start + Duration::days(days));
+    let mut users = Vec::new();
+    let mut usage = Vec::new();
+    let mut ledger = Vec::new();
+    let mut orders = Vec::new();
+    // Each group has enough verified distinct owners except the rare and
+    // inactive scenarios. Each owner's repeated rows must count only once.
+    for (kind, count) in [
+        ("grant", 12),
+        ("stripe", 10),
+        ("mixed_payment", 10),
+        ("lago", 10),
+        ("unknown", 10),
+        ("reversed", 10),
+        ("pending", 10),
+        ("org", 10),
+        ("rare", 9),
+        ("inactive", 10),
+    ] {
+        for i in 0..count {
+            let owner = format!("{kind}-{i}");
+            let other_actor = format!("member-{i}");
+            users.push(doc! {
+                "_id": &owner, "user_type": if kind == "org" {"org"} else {"person"},
+                "created_at": date(0), "is_active": kind != "inactive",
+            });
+            let mut first = doc! {
+                "billing_owner_id": &owner, "actor_user_id": if kind == "org" {&other_actor} else {&owner},
+                "created_at": date(1), "finalized_at": date(1), "status":"finalized",
+                "layer":"platform","forwarded":true,"quantity":4,"metric":"requests",
+            };
+            if matches!(kind, "stripe" | "mixed_payment") {
+                first.insert("funding", doc! {"settled":true,"wallet_funded_micros":25});
+            } else if kind != "unknown" && kind != "rare" {
+                first.insert("funding", doc! {"settled":true,"grant_funded_micros":25});
+            }
+            let mut second = first.clone();
+            second.insert(
+                "created_at",
+                date(if matches!(kind, "stripe" | "mixed_payment") {
+                    8
+                } else {
+                    14
+                }),
+            );
+            second.insert(
+                "finalized_at",
+                date(if matches!(kind, "stripe" | "mixed_payment") {
+                    8
+                } else {
+                    14
+                }),
+            );
+            usage.extend([first, second]);
+            let id = format!("{owner}-order");
+            match kind {
+                "stripe" | "mixed_payment" | "reversed" | "pending" | "unknown" => {
+                    if kind == "mixed_payment" {
+                        ledger.push(doc! {"owner_id":&owner,"event_type":"wallet_credited","created_at":date(0)});
+                    }
+                    ledger.push(doc! {"owner_id":&owner,"event_type":"accounting_v2","movement":"stripe_purchase",
+                        "reference_id":&id,"created_at":date(3)});
+                    orders.push(doc! {"_id":&id,"owner_id":&owner,"stripe_purchase":{
+                        "livemode":kind != "unknown", "credits_available_at":date(3),
+                        "reversal_review_required":kind=="pending", "reversal_totals_agree":true,
+                        "total_minor":200, "refunded_minor":if kind=="reversed" {200} else {0},
+                    }});
+                }
+                "lago" | "org" | "rare" => {
+                    for (event_type, movement) in [
+                        ("wallet_credited", ""),
+                        ("accounting_v2", "wallet_credited"),
+                    ] {
+                        ledger.push(doc! {"owner_id":&owner,"event_type":event_type,"movement":movement,"created_at":date(2)});
+                    }
+                }
+                _ => {
+                    for event_type in [
+                        "topup_created",
+                        "grant_consumed",
+                        "opening_balance",
+                        "usage_settled",
+                    ] {
+                        ledger.push(
+                            doc! {"owner_id":&owner,"event_type":event_type,"created_at":date(2)},
+                        );
+                    }
+                }
+            }
+        }
+    }
+    for (name, rows) in [
+        (user::COLLECTION_NAME, users),
+        (usage_meter::COLLECTION_NAME, usage),
+        (billing_ledger::COLLECTION_NAME, ledger),
+        (billing_topup_session::COLLECTION_NAME, orders),
+    ] {
+        db.collection::<Document>(name)
+            .insert_many(rows)
+            .await
+            .unwrap();
+    }
+    let result = report(&db, now()).await.unwrap();
+    assert_eq!(result.cells.len(), 8);
+    assert!(result.cells.iter().all(|cell| cell.owners == MIN_CELL_SIZE));
+    let find = |kind: &str, funding: &str, purchase: &str| {
+        result
+            .cells
+            .iter()
+            .find(|cell| {
+                cell.account_kind == kind && cell.funding == funding && cell.purchase == purchase
+            })
+            .unwrap()
+    };
+    assert_eq!(
+        find("person", "wallet_funded", "stripe_live_net_paid").activity,
+        "observed_by_day7_and_returned_by_day14"
+    );
+    let stripe_conversions: Vec<_> = result
+        .cells
+        .iter()
+        .filter(|cell| cell.purchase == "stripe_live_net_paid")
+        .map(|cell| cell.conversion.as_str())
+        .collect();
+    assert_eq!(
+        stripe_conversions,
+        [
+            "early_usage_then_purchase_by_day14",
+            "purchase_before_or_at_first_usage"
+        ]
+    );
+    assert_eq!(
+        find("person", "free_funded", "no_observed_purchase").activity,
+        "observed_by_day7_only"
+    );
+    find("person", "free_funded", "stripe_reversed");
+    find("person", "free_funded", "stripe_pending_or_unverified");
+    find("person", "unknown", "no_observed_purchase");
+    find("person", "free_funded", "lago_provider_reported");
+    find("org", "free_funded", "lago_provider_reported");
+    let json = serde_json::to_string(&result).unwrap();
+    for excluded in ["total", "reference_id", "rare-", "stripe-0", "member-"] {
+        assert!(!json.contains(excluded));
+    }
+}

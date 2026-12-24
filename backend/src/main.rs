@@ -1335,7 +1335,7 @@ async fn server_run(cli: Cli) {
     let guild = services::guild::Config::from_env().map(Arc::new);
     let state = AppState(Arc::new(AppStateInner {
         pools,
-        jobs,
+        jobs: jobs.clone(),
         app_management_observations: Arc::default(),
         staging_qr,
         refusal_throttle: Arc::new(mw::refusal_throttle::RefusalThrottle::default()),
@@ -1521,7 +1521,11 @@ async fn server_run(cli: Cli) {
             ),
         ),
         billing,
-        telemetry: telemetry::TelemetryClient::from_config(&config, Some(db.clone())),
+        telemetry: telemetry::TelemetryClient::from_config(
+            &config,
+            Some(db.clone()),
+            jobs.analytics.clone(),
+        ),
         audit_event_types: Arc::default(),
         assistant_live: Arc::default(),
         execution_enrollment,

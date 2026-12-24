@@ -501,6 +501,7 @@ async fn serving_readiness_with_flag_off_does_not_offer_diagnostics_or_fail_cons
         State(state.clone()),
         test_auth_user(&id),
         crate::telemetry::TelemetryContext::default(),
+        axum::http::HeaderMap::new(),
     )
     .await
     .unwrap();
@@ -520,6 +521,7 @@ async fn serving_readiness_with_flag_off_does_not_offer_diagnostics_or_fail_cons
         State(state.clone()),
         test_auth_user(&id),
         crate::telemetry::TelemetryContext::default(),
+        axum::http::HeaderMap::new(),
     )
     .await
     .unwrap();
@@ -538,6 +540,7 @@ async fn serving_readiness_with_flag_off_does_not_offer_diagnostics_or_fail_cons
         State(state),
         test_auth_user(&id),
         crate::telemetry::TelemetryContext::default(),
+        axum::http::HeaderMap::new(),
     )
     .await
     .unwrap();
@@ -556,6 +559,7 @@ async fn crash_status_lookup_failures_do_not_fail_consent_get_or_put() {
         State(state.clone()),
         test_auth_user(&id),
         crate::telemetry::TelemetryContext::default(),
+        axum::http::HeaderMap::new(),
     )
     .await
     .unwrap();

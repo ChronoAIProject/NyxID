@@ -36,6 +36,7 @@ async fn consent_get_warm_default_off_adds_zero_commands_and_enabled_rollout_is_
             axum::extract::State(state.clone()),
             test_auth_user(&id),
             crate::telemetry::TelemetryContext::default(),
+            axum::http::HeaderMap::new(),
         )
     };
     let _ = get().await.unwrap(); // Warm absence only.
