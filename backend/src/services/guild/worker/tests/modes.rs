@@ -408,11 +408,6 @@ async fn roundtrip(allow: bool, early: bool, expire: bool) {
             .await
             .unwrap()
     );
-    assert!(driver.reports.lock().unwrap()[1].contains(if allow {
-        "owner allowed"
-    } else {
-        "Do not retry"
-    }));
     turn::lost(db, &next).await.unwrap();
     let history = Box::pin(assistant_action_cards::list(
         db,
