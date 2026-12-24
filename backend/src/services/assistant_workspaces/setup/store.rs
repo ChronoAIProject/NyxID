@@ -14,6 +14,10 @@ use crate::{models::session, services::session_authority};
 use mongodb::{ClientSession, IndexModel, options::IndexOptions};
 use zeroize::Zeroizing;
 
+pub(super) const MAX_OPEN: u64 = 8;
+pub(super) const MAX_VERSIONS: i64 = 32;
+pub(super) const MAX_LIST: i64 = 50;
+
 pub(crate) async fn ensure_indexes(db: &Database) -> mongodb::error::Result<()> {
     let index = |keys| IndexModel::builder().keys(keys).build();
     db.collection::<Proposal>(COLLECTION_NAME)
@@ -52,7 +56,7 @@ pub(super) fn reference(head: &Proposal) -> Value {
 pub(super) async fn list(db: &Database, owner: &str, conversation: &str) -> Result<Value> {
     let proposals: Vec<_> = db.collection::<Proposal>(COLLECTION_NAME)
         .find(doc!{"user_id":owner,"conversation_id":conversation,"phase":"head","expires_at":{"$gt":bson::DateTime::now()}})
-        .sort(doc!{"created_at":-1}).await?.try_collect().await?;
+        .sort(doc!{"created_at":-1,"_id":-1}).limit(MAX_LIST).await?.try_collect().await?;
     Ok(json!({"proposals":proposals.iter().map(reference).collect::<Vec<_>>()}))
 }
 
@@ -152,6 +156,9 @@ pub(super) async fn save(
     let mut version = None;
     let event = match write {
         Write::Revision(payload) => {
+            if next.generation >= MAX_VERSIONS {
+                return Err(schema::issue("version", "version_limit"));
+            }
             next.generation += 1;
             next.confirmed.clear();
             next.digest = digest(&next, payload);
@@ -209,6 +216,7 @@ pub(super) async fn save(
     )
     .await
     .map_err(|e| match e {
+        AppError::Conflict(_) if old.generation == 0 => schema::issue("plan", "draft_limit"),
         AppError::Conflict(_) => Error::Changed,
         other => other.into(),
     })?;
@@ -286,6 +294,18 @@ async fn persist(
     recheck(tx, db, owner, actor).await?;
     let rows = db.collection::<Proposal>(COLLECTION_NAME);
     if old.generation == 0 {
+        // The chat fence above serializes admissions from all replicas.
+        let open = rows
+            .count_documents(doc! {
+                "user_id":owner,"conversation_id":&old.conversation_id,"phase":"head",
+                "approved_at":null,"expires_at":{"$gt":bson::DateTime::now()}
+            })
+            .limit(MAX_OPEN)
+            .session(&mut *tx)
+            .await?;
+        if open >= MAX_OPEN {
+            return Err(AppError::Conflict("Too many open proposals".into()));
+        }
         rows.insert_one(next).session(&mut *tx).await?;
     } else {
         // Compare confirmations too, so a concurrent confirmation cannot

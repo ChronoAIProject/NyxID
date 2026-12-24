@@ -141,7 +141,7 @@ fn reply(result: Result<Value, Error>) -> Response {
     };
     let (status, key) = match error {
         Error::Reason(status, reason) => (status, reason),
-        Error::Invalid => (StatusCode::BAD_REQUEST, "invalid"),
+        Error::Invalid | Error::Plan { .. } => (StatusCode::BAD_REQUEST, "invalid"),
         Error::Refused => (StatusCode::FORBIDDEN, "refused"),
         Error::Missing => (StatusCode::NOT_FOUND, "missing"),
         Error::Conflict => (StatusCode::CONFLICT, "conflict"),

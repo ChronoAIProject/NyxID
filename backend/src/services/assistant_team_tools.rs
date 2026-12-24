@@ -1500,7 +1500,7 @@ pub(crate) fn delivery_schema() -> Value {
     })
 }
 
-fn matches_spec(value: &Value, spec: &Value) -> bool {
+pub(crate) fn matches_spec(value: &Value, spec: &Value) -> bool {
     if spec.as_object().is_some_and(|object| object.is_empty()) {
         return true;
     }

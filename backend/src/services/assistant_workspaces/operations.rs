@@ -36,6 +36,7 @@ const MAX_REPLY: usize = 2 * 1024 * 1024;
 pub(crate) enum Error {
     Reason(StatusCode, &'static str),
     Invalid,
+    Plan { path: String, reason: &'static str },
     Refused,
     Missing,
     Conflict,

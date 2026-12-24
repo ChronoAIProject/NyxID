@@ -10344,7 +10344,7 @@ Responses are private and uncached.
 | Method and suffix | Request and result |
 |---|---|
 | GET `/inventory` | The same agents, services with operations, skills, machines, models and organizations as the inspect tool. |
-| GET `?conversation_id=…` | `proposals` lists current references with proposal_id, conversation_id, turn_id, version, digest, status and expires_at. |
+| GET `?conversation_id=…` | `proposals` lists up to 50 newest unexpired references with proposal_id, conversation_id, turn_id, version, digest, status and expires_at. |
 | GET `/{id}` | Current card. Optional `?version=…` selects an immutable earlier version. |
 | POST `/{id}/edit` | Supply version, digest and complete plan. Returns the revised card. |
 | POST `/{id}/confirm` | Supply version, digest and agent_ref. Confirms access for that row. |
@@ -10365,7 +10365,11 @@ Unknown fields fail.
 
 The card adds current_version, plan, agents with existing and added access,
 changes, audience, payer, confirmed_agents and can_approve to the reference.
-A stale version, digest or authority returns 412. Blocked decisions return
+Reads preserve stale and approved snapshots. `needs_review` flags authority
+drift and `changed_agents` lists the affected refs. The card refreshes
+machine availability. Decisions against a stale version, digest or authority
+return 412. Each chat admits eight open drafts and each draft has up to
+32 versions. Blocked decisions return
 409. Expired records return 410 until removal. Missing or other owners'
 records return 404. Invalid input returns 400, refusal 403 and unavailability
 503. Errors carry only an `error` code.

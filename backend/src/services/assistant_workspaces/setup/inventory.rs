@@ -322,9 +322,11 @@ async fn resolve_agent(
     inv: &Inventory,
     owner: &str,
     plan: &Plan,
-    a: &Agent,
+    index: usize,
     over_limit: bool,
 ) -> Result<(Value, Value)> {
+    let a = &plan.agents[index];
+    let bad = |field: &str, reason| schema::issue(format!("agents[{index}].{field}"), reason);
     let id = a.id.as_deref().unwrap_or_default();
     let empty = json!({"services":[],"skills":[],"machines":[]});
     let mut row = json!({"ref":a.reference,"kind":a.kind,"id":a.id,"job":a.job,"assigners":assigners(plan,a),
@@ -335,7 +337,7 @@ async fn resolve_agent(
         return Ok((row, Value::Null));
     }
     if a.kind == Kind::Connected {
-        let key = inv.keys.get(id).ok_or(Error::Invalid)?;
+        let key = inv.keys.get(id).ok_or_else(|| bad("id", "unknown_agent"))?;
         row["name"] = json!(key.name);
         row["reason"] = json!(NO_WORKER);
         row["existing"]["all_services"] = json!(key.allow_all_services);
@@ -357,7 +359,10 @@ async fn resolve_agent(
                 .map(|(_, machine)| machine)
                 .collect::<Vec<_>>()
         );
-        return Ok((row, json!(key.state_version)));
+        return Ok((
+            row,
+            json!({"scopes":scope_digests(&key.assistant_operation_scopes)}),
+        ));
     }
     let new = a.kind == Kind::NewSpecialist;
     let mut reason = inv.reason(id);
@@ -374,7 +379,7 @@ async fn resolve_agent(
             .ok_or(Error::Invalid)?
             .to_ascii_lowercase();
         if inv.agents.iter().any(|a| a.name == name) {
-            return Err(Error::Invalid);
+            return Err(bad("name", "name_taken"));
         }
         if over_limit {
             reason = Some("The specialist limit would be exceeded.");
@@ -397,9 +402,9 @@ async fn resolve_agent(
             .agents
             .iter()
             .find(|a| a.id == id)
-            .ok_or(Error::Invalid)?;
+            .ok_or_else(|| bad("id", "unknown_agent"))?;
         if agent.is_nyxbot() != (a.kind == Kind::Nyxbot) {
-            return Err(Error::Invalid);
+            return Err(bad("kind", "agent_kind"));
         }
         row["existing"] = inv.existing(agent);
         agent.clone()
@@ -407,12 +412,18 @@ async fn resolve_agent(
     row["name"] = json!(a.name.as_deref().unwrap_or(&agent.name));
     row["handle"] = json!(agent.name);
     let mut revision = json!({"share":inv.shares.get(id).map(|s|s.generation),
-        "agent":(!new).then(||canonical_digest(&json!([agent.updated_at.timestamp_millis(),agent.grants,agent.operation_scopes,
-            agent.skills_revision,agent.machine_access,agent.operation_scope_revisions])))});
+        "scopes":scope_digests(&agent.operation_scopes),
+        "skills":system::read_view(&agent,inv.system.as_ref()).skills.iter()
+            .filter(|p|!p.disabled).map(|pin|(&pin.skill_id,canonical_digest(&json!([pin.version,pin.sha256,pin.dependencies]))))
+            .collect::<BTreeMap<_,_>>()});
     let mut additions = vec![];
     let mut contracts = BTreeMap::new();
-    for grant in &a.services {
-        let s = inv.services.get(&grant.id).ok_or(Error::Invalid)?;
+    for (j, grant) in a.services.iter().enumerate() {
+        let field = format!("services[{j}]");
+        let s = inv
+            .services
+            .get(&grant.id)
+            .ok_or_else(|| bad(&field, "unknown_service"))?;
         let platform = matches!(s.source, mcp_service::McpToolSource::Platform { .. });
         let grants = if platform {
             &mut agent.grants.platform_service_ids
@@ -420,7 +431,7 @@ async fn resolve_agent(
             &mut agent.grants.service_ids
         };
         if grants.contains(&grant.id) {
-            return Err(Error::Invalid);
+            return Err(bad(&field, "already_granted"));
         }
         grants.push(grant.id.clone());
         let selected = grant.endpoint_ids.as_deref();
@@ -431,14 +442,14 @@ async fn resolve_agent(
                     .as_array()
                     .is_none_or(|ops| ops.len() != ids.len())
             {
-                return Err(Error::Invalid);
+                return Err(bad(&field, "unknown_operation"));
             }
             scopes::require_configuration_enabled(db, owner)
                 .await
-                .map_err(|_| Error::Invalid)?;
+                .map_err(|_| bad(&field, "scopes_disabled"))?;
             let digest = scopes::preview_addition(db, &grant.id, platform, ids)
                 .await
-                .map_err(|_| Error::Invalid)?;
+                .map_err(|_| bad(&field, "invalid_operation"))?;
             contracts.insert(&grant.id, digest);
         }
         additions.push(view);
@@ -446,10 +457,14 @@ async fn resolve_agent(
     row["added"]["services"] = json!(additions);
     revision["contracts"] = json!(contracts);
     let mut pins = vec![];
-    for id in &a.skill_ids {
-        let pin = inv.skills.get(id).ok_or(Error::Invalid)?;
+    for (j, id) in a.skill_ids.iter().enumerate() {
+        let field = format!("skill_ids[{j}]");
+        let pin = inv
+            .skills
+            .get(id)
+            .ok_or_else(|| bad(&field, "unknown_skill"))?;
         if agent.skills.iter().any(|p| p.skill_id == *id) {
-            return Err(Error::Invalid);
+            return Err(bad(&field, "already_granted"));
         }
         agent.skills.push(pin.clone());
         pins.push(pin);
@@ -459,20 +474,21 @@ async fn resolve_agent(
             expected_revision: agent.skills_revision,
             skills: agent.skills.clone(),
         })
-        .map_err(|_| Error::Invalid)?;
+        .map_err(|_| bad("skill_ids", "invalid_selection"))?;
     }
     let mut skills: Vec<_> = pins.iter().map(|p| skill(p)).collect();
     if let Some(system) = &inv.system {
         let inherited = system::effective(&agent, system);
         if new {
             skills.extend(inherited.iter().map(|s| skill(&s.reference)));
+            revision["inherited"] =
+                json!(inherited.iter().map(|s| &s.reference).collect::<Vec<_>>());
         }
-        revision["inherited"] = json!(inherited.iter().map(|s| &s.reference).collect::<Vec<_>>());
     }
     row["added"]["skills"] = json!(skills);
     revision["pins"] = json!(pins);
     if a.machine_ids.len() > 64 {
-        return Err(Error::Invalid);
+        return Err(bad("machine_ids", "invalid_count"));
     }
     // As in membership_changed, re-adding a removed machine must retain
     // its disabled capabilities instead of silently restoring the defaults.
@@ -484,15 +500,20 @@ async fn resolve_agent(
         .cloned()
         .collect();
     if !new_nodes.is_empty() && new_nodes.len() + retained.map_or(0, BTreeMap::len) > 64 {
-        return Err(Error::Invalid);
+        return Err(bad("machine_ids", "invalid_count"));
     }
     let assignments = machine_access_service::new_assignments(db, owner, &new_nodes, 1).await?;
     let mut machines = vec![];
-    for id in &a.machine_ids {
+    for (j, id) in a.machine_ids.iter().enumerate() {
+        let field = format!("machine_ids[{j}]");
         if agent.machine_node_ids.contains(id) {
-            return Err(Error::Invalid);
+            return Err(bad(&field, "already_granted"));
         }
-        let mut machine = inv.machines.get(id).ok_or(Error::Invalid)?.clone();
+        let mut machine = inv
+            .machines
+            .get(id)
+            .ok_or_else(|| bad(&field, "unknown_machine"))?
+            .clone();
         let access = retained
             .and_then(|saved| saved.get(id))
             .or_else(|| assignments.get(id))
@@ -512,7 +533,7 @@ async fn resolve_agent(
         .unwrap_or_else(|| inv.model(&agent))
         .to_owned();
     if let Some(choice) = inv.models.get(&model) {
-        revision["model"] = choice.clone();
+        revision["model"] = json!([choice["offering"], choice["authorization_revision"]]);
         if let Some(offering) = choice["offering"].as_str()
             && (new || a.model.is_some())
             && !agent.is_nyxbot()
@@ -529,14 +550,14 @@ async fn resolve_agent(
                 .push(json!({"id":offering,"name":choice["name"],"operations":[],"model":model}));
         }
     } else if a.model.is_some() {
-        return Err(Error::Invalid);
+        return Err(bad("model", "unknown_model"));
     }
     if team::validate_agent_model(db, owner, &agent, &model)
         .await
         .is_err()
     {
         if a.model.is_some() {
-            return Err(Error::Invalid);
+            return Err(bad("model", "unknown_model"));
         }
         reason = Some("The current model is unavailable.");
     }
@@ -548,6 +569,39 @@ async fn resolve_agent(
 }
 
 pub(super) async fn resolve(state: &AppState, actor: Actor<'_>, plan: &Plan) -> Result<Value> {
+    resolve_inner(state, actor, plan, false).await
+}
+
+pub(super) async fn resolve_for_review(
+    state: &AppState,
+    actor: Actor<'_>,
+    plan: &Plan,
+) -> Result<Value> {
+    resolve_inner(state, actor, plan, true).await
+}
+
+fn scope_digests(scopes: &crate::models::agent_operation_scope::OperationScopes) -> Value {
+    json!(
+        scopes
+            .iter()
+            .map(|(id, scope)| (
+                id,
+                scope
+                    .operations
+                    .iter()
+                    .map(|op| canonical_digest(&json!([scope.catalog_service_id, op])))
+                    .collect::<Vec<_>>()
+            ))
+            .collect::<BTreeMap<_, _>>()
+    )
+}
+
+async fn resolve_inner(
+    state: &AppState,
+    actor: Actor<'_>,
+    plan: &Plan,
+    review: bool,
+) -> Result<Value> {
     plan.validate(true)?;
     let owner = actor.owner();
     let inv = Box::pin(load(state, actor, plan.organization_id.is_some())).await?;
@@ -556,7 +610,7 @@ pub(super) async fn resolve(state: &AppState, actor: Actor<'_>, plan: &Plan) -> 
             .organizations
             .iter()
             .find(|o| o["id"] == *id)
-            .ok_or(Error::Invalid)?
+            .ok_or_else(|| schema::issue("organization_id", "unknown_organization"))?
             .clone(),
         None => named(&owner, "Only you"),
     };
@@ -568,28 +622,36 @@ pub(super) async fn resolve(state: &AppState, actor: Actor<'_>, plan: &Plan) -> 
         > inv.remaining;
     let mut agents = vec![];
     let mut revisions = vec![];
-    for agent in &plan.agents {
-        let (resolved, revision) = Box::pin(resolve_agent(
-            &state.db, &inv, &owner, plan, agent, over_limit,
+    for index in 0..plan.agents.len() {
+        let (resolved, revision) = match Box::pin(resolve_agent(
+            &state.db, &inv, &owner, plan, index, over_limit,
         ))
-        .await?;
+        .await
+        {
+            Ok(row) => row,
+            Err(Error::Invalid | Error::Plan { .. } | Error::Missing | Error::Conflict)
+                if review =>
+            {
+                (Value::Null, Value::Null)
+            }
+            Err(e) => return Err(e),
+        };
         agents.push(resolved);
         revisions.push(revision);
     }
-    let resources = source_revisions(&state.db, &owner, plan, &agents).await?;
+    let (bindings, membership) = source_revisions(&state.db, &owner, plan, &agents).await?;
     Ok(
-        json!({"agents":agents,"audience":audience,"payer":owner,"revisions":revisions,"resources":resources}),
+        json!({"agents":agents,"audience":audience,"payer":owner,"revisions":revisions,"bindings":bindings,"membership":membership}),
     )
 }
 
-// Keep source revisions private. Renames, rebindings and replacement
-// memberships must invalidate approval even if a display label stays the same.
+// Keep rebindings and replacement memberships detectable even when labels stay the same.
 async fn source_revisions(
     db: &Database,
     owner: &str,
     plan: &Plan,
     agents: &[Value],
-) -> Result<String> {
+) -> Result<(Value, Value)> {
     use crate::models::{downstream_service, org_membership, user_endpoint, user_service};
     let mut services = std::collections::BTreeSet::new();
     for row in agents {
@@ -599,17 +661,23 @@ async fn source_revisions(
             }
         }
     }
-    let mut sources = Vec::<Document>::new();
+    let mut bindings = BTreeMap::new();
     if !services.is_empty() {
         let ids = services.into_iter().collect::<Vec<_>>();
         let mut catalog = ids.clone();
         let projection = doc! {
-            "user_id":1, "endpoint_id":1, "catalog_service_id":1, "state_version":1, "updated_at":1
+            "user_id":1, "endpoint_id":1, "catalog_service_id":1, "api_key_id":1,
+            "node_id":1,"credential_binding":1,"auth_method":1,"auth_key_name":1,
+            "identity_propagation_mode":1,"identity_include_user_id":1,"identity_include_email":1,
+            "identity_include_name":1,"identity_include_principal":1,"identity_jwt_audience":1,
+            "forward_access_token":1,"inject_delegation_token":1,"delegation_token_scope":1,
+            "url":1,"base_url":1,"destination_targets":1,"provider_config_id":1,
+            "service_type":1,"ssh_auth_mode":1,"admin_only":1
         };
         let connections: Vec<_> = db
             .collection::<Document>(user_service::COLLECTION_NAME)
-            .find(doc! {"_id":{"$in":ids}})
-            .projection(projection)
+            .find(doc! {"_id":{"$in":&ids}})
+            .projection(projection.clone())
             .sort(doc! {"_id":1})
             .await?
             .try_collect()
@@ -623,6 +691,7 @@ async fn source_revisions(
                 .iter()
                 .filter_map(|r| r.get_str("catalog_service_id").ok()),
         );
+        let mut destinations = BTreeMap::new();
         for (collection, ids) in [
             (user_endpoint::COLLECTION_NAME, endpoints),
             (downstream_service::COLLECTION_NAME, catalog),
@@ -630,23 +699,49 @@ async fn source_revisions(
             let records: Vec<_> = db
                 .collection::<Document>(collection)
                 .find(doc! {"_id":{"$in":ids}})
-                .projection(doc! {"updated_at":1})
+                .projection(projection.clone())
                 .sort(doc! {"_id":1})
                 .await?
                 .try_collect()
                 .await?;
-            sources.extend(records);
+            for row in records {
+                let id = row
+                    .get_str("_id")
+                    .map_err(|_| Error::Unavailable)?
+                    .to_owned();
+                destinations.insert(id, canonical_digest(&json!(row)));
+            }
         }
-        sources.extend(connections);
+        for id in ids {
+            let connection = connections
+                .iter()
+                .find(|r| r.get_str("_id").ok() == Some(id));
+            let destination = |key: &str| {
+                connection
+                    .and_then(|r| r.get_str(key).ok())
+                    .and_then(|k| destinations.get(k))
+            };
+            bindings.insert(
+                id,
+                canonical_digest(&json!([
+                    connection,
+                    destination("endpoint_id"),
+                    destination("catalog_service_id"),
+                    destinations.get(id)
+                ])),
+            );
+        }
     }
-    if let Some(org) = &plan.organization_id {
+    let membership = if let Some(org) = &plan.organization_id {
         let membership = db
             .collection::<Document>(org_membership::COLLECTION_NAME)
             .find_one(doc! {"org_user_id":org,"member_user_id":owner,"revoked_at":null})
             .projection(doc! {"role":1,"eligibility_revision":1})
             .await?
             .ok_or(Error::Invalid)?;
-        sources.push(membership);
-    }
-    Ok(canonical_digest(&json!(sources)))
+        json!(canonical_digest(&json!(membership)))
+    } else {
+        Value::Null
+    };
+    Ok((json!(bindings), membership))
 }
