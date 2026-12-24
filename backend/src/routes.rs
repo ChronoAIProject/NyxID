@@ -1269,6 +1269,10 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
             get(handlers::health::automation_continuations),
         )
         .route(
+            "/feature-flag-access",
+            get(handlers::admin_feature_flags::list_feature_flag_access),
+        )
+        .route(
             "/feature-flag-targets",
             get(handlers::admin_feature_flags::list_feature_flag_targets),
         )

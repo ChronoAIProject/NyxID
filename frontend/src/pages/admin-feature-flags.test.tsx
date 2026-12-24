@@ -981,6 +981,7 @@ it("lets a regular feature flag operator create flags and edit owned flags", asy
   });
   mockCreateFlag.mockResolvedValue({ key: "team:new" });
   render(<AdminFeatureFlagsPage />);
+  expect(screen.queryByRole("button", { name: "Feature access" })).toBeNull();
   fireEvent.click(screen.getByText("Create feature flag"));
   fireEvent.change(screen.getByLabelText("Flag key"), {
     target: { value: "team:new" },
