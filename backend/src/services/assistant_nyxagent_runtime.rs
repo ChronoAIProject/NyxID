@@ -2563,6 +2563,7 @@ async fn execute_turn_inner(
         &super::execution_permission_dispatch::proposals::continuation::OwnerContinuation,
     >,
 ) -> Result<TurnResult, TurnError> {
+    let mut preparing = Some(Instant::now());
     let platform_plan = if row.model.starts_with("nyxid/") {
         if row.guest_turn {
             return Err(TurnError::new("model_unavailable"));
@@ -3622,6 +3623,9 @@ async fn execute_turn_inner(
             .await
             .map_err(|error| retained_guard_error(error, "permission_release"))?;
         }
+        if let Some(start) = preparing.take() {
+            state.jobs.assistant.engine_prepare.observe(start.elapsed());
+        }
         let dispatched = tokio::time::Instant::now();
         let dispatched_at = Utc::now();
         let mut first_byte = super::assistant_start_retry::FirstByteDeadline::new(
@@ -4006,6 +4010,12 @@ async fn execute_turn_inner(
             }
             continue;
         }
+        let engine_headers = Instant::now();
+        state
+            .jobs
+            .assistant
+            .engine_headers
+            .observe(dispatched.elapsed());
         // The short deadline belongs only to startup refusal retries. Accepted
         // work and its later continuations retain the normal response budget.
         start_retries = 0;
@@ -4107,6 +4117,8 @@ async fn execute_turn_inner(
                 decoded?;
                 if !first_output_recorded && !raw.is_empty() {
                     first_output_recorded = true;
+                    state.jobs.assistant.engine_text.observe(engine_headers.elapsed());
+                    let write = Instant::now();
                     if originally_retained {
                         super::assistant_turn_observability::first_output_owned(&state.db, row,
                             turn.restart_admission.as_ref().map(|_| request_key.as_str())).await
@@ -4114,6 +4126,7 @@ async fn execute_turn_inner(
                     } else {
                         let _ = super::assistant_turn_observability::first_output(&state.db, row).await;
                     }
+                    state.jobs.assistant.engine_output_write.observe(write.elapsed());
                 }
                 if let Some(mut created) = decoder.created.take() {
                     created.credential_api_key_id = credential.api_key_id.clone();

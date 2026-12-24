@@ -8855,6 +8855,22 @@ async fn execute_resolved_proxy_inner<'a>(
                 return observe_model_response(model_request, path, response).await;
             }
 
+            if is_sse
+                && status.is_success()
+                && model_request
+                    .as_ref()
+                    .is_some_and(|request| !request.is_setup())
+            {
+                let metrics = &state.jobs.assistant;
+                metrics
+                    .model_headers
+                    .observe(downstream_started_at.elapsed());
+                metrics
+                    .model_admission
+                    .observe(downstream_started_at.duration_since(exchange_started_at));
+                crate::mw::request_trace::observe_model_admission(metrics);
+            }
+
             let mut response_builder = Response::builder().status(status);
 
             // Forward only allowlisted response headers.

@@ -2539,7 +2539,7 @@ async fn settlement_failure_is_bounded_emits_terminal_error_and_releases_permit(
     let limiter = Arc::new(crate::mw::rate_limit::DirectChatRateLimiter::new(10, 60, 1));
     let permit = limiter.try_acquire(OWNER).await.unwrap();
     let (sender, receiver) = broadcast::channel(256);
-    let response = subscribe_events(receiver);
+    let response = subscribe_events_for_test(receiver);
     let result = TurnResult {
         text: "partial reply".into(),
         session_id: None,
@@ -2600,7 +2600,7 @@ async fn settlement_failure_is_bounded_emits_terminal_error_and_releases_permit(
 #[tokio::test]
 async fn lagged_browser_subscription_keeps_full_text_and_terminal_event() {
     let (sender, receiver) = broadcast::channel(256);
-    let response = subscribe_events(receiver);
+    let response = subscribe_events_for_test(receiver);
     let mut events = Events {
         inflight: None,
         checkpoint: None,
