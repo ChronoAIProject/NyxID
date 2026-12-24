@@ -1578,7 +1578,12 @@ async fn linked_offers_require_dual_consent_and_replenishment_conserves_lifetime
             .is_err()
     );
 
-    let now = Utc::now() + chrono::Duration::seconds(1);
+    // Both transfers below belong to one UTC day.
+    let mut now = Utc::now() + chrono::Duration::seconds(1);
+    let next_transfer = now + chrono::Duration::seconds(61);
+    if next_transfer.date_naive() != now.date_naive() {
+        now = next_transfer;
+    }
     let (first, second) = tokio::join!(
         funding_links::reconcile(&db, None, now),
         funding_links::reconcile(&db, None, now)
