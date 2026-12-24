@@ -871,7 +871,10 @@ async fn server_run(cli: Cli) {
         .await
         .expect("Failed to initialize browser SSO relying party");
 
-    let jobs = Arc::new(services::job_health::Jobs::new(&config));
+    let jobs = Arc::new(services::job_health::Jobs::with_mongodb(
+        &config,
+        pools.metrics.clone(),
+    ));
     services::billing::exact_migration::spawn(db.clone(), config.billing_exact_cutover_drained);
     services::billing::account_reconciliation::spawn(
         db.clone(),
