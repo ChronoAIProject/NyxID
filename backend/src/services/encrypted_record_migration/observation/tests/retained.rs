@@ -250,7 +250,8 @@ async fn retained_storage_registry_matrix() {
             }
         }
     }
-    assert_eq!(seen.len(), 14);
+    assert_eq!(seen.len(), 15);
+    assert!(seen.contains("guild_answers"));
     assert!(seen.contains("guild_links"));
     assert!(seen.contains("workspace_proposals"));
 }
