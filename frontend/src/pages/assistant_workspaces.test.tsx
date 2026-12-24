@@ -7,13 +7,13 @@ import { useAuthStore } from "@/stores/auth-store";
 import { captureWorkspaceInvite, clearWorkspaceInvite, workspaceLink } from "@/lib/workspace-invite";
 import { WorkspacesPage } from "./assistant_workspaces";
 
-const location = vi.hoisted(() => ({ workspace: "", item: "" } as { workspace?: string; item?: string; map?: "team" | "work"; tree?: true }));
+const location = vi.hoisted(() => ({ workspace: "", item: "" } as { workspace?: string; item?: string; map?: "team" | "work"; tree?: true; activity?: 1 }));
 vi.mock("@tanstack/react-router", async (load) => ({
   ...await load<typeof import("@tanstack/react-router")>(),
   useSearch: () => location,
   useNavigate: () => vi.fn(),
-  Link: ({ children, to, search }: { children: ReactNode; to: string; search?: Record<string, string> }) =>
-    <a href={to + "?" + new URLSearchParams(search)}>{children}</a>,
+  Link: ({ children, to, search, "aria-label": label }: { children: ReactNode; to: string; search?: Record<string, string>; "aria-label"?: string }) =>
+    <a aria-label={label} href={to + "?" + new URLSearchParams(search)}>{children}</a>,
 }));
 
 const workspace = "wsp_00000000000000000000000000";
@@ -78,6 +78,7 @@ beforeEach(() => {
   delete location.item;
   delete location.map;
   delete location.tree;
+  delete location.activity;
   login("first");
   seen.length = 0;
   keys.length = 0;
@@ -1406,4 +1407,146 @@ it("shows the actual holder on a department assignment and links only readable b
   expect(await screen.findByText(/Waiting for you/)).toHaveTextContent("Decision needed");
   expect(screen.getByText("Confirm date").closest("a")?.search).toContain("item=" + outside);
   expect(screen.queryByText(/map is incomplete/)).toBeNull();
+});
+
+function activityPage(change?: (v: string, params: URLSearchParams) => Response | undefined) {
+  location.activity = 1;
+  const fallback = globalThis.__nyxidAssistantHttpMock!;
+  departments = [department];
+  const requests: URLSearchParams[] = [];
+  globalThis.__nyxidAssistantHttpMock = args => {
+    const params = new URL(args.endpoint, "http://localhost").searchParams;
+    const view = params.get("view") || "";
+    requests.push(params);
+    const reply = change?.(view, params);
+    if (reply) return reply;
+    if (view === "activity") return Response.json({
+      items: [{ position, time: "2026-12-24T00:00:00Z", kind: "asked", actor: editor, target: person, item: { ...entry, root_id: item } }],
+    });
+    if (view === "period_use") return Response.json({ limits: [], used_up: false });
+    if (view === "usage") return Response.json({ counted_since: "2026-01-01T00:00:00Z", items: [] });
+    return fallback(args);
+  };
+  show();
+  return (view: string) => requests.filter(p => p.get("view") === view);
+}
+
+it("opens activity links and refreshes history and costs over the single board stream", async () => {
+  const calls = activityPage();
+  const link = await screen.findByRole("link", { name: /Editor.*Asked you for a response.*Prepare notes/ });
+  expect(link).toHaveAttribute("href", "/assistant/workspaces?workspace=" + workspace + "&item=" + item);
+  expect(calls("usage")).toHaveLength(4);
+  expect(calls("activity")).toHaveLength(1);
+  act(() => event("changed", next));
+  await waitFor(() => expect(calls("activity")).toHaveLength(2));
+  expect(calls("usage")).toHaveLength(8);
+  expect(calls("period_use")).toHaveLength(2);
+  expect(seen.filter(s => s.includes("/events?"))).toHaveLength(1);
+  act(() => event("refused"));
+  expect(await screen.findByRole("alert")).toHaveTextContent("don’t have access");
+  expect(screen.queryByText("Costs")).toBeNull();
+});
+
+it("keeps all three filters across an empty history page and resets its cursor on change", async () => {
+  const u = userEvent.setup();
+  const calls = activityPage((view, params) => view === "activity" && !params.get("cursor")
+    ? Response.json({ items: [], next_cursor: next }) : undefined);
+  await u.selectOptions(await screen.findByLabelText("All agents"), agent.id);
+  await u.selectOptions(screen.getByLabelText("All goals"), item);
+  await u.selectOptions(screen.getByLabelText("All events"), "asked");
+  await u.click(await screen.findByRole("button", { name: "Load older events" }));
+  expect(await screen.findByText(/Asked you for a response/)).toBeVisible();
+  expect(Object.fromEntries(calls("activity").at(-1)!)).toMatchObject({ root: item, agent: agent.id, kind: "asked", cursor: next });
+  await u.selectOptions(screen.getByLabelText("All agents"), "");
+  expect(calls("activity").at(-1)!.has("cursor")).toBe(false);
+  expect(screen.queryByText(/Asked you for a response/)).toBeNull();
+});
+
+it("renders private, incomplete, unknown and exact spend independently of rolling room", async () => {
+  const u = userEvent.setup();
+  const row = { runs: "2", runs_of_unknown_cost: "0", name: "Example" };
+  const since = "2026-01-01T00:00:00Z";
+  const calls = activityPage((view, params) => {
+    if (view === "usage") {
+      const items = {
+        workspace: [{ ...row, id: workspace }],
+        agent: [{ ...row, id: agent.id, spend_micros: "0", runs_of_unknown_cost: "2" },
+          { ...row, id: pixel.id, spend_micros: "10000000000000000001", runs_of_unknown_cost: "1", name: "<img src=x>" }],
+        root: [{ ...row, id: item, spend_micros: "0" }],
+        department: [{ ...row, id: department.id, name: department.name, spend_micros: "17000000" }],
+      };
+      return Response.json({ counted_since: since, items: items[params.get("by") as keyof typeof items] });
+    }
+    if (view === "period_use") return Response.json({
+      used_up: false, limits: [{ metric: "spend", seconds: 3600, daily: false, limit: "30000000", used_up: false,
+        ...(params.get("department") ? { department: department.id, used: "6000000", left: "24000000", next_room_at: since } : {}) }],
+    });
+  });
+  expect(await screen.findByText("10,000,000,000,000.000001 credits")).toBeVisible();
+  expect(screen.getAllByText(/Not visible to you/)).toHaveLength(2);
+  expect(screen.getAllByText("0 credits")).toHaveLength(1);
+  expect(screen.getByText("Unknown", { selector: '[class="tabular-nums"]' })).toBeVisible();
+  expect(screen.getByText("Incomplete · cost missing for one run")).toBeVisible();
+  expect(screen.getByText("<img src=x>")).toBeVisible();
+  expect(document.querySelector('img[src="x"]')).toBeNull();
+  expect(screen.getAllByText("North").length).toBeGreaterThan(0);
+  await u.selectOptions(screen.getByLabelText("Department limits"), department.id);
+  expect(await screen.findByText("24 credits left")).toBeVisible();
+  expect(screen.getByText(/More room/)).toBeVisible();
+  await u.selectOptions(screen.getByLabelText("Cost period"), "92");
+  await waitFor(() => expect(calls("usage")).toHaveLength(8));
+  const dates = calls("usage").at(-1)!;
+  expect(Date.parse(dates.get("to")!) - Date.parse(dates.get("from")!)).toBe(91 * 86400000);
+  expect(calls("activity")).toHaveLength(1);
+  expect(calls("period_use")).toHaveLength(2);
+});
+
+it("keeps List and Map available with an older reader and never displays raw errors", async () => {
+  activityPage(v => ["usage", "activity", "period_use"].includes(v)
+    ? Response.json({ error: "private detail" }, { status: 400 }) : undefined);
+  expect((await screen.findAllByText(/isn’t available on this server/)).length).toBeGreaterThan(0);
+  for (const name of ["List", "Map"]) expect(screen.getByRole("link", { name })).toBeVisible();
+  expect(screen.queryByText("private detail")).toBeNull();
+});
+
+it("paginates cost groups independently and shows only verified agent chats", async () => {
+  login("first", true, true);
+  const u = userEvent.setup();
+  const calls = activityPage((v, params) => {
+    if (v === "team") return Response.json(mapTeam);
+    if (v === "agents") return Response.json({ items: [{ ...agent, owner: person }, pixel] });
+    if (v !== "usage" || params.get("by") !== "agent") return;
+    const next = params.get("cursor");
+    return Response.json({ items: [{ ...(next ? pixel : agent), spend_micros: "37", runs: "1", runs_of_unknown_cost: "0" }],
+      counted_since: "2020-01-01T00:00:00Z", next_cursor: next ? null : "a+b" });
+  });
+  expect(await screen.findByRole("link", { name: "Chat with Editor" })).toHaveAttribute("href", "/assistant?agent=local");
+  expect(screen.getByText("You")).toBeVisible();
+  await u.click(screen.getByRole("button", { name: "Load more · Agents" }));
+  await waitFor(() => expect(screen.getAllByText("0.000037 credits")).toHaveLength(2));
+  expect(screen.queryByRole("link", { name: "Chat with Pixel" })).toBeNull();
+  expect(calls("usage")).toHaveLength(5);
+  expect(calls("usage").at(-1)!.get("cursor")).toBe("a+b");
+});
+
+it("describes reset times, hard stops and missing cost reports without inventing a balance", async () => {
+  activityPage(v => v === "period_use" ? Response.json({ used_up: true, limits: [
+    { metric: "runs", daily: false, seconds: 7200, limit: "1", used: "1", left: "0", used_up: true, resets_at: "2026-12-24T01:00:00Z" },
+    { metric: "spend", daily: false, seconds: 3600, limit: "0", used: "0", left: "0", used_up: true },
+  ] }) : undefined);
+  expect(await screen.findByText(/Waiting alone won’t free up room/)).toBeVisible();
+  expect(screen.getByText(/Room again/)).toBeVisible();
+  expect(screen.getByText("No spend reported")).toBeVisible();
+  expect(screen.getByText("No use reported for these dates.")).toBeVisible();
+  expect(screen.queryByText(/^Reported spend/)).toBeNull();
+});
+
+it("never interprets an unknown event as markup or links a workspace-only change to work", async () => {
+  activityPage(v => v === "activity" ? Response.json({ items: [
+    { kind: "future.event", time: "2026-12-24T01:00:00Z", position },
+    { kind: "access", time: "2026-12-24T00:59:00Z", position: next, target: editor },
+  ] }) : undefined);
+  expect(await screen.findByText("Workspace updated")).toBeVisible();
+  expect(screen.queryByText(/future.event/)).toBeNull();
+  expect(screen.getByText("Changed access for Editor").closest("a")).toBeNull();
 });

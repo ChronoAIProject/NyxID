@@ -214,6 +214,7 @@ fn stored_fixture(collection: &str, row: &Document) -> Result<Document, String> 
         "assistant_agent_sharing" => {
             roundtrip::<crate::models::assistant_sharing::AgentSharing>(row)
         }
+        "workspace_proposals" => roundtrip::<crate::models::workspace_proposal::Proposal>(row),
         "guild_links" => roundtrip::<crate::models::guild_link::Link>(row),
         "guild_runs" => roundtrip::<crate::models::guild_run::Run>(row),
         "guild_shares" => roundtrip::<crate::models::guild_share::Share>(row),

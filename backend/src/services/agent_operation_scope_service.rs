@@ -522,6 +522,41 @@ pub fn parse_selection_json(
     parse_selection_value(value)
 }
 
+/// Review a proposed first grant before a specialist or grant exists. The
+/// caller resolves the exact grant from the owner's authorization catalog.
+pub(crate) async fn preview_addition(
+    db: &Database,
+    service: &str,
+    platform: bool,
+    ids: &[String],
+) -> AppResult<String> {
+    let granted = [service.to_owned()];
+    let holder = Holder {
+        service_ids: if platform { &[] } else { &granted },
+        platform_service_ids: if platform { &granted } else { &[] },
+        revision: 0,
+    };
+    let selection = OperationSelection {
+        expected_revision: 0,
+        all_operations: false,
+        endpoint_ids: ids.to_vec(),
+        rules: vec![],
+        contract_digest: None,
+        inputs: Default::default(),
+    };
+    let mut session = db.client().start_session().await?;
+    let compiled = compile_for(
+        db,
+        &holder,
+        service,
+        &selection,
+        EndpointChoice::Explicit,
+        &mut session,
+    )
+    .await?;
+    Ok(contract_digest(compiled.as_ref()))
+}
+
 async fn compile_for(
     db: &Database,
     holder: &Holder<'_>,

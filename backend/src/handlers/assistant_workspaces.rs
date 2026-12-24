@@ -18,6 +18,118 @@ use crate::{
     },
 };
 
+use crate::services::assistant_workspaces::setup::{self, Request};
+use axum::extract::Path;
+use serde::Deserialize;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct List {
+    conversation_id: String,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Version {
+    version: Option<i64>,
+}
+
+async fn proposal(
+    state: AppState,
+    auth: AuthUser,
+    id: &str,
+    request: Result<Request, Error>,
+) -> Response {
+    let Ok(person) = Person::authenticated(&auth) else {
+        return reply(Err(Error::Refused));
+    };
+    let Ok(request) = request else {
+        return reply(Err(Error::Invalid));
+    };
+    reply(Box::pin(setup::human(&state, person, id, request)).await)
+}
+
+pub async fn inventory(State(state): State<AppState>, auth: AuthUser) -> Response {
+    proposal(state, auth, "", Ok(Request::Inventory)).await
+}
+pub async fn proposals(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    query: Result<Query<List>, QueryRejection>,
+) -> Response {
+    proposal(
+        state,
+        auth,
+        "",
+        query
+            .map(|Query(q)| Request::List(q.conversation_id))
+            .map_err(|_| Error::Invalid),
+    )
+    .await
+}
+pub async fn read_proposal(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path(id): Path<String>,
+    query: Result<Query<Version>, QueryRejection>,
+) -> Response {
+    proposal(
+        state,
+        auth,
+        &id,
+        query
+            .map(|Query(q)| Request::Read(q.version))
+            .map_err(|_| Error::Invalid),
+    )
+    .await
+}
+pub async fn edit_proposal(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path(id): Path<String>,
+    payload: Result<Json<setup::Edit>, JsonRejection>,
+) -> Response {
+    proposal(
+        state,
+        auth,
+        &id,
+        payload
+            .map(|Json(body)| Request::Edit(body))
+            .map_err(|_| Error::Invalid),
+    )
+    .await
+}
+pub async fn confirm_proposal(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path(id): Path<String>,
+    payload: Result<Json<setup::Confirm>, JsonRejection>,
+) -> Response {
+    proposal(
+        state,
+        auth,
+        &id,
+        payload
+            .map(|Json(body)| Request::Confirm(body))
+            .map_err(|_| Error::Invalid),
+    )
+    .await
+}
+pub async fn approve_proposal(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path(id): Path<String>,
+    payload: Result<Json<setup::Approve>, JsonRejection>,
+) -> Response {
+    proposal(
+        state,
+        auth,
+        &id,
+        payload
+            .map(|Json(body)| Request::Approve(body))
+            .map_err(|_| Error::Invalid),
+    )
+    .await
+}
 fn private(response: Response) -> Response {
     crate::mw::browser_cookies::private_response(response)
 }

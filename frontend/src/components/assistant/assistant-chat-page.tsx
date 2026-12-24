@@ -48,6 +48,7 @@ import {
   type VoiceView,
 } from "./voice-caption-state";
 import { LazyVoicePanel as VoicePanel } from "./lazy-voice-panel";
+import { workspaceSetupEnabled } from "@/hooks/use-workspace-setup";
 import { useFeature } from "@/hooks/use-feature-flag";
 import { useNyxBotSettings } from "@/hooks/use-nyxbot-agents";
 import { NyxBotHome } from "./nyxbot-home";
@@ -232,8 +233,10 @@ export function ChannelUserEntry({
   );
 }
 
-export function NyxAgentThreadMessageList({ session, bottomInset, renderMessage, projectionVersion, notice, introduction, emptyDescription, focusMessageId }: { readonly session: ChatSessionState | null; readonly bottomInset: number; readonly renderMessage?: (message: import("@/lib/assistant/chat-types").ChatMessage) => React.ReactNode; readonly projectionVersion?: string; readonly notice?: React.ReactNode; readonly introduction?: React.ReactNode; readonly emptyDescription?: React.ReactNode; readonly focusMessageId?: string }) {
-  useUiTranslation(); return <ChatMessageList session={session} bottomInset={bottomInset} feedbackEnabled renderMessage={renderMessage} projectionVersion={projectionVersion} notice={notice} introduction={introduction} emptyDescription={emptyDescription} focusMessageId={focusMessageId} />; }
+const WorkspaceProposals = lazy(() => import("./workspace-setup"));
+
+export function NyxAgentThreadMessageList({ footer, session, bottomInset, renderMessage, projectionVersion, notice, introduction, emptyDescription, focusMessageId }: { readonly footer?: React.ReactNode; readonly session: ChatSessionState | null; readonly bottomInset: number; readonly renderMessage?: (message: import("@/lib/assistant/chat-types").ChatMessage) => React.ReactNode; readonly projectionVersion?: string; readonly notice?: React.ReactNode; readonly introduction?: React.ReactNode; readonly emptyDescription?: React.ReactNode; readonly focusMessageId?: string }) {
+  useUiTranslation(); return <ChatMessageList session={session} bottomInset={bottomInset} footer={footer} feedbackEnabled renderMessage={renderMessage} projectionVersion={projectionVersion} notice={notice} introduction={introduction} emptyDescription={emptyDescription} focusMessageId={focusMessageId} />; }
 
 export function AssistantChatPage() {
   useUiTranslation();
@@ -1525,6 +1528,14 @@ function NyxAgentThreadPage() {
             <ReplyAvatarContext value={headerAgent ? <AgentAvatar agent={headerAgent} size="md" /> : null}>
             <NyxAgentThreadMessageList
               session={voiceSession}
+              footer={user && selectedId && onChatRoute && !restricted && !destroyed &&
+                !selectedAgent?.share_role && conversation?.id === selectedId &&
+                workspaceSetupEnabled(user, conversation) ? (
+                  <Suspense fallback={null}>
+                    <WorkspaceProposals key={`${setupIdentityRevision}:${selectedId}`}
+                      owner={user.id} conversation={selectedId} revision={setupIdentityRevision} />
+                  </Suspense>
+                ) : undefined}
               introduction={template ? (
                 <div className="space-y-3">
                   {selectedId && <PinnedSkillsetOverview key={`${selectedId}:${template.slug}`} template={template} conversationId={selectedId} />}

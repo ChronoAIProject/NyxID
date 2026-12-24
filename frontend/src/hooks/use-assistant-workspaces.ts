@@ -10,10 +10,12 @@ import { FEATURE_FLAG, userHasFeature } from "@/lib/feature-flags";
 import { page, position, itemId, workspaceId, type Action } from "@/schemas/assistant_workspaces";
 
 const path = "/assistant/nyxagent/workspaces";
-type View = "team" | "work_tree" | "waits" | "departments" | "invitations" | "identity" | "mine" | "workspace" | "item" | "work" | "parts" | "runs" | "messages" | "comments" | "questions" | "members" | "agents" | "connections";
+type View = "activity" | "usage" | "period_use" | "team" | "work_tree" | "waits" | "departments" | "invitations" | "identity" | "mine" | "workspace" | "item" | "work" | "parts" | "runs" | "messages" | "comments" | "questions" | "members" | "agents" | "connections";
 export type Session = { user: string; revision: number };
 export type Board = Session & { workspace: string };
-type Request = Session & { workspace?: string; item?: string; view: View };
+type Request = Session & { workspace?: string; item?: string; view: View; filters?: Partial<
+  Record<"agent" | "root" | "kind" | "department" | "by" | "from" | "to", string>
+> };
 
 export function accountKey({ user, revision }: Session) {
   return ["assistant-workspaces", user, revision] as const;
@@ -28,13 +30,16 @@ export function guard(session: Session) {
 }
 
 function key(request: Request) {
-  return [...accountKey(request), request.workspace, request.view, request.item];
+  return [...accountKey(request), request.workspace, request.view, request.item, request.filters];
 }
 
 async function read<T>(request: Request, schema: z.ZodType<T>, signal: AbortSignal, cursor?: string) {
   const params = new URLSearchParams({ view: request.view });
   if (request.workspace) params.set("workspace", request.workspace);
   if (request.item) params.set("item", request.item);
+  for (const [name, value] of Object.entries(request.filters ?? {})) {
+    if (value) params.set(name, value);
+  }
   if (cursor) params.set("cursor", cursor);
   const authorityGuard = guard(request);
   const data = await assistantJson(`${path}?${params}`, { signal, authorityGuard, reportErrors: false });
