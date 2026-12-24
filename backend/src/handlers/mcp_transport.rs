@@ -4,6 +4,8 @@ mod lark_diagnostics;
 mod retained_results;
 #[path = "mcp_retry_identity.rs"]
 mod retry_identity;
+#[cfg(test)]
+pub(crate) use retry_identity::workspace_call;
 use std::convert::Infallible;
 use std::time::Duration;
 
@@ -3551,6 +3553,27 @@ async fn handle_tools_call_inner(
             }
         }
     }
+    use crate::services::guild::worker::authorization;
+    let call = if let Some(chat) = auth.chat.as_ref().filter(|c| c.guild.is_some())
+        && let Some((identity, card)) = request
+            .params
+            .as_ref()
+            .and_then(retry_identity::workspace_call)
+    {
+        match Box::pin(authorization::dispatch(
+            &state.db,
+            chat,
+            identity,
+            card.as_deref(),
+        ))
+        .await
+        {
+            Ok(value) => Some(value),
+            Err(error) => return app_error_to_rpc(request.id.clone(), &error),
+        }
+    } else {
+        None
+    };
     let window = if let Some(chat) = &auth.chat {
         match crate::services::assistant_continuation::started(
             &state.db,
@@ -3615,14 +3638,20 @@ async fn handle_tools_call_inner(
             pending.clone(),
             crate::services::machine_activity_service::ACTIVITY_ID.scope(
                 activity.as_ref().map(|(_, id)| id.clone()),
-                Box::pin(dispatch_tools_call(
-                    state,
-                    auth,
-                    session_id,
-                    request,
-                    client_accepts_sse,
-                    billing_egress_permit,
-                )),
+                async {
+                    let dispatch = Box::pin(dispatch_tools_call(
+                        state,
+                        auth,
+                        session_id,
+                        request,
+                        client_accepts_sse,
+                        billing_egress_permit,
+                    ));
+                    match call {
+                        Some(call) => authorization::CALL.scope(call, dispatch).await,
+                        None => dispatch.await,
+                    }
+                },
             ),
         )
         .await;

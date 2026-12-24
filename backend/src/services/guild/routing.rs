@@ -26,6 +26,8 @@ pub(super) struct Effect {
     pub route: Option<Route>,
     offer: Option<(i64, String, Vec<String>)>,
     pub escalate: bool,
+    invalidate_wait: bool,
+    keep_holder: Option<(String, String)>,
 }
 
 // The creating link will match these digests. Never persist user-supplied
@@ -70,6 +72,13 @@ impl Effect {
                 Some(work(&e.work_item))
             }
             WorkItemMoved(e) => {
+                effect.invalidate_wait = !matches!(e.cause, Cause::Resume | Cause::Pause);
+                if e.cause == Cause::Claim
+                    && let Some(run) = &e.run
+                    && let (Party::Agent(agent), Some(runtime)) = (&run.holder, &run.runtime_id)
+                {
+                    effect.keep_holder = Some((agent.to_string(), runtime.to_string()));
+                }
                 let mut r = work(&e.work_item);
                 if let Some(run) = &e.run {
                     r.run = Some(run.id.to_string());
@@ -121,6 +130,18 @@ impl Effect {
         let id = &row.identity;
         super::requester::signal(db, tx, id, route).await?;
         let runs = db.collection::<bson::Document>(guild_run::COLLECTION_NAME);
+        if self.invalidate_wait || route.assignee_changed {
+            let mut filter = doc! {
+                "runtime_id":&id.runtime_id, "workspace_id":&id.workspace_id,
+                "item":&route.item, "sequence":{"$lt":id.sequence}
+            };
+            if let Some((agent, runtime)) = &self.keep_holder
+                && runtime == &id.runtime_id
+            {
+                filter.insert("remote_id", doc! {"$ne":agent});
+            }
+            super::worker::authorization::invalidate(db, tx, filter).await?;
+        }
         if route.lost {
             runs.update_one(
                 doc! {"workspace_id":&id.workspace_id,"runtime_id":&id.runtime_id,

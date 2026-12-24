@@ -10632,6 +10632,13 @@ It includes that acknowledgement in the history response even when the card is
 outside the normal recent-card window. The caller must have access to the
 conversation, and the selected card must belong to that same authorized
 conversation. Omitting `card` preserves the existing history request behavior.
+For a [workspace authorization](chat/14-guild.md#permission-modes-and-waiting-for-a-person),
+only the signed-in owner can load the exact review link. The response contains
+the requested card alone, with no messages, active turn or other decisions.
+Approvals history keeps the owner's decision linked to its original work
+receipt after continuation. Viewing history grants no execution authority.
+The usual decision endpoint returns `continuation_owner=server`. Clients
+must not submit a chat turn to continue the work.
 
 History `activities[]` entries (on both `conversation.active_turn.activities`
 and `messages[].activities`) include an optional, additive metadata-only

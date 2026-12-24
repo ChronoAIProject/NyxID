@@ -415,25 +415,56 @@ seven days and never appears in proposal version history. The tool returns
 only a reference. Only a first-party owner may open the draft, select a
 destination and save using the ordinary sharing API. Reject stale generations.
 
-Consent must say the following.
+Both sharing dialogs state “This agent uses its usual permission mode and
+pauses for your action cards.” Sharing gives no new services or
+permissions. Record the policy version, owner, agent, workspace, grant,
+held-parent and same-owner restrictions and limits in the consent audit.
+Same-owner creation is Change. Recheck ownership, consent, limits and
+the current parent lease for each child. Cross-owner creation is unavailable.
 
-> Sharing NyxBot, or giving a shared specialist read and create access, lets
-> it create child work without a card only for an agent you own, under the
-> item it currently holds, within depth, count and budget limits. Ask every
-> time still requires a card. A workspace run that needs a card fails and shows
-> you why. All other changes keep their confirmation rules.
+### Permission modes and waiting for a person
 
-The consent audit row records the owner, agent, workspace, grant, policy
-version, same-owner and held-parent restrictions, depth, count and budget
-limits and Ask every time precedence. Record each use by identifiers and
-decision. Keep prompts, messages and credentials out of logs and audit.
+The agent's normal [access mode](09-nyxbot-orchestrator.md#access-modes)
+applies regardless of who assigned the work. Auto allows ordinary changes
+and confirms sensitive and destructive actions. Ask every time confirms each
+change. Full access uses the normal automatic receipts. Preserve explicit
+denials, service, organization, guest and delegation requirements. A work
+assignment adds no webhook confirmation policy.
 
-Same-owner creation is Change. Auto permits it in private owner chat.
-Ask every time requires a card. Cross-owner assignment is unavailable and
-would require Sensitive classification. In a workspace run only the standing
-approval above can bypass the `changes` floor. Recheck ownership, consent,
-limits and the current parent lease before each child. If any action needs a
-card, fail the run visibly before taking the action and leave no open card.
+Commit a pending owner card and the run's checkpoint together, blocking new
+dispatch from the old turn. Show **Waiting for you** and pause the exact run
+for authorization. Release execution capacity and the active lease. Keep
+the card visible while unanswered. Only the owner can open its review. The
+execution transcript stays private. The server owns continuation on all clients.
+
+A decision wakes the checkpoint durably even if it precedes the pause reply.
+Resume names only the paused run. A new offer, successful claim, higher fence,
+live heartbeat, same agent, share generation, owner and thread binding are
+required before continuing. Recheck the mode and all grants. The original
+one-use action still requires its exact arguments and a valid decision.
+Denial lets the agent continue another way. A generic resume grants nothing.
+Tell the agent to continue from its previous step without repeating completed
+actions. Ordinary commands, service calls and result queries can be repeated
+under the usual rules. Keep only the identities of denied or expired requests
+across pauses. Direct and wrapped calls identify the same action regardless
+of the one-use handle or the part of the result requested. A pending action
+needs its original card even if the mode has changed to Full access. Consume
+it once, atomically with the decision check. An unused authorization expires
+when superseded by another pause.
+
+Revoke the checkpoint on withdrawal, reassignment, closure or a refused
+claim. Unanswered and queued cards retain the work receipt's 90-day lifetime.
+Start the ten-minute action window in the transaction that admits the resumed
+turn. The owner can still review a decision in Approvals history against the
+original receipt after work continues. Remove idle credentials at retirement.
+
+A connected service or organization can separately require an
+[approval request](../GRANULAR_APPROVALS_DESIGN.md#organization-service-approvers).
+The tool waits in the running turn under the usual service timeout and work
+lease. This request does not pause the item or release the agent. A denial,
+timeout or disconnect stops that call. A per-request approval expires if the
+caller goes away. A reusable grant follows its own lifetime. Neither wakes a
+workspace turn. The agent can continue another way while the turn is live.
 
 ### Turning on agents
 
@@ -561,10 +592,9 @@ gates the new pause writer and automatic recovery across replica versions.
 
 A single admission transaction commits the start, isolated conversation,
 owner key, input and exact turn. The owner funds the run. Use the normal
-agent grants and the changes confirmation floor. No independent notification,
-scheduler budget or ordinary chat handoff applies. On confirmation failure,
-report “This work needed your confirmation. The action was not taken.”
-Revoke the thread key on cleanup. Commit settlement with the transcript.
+agent grants and [permission modes](#permission-modes-and-waiting-for-a-person).
+No scheduler budget or ordinary chat handoff applies. Revoke the thread key
+on final cleanup. Commit settlement with the transcript.
 Seal one immutable finish request before sending. Reuse the same body,
 fence and key during the seven-day replay window. Planned releases do not
 count as attempts. Terminal local records expire after 90 days. The [account export](../ACCOUNT_DATA_EXPORT.md) excludes credentials,

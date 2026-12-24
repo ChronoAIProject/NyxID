@@ -265,7 +265,7 @@ function GuildChoice({ agent, choice, pending, submit, places }: ChoiceProps & {
       </GroupedList>
       {active && <div className="space-y-3 type-secondary text-text-secondary">
         <Disclosure form={form} choice={choice} name={agent.name} pending={pending} />
-        <p>{translateUi("Sharing NyxBot, or giving a shared specialist read and create access, lets it create child work without a card only for an agent you own, under the item it currently holds, within depth, count and budget limits. Ask every time still requires a card. A workspace run that needs a card fails and shows you why. All other changes keep their confirmation rules.")}</p>
+        <p>{translateUi("This agent uses its usual permission mode and pauses for your action cards.")}</p>
       </div>}
       <GroupedFormActions label={translateUi("Workspace sharing")} dirty={form.formState.isDirty}
         pending={pending} disabled={!form.formState.isValid || (active && missing)} save={saving} discard={() => form.reset()}
@@ -422,11 +422,7 @@ function WorkspaceConsent({ target, agent, choice, pending, submit, error, reset
         </Label>}
         <div className="space-y-3 type-secondary text-text-secondary">
           <Disclosure form={form} choice={choice} name={agent.name} pending={pending} />
-          <section>
-            <h3 className="type-secondary-emphasis text-foreground">{t("When agents can create work")}</h3>
-            <p>{t("NyxBot and specialists with read and create access can skip the confirmation card only for child work under their current item, assigned to your own agents. Depth, count and budget limits apply.")}</p>
-            <p className="mt-1">{t("Ask every time still requires a card. A workspace run that needs one fails and tells you why. Other confirmation rules stay the same.")}</p>
-          </section>
+          <p>{t("This agent uses its usual permission mode and pauses for your action cards.")}</p>
         </div>
       </>}
       {pending && <p role="status" className="type-secondary">{t("Updating workspace sharing…")}</p>}

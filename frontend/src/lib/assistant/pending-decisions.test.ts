@@ -43,6 +43,10 @@ describe("human decisions", () => {
     }
     expect(select({ accessMode: "autopilot", acknowledgements: [{ ...card, tool_name: "nyx__archive_zoho_attachment_other", confirmation: { risk: "sensitive", reason: "policy" } }] })).toEqual([]);
   });
+  it("keeps a workspace decision visible across a change to Full access", () => {
+    const card = { ...ack, continuation_receipt_id: "300b4360-54b1-48d4-aaa0-68a7da582ddf" };
+    expect(select({ accessMode: "autopilot", acknowledgements: [card] })).toHaveLength(1);
+  });
   it("keeps a pending machine workspace owner card decidable in Full access", () => {
     const card: NyxAgentAcknowledgement = {
       ...ack,

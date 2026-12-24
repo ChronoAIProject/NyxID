@@ -138,6 +138,7 @@ pub(super) async fn claim(
             if let Some(wait) = delay(&error) {
                 defer(db, row, wait).await?
             } else {
+                authorization::claim_refused(db, row).await?;
                 end(db, row, "claim_refused").await?
             }
             return Ok(None);
@@ -165,6 +166,7 @@ pub(super) async fn claim(
             db,
             row,
             doc! {"phase":"held","run_id":r.id.as_str(),"fence":r.fence.0 as i64,
+            "checkpoint":briefing.continuation.as_deref().and_then(|s|uuid::Uuid::parse_str(s).ok()).map(|id|id.to_string()),
             "external_spend_reporter":r.spend_reporter.is_some(),
             "earlier_usage":bson::to_bson(&earlier).map_err(|_|invalid())?,
             "creator_hash":input::creator_hash(&w.created_by),
@@ -362,7 +364,16 @@ pub(super) async fn settle(
     if let Some(reason) = reason {
         turn::latch(db, row, reason).await?
     }
-    turn::cleanup(db, row).await?;
+    let current;
+    let row = if reason == Some(authorization::WAIT) {
+        turn::stop(db, row).await?;
+        // Settlement can advance running to settled while we stop.
+        current = store::owned(db, row).await?;
+        &current
+    } else {
+        turn::cleanup(db, row).await?;
+        row
+    };
     let usage = usage::snapshot(db, row).await?;
     let stop = match reason {
         Some("turn_lost" | "shutdown") if row.admitted_at.is_some() => {
@@ -397,6 +408,7 @@ pub(super) async fn settle(
                 continuation: None,
                 usage,
             }),
+            Some(authorization::WAIT) => Finish::Pause(authorization::pause(state, row, usage)?),
             Some(code) => failure(code, usage),
             None => {
                 let result = engine::post_turn_reply(
@@ -482,6 +494,12 @@ pub(super) async fn finish(state: &AppState, db: &Database, row: &Run) -> AppRes
             let reason = match &action {
                 Finish::Submit(_) => "submitted",
                 Finish::Release(_) => "released",
+                Finish::Pause(_) if row.reason.as_deref() == Some(authorization::WAIT) => {
+                    if !matches!(work.waiting_for, Some(WaitFor::Authorization { .. })) {
+                        return turn::lost(db, row).await;
+                    }
+                    return authorization::parked(db, row).await;
+                }
                 Finish::Pause(_) => "restart_required",
                 Finish::Fail(f) => &f.failure.code,
             };

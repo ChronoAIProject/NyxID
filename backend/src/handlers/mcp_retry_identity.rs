@@ -40,6 +40,26 @@ fn business_call(params: &Value) -> Option<Value> {
     Some(call)
 }
 
+pub(crate) fn workspace_call(params: &Value) -> Option<(String, Option<String>)> {
+    use crate::services::assistant_acknowledgement_service as acks;
+    let mut call = business_call(params).unwrap_or_else(|| params.clone());
+    let card = call["arguments"]
+        .as_object_mut()
+        .and_then(|args| args.remove("acknowledgement_id"))
+        .and_then(|id| id.as_str().map(str::to_owned));
+    if let Some(name) = call["name"].as_str()
+        && acks::known_action_class(name, &call["arguments"]) == Some(acks::OwnerActionClass::Read)
+        && name != "nyx__call_tool"
+    {
+        return None;
+    }
+    call.as_object_mut()?.remove("result_query");
+    Some((
+        crate::services::assistant_continuation::canonical_digest(&call),
+        card,
+    ))
+}
+
 pub(super) fn digest(params: &Value) -> String {
     let mut call = business_call(params).unwrap_or_else(|| params.clone());
     let field = match call["name"].as_str() {
@@ -345,6 +365,17 @@ mod tests {
             assert_ne!(digest(&direct), digest(&changed), "{field}");
         }
         // Old digest parsed this real provider field; v2 must preserve its type.
+        let mut approved = direct.clone();
+        approved["arguments"]["acknowledgement_id"] = json!("decision");
+        assert_eq!(
+            workspace_call(&approved).unwrap().0,
+            workspace_call(&encoded).unwrap().0
+        );
+        assert_eq!(
+            workspace_call(&approved).unwrap().1.as_deref(),
+            Some("decision")
+        );
+        assert!(workspace_call(&json!({"name":"nyx__search_tools"})).is_none());
         let mut typed = direct.clone();
         typed["arguments"]["arguments_json"] = json!({"provider":1});
         assert_eq!(

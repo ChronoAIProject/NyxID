@@ -72,6 +72,31 @@ pub struct Run {
     pub parent_hash: Option<String>,
     #[serde(default)]
     pub repeats: u32,
+    /// Owner card and durable wake. The run ID is the continuation receipt.
+    #[serde(default)]
+    pub card: Option<String>,
+    #[serde(default)]
+    pub card_at: Option<DateTime>,
+    /// Denied or expired requests, at most one per prior authorization pause.
+    #[serde(default)]
+    pub refused_calls: Vec<String>,
+    #[serde(default)]
+    pub pending_call: Option<String>,
+    #[serde(default)]
+    pub approved_call: Option<String>,
+    /// Previous claims whose child links were rebound at authorization.
+    /// These turns were metered on their own leases.
+    #[serde(default)]
+    pub child_turns: Vec<String>,
+    #[serde(default)]
+    pub answered: bool,
+    #[serde(default)]
+    pub resume_sent: bool,
+    /// Only an echoed checkpoint for this holder can resume a paused thread.
+    #[serde(default)]
+    pub checkpoint: Option<String>,
+    #[serde(default)]
+    pub resumed_card: Option<String>,
     #[serde(default)]
     pub earlier_usage: Vec<EarlierUsage>,
     /// The claim delegates spend reporting to another service for the life of this run.

@@ -147,8 +147,8 @@ beforeEach(() => {
     if (view === "invitations") return Response.json({items:[link]});
     if (view === "connections" && worker) return Response.json({items:[{runtime_id:agent.runtime_id, delivery_state:"healthy", scopes:["work_create","work_perform","agents_manage"]}]});
     if (view === "workspace") return Response.json({...place,nyxid_runtime:agent.runtime_id,spend_unit:"credit"});
-    if (view === "item") return Response.json({ ...entry, status, ...planning, resume_run: pausedRun,
-      waiting_for: pausedRun ? { type: "authorization", reason: "Work was interrupted" } : undefined });
+    if (view === "item") return Response.json({ ...entry, status, resume_run: pausedRun,
+      waiting_for: pausedRun ? { type: "authorization", reason: "Work was interrupted" } : undefined, ...planning });
     if (view === "questions") return Response.json({ items: [{
       id: "ask_00000000000000000000000000", state: "open", from: agent.owner, to: { type: "member", id: recipient },
       body: { kind: askKind, options, text: askKind === "question" ? "Ready?" : undefined },
@@ -227,6 +227,22 @@ it("leaves untrusted content as text and makes a viewer read-only", async () => 
   expect(screen.queryByText("Cancel work")).toBeNull();
   expect(screen.queryByText("Accept result")).toBeNull();
   expect(screen.queryByText("Resume work")).toBeNull();
+});
+
+it.each([
+  [member, "Waiting for you"],
+  [member.slice(0, -1) + "1", "Waiting for Former"],
+])("identifies whose decision is pending for %s without offering a restart", async (owner, label) => {
+  const request = globalThis.__nyxidAssistantHttpMock!;
+  globalThis.__nyxidAssistantHttpMock = (args) => args.endpoint.includes("view=agents")
+    ? Response.json({ items: [{ ...agent, owner: {type: "member", id: owner} }] })
+    : request(args);
+  location.item = item;
+  status = "waiting";
+  planning = { assignee: {type: "agent", id: agent.id}, waiting_for: { type: "authorization", reason: "Waiting for you" } };
+  show();
+  expect(await screen.findByText(label)).toBeVisible();
+  expect(screen.queryByRole("button", { name: "Resume work" })).toBeNull();
 });
 
 it("confirms a deliberate restart for the exact interrupted run and clears a stale confirmation", async () => {
@@ -849,7 +865,7 @@ it("shares NyxBot with one keyboard action and waits for workspace confirmation 
   expect(dialog).toHaveTextContent(/You pay/);
   expect(dialog).toHaveTextContent(/work history/);
   expect(dialog).toHaveTextContent(/Personal NyxID agent/);
-  expect(dialog).toHaveTextContent(/Ask every time/);
+  expect(dialog).toHaveTextContent(/uses its usual permission mode and pauses for your action cards/);
   expect(dialog).not.toHaveTextContent(/Guild|Review changes|Save changes/i);
   expect(screen.queryByRole("switch")).toBeNull();
   expect(screen.queryByRole("combobox")).toBeNull();

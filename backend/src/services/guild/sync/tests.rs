@@ -403,7 +403,8 @@ async fn held_publish() {
     assert_eq!(state.db.collection::<bson::Document>("security_effect_intents").count_documents(doc!{
             "event.event_type":"assistant.guild.consent","event.event_data.same_owner_only":true,
             "event.event_data.held_parent_only":true,"event.event_data.ask_every_time_wins":true,
-            "event.event_data.child_without_card":true,"event.event_data.creation_class":"change"
+            "event.event_data.policy_version":2,"event.event_data.confirmation":"agent_mode",
+            "event.event_data.card_required":"authorization_pause","event.event_data.child_without_card":true,"event.event_data.creation_class":"change"
         }).await.unwrap(),1);
     stub.hold.store(true, Ordering::SeqCst);
     let revoke = async {

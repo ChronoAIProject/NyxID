@@ -1,7 +1,5 @@
 use super::*;
-use crate::services::{
-    assistant_acknowledgement_service::ChatAuthority, erasure_admission, key_service,
-};
+use crate::services::{erasure_admission, key_service};
 use mongodb::ClientSession;
 
 pub(crate) async fn admit(
@@ -10,15 +8,32 @@ pub(crate) async fn admit(
     owner: &str,
     agent: &str,
     claim: &ClaimInput,
-    thread: &str,
+    conversation: &AssistantConversation,
     turn: &str,
 ) -> AppResult<bool> {
+    let thread = &conversation.id;
     let m = &claim.marker;
     let mut filter = store::live(&m.run_id, m.worker_epoch, m.share_generation);
     filter.extend(doc! {"agent_id":agent,"user_id":owner});
     let mut update = doc! {"$set":{"phase":"running","conversation_id":thread,"turn_id":turn,"sealed":null,
     "delivered":&claim.guidance,"inputs":&claim.events,"round":m.round,"has_children":false,"response_started":null}};
-    if m.round == 0 {
+    if let Some(prior) = &claim.checkpoint {
+        filter.extend(
+            doc! {"phase":"held","turn_id":null,"conversation_id":thread,"checkpoint":prior,
+            "round":m.round,"resumed_card":{"$type":"string"}},
+        );
+        let next = jobs(db)
+            .find_one(filter.clone())
+            .session(&mut *tx)
+            .await?
+            .ok_or_else(invalid)?;
+        let children = authorization::admit(db, tx, &next, conversation).await?;
+        update
+            .get_document_mut("$set")
+            .map_err(|_| invalid())?
+            .insert("has_children", children);
+        update.insert("$currentDate", doc! {"admitted_at":true});
+    } else if m.round == 0 {
         filter.extend(doc! {"phase":"held","turn_id":null});
         update.insert("$currentDate", doc! {"admitted_at":true});
     } else if (1..=limits::SYNTHESIS_ROUNDS).contains(&m.round) {
@@ -102,7 +117,7 @@ pub(crate) async fn bind_model(
     Ok(())
 }
 
-fn execution(m: &Execution, owner: &str, thread: &str, turn: &str) -> Document {
+pub(super) fn execution(m: &Execution, owner: &str, thread: &str, turn: &str) -> Document {
     let mut filter = store::live(&m.run_id, m.worker_epoch, m.share_generation);
     filter.extend(doc! {"user_id":owner,"phase":"running","conversation_id":thread,"turn_id":turn});
     filter
@@ -153,27 +168,6 @@ pub(crate) async fn check_turn(db: &Database, row: &AssistantConversation) -> Ap
     authorize(db, m, &row.user_id, &row.id, &turn.turn_id).await
 }
 
-/// Latch before any approval or card writer. The same run write conflicts
-/// with transcript settlement. A losing draft cannot become a submission.
-pub(crate) async fn confirmation(db: &Database, chat: &ChatAuthority) -> AppResult<()> {
-    if chat.workspace_report() {
-        return Err(AppError::ApprovalUnsupported);
-    }
-    if let Some(super::super::Authority::Worker(m)) = &chat.guild {
-        let filter = execution(
-            m,
-            &chat.user_id,
-            &chat.conversation_id,
-            chat.turn_id.as_deref().ok_or_else(invalid)?,
-        );
-        jobs(db)
-            .update_one(filter, doc! {"$set":{"reason":"confirmation_required"}})
-            .await?;
-        return Err(AppError::ApprovalUnsupported);
-    }
-    Ok(())
-}
-
 /// The model has accepted the input only after response.created. Wake the
 /// exact worker, including for a stream which also finishes in that frame.
 pub(crate) async fn response_started(db: &Database, row: &AssistantConversation) -> AppResult<()> {
@@ -198,7 +192,10 @@ pub(crate) async fn settled(
 ) -> AppResult<bool> {
     let turn = thread.active_turn.as_ref().ok_or_else(invalid)?;
     let m = turn.guild.as_ref().ok_or_else(invalid)?;
-    let filter = execution(m, &thread.user_id, &thread.id, &turn.turn_id);
+    // A card fences dispatch immediately, but the originating response
+    // may finish normally and keep its model session for continuation.
+    let mut filter = execution(m, &thread.user_id, &thread.id, &turn.turn_id);
+    filter.insert("reason", doc! {"$in":[null,authorization::WAIT]});
     let current = jobs(db)
         .find_one_and_update(filter, doc! {"$set":{"phase":"settled"}})
         .session(&mut *tx)
@@ -229,7 +226,13 @@ pub(in crate::services::guild) async fn latch(
     Ok(())
 }
 
+pub(super) async fn stop(db: &Database, row: &Run) -> AppResult<()> {
+    stop_and_cleanup(db, row, false).await
+}
 pub(super) async fn cleanup(db: &Database, row: &Run) -> AppResult<()> {
+    stop_and_cleanup(db, row, true).await
+}
+async fn stop_and_cleanup(db: &Database, row: &Run, revoke: bool) -> AppResult<()> {
     let (Some(thread), Some(turn)) = (&row.conversation_id, &row.turn_id) else {
         return Ok(());
     };
@@ -247,7 +250,7 @@ pub(super) async fn cleanup(db: &Database, row: &Run) -> AppResult<()> {
         Box::pin(engine::request_stop_row_target(db, &current)).await?;
         Box::pin(engine::force_stop(db, &row.user_id, thread, turn)).await?;
     }
-    if !current.credential_api_key_id.is_empty() {
+    if revoke && !current.credential_api_key_id.is_empty() {
         match key_service::delete_api_key(db, &row.user_id, &current.credential_api_key_id).await {
             Ok(()) | Err(AppError::NotFound(_)) => {}
             Err(e) => return Err(e),
@@ -267,7 +270,11 @@ pub(in crate::services::guild) async fn lost(db: &Database, row: &Run) -> AppRes
         .return_document(mongodb::options::ReturnDocument::After)
         .await?
         .ok_or_else(invalid)?;
-    cleanup(db, &latest).await?;
+    if row.reason.as_deref() == Some(authorization::WAIT) {
+        authorization::retire(db, &latest).await?;
+    } else {
+        cleanup(db, &latest).await?;
+    }
     end(db, &latest, "lost").await
 }
 

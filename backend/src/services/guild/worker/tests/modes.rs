@@ -1,0 +1,553 @@
+use super::*;
+use crate::models::assistant_acknowledgement::{AssistantAcknowledgement, COLLECTION_NAME as ACKS};
+use crate::services::assistant_action_cards;
+use acks::{ActionFacts, Gate, OwnerActionClass::*};
+
+async fn mode(db: &Database, agent: &str, value: &str) {
+    db.collection::<Document>(crate::models::assistant_agent::COLLECTION_NAME)
+        .update_one(
+            doc! {"_id":agent},
+            doc! {"$set":{"access_mode_override":value}},
+        )
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn workspace_uses_the_same_modes_for_every_requester() {
+    registration::TEST_READY
+        .scope((), async {
+            for other in [false, true] {
+                let (state, _, stub, server) = guild::sync::tests::fixture().await;
+                if other {
+                    *stub.creator.lock().unwrap() =
+                        Some(json!({"type":"member","id":format!("mem_{:026}",7)}));
+                }
+                let db = &state.db;
+                let (held, session) = ready(&state).await;
+                let (row, thread) = start(&state, &Driver::default(), &held, &session).await;
+                let chat = acks::chat_for_conversation(db, &thread)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(chat.confirmation_policy, None);
+                for name in ["autopilot", "nyxmode", "ask_every_time"] {
+                    mode(db, &row.agent_id, name).await;
+                    for class in [Read, Change, Sensitive, Destructive] {
+                        let gate =
+                            acks::confirmation_needed(db, &chat, ActionFacts::of(class), false)
+                                .await
+                                .unwrap();
+                        match (name, class) {
+                            (_, Read) | ("nyxmode", Change) | ("autopilot", Change) => {
+                                assert_eq!(gate, Gate::Proceed)
+                            }
+                            ("autopilot", _) => assert!(matches!(gate, Gate::AutoAllowed(_))),
+                            _ => assert!(matches!(gate, Gate::Ask(_))),
+                        }
+                    }
+                    assert!(matches!(
+                        acks::confirmation_needed_with_org(
+                            db,
+                            &chat,
+                            ActionFacts::of(Change),
+                            false,
+                            acks::OrgInstructionRequirement::Required
+                        )
+                        .await
+                        .unwrap(),
+                        Gate::Ask(_)
+                    ));
+                }
+                turn::lost(db, &row).await.unwrap();
+                server.abort();
+                db.drop().await.unwrap();
+            }
+        })
+        .await;
+}
+
+const TOOL: &str = "nyxid__set_service_enabled";
+use crate::handlers::mcp_transport::workspace_call;
+
+fn pending() -> String {
+    workspace_call(&json!({"name":TOOL,"arguments":{"service_id":"fixture","enabled":false}}))
+        .unwrap()
+        .0
+}
+
+#[tokio::test]
+async fn machine_retests_service_rereads_and_separate_result_queries_do_not_write_the_run() {
+    registration::TEST_READY.scope((), Box::pin(async {
+        let (state, _, _, server) = guild::sync::tests::fixture().await;
+        let db = &state.db;
+        let (held, session) = ready(&state).await;
+        let (row, thread) = start(&state, &Driver::default(), &held, &session).await;
+        let chat = acks::chat_for_conversation(db, &thread).await.unwrap().unwrap();
+        let raw = jobs(db).clone_with_type::<Document>();
+        let before = raw.find_one(doc!{"_id":&row.id}).await.unwrap().unwrap();
+        let tests = json!({"name":"nyx__machine_exec","arguments":{"command":"cargo test"}});
+        let list = json!({"name":"issues__list","arguments":{"state":"open"}});
+        let create = json!({"name":"issues__create","arguments":{"title":"fixture"}});
+        let part = |q: &str| json!({"name":"nyx__call_tool","arguments":{"tool_name":"docs__get","arguments":{"id":"one"},"result_query":q}});
+        for params in [tests.clone(),tests,list.clone(),create,list,part("First section"),part("Second section")] {
+            let (identity, card) = workspace_call(&params).unwrap();
+            let call = authorization::dispatch(db,&chat,identity,card.as_deref()).await.unwrap();
+            authorization::CALL.scope(call,async {assert!(!authorization::retrying())}).await;
+        }
+        assert_eq!(raw.find_one(doc!{"_id":&row.id}).await.unwrap().unwrap(),before);
+        turn::lost(db, &row).await.unwrap();
+        server.abort();
+        db.drop().await.unwrap();
+    })).await;
+}
+
+async fn ask(state: &AppState, thread: &AssistantConversation) -> AssistantAcknowledgement {
+    let db = &state.db;
+    let chat = acks::chat_for_conversation(db, thread)
+        .await
+        .unwrap()
+        .unwrap();
+    let need = acks::confirmation_needed(db, &chat, ActionFacts::of(Change), false)
+        .await
+        .unwrap()
+        .ask()
+        .unwrap();
+    let args = json!({"service_id":"fixture","enabled":false});
+    let call = authorization::dispatch(db, &chat, pending(), None)
+        .await
+        .unwrap();
+    let result = authorization::CALL
+        .scope(
+            call,
+            Box::pin(acks::confirm_action(
+                db,
+                &chat,
+                TOOL,
+                &args,
+                &need,
+                "Disable service",
+            )),
+        )
+        .await
+        .unwrap();
+    assert!(result.is_some());
+    db.collection::<AssistantAcknowledgement>(ACKS)
+        .find_one(doc! {"conversation_id":&thread.id,"status":"pending"})
+        .await
+        .unwrap()
+        .unwrap()
+}
+
+async fn roundtrip(allow: bool, early: bool, expire: bool) {
+    let (state, _, stub, server) = guild::sync::tests::fixture().await;
+    let db = &state.db;
+    let (held, session) = ready(&state).await;
+    mode(db, &held.agent_id, "ask_every_time").await;
+    let driver = Driver::default();
+    let (row, thread) = start(&state, &driver, &held, &session).await;
+    response(db, &thread).await;
+    let card = ask(&state, &thread).await;
+    assert_eq!(card.continuation_receipt_id.as_ref(), Some(&row.id));
+    assert!(check_turn(db, &thread).await.is_err());
+    let decide = || {
+        Box::pin(acks::decide(
+            db,
+            &thread.user_id,
+            &thread.id,
+            &card.id,
+            allow,
+        ))
+    };
+    if early {
+        decide().await.unwrap();
+    }
+    if !early {
+        let result = engine::TurnResult {
+            text: "Waiting for your decision".into(),
+            session_id: Some("test-session".into()),
+            response_id: Some("test-response".into()),
+            error: None,
+        };
+        Box::pin(engine::finish_turn(
+            db,
+            &thread,
+            &thread.credential_api_key_id,
+            &Uuid::new_v4().to_string(),
+            &result,
+        ))
+        .await
+        .unwrap();
+        assert_eq!(store::owned(db, &row).await.unwrap().phase, "settled");
+    }
+    let row = store::owned(db, &row).await.unwrap();
+    Box::pin(remote::settle(&state, db, &row, Some(authorization::WAIT)))
+        .await
+        .unwrap();
+    assert_eq!(
+        stub.finishes.lock().unwrap()[0].1["until"]["type"],
+        "authorization"
+    );
+    assert_eq!(
+        jobs(db)
+            .count_documents(doc! {"active":true})
+            .await
+            .unwrap(),
+        0
+    );
+    assert!(
+        engine::get_public(db, &thread.user_id, &thread.id)
+            .await
+            .is_err()
+    );
+    let mut parked = jobs(db)
+        .clone_with_type::<Document>()
+        .find_one(doc! {"_id":&row.id,"phase":"waiting"})
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        guild::record::material(COLLECTION_NAME, &parked)
+            .unwrap()
+            .is_none()
+    );
+    parked.insert("sealed", "unexpected");
+    assert!(guild::record::material(COLLECTION_NAME, &parked).is_err());
+    if !early {
+        assert!(store::acquire(db, &row.runtime_id).await.unwrap().is_none());
+        let list = Box::pin(assistant_action_cards::list(
+            db,
+            &row.user_id,
+            assistant_action_cards::Tab::Pending,
+            10,
+            None,
+        ))
+        .await
+        .unwrap();
+        assert_eq!(list.0.len(), 1);
+        mode(db, &row.agent_id, "nyxmode").await;
+        decide().await.unwrap();
+    }
+    assert!(decide().await.is_err());
+    let cards = db.collection::<AssistantAcknowledgement>(ACKS);
+    if allow {
+        // Recreate a queue wait longer than the action window by aging the
+        // decision and its expiry together, without sleeping or extending it.
+        let before = cards
+            .find_one(doc! {"_id":&card.id})
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(before.expires_at, card.expires_at);
+        let wait = chrono::TimeDelta::minutes(25);
+        cards
+            .update_one(
+                doc! {"_id":&card.id},
+                doc! {"$set":{
+                    "created_at": DateTime::from_chrono(before.created_at - wait),
+                    "decided_at": DateTime::from_chrono(before.decided_at.unwrap() - wait),
+                    "expires_at": DateTime::from_chrono(before.expires_at - wait)
+                }},
+            )
+            .await
+            .unwrap();
+    }
+    let wake = acquire(&state).await;
+    Box::pin(authorization::resume(&state, db, &wake))
+        .await
+        .unwrap();
+    assert_eq!(stub.resumes.lock().unwrap()[0]["run_id"], id("run"));
+    assert_eq!(driver.starts.load(SeqCst), 1);
+    scenarios::reoffer(&state, &stub, 3, 2).await;
+    let row = store::reserve(db, &acquire(&state).await)
+        .await
+        .unwrap()
+        .unwrap();
+    let directory = Directory::connect(&state).await.ok().unwrap();
+    let next = remote::claim(&state, db, &row, &directory)
+        .await
+        .unwrap()
+        .unwrap();
+    let next = recovery::prepare(db, &next).await.unwrap();
+    let lease = remote::Session::resume(&state, db, &next)
+        .await
+        .unwrap()
+        .unwrap();
+    let admitted_after = Utc::now() - chrono::TimeDelta::seconds(1);
+    let (next, continued) = start(&state, &driver, &next, &lease).await;
+    assert_eq!(continued.id, thread.id);
+    assert_eq!(
+        continued.credential_api_key_id,
+        thread.credential_api_key_id
+    );
+    assert_ne!(
+        continued.active_turn.as_ref().unwrap().turn_id,
+        thread.active_turn.as_ref().unwrap().turn_id
+    );
+    assert!(check_turn(db, &thread).await.is_err());
+    let chat = acks::chat_for_conversation(db, &continued)
+        .await
+        .unwrap()
+        .unwrap();
+    let args = json!({"service_id":"fixture","enabled":false,"acknowledgement_id":card.id});
+    assert!(
+        !Box::pin(acks::consume_action(db, &chat, &card.id, TOOL, &json!({})))
+            .await
+            .unwrap()
+    );
+    let reviewed = authorization::review(db, &continued, &card.id)
+        .await
+        .unwrap()
+        .unwrap();
+    if allow {
+        let window = chrono::TimeDelta::seconds(acks::ACTION_SECONDS);
+        assert!(reviewed.expires_at >= admitted_after + window);
+        assert!(reviewed.expires_at <= Utc::now() + window);
+        if expire {
+            cards
+                .update_one(
+                    doc! {"_id":&card.id},
+                    doc! {"$set":{"expires_at":DateTime::from_millis(0)}},
+                )
+                .await
+                .unwrap();
+        }
+    }
+    let wrapped = json!({"name":"nyx__call_tool","arguments":{"tool_name":TOOL,"arguments":args}});
+    let (identity, handle) = workspace_call(&wrapped).unwrap();
+    assert_eq!(identity, pending());
+    assert_eq!(handle.as_deref(), Some(card.id.as_str()));
+    assert!(
+        authorization::dispatch(db, &chat, pending(), None)
+            .await
+            .is_err()
+    );
+    mode(db, &row.agent_id, "autopilot").await;
+    assert!(
+        authorization::dispatch(db, &chat, pending(), None)
+            .await
+            .is_err()
+    );
+    assert!(
+        authorization::dispatch(db, &chat, pending(), Some("another"))
+            .await
+            .is_err()
+    );
+    // A different operation stays subject only to its normal mode.
+    let other =
+        workspace_call(&json!({"name":TOOL,"arguments":{"service_id":"fixture","enabled":true}}))
+            .unwrap();
+    authorization::dispatch(db, &chat, other.0, None)
+        .await
+        .unwrap();
+    let reserve = || authorization::dispatch(db, &chat, identity.clone(), handle.as_deref());
+    if allow && !expire {
+        let call = reserve().await.unwrap();
+        authorization::CALL
+            .scope(
+                call,
+                Box::pin(async {
+                    let need = acks::confirmation_needed(db, &chat, ActionFacts::of(Change), false)
+                        .await
+                        .unwrap()
+                        .ask()
+                        .unwrap();
+                    assert!(
+                        Box::pin(acks::confirm_action(
+                            db,
+                            &chat,
+                            TOOL,
+                            &args,
+                            &need,
+                            "Disable service"
+                        ))
+                        .await
+                        .unwrap()
+                        .is_none()
+                    );
+                }),
+            )
+            .await;
+        // Once consumed, a fresh call without the handle is an ordinary
+        // request. The spent card still cannot be consumed again.
+        let call = authorization::dispatch(db, &chat, pending(), None)
+            .await
+            .unwrap();
+        authorization::CALL
+            .scope(call, async { assert!(!authorization::retrying()) })
+            .await;
+    } else {
+        assert!(reserve().await.is_err());
+    }
+    assert!(
+        !Box::pin(acks::consume_action(db, &chat, &card.id, TOOL, &args))
+            .await
+            .unwrap()
+    );
+    assert!(driver.reports.lock().unwrap()[1].contains(if allow {
+        "owner allowed"
+    } else {
+        "Do not retry"
+    }));
+    turn::lost(db, &next).await.unwrap();
+    let history = Box::pin(assistant_action_cards::list(
+        db,
+        &row.user_id,
+        assistant_action_cards::Tab::History,
+        10,
+        None,
+    ))
+    .await
+    .unwrap();
+    assert_eq!(history.0.len(), 1);
+    assert_eq!(history.0[0].id, card.id);
+    assert_eq!(
+        history.0[0].status,
+        if allow { "approved" } else { "denied" }
+    );
+    let mut other = continued.clone();
+    other.user_id = Uuid::new_v4().to_string();
+    assert!(
+        authorization::review(db, &other, &card.id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        engine::get_public(db, &thread.user_id, &thread.id)
+            .await
+            .is_err()
+    );
+    server.abort();
+    db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn approval_after_a_long_queue_starts_its_one_use_window_at_admission() {
+    registration::TEST_READY
+        .scope((), Box::pin(roundtrip(true, false, false)))
+        .await;
+}
+
+#[tokio::test]
+async fn expired_approval_cannot_be_retried_in_full_access() {
+    registration::TEST_READY
+        .scope((), Box::pin(roundtrip(true, false, true)))
+        .await;
+}
+
+#[tokio::test]
+async fn denial_before_pause_remains_binding_in_full_access() {
+    registration::TEST_READY
+        .scope((), Box::pin(roundtrip(false, true, false)))
+        .await;
+}
+
+#[tokio::test]
+async fn withdrawn_share_or_reassignment_invalidates_a_waiting_card() {
+    registration::TEST_READY
+        .scope(
+            (),
+            Box::pin(async {
+                for withdraw in [true, false] {
+                    let (state, _, _, server) = guild::sync::tests::fixture().await;
+                    let db = &state.db;
+                    let (held, session) = ready(&state).await;
+                    mode(db, &held.agent_id, "ask_every_time").await;
+                    let (row, thread) = start(&state, &Driver::default(), &held, &session).await;
+                    let card = ask(&state, &thread).await;
+                    let row = store::owned(db, &row).await.unwrap();
+                    Box::pin(remote::settle(&state, db, &row, Some(authorization::WAIT)))
+                        .await
+                        .unwrap();
+                    if withdraw {
+                        let mut tx = db.client().start_session().await.unwrap();
+                        tx.start_transaction().await.unwrap();
+                        registration::revoke_in_session(
+                            db,
+                            &mut tx,
+                            &row.user_id,
+                            Some(&row.agent_id),
+                        )
+                        .await
+                        .unwrap();
+                        tx.commit_transaction().await.unwrap();
+                    } else {
+                        push(
+                            &state,
+                            3,
+                            "work_item.updated",
+                            json!({"work_item":work(),"fields":["assignee"]}),
+                        )
+                        .await;
+                    }
+                    assert!(
+                        Box::pin(acks::decide(db, &row.user_id, &thread.id, &card.id, true))
+                            .await
+                            .is_err()
+                    );
+                    let wake = acquire(&state).await;
+                    Box::pin(authorization::resume(&state, db, &wake))
+                        .await
+                        .unwrap();
+                    assert!(
+                        authorization::review(db, &thread, &card.id)
+                            .await
+                            .unwrap()
+                            .is_none()
+                    );
+                    assert_eq!(
+                        db.collection::<Document>(ACKS)
+                            .count_documents(doc! {"_id":&card.id,"status":"expired"})
+                            .await
+                            .unwrap(),
+                        1
+                    );
+                    server.abort();
+                    db.drop().await.unwrap();
+                }
+            }),
+        )
+        .await;
+}
+
+#[tokio::test]
+async fn lease_loss_before_pause_cannot_be_reversed_by_an_approval() {
+    registration::TEST_READY
+        .scope(
+            (),
+            Box::pin(async {
+                let (state, _, stub, server) = guild::sync::tests::fixture().await;
+                let db = &state.db;
+                let (held, session) = ready(&state).await;
+                mode(db, &held.agent_id, "ask_every_time").await;
+                let (row, thread) = start(&state, &Driver::default(), &held, &session).await;
+                let card = ask(&state, &thread).await;
+                jobs(db)
+                    .update_one(
+                        store::local(&row),
+                        doc! {"$set":{"remote_until":DateTime::from_millis(0)}},
+                    )
+                    .await
+                    .unwrap();
+                assert!(
+                    Box::pin(acks::decide(db, &row.user_id, &thread.id, &card.id, true))
+                        .await
+                        .is_err()
+                );
+                let current = store::owned(db, &row).await.unwrap();
+                assert!(!current.answered);
+                turn::lost(db, &current).await.unwrap();
+                assert!(stub.resumes.lock().unwrap().is_empty());
+                assert!(
+                    authorization::review(db, &thread, &card.id)
+                        .await
+                        .unwrap()
+                        .is_none()
+                );
+                server.abort();
+                db.drop().await.unwrap();
+            }),
+        )
+        .await;
+}

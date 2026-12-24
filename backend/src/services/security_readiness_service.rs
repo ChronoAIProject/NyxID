@@ -175,6 +175,7 @@ pub const CAPABILITIES: &[&str] = &[
     super::assistant_workspaces::setup::CREATE_READY,
     super::guild::REQUESTER_READINESS,
     super::guild::RECOVERY_READINESS,
+    super::guild::MODES_READINESS,
     TURN_HANDOFF,
     TEAM_HANDOFF,
     CHAT_HANDOFF,

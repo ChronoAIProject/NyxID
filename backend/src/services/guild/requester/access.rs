@@ -180,7 +180,10 @@ pub(super) async fn parent(db: &Database, row: &Link) -> AppResult<Run> {
         "agent_id":&row.agent_id,"generation":row.generation,"active":true,"reason":null,"revoked":{"$ne":true},
         "conversation_id":&row.conversation_id,"$expr":{"$and":[{"$gt":["$lease_until","$$NOW"]},
         {"$gt":["$remote_until","$$NOW"]},{"$gt":["$deadline","$$NOW"]}]}}).await?.ok_or_else(deferred)?;
-    if run.turn_id.as_ref() != Some(&row.turn_id) && !run.previous_turns.contains(&row.turn_id) {
+    if run.turn_id.as_ref() != Some(&row.turn_id)
+        && !run.previous_turns.contains(&row.turn_id)
+        && !run.child_turns.contains(&row.turn_id)
+    {
         return Err(invalid());
     }
     Ok(run)

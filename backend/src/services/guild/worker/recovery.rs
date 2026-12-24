@@ -19,7 +19,12 @@ pub(super) async fn require_ready(db: &Database) -> AppResult<()> {
 pub(super) async fn guarded(db: &Database, row: &Run) -> AppResult<Option<&'static str>> {
     // A child reservation is itself a durable action. It can outlive the
     // turn that made it, including through later synthesis rounds.
-    if row.has_children || row.finish_attempt > 0 || !row.previous_turns.is_empty() {
+    if row.checkpoint.is_some()
+        || row.card.is_some()
+        || row.has_children
+        || row.finish_attempt > 0
+        || !row.previous_turns.is_empty()
+    {
         return Ok(Some(ACTIONS));
     }
     let (Some(thread), Some(turn)) = (&row.conversation_id, &row.turn_id) else {
@@ -102,7 +107,7 @@ pub(super) async fn prepare(db: &Database, row: &Run) -> AppResult<Run> {
     // claim or a release while waiting for capacity cannot hide an admission.
     let Some(prior) = jobs(db)
         .find_one(doc! {"workspace_id":&row.workspace_id,"item":&row.item,
-        "phase":"ended","admitted_at":{"$type":"date"}})
+        "phase":{"$in":["waiting","ended"]},"admitted_at":{"$type":"date"}})
         .sort(doc! {"fence":-1})
         .await?
     else {
@@ -110,6 +115,9 @@ pub(super) async fn prepare(db: &Database, row: &Run) -> AppResult<Run> {
     };
     if prior.fence.is_none() || prior.fence >= row.fence {
         return Err(invalid());
+    }
+    if prior.reason.as_deref() == Some(authorization::WAIT) {
+        return authorization::prepare(db, row, &prior).await;
     }
     // Only a matching finish acknowledgement ends an admitted run with
     // one of these codes. A permanent failure closes the item, so a later

@@ -38,9 +38,10 @@ pub(crate) fn material<'a>(collection: &str, row: &'a Document) -> AppResult<Opt
         }
         (guild_run::COLLECTION_NAME, "held") => "briefing",
         (guild_run::COLLECTION_NAME, "finishing") => "finish",
-        (guild_run::COLLECTION_NAME, "offered" | "claiming" | "running" | "settled" | "ended")
-            if matches!(row.get("sealed"), None | Some(Bson::Null)) =>
-        {
+        (
+            guild_run::COLLECTION_NAME,
+            "offered" | "claiming" | "running" | "settled" | "waiting" | "ended",
+        ) if matches!(row.get("sealed"), None | Some(Bson::Null)) => {
             return Ok(None);
         }
         _ => return Err(invalid()),

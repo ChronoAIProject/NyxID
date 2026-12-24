@@ -58,7 +58,7 @@ pub(in crate::services::guild) async fn resume(
     let children: Vec<Link> = links(db)
         .find(
             doc! {"parent.run":&run.id,"parent.round":run.round,"user_id":&run.user_id,
-            "workspace_id":&run.workspace_id,"parent.item":&run.item,"turn_id":&run.turn_id},
+            "workspace_id":&run.workspace_id,"parent.item":&run.item,"turn_id":{"$in":run.turn_id.iter().chain(&run.child_turns).collect::<Vec<_>>()}},
         )
         .limit(i64::from(limits::CHILDREN_PER_PARENT) + 1)
         .await?
@@ -141,6 +141,7 @@ pub(in crate::services::guild) async fn resume(
         return Err(invalid());
     }
     let claim = worker::ClaimInput {
+        checkpoint: None,
         marker: Execution {
             run_id: run.id.clone(),
             worker_epoch: run.epoch,

@@ -1,4 +1,5 @@
 use super::*;
+mod modes;
 mod scenarios;
 use crate::services::{
     assistant_acknowledgement_service as acks, assistant_steering as steering, guild,
@@ -36,6 +37,8 @@ pub(in crate::services::guild) struct Remote {
     live: Mutex<Vec<Value>>,
     creator: Mutex<Option<Value>>,
     parent: Mutex<Option<String>>,
+    checkpoint: Mutex<Option<Value>>,
+    resumes: Mutex<Vec<Value>>,
     status: AtomicUsize,
     finish_unavailable: std::sync::atomic::AtomicBool,
     wrong_finish_item: std::sync::atomic::AtomicBool,
@@ -102,6 +105,16 @@ impl Remote {
                 "external_id":self.agent.lock().unwrap().clone(),"name":"agent","description":"",
                 "owner":{"type":"member","id":id("mem")},"access":"owner","state":"active","enabled":true,
                 "max_concurrent_runs":1,"active_runs":0,"capabilities":[],"skills":[],"created_at":now,"updated_at":now})).into_response();
+        }
+        if path.ends_with("/resume") {
+            assert!(headers.contains_key("idempotency-key"));
+            let request: Value =
+                serde_json::from_slice(&axum::body::to_bytes(req.into_body(), 4096).await.unwrap())
+                    .unwrap();
+            self.resumes.lock().unwrap().push(request);
+            let mut item = work();
+            item["status"] = json!("queued");
+            return Json(item).into_response();
         }
         assert_eq!(headers["acting-as"], id("agt"));
         let key = headers
@@ -170,7 +183,7 @@ impl Remote {
             }
             return (status,Json(json!({"run":active,"work_item":item,"inherited_resources":[],
                 "skills":[],"agent_resources":[],"related":[],"asks":[],"comments":[],
-                "guidance":self.briefing.lock().unwrap().clone(),"earlier_runs":self.earlier.lock().unwrap().clone()}))).into_response();
+                "continuation":self.checkpoint.lock().unwrap().clone(),"guidance":self.briefing.lock().unwrap().clone(),"earlier_runs":self.earlier.lock().unwrap().clone()}))).into_response();
         }
         let mut message = json!({"id":id("gdn"),"from":{"type":"member","id":id("mem")},"work_item_id":id("wrk"),
             "text":"Additional data","state":"pending","created_at":Utc::now().to_rfc3339()});
@@ -233,10 +246,16 @@ impl Remote {
             }
             return Json(r).into_response();
         }
-        let request =
+        let request: Value =
             serde_json::from_slice(&axum::body::to_bytes(req.into_body(), 8192).await.unwrap())
                 .unwrap();
-        self.finishes.lock().unwrap().push((key.unwrap(), request));
+        if path.ends_with("/pause") {
+            *self.checkpoint.lock().unwrap() = request.get("continuation").cloned();
+        }
+        self.finishes
+            .lock()
+            .unwrap()
+            .push((key.unwrap(), request.clone()));
         if self.open_children.swap(false, SeqCst) {
             return (StatusCode::CONFLICT,Json(json!({"type":"about:blank","title":"Open children",
                 "code":"open_children","detail":"Child is open","status":409,"request_id":"request"}))).into_response();
@@ -245,6 +264,10 @@ impl Remote {
             return StatusCode::SERVICE_UNAVAILABLE.into_response();
         }
         let mut item = work();
+        if path.ends_with("/pause") {
+            item["status"] = json!("waiting");
+            item["waiting_for"] = request["until"].clone();
+        }
         if self.wrong_finish_item.swap(false, SeqCst) {
             item["id"] = json!(format!("wrk_{:026}", 2));
         }
@@ -556,7 +579,7 @@ async fn duplicate_offer_input_before_response_and_fenced_settlement() {
 }
 
 #[tokio::test]
-async fn live_guidance_waits_for_response_and_confirmation_closes_authority() {
+async fn live_guidance_waits_for_response_and_work_has_no_webhook_floor() {
     registration::TEST_READY
         .scope((), async {
             let (state, _, stub, server) = guild::sync::tests::fixture().await;
@@ -589,17 +612,7 @@ async fn live_guidance_waits_for_response_and_confirmation_closes_authority() {
                 .await
                 .unwrap()
                 .unwrap();
-            assert!(acks::webhook_confirmation_required(&chat, false, false));
-            assert!(matches!(
-                acks::confirmation_needed(
-                    db,
-                    &chat,
-                    acks::ActionFacts::of(acks::OwnerActionClass::Read),
-                    false
-                )
-                .await,
-                Ok(acks::Gate::Proceed)
-            ));
+            assert!(!acks::webhook_confirmation_required(&chat, false, false));
             assert!(matches!(
                 acks::confirmation_needed(
                     db,
@@ -608,25 +621,10 @@ async fn live_guidance_waits_for_response_and_confirmation_closes_authority() {
                     false
                 )
                 .await,
-                Err(AppError::ApprovalUnsupported)
+                Ok(acks::Gate::Proceed)
             ));
-            assert!(check_turn(db, &thread).await.is_err());
-            assert_eq!(
-                db.collection::<Document>(
-                    crate::models::assistant_acknowledgement::COLLECTION_NAME
-                )
-                .count_documents(doc! {})
-                .await
-                .unwrap(),
-                0
-            );
-            remote::settle(&state, db, &row, Some("confirmation_required"))
-                .await
-                .unwrap();
-            assert_eq!(
-                stub.finishes.lock().unwrap()[0].1["failure"]["code"],
-                "confirmation_required"
-            );
+            check_turn(db, &thread).await.unwrap();
+            turn::lost(db, &row).await.unwrap();
             server.abort();
             db.drop().await.unwrap();
         })
@@ -1275,7 +1273,7 @@ async fn ask_every_time_overrides_child_consent_before_dispatch() {
                 .await
                 .unwrap()
                 .unwrap();
-            assert_eq!(current.reason.as_deref(), Some("confirmation_required"));
+            assert_eq!(current.reason, None);
             assert!(stub.created.lock().unwrap().is_empty());
             assert_eq!(
                 db.collection::<Document>(crate::models::guild_link::COLLECTION_NAME)

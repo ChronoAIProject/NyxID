@@ -48,6 +48,7 @@ pub(crate) enum Start {
 
 pub const CARD_READINESS: &str = "assistant:workspace-agent-card-v1";
 pub const READINESS: &str = "assistant:guild-v1";
+pub const MODES_READINESS: &str = "assistant:guild-modes-v1";
 pub const RECOVERY_READINESS: &str = "assistant:guild-recovery-v1";
 
 pub(super) fn execution_thread(row: &AssistantConversation) -> bool {
