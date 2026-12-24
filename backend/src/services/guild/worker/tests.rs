@@ -803,7 +803,7 @@ async fn remote_deadline_and_non_active_heartbeat_stop_a_live_turn() {
             jobs(db)
                 .update_one(
                     store::local(&row),
-                    doc! {"$set":{"remote_until":DateTime::now()}},
+                    vec![doc! {"$set":{"remote_until":"$$NOW"}}],
                 )
                 .await
                 .unwrap();
