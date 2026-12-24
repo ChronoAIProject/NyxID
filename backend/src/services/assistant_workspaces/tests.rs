@@ -259,7 +259,7 @@ async fn live_admin_token_has_no_operator_authority_and_no_consent_or_refresh() 
     let active = inspect(&app, "receiver", &secret, &token).await;
     assert_eq!(
         active,
-        json!({"active":true, "client_id":CLIENT, "token_type":"access", "sub":person.user, "iat":c["iat"], "exp":c["exp"]})
+        json!({"active":true, "client_id":CLIENT, "name":"Test User", "token_type":"access", "sub":person.user, "iat":c["iat"], "exp":c["exp"]})
     );
     let inactive = json!({"active":false});
     assert_eq!(

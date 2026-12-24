@@ -1223,3 +1223,62 @@ async fn introspection_does_not_call_a_token_inactive_when_a_read_failed() {
     assert_eq!(ask(&binding).await, unanswered);
     db.drop().await.unwrap();
 }
+
+/// Products show it to colleagues, so it needs the scope that the person allowed.
+#[tokio::test]
+async fn introspection_names_a_person_who_allowed_their_profile() {
+    let f = Fixture::new().await;
+    let reference = f.grant().await;
+    let name = async |scope: &str| {
+        let token = jwt::generate_oauth_access_token_with_consent(
+            &f.state.jwt_keys,
+            &f.state.config,
+            &f.user,
+            scope,
+            None,
+            None,
+            None,
+            None,
+            None,
+            &f.client,
+            Some(&reference),
+        )
+        .unwrap();
+        assert_eq!(crate::client_contract::claims_in(&token).get("name"), None);
+        let request = serde_json::from_value(serde_json::json!({
+            "client_id": f.client, "client_secret": "fixture-client-secret", "token": token,
+        }))
+        .unwrap();
+        let state = axum::extract::State(f.state.clone());
+        let response =
+            crate::handlers::oauth::introspect(state, axum_extra::extract::Form(request)).await;
+        let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let answer: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(answer["active"], true);
+        answer.get("name").cloned()
+    };
+    let call_them = async |display_name: bson::Bson| {
+        f.state
+            .db
+            .collection::<User>(crate::models::user::COLLECTION_NAME)
+            .update_one(
+                doc! {"_id": f.user.to_string()},
+                doc! {"$set": {"display_name": display_name}},
+            )
+            .await
+            .unwrap();
+    };
+
+    call_them("Ada".into()).await;
+    assert_eq!(name("openid profile proxy").await, Some("Ada".into()));
+    assert_eq!(name("openid proxy").await, None);
+    call_them("Ada Lovelace".into()).await;
+    assert_eq!(name("openid profile").await, Some("Ada Lovelace".into()));
+    for nothing in [bson::Bson::Null, "  ".into()] {
+        call_them(nothing).await;
+        assert_eq!(name("openid profile").await, None);
+    }
+    f.state.db.drop().await.unwrap();
+}
