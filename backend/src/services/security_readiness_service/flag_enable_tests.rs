@@ -261,25 +261,23 @@ async fn clearing_a_deny_needs_readiness_when_the_followed_flag_is_on() {
                 .await
                 .unwrap();
             let cleared = set(&db, &actor, flag, *kind, id.clone(), None).await;
-            if followed {
-                assert!(
-                    matches!(cleared, Err(AppError::SecurityReadinessUnavailable)),
-                    "{kind:?}"
-                );
-            } else {
+            if !followed {
                 cleared.unwrap();
+                continue;
             }
-        }
-        if followed {
+            assert!(
+                matches!(cleared, Err(AppError::SecurityReadinessUnavailable)),
+                "{kind:?}"
+            );
+            // The refused clear kept the deny, which would hide the next target.
             db.collection::<SecurityReplica>(COLLECTION_NAME)
                 .replace_one(doc! {"_id":&sibling.id}, &sibling)
                 .await
                 .unwrap();
-            for (kind, id) in &targets {
-                set(&db, &actor, flag, *kind, id.clone(), None)
-                    .await
-                    .unwrap();
-            }
+            set(&db, &actor, flag, *kind, id.clone(), None)
+                .await
+                .unwrap();
+            remove_test_replica_capability(&db, &sibling, readiness).await;
         }
     }
 }
