@@ -316,6 +316,9 @@ function MemoryPreview({
   );
 }
 
+/** On the list item, not the tile's button: the global button size in app.css overrides a min-height utility there. */
+const ROSTER_CARD_HEIGHT = "min-h-[158px]";
+
 const NYXBOT_AVATAR = "rounded-full bg-[#F1EDFE] dark:bg-transparent";
 
 function RosterCard({
@@ -333,7 +336,7 @@ function RosterCard({
   // NyxBot spans both columns and uses the shared light surface by day.
   const muted = "text-muted-foreground";
   return (
-    <li className={cn(ASSISTANT_BOX, "flex min-h-[158px] flex-col gap-2.5 p-4", nyxbot && "sm:col-span-2 dark:border-line dark:bg-[#15131F]")}>
+    <li className={cn(ASSISTANT_BOX, ROSTER_CARD_HEIGHT, "flex flex-col gap-2.5 p-4", nyxbot && "sm:col-span-2 dark:border-line dark:bg-[#15131F]")}>
       <div className="flex items-center gap-3">
         <AgentAvatar agent={agent} size="card" mood={mood} className={nyxbot ? NYXBOT_AVATAR : undefined} />
         <div className="min-w-0 flex-1">
@@ -387,13 +390,13 @@ function RosterCard({
 function CreateAgentCard({ onNewAgent }: { readonly onNewAgent: () => void }) {
   useUiTranslation();
   return (
-    <li className="flex">
+    <li className={cn(ROSTER_CARD_HEIGHT, "flex")}>
       <button
         type="button"
         onClick={onNewAgent}
         className={cn(
           ASSISTANT_ROW_PRESS,
-          "assistant-ui flex min-h-[150px] w-full flex-col items-center justify-center gap-2 rounded-[14px] border-[1.5px] border-dashed border-line-strong type-row-title text-muted-foreground transition-[border-color,color,background-color,transform,translate,scale] duration-150 ease-out-strong hover:border-violet hover:bg-overlay hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-violet-deep",
+          "assistant-ui flex w-full flex-col items-center justify-center gap-2 rounded-[14px] border-[1.5px] border-dashed border-line-strong type-row-title text-muted-foreground transition-[border-color,color,background-color,transform,translate,scale] duration-150 ease-out-strong hover:border-violet hover:bg-overlay hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-violet-deep",
         )}
       >
         <span aria-hidden="true" className="grid size-9 place-items-center rounded-full bg-tint text-tint-foreground">

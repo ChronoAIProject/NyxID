@@ -55,12 +55,13 @@ async function expectPendingFocus(page: Page, control: Locator, writes: string[]
   await expect.poll(() => writes.length).toBe(count);
 }
 
-async function stubHome(page: Page, { initiallyHidden = false, failShowOnce = false, holdWrite, firstRun = false, titles = ["Research a topic"] }: {
+async function stubHome(page: Page, { initiallyHidden = false, failShowOnce = false, holdWrite, firstRun = false, titles = ["Research a topic"], agents = [] }: {
   initiallyHidden?: boolean;
   failShowOnce?: boolean;
   holdWrite?: Promise<void>;
   firstRun?: boolean;
   titles?: readonly string[];
+  agents?: readonly { readonly id: string }[];
 } = {}) {
   // Test mode installs an in-memory assistant transport even without ?mock=1.
   // Keep these checks on the real HTTP client and page.route boundary instead.
@@ -89,7 +90,9 @@ async function stubHome(page: Page, { initiallyHidden = false, failShowOnce = fa
         capabilities: { billing_available: false, enabled_features: ["experimental:ai-assistant", "assistant:nyxagent-engine"] },
       },
       "/public/config": {}, "/orgs": { orgs: [], organizations: [] },
-      "/assistant/nyxagent/agents": { agents: [], limits },
+      "/assistant/nyxagent/agents": { agents, limits },
+      ...Object.fromEntries(agents.map(agent => [`/assistant/nyxagent/agents/${agent.id}`, { agent }])),
+      "/assistant/nyxagent/credit-notice": null,
       "/assistant/nyxagent/settings": limits,
       "/assistant/nyxagent/groups": { groups: [] },
       "/assistant/nyxagent/conversations": { conversations: [], total: 0 },
@@ -292,6 +295,42 @@ test("suggestions that do not fit page with arrows beside the row, never over Hi
   await expect(hide).toBeVisible();
   expect(fixture.unexpected).toEqual([]);
 });
+
+// Two columns leave the tile alone after an even number of specialists; one column always does.
+for (const { width, specialists, alone } of [
+  { width: 1580, specialists: 2, alone: true },
+  { width: 390, specialists: 2, alone: true },
+  { width: 1580, specialists: 1, alone: false },
+]) {
+  test(`Create new agent is as tall as a card ${alone ? "alone on its row" : "beside one"} (${width})`, async ({ page }) => {
+    await page.setViewportSize({ width, height: 1000 });
+    await page.addInitScript(() => localStorage.setItem("nyxid.language", "en"));
+    const agent = (id: string, kind: "nyxbot" | "specialist") => ({
+      id, kind, name: kind === "nyxbot" ? "NyxBot" : id, status: "idle",
+      owner_id: "suggestions-owner", owner_kind: "person", created_at: at, last_active_at: at,
+    });
+    const fixture = await stubHome(page, {
+      agents: [agent("nyxbot", "nyxbot"), ...["scout", "writer"].slice(0, specialists).map(id => agent(id, "specialist"))],
+    });
+    await page.goto("/assistant", { waitUntil: "domcontentloaded" });
+    const tile = page.getByRole("main").getByRole("button", { name: "Create new agent", exact: true });
+    await expect(tile).toBeVisible();
+    const cards = page.getByRole("main").getByRole("listitem")
+      .filter({ has: page.getByRole("button", { name: /^Chat with / }) });
+    await expect(cards).toHaveCount(specialists + 1);
+    const box = (await tile.boundingBox())!;
+    const last = (await cards.last().boundingBox())!;
+    if (alone) {
+      expect(box.y).toBeGreaterThan(last.y + last.height);
+      expect(box.height).toBeGreaterThanOrEqual(158);
+    } else {
+      expect(box.y).toBeCloseTo(last.y, 0);
+      expect(box.height).toBeCloseTo(last.height, 0);
+    }
+    expect(box.width).toBeCloseTo(last.width, 0);
+    expect(fixture.unexpected).toEqual([]);
+  });
+}
 
 test("failed Show keeps focus and retries once (390, dark, en)", async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 900 });

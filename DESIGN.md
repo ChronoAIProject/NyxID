@@ -1452,7 +1452,7 @@ retains the page header. Reduced motion disables the short fade/slide.
   `#15131F` with a hairline by night, and says how many requests are waiting. Every agent card shows a
   40px face, a specialist's @handle under the name (NyxBot's card says "Your personal agent"), and the status at the bottom left on the Chat button's line.
   Cards group by owner. A dashed "Create new agent" card ends the personal group and opens the New agent
-  window.
+  window; it shares the agent cards' 158px minimum height, also when it is alone on its row.
 - **Side column**, in order: Crews (with New crew), grouped by [owner](#assistant-sidebar) like the agents,
   Up next, What NyxBot remembers.
   - Each crew card shows the crew's faces, its name, then its members' names and how long ago it last
