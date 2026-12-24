@@ -303,6 +303,7 @@ pub async fn create_api_key_with_scope_authorization(
         scope_plan_digest,
         ApiKeyPurpose::General,
         false,
+        Default::default(),
         None,
     )
     .await
@@ -354,6 +355,7 @@ pub async fn create_api_key_with_scope_authorization_and_id(
         scope_plan_digest,
         ApiKeyPurpose::General,
         false,
+        Default::default(),
         None,
     )
     .await
@@ -402,6 +404,7 @@ pub async fn create_api_key_with_security_class(
         scope_plan_digest,
         purpose,
         scheduled_write_enabled,
+        Default::default(),
         None,
     )
     .await
@@ -439,6 +442,7 @@ pub async fn create_login_api_key(
         input.scope_plan_digest.as_deref(),
         ApiKeyPurpose::General,
         false,
+        Default::default(),
         Some(session),
     )
     .await
@@ -532,6 +536,7 @@ pub(crate) async fn create_api_key_with_security_class_and_id(
     scope_plan_digest: Option<&str>,
     purpose: ApiKeyPurpose,
     scheduled_write_enabled: bool,
+    initial_scopes: crate::models::agent_operation_scope::OperationScopes,
     session: Option<&mut mongodb::ClientSession>,
 ) -> AppResult<CreatedApiKey> {
     require_ordinary_purpose(purpose)?;
@@ -663,7 +668,7 @@ pub(crate) async fn create_api_key_with_security_class_and_id(
         allowed_platform_service_ids: Vec::new(),
         assistant_group_id: None,
         assistant_agent_owner_id: None,
-        assistant_operation_scopes: Default::default(),
+        assistant_operation_scopes: initial_scopes,
         allowed_node_ids: node_ids.clone(),
         allow_all_services: all_svcs,
         allow_auto_connected_services: allow_auto_connected_services.unwrap_or(false),

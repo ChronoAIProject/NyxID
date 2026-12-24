@@ -1,6 +1,8 @@
 import { useRef, useState, useSyncExternalStore } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { z } from "zod";
+import { KeyServiceAccess } from "@/components/shared/key-service-access";
+import { keyServiceReviewSchema } from "@/schemas/assistant-nyxagent";
 import { OneTimeSecretDialog } from "@/components/shared/one-time-secret-dialog";
 import { Button } from "@/components/ui/button";
 import {
@@ -22,6 +24,7 @@ import {
 const reviewSchema = z.object({
   name: z.string().min(1),
   services: z.array(z.string().min(1)).max(8),
+  service_access: z.array(keyServiceReviewSchema).min(1).max(8).optional(),
   predecessor_id: z.string().min(1).nullable(),
   request_expires_at: z.iso.datetime(),
 });
@@ -109,7 +112,7 @@ function KeyRequest({ owner, revision, requestId, dismiss }: Props & {
       <OneTimeSecretDialog
         open
         onOpenChange={(open) => { if (!open) close(); }}
-        title={t("New Agent Key")}
+        title={t("Agent Key “{{name}}”", { name: review.data?.name })}
         description={t("This key is shown only once. Save it securely and keep it out of chat. {{expiry}}", { expiry })}
         values={[{ label: t("Agent Key"), value: issued.full_key }]}
       />
@@ -137,13 +140,16 @@ function KeyRequest({ owner, revision, requestId, dismiss }: Props & {
           </DialogDescription>
         </DialogHeader>
         {plan && !uncertain && (
-          <p className="break-words text-14">
-            {plan.predecessor_id
-              ? t("Replacing key {{id}} disables it immediately. The new key keeps its access and expiration date.", { id: plan.predecessor_id })
-              : plan.services.length
-                ? t("This key lasts 90 days and has no machine access. It can only use these services: {{services}}.", { services: plan.services.join(", ") })
-                : t("This key lasts 90 days and has no service or machine access.")}
-          </p>
+          <div className="min-w-0 space-y-3 break-words type-body">
+            {plan.service_access && <KeyServiceAccess services={plan.service_access} t={t} />}
+            <p>{plan.predecessor_id
+              ? t("Issuing the replacement disables the old key immediately. Access and expiry stay the same.")
+              : plan.service_access
+                ? t("This key lasts 90 days and has no machine access.")
+                : plan.services.length
+                  ? t("This key lasts 90 days and has no machine access. It can only use these services: {{services}}.", { services: plan.services.join(", ") })
+                  : t("This key lasts 90 days and has no service or machine access.")}</p>
+          </div>
         )}
         <DialogFooter>
           <Button type="button" disabled={busy} onClick={close}>{plan && !uncertain ? t("Cancel") : t("Close")}</Button>

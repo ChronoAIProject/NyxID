@@ -889,6 +889,7 @@ async fn record_auto_allowed_from_origin(
         confirmation: Some(
             crate::models::assistant_acknowledgement::ActionConfirmation {
                 mandatory: None,
+                key_request: super::assistant_key_request::card(tool, args),
                 image_publication: None,
                 risk: auto.class.as_str().into(),
                 access_mode: Some(auto.mode),
@@ -1142,6 +1143,7 @@ async fn confirm_action_inner(
             crate::models::assistant_acknowledgement::ActionConfirmation {
                 mandatory: (tool == super::zoho_lark_transfer::chat::TOOL)
                     .then_some(crate::models::assistant_acknowledgement::MandatoryConfirmation::ZohoLarkArchive),
+                key_request: super::assistant_key_request::card(tool, args),
                 image_publication: if tool == "nyxid.service_execution" {
                     args["operation"]["image_publication_review"]
                         .as_object()
@@ -5154,7 +5156,7 @@ mod reply_selection_tests {
             if typed {
                 archive.confirmation = Some(crate::models::assistant_acknowledgement::ActionConfirmation {
                     mandatory: Some(crate::models::assistant_acknowledgement::MandatoryConfirmation::ZohoLarkArchive),
-                    image_publication: None, risk: "sensitive".into(), access_mode: None,
+                    key_request: None, image_publication: None, risk: "sensitive".into(), access_mode: None,
                     reason: "policy".into(),
                 });
             }

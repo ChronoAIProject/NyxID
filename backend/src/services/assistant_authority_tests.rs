@@ -942,6 +942,10 @@ fn minimal_args(name: &str, id: &str) -> Value {
             });
         args.insert(field.into(), value);
     }
+    // Key requests need one of two service lists in addition to the name.
+    if name == "create_key_request" {
+        args.insert("services".into(), json!([{"id":id,"read_only":true}]));
+    }
     Value::Object(args)
 }
 
@@ -1209,6 +1213,11 @@ async fn subagents_reach_only_read_tools_after_an_account_grant_and_preserve_own
             assert_eq!(event.get("acknowledgement_id"), Some(&bson::Bson::Null));
         }
     }
+    let inventory = f
+        .tools()
+        .execute(&f.auth, "nyxid__list_my_services", &json!({"for_key":true}))
+        .await;
+    assert_eq!(inventory.value["error"], "forbidden");
 }
 
 pub(crate) async fn ordinary_key(f: &Fixture) -> String {
@@ -1354,7 +1363,12 @@ async fn native_inventory(full: bool) {
         call(&f, "get_agent_key", json!({"api_key_id": key})).await["name"],
         "ci-bot"
     );
-    call(&f, "create_key_request", json!({"name":"reporting"})).await;
+    call(
+        &f,
+        "create_key_request",
+        json!({"name":"reporting","services":[{"id":service,"all_operations":true}]}),
+    )
+    .await;
     call(
         &f,
         "request_key_rotation",

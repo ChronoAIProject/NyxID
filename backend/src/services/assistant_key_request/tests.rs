@@ -29,7 +29,11 @@ async fn mode(f: &Fixture, access_mode: AccessMode) {
     .unwrap();
 }
 
-async fn prepared(f: &Fixture, tool: &str, mut args: Value) -> String {
+async fn prepared(f: &Fixture, tool: &str, args: Value) -> String {
+    request_id(&prepare_result(f, tool, args).await)
+}
+
+async fn prepare_result(f: &Fixture, tool: &str, mut args: Value) -> Value {
     let mut result = f.tools().execute(&f.auth, tool, &args).await;
     if result.is_error {
         assert_eq!(result.value["error"], "acknowledgement_required");
@@ -43,7 +47,11 @@ async fn prepared(f: &Fixture, tool: &str, mut args: Value) -> String {
     assert!(!result.is_error, "{:?}", result.value["error"]);
     assert_eq!(result.value["status"], "prepared");
     assert!(result.value.get("full_key").is_none());
-    let url = url::Url::parse(result.value["url"].as_str().unwrap()).unwrap();
+    result.value
+}
+
+fn request_id(result: &Value) -> String {
+    let url = url::Url::parse(result["url"].as_str().unwrap()).unwrap();
     assert_eq!(url.path(), "/keys");
     assert_eq!(url.query_pairs().count(), 2);
     url.query_pairs()
@@ -54,15 +62,34 @@ async fn prepared(f: &Fixture, tool: &str, mut args: Value) -> String {
 }
 
 #[tokio::test]
-async fn empty_scope_review_is_read_only_and_only_owner_issues_once() {
+async fn legacy_empty_scope_review_is_read_only_and_only_owner_issues_once() {
     let f = orchestrator_fixture("key_request_empty").await;
     let db = &f.state.db;
-    mode(&f, AccessMode::AskEveryTime).await;
+    mode(&f, AccessMode::Autopilot).await;
     let before = key_service::list_api_keys(db, &f.owner)
         .await
         .unwrap()
         .len();
-    let id = prepared(&f, CREATE, json!({"name":"Reporting"})).await;
+    // Simulate a reservation written by a pre-selection replica. The old
+    // serialization must still reproduce its digest after loading.
+    let old = json!({
+        "conversation":f.chat.conversation_id, "credential":f.chat.api_key_id,
+        "version":f.chat.key_version, "agent":f.chat.agent_id, "card":null,
+        "arguments_digest":acks::arguments_digest(&json!({"name":"Reporting"})),
+        "plan":{"Create":{"name":"Reporting","services":[]}}
+    });
+    let draft: Draft = serde_json::from_value(old.clone()).unwrap();
+    assert_eq!(serde_json::to_value(&draft).unwrap(), old);
+    let plan = Preparation {
+        draft,
+        summary: String::new(),
+        arguments: Value::Null,
+    };
+    let result = plan
+        .reserve(db, &f.chat, &f.state.config.frontend_url)
+        .await
+        .unwrap();
+    let id = request_id(&result);
     f.finish_turn(&f.row).await;
     let owner = test_auth_user(&f.owner);
     assert!(
@@ -147,7 +174,7 @@ async fn empty_scope_review_is_read_only_and_only_owner_issues_once() {
         before + 1
     );
     assert!(post().await.is_err());
-    assert!(review(db, &f.owner, &id).await.is_err());
+    assert!(review(&f.state, &f.owner, &id).await.is_err());
     let receipt = db
         .collection::<Document>(RECEIPTS)
         .find_one(doc! {"_id":&id})
@@ -161,7 +188,7 @@ async fn empty_scope_review_is_read_only_and_only_owner_issues_once() {
         .replace_one(doc! {"_id":&id}, pending)
         .await
         .unwrap();
-    assert!(review(db, &f.owner, &id).await.is_err());
+    assert!(review(&f.state, &f.owner, &id).await.is_err());
     assert!(post().await.is_err());
     for collection in [
         RECEIPTS,
@@ -218,24 +245,18 @@ async fn exact_personal_services_and_mode_are_rechecked_without_new_grants() {
     let request = prepared(&f, CREATE, args.clone()).await;
     assert_eq!(prepared(&f, CREATE, args).await, request);
     assert_eq!(
-        review(db, &f.owner, &request).await.unwrap().services,
+        review(&f.state, &f.owner, &request).await.unwrap().services,
         ["sample"]
     );
     mode(&f, AccessMode::Nyxmode).await;
-    assert!(
-        issue(db, &f.state.encryption_keys, &f.owner, &request)
-            .await
-            .is_err()
-    );
+    assert!(issue(&f.state, &f.owner, &request).await.is_err());
     let confirmed = prepared(
         &f,
         CREATE,
         json!({"name":"Confirmed","allowed_service_ids":[id]}),
     )
     .await;
-    let created = issue(db, &f.state.encryption_keys, &f.owner, &confirmed)
-        .await
-        .unwrap();
+    let created = issue(&f.state, &f.owner, &confirmed).await.unwrap();
     assert_eq!(created.allowed_service_ids, std::slice::from_ref(&id));
     let permissions = f
         .tools()
@@ -256,11 +277,7 @@ async fn exact_personal_services_and_mode_are_rechecked_without_new_grants() {
         .update_one(doc! {"_id":&id}, doc! {"$set":{"is_active":false}})
         .await
         .unwrap();
-    assert!(
-        issue(db, &f.state.encryption_keys, &f.owner, &request)
-            .await
-            .is_err()
-    );
+    assert!(issue(&f.state, &f.owner, &request).await.is_err());
     db.drop().await.unwrap();
 }
 
@@ -277,15 +294,28 @@ async fn stale_or_managed_predecessors_cannot_rotate_and_replacement_preserves_s
     let key = ordinary_key(&f).await;
     let old = key_service::get_api_key(db, &f.owner, &key).await.unwrap();
     let request = prepared(&f, ROTATE, args(&key, old.state_version)).await;
+    let ack = db
+        .collection::<Document>(ACKS)
+        .find_one(doc! {"tool_name":ROTATE})
+        .await
+        .unwrap()
+        .unwrap();
+    let summary = ack.get_str("summary").unwrap();
+    assert!(summary.contains(&old.name) && !summary.contains(&key));
+    assert_eq!(
+        ack.get_document("confirmation")
+            .unwrap()
+            .get_document("key_request")
+            .unwrap()
+            .get_str("name")
+            .unwrap(),
+        old.name
+    );
     db.collection::<Document>(crate::models::api_key::COLLECTION_NAME)
         .update_one(doc! {"_id":&key}, doc! {"$inc":{"state_version":1_i64}})
         .await
         .unwrap();
-    assert!(
-        issue(db, &f.state.encryption_keys, &f.owner, &request)
-            .await
-            .is_err()
-    );
+    assert!(issue(&f.state, &f.owner, &request).await.is_err());
     assert!(
         key_service::rotate_reserved_personal_key(
             db,
@@ -300,14 +330,14 @@ async fn stale_or_managed_predecessors_cannot_rotate_and_replacement_preserves_s
     );
     let request = prepared(&f, ROTATE, args(&key, old.state_version + 1)).await;
     assert_eq!(
-        review(db, &f.owner, &request)
+        review(&f.state, &f.owner, &request)
             .await
             .unwrap()
             .predecessor_id
             .as_ref(),
         Some(&key)
     );
-    let post = || issue(db, &f.state.encryption_keys, &f.owner, &request);
+    let post = || issue(&f.state, &f.owner, &request);
     let (a, b) = tokio::join!(post(), post());
     assert_ne!(a.is_ok(), b.is_ok());
     let new = a.or(b).unwrap();
@@ -324,8 +354,14 @@ async fn stale_or_managed_predecessors_cannot_rotate_and_replacement_preserves_s
 async fn ticket_rejects_expiry_removed_approval_and_loss_of_thread_authority() {
     let f = orchestrator_fixture("key_request_expired").await;
     let db = &f.state.db;
+    let service = connected(db, &f.owner, "sample", "https://example.com").await;
     for change in ["expire", "card", "thread"] {
-        let request = prepared(&f, CREATE, json!({"name":change})).await;
+        let request = prepared(
+            &f,
+            CREATE,
+            json!({"name":change,"services":[{"id":service,"all_operations":true}]}),
+        )
+        .await;
         match change {
             "expire" => {
                 db.collection::<Document>(RECEIPTS)
@@ -349,11 +385,7 @@ async fn ticket_rejects_expiry_removed_approval_and_loss_of_thread_authority() {
                     .unwrap();
             }
         }
-        assert!(
-            issue(db, &f.state.encryption_keys, &f.owner, &request)
-                .await
-                .is_err()
-        );
+        assert!(issue(&f.state, &f.owner, &request).await.is_err());
     }
     db.drop().await.unwrap();
 }
@@ -402,6 +434,7 @@ async fn private_owner_only_and_classification_is_closed() {
         assert!(
             prepare(
                 &f.state.db,
+                &f.state.node_ws_manager,
                 &chat,
                 "create_key_request",
                 &json!({"name":"sample"}),
@@ -416,4 +449,271 @@ async fn private_owner_only_and_classification_is_closed() {
         );
     }
     f.state.db.drop().await.unwrap();
+}
+
+async fn published(f: &Fixture, slug: &str) -> (String, String, String) {
+    use crate::{
+        models::{
+            downstream_service,
+            service_endpoint::{self, EndpointRisk, PublicationState},
+        },
+        test_utils::{test_auto_connected_catalog_service, test_service_endpoint},
+    };
+    let db = &f.state.db;
+    let mut catalog = test_auto_connected_catalog_service();
+    catalog.slug = format!("{slug}-catalog");
+    db.collection::<downstream_service::DownstreamService>(downstream_service::COLLECTION_NAME)
+        .insert_one(&catalog)
+        .await
+        .unwrap();
+    let service = connected(db, &f.owner, slug, "https://example.com").await;
+    db.collection::<Document>(SERVICES)
+        .update_one(
+            doc! {"_id":&service},
+            doc! {"$set":{"catalog_service_id":&catalog.id}},
+        )
+        .await
+        .unwrap();
+    let mut read = test_service_endpoint(&catalog.id, "find_posts", "POST", "/find");
+    read.risk = Some(EndpointRisk::Read);
+    let mut write = test_service_endpoint(&catalog.id, "publish_post", "GET", "/publish");
+    write.risk = Some(EndpointRisk::Write);
+    let mut paused = test_service_endpoint(&catalog.id, "hidden", "GET", "/hidden");
+    paused.publication = PublicationState::Paused;
+    db.collection::<service_endpoint::ServiceEndpoint>(service_endpoint::COLLECTION_NAME)
+        .insert_many([&read, &write, &paused])
+        .await
+        .unwrap();
+    (service, read.id, write.id)
+}
+
+#[test]
+fn service_choices_are_bounded_closed_and_unambiguous() {
+    let valid = |entries: Value| {
+        tools::validate_arguments(
+            "create_key_request",
+            &json!({"name":"Reader","services":entries}),
+        )
+        .is_ok()
+    };
+    let mut entries = (0..MAX_SERVICES)
+        .map(|n| json!({"id":format!("svc-{n}"),"read_only":true}))
+        .collect::<Vec<_>>();
+    assert!(valid(json!(entries)));
+    entries.push(json!({"id":"overflow","read_only":true}));
+    assert!(!valid(json!(entries)));
+    for entry in [
+        json!({"id":"svc","all_operations":false}),
+        json!({"id":"svc","all_operations":true,"endpoint_ids":[]}),
+        json!({"id":"svc","read_only":true,"rules":[]}),
+        json!({"id":"svc","endpoint_ids":["one","one"]}),
+        json!({"id":"svc","endpoint_ids":[""]}),
+    ] {
+        assert!(!valid(json!([entry])));
+    }
+    assert!(
+        tools::validate_arguments(
+            "create_key_request",
+            &json!({"name":"Reader","allowed_service_ids":["one"],"_key_review":{}})
+        )
+        .is_err()
+    );
+}
+
+#[tokio::test]
+async fn empty_or_unusable_access_never_asks_and_guides_the_model() {
+    let f = orchestrator_fixture("key_request_empty_new").await;
+    let db = &f.state.db;
+    crate::test_utils::set_agent_operation_scopes_enabled(db, &f.owner, true).await;
+    let id = connected(db, &f.owner, "custom", "https://example.com").await;
+    for args in [
+        json!({"name":"Empty"}),
+        json!({"name":"Empty","allowed_service_ids":[]}),
+        json!({"name":"Empty","services":[]}),
+        json!({"name":"Empty","services":[{"id":id,"endpoint_ids":[]}]}),
+        json!({"name":"Empty","services":[{"id":id,"read_only":true,"all_operations":true}]}),
+        json!({"name":"Empty","services":[{"id":id,"read_only":true}],"allowed_service_ids":[id]}),
+        json!({"name":"Empty","services":[{"id":id,"all_operations":true},{"id":id,"read_only":true}]}),
+    ] {
+        let result = f.tools().execute(&f.auth, CREATE, &args).await;
+        assert!(
+            result.is_error
+                && result.value["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("Ask which services")
+        );
+    }
+    let result = f
+        .tools()
+        .execute(
+            &f.auth,
+            CREATE,
+            &json!({"name":"Reader","services":[{"id":id,"read_only":true}]}),
+        )
+        .await;
+    assert!(
+        result.is_error
+            && result.value["message"]
+                .as_str()
+                .unwrap()
+                .contains("No known read operations")
+    );
+    assert_eq!(
+        db.collection::<Document>(ACKS)
+            .count_documents(doc! {"tool_name":CREATE})
+            .await
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        db.collection::<Document>(RECEIPTS)
+            .count_documents(doc! {"action":ACTION})
+            .await
+            .unwrap(),
+        0
+    );
+    db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn one_auto_card_reviews_and_issues_only_the_compiled_operations() {
+    let f = orchestrator_fixture("key_request_limits").await;
+    let db = &f.state.db;
+    mode(&f, AccessMode::Nyxmode).await;
+    crate::test_utils::set_agent_operation_scopes_enabled(db, &f.owner, true).await;
+    let (reader, read, _) = published(&f, "reports").await;
+    let (editor, _, write) = published(&f, "posts").await;
+    let all = connected(db, &f.owner, "files", "https://example.com").await;
+    let excluded = connected(db, &f.owner, "unknown", "https://example.com").await;
+    let list = "nyxid__list_my_services";
+    let inventory = f
+        .tools()
+        .execute(&f.auth, list, &json!({"for_key":true}))
+        .await;
+    assert_eq!(inventory.value["total"], 4);
+    let operations = f
+        .tools()
+        .execute(&f.auth, list, &json!({"for_key":true,"service_id":editor}))
+        .await;
+    assert_eq!(operations.value["total"], 2);
+    assert!(
+        operations.value["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["id"] == write)
+    );
+    let wrong = f
+        .tools()
+        .execute(
+            &f.auth,
+            CREATE,
+            &json!({"name":"Wrong","services":[{"id":reader,"endpoint_ids":[write]}]}),
+        )
+        .await;
+    assert!(wrong.is_error && wrong.value.get("acknowledgement_id").is_none());
+    let result = prepare_result(
+        &f,
+        CREATE,
+        json!({"name":"Reports","services":[
+            {"id":reader,"read_only":true},{"id":editor,"endpoint_ids":[write]},
+            {"id":all,"all_operations":true},{"id":excluded,"read_only":true}
+        ]}),
+    )
+    .await;
+    assert_eq!(result["excluded_no_known_reads"], json!(["unknown"]));
+    let request = request_id(&result);
+    let cards = db
+        .collection::<crate::models::assistant_acknowledgement::AssistantAcknowledgement>(ACKS)
+        .find(doc! {"tool_name":CREATE})
+        .await
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    assert_eq!(cards.len(), 1);
+    let card = cards[0]
+        .confirmation
+        .as_ref()
+        .unwrap()
+        .key_request
+        .as_ref()
+        .unwrap();
+    let view = review(&f.state, &f.owner, &request).await.unwrap();
+    assert_eq!(view.service_access.as_ref(), Some(&card.services));
+    assert_eq!(view.services, ["reports", "posts", "files"]);
+    assert_eq!(card.services[0].operations, ["find_posts (POST /find)"]);
+    assert_eq!(card.services[1].operations, ["publish_post (GET /publish)"]);
+    assert!(card.services[2].all_operations);
+    assert!(card.services[3].read_only && card.services[3].operations.is_empty());
+    let created = issue(&f.state, &f.owner, &request).await.unwrap();
+    let key = key_service::get_api_key(db, &f.owner, &created.id)
+        .await
+        .unwrap();
+    assert_eq!(
+        key.allowed_service_ids,
+        [reader.clone(), editor.clone(), all]
+    );
+    assert_eq!(key.assistant_operation_scopes.len(), 2);
+    for (service, endpoint) in [(reader, read), (editor, write)] {
+        let scope = &key.assistant_operation_scopes[&service];
+        assert_eq!(scope.revision, 1);
+        assert_eq!(scope.operations.len(), 1);
+        assert_eq!(scope.operations[0].endpoint_id.as_ref(), Some(&endpoint));
+    }
+    db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn recheck_before_acceptance_and_issue_and_never_insert_without_limits() {
+    let f = orchestrator_fixture("key_request_changed").await;
+    let db = &f.state.db;
+    mode(&f, AccessMode::Nyxmode).await;
+    crate::test_utils::set_agent_operation_scopes_enabled(db, &f.owner, true).await;
+    let (service, read, _) = published(&f, "reports").await;
+    let mut args = json!({"name":"Reader","services":[{"id":service,"read_only":true}]});
+    let ask = f.tools().execute(&f.auth, CREATE, &args).await;
+    let id = ask.value["acknowledgement_id"].as_str().unwrap();
+    acks::decide(db, &f.owner, &f.row.id, id, true)
+        .await
+        .unwrap();
+    let endpoints = db.collection::<Document>(crate::models::service_endpoint::COLLECTION_NAME);
+    endpoints
+        .update_one(doc! {"_id":&read}, doc! {"$set":{"path":"/new"}})
+        .await
+        .unwrap();
+    args["acknowledgement_id"] = json!(id);
+    assert!(f.tools().execute(&f.auth, CREATE, &args).await.is_error);
+    args.as_object_mut().unwrap().remove("acknowledgement_id");
+    let request = prepared(&f, CREATE, args.clone()).await;
+    endpoints
+        .update_one(doc! {"_id":&read}, doc! {"$set":{"path":"/again"}})
+        .await
+        .unwrap();
+    assert!(review(&f.state, &f.owner, &request).await.is_err());
+    assert!(issue(&f.state, &f.owner, &request).await.is_err());
+    let request = prepared(&f, CREATE, args).await;
+    let reserved = load(db, &f.owner, &request)
+        .await
+        .unwrap()
+        .receipt
+        .resource_id;
+    crate::test_utils::set_agent_operation_scopes_enabled(db, &f.owner, false).await;
+    assert!(issue(&f.state, &f.owner, &request).await.is_err());
+    crate::test_utils::set_agent_operation_scopes_enabled(db, &f.owner, true).await;
+    let keys = crate::models::api_key::COLLECTION_NAME;
+    db.run_command(doc!{"collMod":keys,"validator":{format!("assistant_operation_scopes.{service}"):{"$exists":false}}}).await.unwrap();
+    assert!(matches!(
+        issue(&f.state, &f.owner, &request).await,
+        Err(AppError::DatabaseError(_))
+    ));
+    assert_eq!(
+        db.collection::<Document>(keys)
+            .count_documents(doc! {"_id":reserved})
+            .await
+            .unwrap(),
+        0
+    );
+    db.drop().await.unwrap();
 }

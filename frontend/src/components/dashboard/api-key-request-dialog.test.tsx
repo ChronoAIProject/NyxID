@@ -57,13 +57,42 @@ describe("NyxBot key request", () => {
     post.mockRejectedValue(new Error("private transport detail"));
     openRequest();
     const button = await screen.findByRole("button", { name: "Replace and show key" });
-    expect(screen.getByText(/old-key.*disables it immediately/)).toBeVisible();
+    expect(screen.getByText(/request for “Reports”/)).toBeVisible();
+    expect(screen.queryByText(/old-key/)).toBeNull();
+    expect(screen.getByText(/disables the old key immediately/)).toBeVisible();
     expect(post).not.toHaveBeenCalled();
     fireEvent.click(button);
     await screen.findByText(/Check your Agent Keys before trying again/);
     expect(screen.queryByText(/private transport detail/)).toBeNull();
     expect(screen.queryByRole("button", { name: "Replace and show key" })).toBeNull();
     expect(post).toHaveBeenCalledOnce();
+  });
+
+  it("shows the key name on the replacement reveal without exposing the predecessor ID", async () => {
+    get.mockResolvedValue({ ...review, predecessor_id: "old-key" });
+    openRequest();
+    fireEvent.click(await screen.findByRole("button", { name: "Replace and show key" }));
+    expect(await screen.findByText("Agent Key “Reports”")).toBeVisible();
+    expect(screen.queryByText(/old-key/)).toBeNull();
+  });
+
+  it("reviews the exact operations and explains a read-only exclusion", async () => {
+    const read = { name: "Mail", slug: "mail", all_operations: false, read_only: true,
+      operations: ["List drafts"], has_known_operations: true };
+    get.mockResolvedValue({ ...review, services: ["mail", "posts"], service_access: [
+      read,
+      { ...read, name: "Posts", slug: "posts", read_only: false, operations: ["Publish post"] },
+      { ...read, name: "Archive", slug: "archive", has_known_operations: false, operations: [] },
+    ] });
+    openRequest();
+    expect(await screen.findByText("Read only")).toBeVisible();
+    expect(screen.getByText("Selected operations only")).toBeVisible();
+    expect(screen.getByText("Publish post")).toBeVisible();
+    expect(screen.getByText("No access")).toBeVisible();
+    expect(screen.getByText(/Read-only access is unavailable/)).toBeVisible();
+    fireEvent.click(screen.getAllByText("View operations (1)")[0]!);
+    expect(screen.getByText("List drafts")).toBeVisible();
+    expect(post).not.toHaveBeenCalled();
   });
 
   it("clears the secret on an account change", async () => {

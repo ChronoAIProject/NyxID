@@ -530,6 +530,17 @@ pub(crate) async fn preview_addition(
     platform: bool,
     ids: &[String],
 ) -> AppResult<String> {
+    let scope = compile_addition(db, service, platform, ids, false).await?;
+    Ok(contract_digest(Some(&scope)))
+}
+
+pub(super) async fn compile_addition(
+    db: &Database,
+    service: &str,
+    platform: bool,
+    ids: &[String],
+    read_only: bool,
+) -> AppResult<AgentOperationScope> {
     let granted = [service.to_owned()];
     let holder = Holder {
         service_ids: if platform { &[] } else { &granted },
@@ -545,16 +556,21 @@ pub(crate) async fn preview_addition(
         inputs: Default::default(),
     };
     let mut session = db.client().start_session().await?;
-    let compiled = compile_for(
+    let choice = if read_only {
+        EndpointChoice::ReadOnly(None)
+    } else {
+        EndpointChoice::Explicit
+    };
+    Box::pin(compile_for(
         db,
         &holder,
         service,
         &selection,
-        EndpointChoice::Explicit,
+        choice,
         &mut session,
-    )
-    .await?;
-    Ok(contract_digest(compiled.as_ref()))
+    ))
+    .await?
+    .ok_or_else(|| AppError::ValidationError("Choose specific operations".into()))
 }
 
 async fn compile_for(

@@ -122,11 +122,25 @@ pub fn schema(name: &str) -> Value {
         _ => {}
     }
     match name {
+        "list_my_services" => {
+            add("for_key", boolean.clone(), false);
+            add("service_id", string.clone(), false);
+        }
         "create_key_request" => {
             add("name", string.clone(), true);
             add(
+                "services",
+                json!({
+                    "type":"array","minItems":1,"maxItems":super::assistant_key_request::MAX_SERVICES,
+                    "items":{"type":"object","required":["id"],"additionalProperties":false,
+                        "properties":{"id":string,"all_operations":{"type":"boolean","const":true},"read_only":{"type":"boolean","const":true},
+                        "endpoint_ids":{"type":"array","minItems":1,"maxItems":256,"items":string}}}
+                }),
+                false,
+            );
+            add(
                 "allowed_service_ids",
-                json!({"type":"array","maxItems":super::assistant_key_request::MAX_SERVICES,"items":string}),
+                json!({"type":"array","description":"Legacy all-operations access only. Prefer services.","minItems":1,"maxItems":super::assistant_key_request::MAX_SERVICES,"items":string}),
                 false,
             );
         }
@@ -225,7 +239,7 @@ fn description(name: &str) -> String {
             "List the owner's active agent keys without secrets. Excludes managed chat keys. Use the returned IDs for key settings and bindings."
         }
         "create_key_request" => {
-            "Prepare a personal 90-day proxy key in private NyxBot chat. Give it a short name. Omit services for no access or use up to eight exact personal IDs from list_my_services. No nodes. Send the returned link for the owner to issue and view the value once."
+            "Prepare a personal 90-day proxy key without nodes. Ask which services if unclear. Use list_my_services with for_key:true. Pass services with 1–8 entries, each with id and exactly one of read_only:true, endpoint_ids or all_operations:true. Never broaden read-only access. Give the owner the private link to issue and see the key once."
         }
         "request_key_rotation" => {
             "Prepare a replacement in private NyxBot chat using the exact ID and state_version from get_agent_key. Only when the owner issues it at the returned link does it replace the old key. Access and expiry stay unchanged."
@@ -269,7 +283,9 @@ fn description(name: &str) -> String {
                 route agents."
         }
         "delete_channel_route" => "Delete a channel conversation's agent route.",
-        "list_my_services" => "List connected services, including disabled services and is_active.",
+        "list_my_services" => {
+            "List connected services, including disabled services and is_active. In private NyxBot chat use for_key:true for eligible personal connections. Add service_id for their published operation IDs."
+        }
         "set_service_enabled" => "Enable or disable a connected service without deleting it.",
         "delete_service" => "Delete a connected service and its stored credential.",
         "list_nodes" => "List credential nodes without secrets.",
@@ -495,6 +511,9 @@ fn account_service() -> McpToolService {
 }
 
 fn matches_schema(value: &Value, schema: &Value) -> bool {
+    if schema["type"] == "object" {
+        return super::assistant_team_tools::matches_spec(value, schema);
+    }
     if let Some(values) = schema["enum"].as_array()
         && !values.contains(value)
     {
@@ -543,6 +562,14 @@ fn matches_schema(value: &Value, schema: &Value) -> bool {
 pub fn validate_arguments(name: &str, args: &Value) -> AppResult<()> {
     if !TOOL_NAMES.contains(&name) {
         return Err(AppError::NotFound("Account tool not found".into()));
+    }
+    if name == "create_key_request" {
+        super::assistant_key_request::validate_choices(args)?;
+    }
+    if name == "list_my_services" && args.get("service_id").is_some() && args["for_key"] != true {
+        return Err(AppError::ValidationError(
+            "Use for_key:true to list key operations.".into(),
+        ));
     }
     let schema = schema(name);
     let valid = args.as_object().is_some_and(|args| {
@@ -910,14 +937,26 @@ impl AccountTools<'_> {
                 permission_request: request,
             });
         }
+        if name == "list_my_services"
+            && args["for_key"] == true
+            && !super::assistant_key_request::eligible(chat)
+        {
+            return Err(AppError::Forbidden("Use a private NyxBot chat.".into()));
+        }
         // One card answers every reason to confirm (webhook policy and the
         // governing access mode) and is consumed exactly once.
         let facts = acks::ActionFacts::of(acks::classify_owner_action(tool_name, args));
         let gate = acks::confirmation_needed(self.db, chat, facts, false).await?;
         let request = Box::pin(super::assistant_key_request::prepare(
-            self.db, chat, name, args, gate,
+            self.db,
+            self.node_dispatch.local_manager(),
+            chat,
+            name,
+            args,
+            gate,
         ))
         .await?;
+        let args = request.as_ref().map_or(args, |p| &p.arguments);
         let summary = if let Some(plan) = &request {
             Some(plan.summary.clone())
         } else if gate != acks::Gate::Proceed {
@@ -939,7 +978,7 @@ impl AccountTools<'_> {
                 });
             }
         }
-        let value = if let Some(plan) = request {
+        let value = if let Some(plan) = &request {
             Box::pin(plan.reserve(self.db, chat, &self.config.frontend_url)).await?
         } else {
             self.dispatch(chat, auth, name, args).await?
@@ -1624,6 +1663,16 @@ impl AccountTools<'_> {
         args: &Value,
     ) -> AppResult<Value> {
         match name {
+            "list_my_services" if args["for_key"] == true => {
+                let rows = Box::pin(super::assistant_key_request::inventory(
+                    self.db,
+                    self.node_dispatch.local_manager(),
+                    user,
+                    args["service_id"].as_str(),
+                ))
+                .await?;
+                Ok(bounded_list(rows))
+            }
             "list_my_services" => {
                 let providers = platform_key_service::load_providers(self.db).await?;
                 let services =

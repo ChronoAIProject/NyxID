@@ -34,7 +34,7 @@ pub async fn review(
     Path(id): Path<String>,
 ) -> AppResult<Response> {
     require_first_party_human(&auth)?;
-    let review = Box::pin(requests::review(&state.db, &auth.user_id.to_string(), &id)).await?;
+    let review = Box::pin(requests::review(&state, &auth.user_id.to_string(), &id)).await?;
     Ok(private_response(Json(review).into_response()))
 }
 
@@ -46,13 +46,7 @@ pub async fn issue(
 ) -> AppResult<Response> {
     require_first_party_human(&auth)?;
     auth.ensure_write_scope()?;
-    let result = Box::pin(requests::issue(
-        &state.db,
-        &state.encryption_keys,
-        &auth.user_id.to_string(),
-        &id,
-    ))
-    .await?;
+    let result = Box::pin(requests::issue(&state, &auth.user_id.to_string(), &id)).await?;
     let issued = Issued {
         id: result.id,
         full_key: Zeroizing::new(result.full_key),

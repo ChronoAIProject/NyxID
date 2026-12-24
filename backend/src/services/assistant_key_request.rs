@@ -8,17 +8,19 @@ use super::{
     assistant_nyxagent as engine, assistant_team_service as team, key_service,
 };
 use crate::{
-    crypto::aes::EncryptionKeys,
+    AppState,
     errors::{AppError, AppResult},
     models::{
+        agent_operation_scope::OperationScopes,
         api_key::{ApiKey, ApiKeyPurpose},
-        assistant_acknowledgement::COLLECTION_NAME as ACKS,
+        assistant_acknowledgement::{COLLECTION_NAME as ACKS, KeyRequestReview, KeyServiceReview},
         assistant_action_receipt::{AssistantActionReceipt, COLLECTION_NAME as RECEIPTS},
         assistant_conversation::{AssistantConversation, TurnOrigin},
         assistant_settings::AccessMode,
         user::{COLLECTION_NAME as USERS, User},
         user_service::{COLLECTION_NAME as SERVICES, UserService},
     },
+    services::node_ws_manager::NodeWsManager,
 };
 use chrono::{DateTime, Duration, Utc};
 use futures::TryStreamExt;
@@ -28,8 +30,14 @@ use mongodb::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::sync::Arc;
 use uuid::Uuid;
+
+mod access;
+pub(super) use access::inventory;
+
+pub(super) fn validate_choices(args: &Value) -> AppResult<()> {
+    access::choices(args).map(|_| ())
+}
 
 const ACTION: &str = "nyxbot.key.issue";
 const LIFETIME: Duration = Duration::minutes(10);
@@ -37,8 +45,23 @@ pub const MAX_SERVICES: usize = 8;
 
 #[derive(Serialize, Deserialize)]
 enum Plan {
-    Create { name: String, services: Vec<String> },
-    Rotate { id: String, version: i64 },
+    Create {
+        name: String,
+        services: Vec<String>,
+        // Preserve the exact serialization of outstanding ten-minute tickets.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        access: Option<Selection>,
+    },
+    Rotate {
+        id: String,
+        version: i64,
+    },
+}
+
+#[derive(Serialize, Deserialize)]
+struct Selection {
+    choices: Vec<access::Choice>,
+    digest: String,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -64,6 +87,8 @@ pub struct Review {
     pub name: String,
     pub predecessor_id: Option<String>,
     pub services: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub service_access: Option<Vec<KeyServiceReview>>,
     pub request_expires_at: DateTime<Utc>,
 }
 
@@ -129,11 +154,42 @@ impl Plan {
     async fn describe(
         &self,
         db: &Database,
+        nodes: &NodeWsManager,
         owner: &str,
         expires: DateTime<Utc>,
-    ) -> AppResult<Review> {
+    ) -> AppResult<(Review, OperationScopes)> {
         match self {
-            Self::Create { name, services } => {
+            Self::Create {
+                name,
+                services,
+                access: Some(selection),
+            } => {
+                let resolved =
+                    Box::pin(access::resolve(db, nodes, owner, &selection.choices)).await?;
+                if resolved.digest != selection.digest || &resolved.ids != services {
+                    return Err(changed());
+                }
+                Ok((
+                    Review {
+                        name: name.clone(),
+                        predecessor_id: None,
+                        services: resolved
+                            .labels
+                            .iter()
+                            .filter(|s| s.all_operations || !s.operations.is_empty())
+                            .map(|s| s.slug.clone())
+                            .collect(),
+                        service_access: Some(resolved.labels),
+                        request_expires_at: expires,
+                    },
+                    resolved.scopes,
+                ))
+            }
+            Self::Create {
+                name,
+                services,
+                access: None,
+            } => {
                 let mut slugs = Vec::new();
                 if !services.is_empty() {
                     let rows = super::service_history::collection::<UserService>(db, SERVICES)
@@ -150,12 +206,16 @@ impl Plan {
                     slugs.extend(rows.into_iter().map(|s| s.slug));
                     slugs.sort();
                 }
-                Ok(Review {
-                    name: name.clone(),
-                    predecessor_id: None,
-                    services: slugs,
-                    request_expires_at: expires,
-                })
+                Ok((
+                    Review {
+                        name: name.clone(),
+                        predecessor_id: None,
+                        services: slugs,
+                        service_access: None,
+                        request_expires_at: expires,
+                    },
+                    OperationScopes::new(),
+                ))
             }
             Self::Rotate { id, version } => {
                 let key = ordinary_key(db, owner, id).await?;
@@ -163,12 +223,16 @@ impl Plan {
                 {
                     return Err(changed());
                 }
-                Ok(Review {
-                    name: key.name,
-                    predecessor_id: Some(id.clone()),
-                    services: Vec::new(),
-                    request_expires_at: expires,
-                })
+                Ok((
+                    Review {
+                        name: key.name,
+                        predecessor_id: Some(id.clone()),
+                        services: Vec::new(),
+                        service_access: None,
+                        request_expires_at: expires,
+                    },
+                    OperationScopes::new(),
+                ))
             }
         }
     }
@@ -177,10 +241,22 @@ impl Plan {
 pub struct Preparation {
     draft: Draft,
     pub summary: String,
+    pub arguments: Value,
+}
+
+pub(super) fn card(tool: &str, args: &Value) -> Option<KeyRequestReview> {
+    if !matches!(
+        tool,
+        "nyxid__create_key_request" | "nyxid__request_key_rotation"
+    ) {
+        return None;
+    }
+    serde_json::from_value(args.get("_key_review")?.clone()).ok()
 }
 
 pub async fn prepare(
     db: &Database,
+    nodes: &NodeWsManager,
     chat: &acks::ChatAuthority,
     name: &str,
     args: &Value,
@@ -206,7 +282,10 @@ pub async fn prepare(
             "Only the owner can request a key in a private NyxBot chat.".into(),
         ));
     }
-    let plan = if name == "create_key_request" {
+    // Only server-derived data enters the review. Bind the same data to the
+    // existing decision, including endpoint changes between ask and retry.
+    let mut arguments = args.clone();
+    let (plan, review) = if name == "create_key_request" {
         let name = args["name"].as_str().unwrap_or_default();
         if name.trim().is_empty()
             || name.len() > 200
@@ -217,42 +296,69 @@ pub async fn prepare(
                 "Use a short key name without credentials.".into(),
             ));
         }
-        let services = args["allowed_service_ids"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .map(|v| v.as_str().unwrap_or_default().to_owned())
-            .collect();
-        Plan::Create {
-            name: name.to_owned(),
-            services,
-        }
+        let choices = access::choices(args)?;
+        let resolved = Box::pin(access::resolve(db, nodes, &chat.user_id, &choices)).await?;
+        arguments["_key_contract"] = json!(resolved.digest);
+        (
+            Plan::Create {
+                name: name.to_owned(),
+                services: resolved.ids,
+                access: Some(Selection {
+                    choices,
+                    digest: resolved.digest,
+                }),
+            },
+            KeyRequestReview {
+                name: name.to_owned(),
+                services: resolved.labels,
+            },
+        )
     } else {
-        Plan::Rotate {
+        let plan = Plan::Rotate {
             id: args["api_key_id"]
                 .as_str()
                 .ok_or_else(unavailable)?
                 .to_owned(),
             version: args["state_version"].as_i64().ok_or_else(changed)?,
-        }
+        };
+        let (review, _) = plan
+            .describe(db, nodes, &chat.user_id, Utc::now() + LIFETIME)
+            .await?;
+        (
+            plan,
+            KeyRequestReview {
+                name: review.name,
+                services: vec![],
+            },
+        )
     };
-    let review = plan
-        .describe(db, &chat.user_id, Utc::now() + LIFETIME)
-        .await?;
+    arguments["_key_review"] = json!(review);
     let summary = match &plan {
         Plan::Create { .. } => {
-            let services = if review.services.is_empty() {
-                "none".into()
-            } else {
-                review.services.join(", ")
-            };
+            let services = review
+                .services
+                .iter()
+                .map(|s| {
+                    let access = if s.all_operations {
+                        "all operations"
+                    } else if s.operations.is_empty() {
+                        "excluded, no known reads"
+                    } else if s.read_only {
+                        "read only"
+                    } else {
+                        "selected operations"
+                    };
+                    format!("{} ({access})", s.slug)
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
             format!(
                 "Prepare agent key '{}' for 90 days. Service access: {services}. No nodes. Issue and view it privately.",
                 review.name
             )
         }
-        Plan::Rotate { id, .. } => format!(
-            "Prepare to rotate agent key '{}' ({id}). Issuing the replacement disables the old key and keeps its access and expiry.",
+        Plan::Rotate { .. } => format!(
+            "Prepare to rotate agent key '{}'. Issuing the replacement disables the old key and keeps its access and expiry.",
             review.name
         ),
     };
@@ -261,7 +367,7 @@ pub async fn prepare(
         credential: chat.api_key_id.clone(),
         agent: chat.agent_id.clone(),
         version: chat.key_version,
-        arguments_digest: acks::arguments_digest(args),
+        arguments_digest: acks::arguments_digest(&arguments),
         card: match gate {
             acks::Gate::Ask(_) => args["acknowledgement_id"].as_str().map(str::to_owned),
             acks::Gate::AutoAllowed(_) => None,
@@ -269,7 +375,11 @@ pub async fn prepare(
         },
         plan,
     };
-    Ok(Some(Preparation { summary, draft }))
+    Ok(Some(Preparation {
+        summary,
+        draft,
+        arguments,
+    }))
 }
 
 impl Draft {
@@ -346,9 +456,21 @@ impl Preparation {
         if write.matched_count != 1 {
             return Err(changed());
         }
-        Ok(json!({"status":"prepared","request_expires_at":expires,
+        let mut result = json!({"status":"prepared","request_expires_at":expires,
             "url":AssistantPage::KeyRequest {id:&receipt.id}.url(frontend),
-            "note":"Give the owner this private link. No key has been issued or replaced yet. Only the owner can finish and see the value once. Never ask for it."}))
+            "note":"Give the owner this private link. No key has been issued or replaced yet. Only the owner can finish and see the value once. Never ask for it."});
+        if let Some(review) = card(self.draft.plan.tool(), &self.arguments) {
+            let excluded: Vec<_> = review
+                .services
+                .iter()
+                .filter(|s| s.read_only && s.operations.is_empty())
+                .map(|s| &s.slug)
+                .collect();
+            if !excluded.is_empty() {
+                result["excluded_no_known_reads"] = json!(excluded);
+            }
+        }
+        Ok(result)
     }
 }
 
@@ -409,37 +531,45 @@ async fn load(db: &Database, owner: &str, id: &str) -> AppResult<Pending> {
     Ok(request)
 }
 
-pub async fn review(db: &Database, owner: &str, id: &str) -> AppResult<Review> {
-    let pending = load(db, owner, id).await?;
-    pending
+pub async fn review(state: &AppState, owner: &str, id: &str) -> AppResult<Review> {
+    let pending = load(&state.db, owner, id).await?;
+    let (review, _) = pending
         .key_request
         .plan
-        .describe(db, owner, pending.receipt.created_at + LIFETIME)
-        .await
+        .describe(
+            &state.db,
+            &state.node_ws_manager,
+            owner,
+            pending.receipt.created_at + LIFETIME,
+        )
+        .await?;
+    Ok(review)
 }
 
 pub async fn issue(
-    db: &Database,
-    keys: &Arc<EncryptionKeys>,
+    state: &AppState,
     owner: &str,
     id: &str,
 ) -> AppResult<key_service::CreatedApiKey> {
+    let db = &state.db;
     let request = load(db, owner, id).await?;
     let plan = &request.key_request.plan;
     let expires = request.receipt.created_at + LIFETIME;
-    plan.describe(db, owner, expires).await?;
+    let (_, scopes) = plan
+        .describe(db, &state.node_ws_manager, owner, expires)
+        .await?;
     if expires <= Utc::now() {
         return Err(unavailable());
     }
     let reserved = &request.receipt.resource_id;
     let created = match plan {
-        Plan::Create { name, services } => {
+        Plan::Create { name, services, .. } => {
             // The reserved primary key selects the sole recipient of the value.
-            match Box::pin(key_service::create_api_key_with_scope_authorization_and_id(
+            match Box::pin(key_service::create_api_key_with_security_class_and_id(
                 db,
                 owner,
                 None,
-                reserved,
+                Some(reserved),
                 name,
                 "proxy",
                 None,
@@ -454,6 +584,10 @@ pub async fn issue(
                 None,
                 None,
                 None,
+                ApiKeyPurpose::General,
+                false,
+                scopes,
+                None,
             ))
             .await
             {
@@ -467,7 +601,12 @@ pub async fn issue(
         }
         Plan::Rotate { id, version } => {
             match Box::pin(key_service::rotate_reserved_personal_key(
-                db, keys, owner, id, reserved, *version,
+                db,
+                &state.encryption_keys,
+                owner,
+                id,
+                reserved,
+                *version,
             ))
             .await?
             {
