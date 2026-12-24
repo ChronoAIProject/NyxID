@@ -1,6 +1,6 @@
 import type { AnyRouter } from "@tanstack/react-router";
 import { useConsentStore } from "@/stores/consent-store";
-import { capturePageview, isTelemetryActive, isSensitivePath } from "./telemetry";
+import { capturePageview, isTelemetryActive, isSensitivePath, isWebPageviewOffered } from "./telemetry";
 import type { WebPageviewRoute } from "./web-pageview-routes";
 
 interface Visit {
@@ -49,7 +49,7 @@ export function observeWebPageviews(router: AnyRouter, options: PageviewOptions)
 
     const eligible = !isSensitivePath(pathname) ? options.resolve(browserPath, leaf.fullPath) : undefined;
     const { accountId, epoch, pendingWebPageviewChoice, webPageviewGeneration } = useConsentStore.getState();
-    if (!eligible || !options.ready() || !isTelemetryActive() || pendingWebPageviewChoice !== null) {
+    if (!eligible || !options.ready() || !isTelemetryActive() || !isWebPageviewOffered() || pendingWebPageviewChoice !== null) {
       visit = undefined;
       return;
     }

@@ -1768,6 +1768,7 @@
   "Retry save": "重试保存",
   "Retry suggestions": "重新加载建议",
   "Retry web pageview choice": "重新保存网页浏览统计选择",
+  "Web pageviews are enabled in your account but inactive in this browser.": "你的账户已开启网页浏览统计，但此浏览器当前未启用该功能。",
   "Retrying…": "正在重试…",
   "Reusable instructions attached to this agent. Its pinned versions determine which instructions it receives.": "附加到此智能体的可复用指令。固定的版本决定智能体收到哪些指令。",
   "Review": "审阅",

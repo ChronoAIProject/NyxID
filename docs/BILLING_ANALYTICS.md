@@ -127,8 +127,10 @@ supply inputs.
   availability and net retained payment with confirmed reversal totals.
   Test-mode purchases are excluded. A verified full refund or full-amount
   adverse dispute is reversed. Partial losses or unresolved credit reversals
-  without a confirmed net amount are pending. Closing an inquiry by itself
-  does not reverse a payment. Legacy and
+  without a confirmed net amount are pending. Refund and dispute amounts
+  may overlap, so the report requires independent evidence of a full
+  reversal and keeps ambiguous combinations pending. Closing an inquiry
+  by itself does not reverse a payment. Legacy and
   v2 Lago `wallet_credited` receipts establish provider-reported credit
   evidence only. They can be delayed, duplicated or missing, and their
   balance snapshots have no revenue meaning. Checkout initiation, opening

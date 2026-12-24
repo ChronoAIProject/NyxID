@@ -4,11 +4,12 @@
 import { apiClient } from './api-client';
 import { useAuthStore } from '@/stores/auth-store';
 import type { UiEvent } from './telemetry-schema';
-import { useConsentStore } from '@/stores/consent-store';
+import { hasWebPageviewDenial, useConsentStore } from '@/stores/consent-store';
 import { clearPageviewSession, pageviewSession, type WebPageviewSessionOffer } from './web-pageview-session';
 import type { WebPageviewRoute } from './web-pageview-routes';
 
 let configured = false;
+let webPageviewsOffered = false;
 let actorId: string | null = null;
 let generation = 0;
 let admissions = 0;
@@ -63,11 +64,17 @@ export interface InitTelemetryArgs {
   dsn: string | null | undefined;
   host?: string | null;
   shareBack?: boolean;
+  webPageviewsOffered?: boolean;
   consent: boolean;
 }
 
 export function initTelemetry(args: InitTelemetryArgs): void {
   configured = args.consent && Boolean(args.dsn?.trim() || args.shareBack);
+  webPageviewsOffered = args.webPageviewsOffered === true;
+}
+
+export function isWebPageviewOffered(): boolean {
+  return webPageviewsOffered;
 }
 
 /** Local identity only; the server authenticates every admission and capture. */
@@ -83,6 +90,7 @@ export function reset(): void {
   generation++;
   actorId = null;
   configured = false;
+  webPageviewsOffered = false;
 }
 
 export function disableTelemetry(): void {
@@ -108,7 +116,7 @@ function relay(event: UiEvent | WebPageviewRoute): Promise<void> {
     revision: deviceRevision, epoch: deviceEpoch, pendingWebPageviewChoice, webPageviewGeneration,
   } = useConsentStore.getState();
   const isPageview = 'route' in event;
-  if (isPageview && pendingWebPageviewChoice !== null) return Promise.resolve();
+  if (isPageview && (pendingWebPageviewChoice !== null || hasWebPageviewDenial(accountId))) return Promise.resolve();
   const order = isPageview ? ++pageviewOrder : undefined;
   const requestOptions = {
     analyticsOnly: true,
@@ -120,7 +128,8 @@ function relay(event: UiEvent | WebPageviewRoute): Promise<void> {
       const current = useConsentStore.getState();
       if (generation !== epoch || current.revision !== deviceRevision
           || !isTelemetryActive() || actorId !== accountId
-          || (isPageview && (current.pendingWebPageviewChoice !== null || current.webPageviewGeneration !== webPageviewGeneration))
+          || (isPageview && (!webPageviewsOffered || current.pendingWebPageviewChoice !== null || current.webPageviewGeneration !== webPageviewGeneration
+            || hasWebPageviewDenial(accountId)))
           || useAuthStore.getState().user?.id !== accountId) throw new Error('Analytics authority changed');
     };
     guard();
@@ -164,7 +173,7 @@ export function capture(event: UiEvent): Promise<void> {
 }
 
 export function capturePageview(route: WebPageviewRoute): Promise<void> {
-  return relay(route);
+  return webPageviewsOffered ? relay(route) : Promise.resolve();
 }
 
 /** Error text and stacks may contain credentials; no raw exception forwarding. */

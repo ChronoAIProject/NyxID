@@ -1768,6 +1768,7 @@
   "Retry save": "重試儲存",
   "Retry suggestions": "重新載入建議",
   "Retry web pageview choice": "重新儲存網頁瀏覽統計選擇",
+  "Web pageviews are enabled in your account but inactive in this browser.": "你的帳戶已開啟網頁瀏覽統計，但此瀏覽器目前未啟用此功能。",
   "Retrying…": "正在重試…",
   "Reusable instructions attached to this agent. Its pinned versions determine which instructions it receives.": "附加至此智慧體的可重複使用指令。固定的版本決定智慧體收到哪些指令。",
   "Review": "審閱",

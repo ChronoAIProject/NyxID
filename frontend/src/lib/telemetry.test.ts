@@ -10,11 +10,11 @@ const state = vi.hoisted(() => ({
 }));
 vi.mock('./api-client', () => ({ apiClient: state.api }));
 vi.mock('@/stores/auth-store', () => ({ useAuthStore: { getState: () => ({ user: state.actor ? { id: state.actor } : null }) } }));
-vi.mock('@/stores/consent-store', () => ({ useConsentStore: { getState: () => state.device } }));
+vi.mock('@/stores/consent-store', () => ({ hasWebPageviewDenial: () => false, useConsentStore: { getState: () => state.device } }));
 import { capture, capturePageview, captureException, identify, reset, initTelemetry, disableTelemetry, isTelemetryActive } from './telemetry';
 
 const event = { name: 'ui.docs_opened', props: { page: 'encryption' } } as const;
-const config = { dsn: 'configured', consent: true };
+const config = { dsn: 'configured', consent: true, webPageviewsOffered: true };
 const permission = { account_id: 'account-a', enabled: true, revision: 'revision-a' };
 function boot() { identify('account-a'); initTelemetry(config); }
 
@@ -33,6 +33,18 @@ beforeEach(() => {
 });
 
 describe('authenticated relay analytics', () => {
+  it.each([undefined, false])('continues custom events without pageview probes when offer is %s', async (offer) => {
+    identify('account-a');
+    initTelemetry({ ...config, webPageviewsOffered: offer });
+    await capturePageview({ route: 'assistant' });
+    expect(state.api).not.toHaveBeenCalled();
+    await capture(event);
+    expect(state.api.mock.calls.map(([path]) => path)).toEqual([
+      '/users/me/preferences/analytics', '/users/me/analytics/events',
+    ]);
+    expect(state.api.mock.calls[0]![1].headers).toBeUndefined();
+  });
+
   it('relays Nyxbot error codes only with active consent and the fresh revision', async () => {
     const failure = { name: 'nyxbot.error', props: {
       error_code: 'NYXBOT_HTTP_FORBIDDEN', engine: 'nyxagent', stage: 'request',

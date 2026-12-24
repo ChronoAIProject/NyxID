@@ -34,6 +34,13 @@ const CORE_METRICS: &[&str] = &[
     "voice_seconds",
 ];
 static REPORT_SLOT: Semaphore = Semaphore::const_new(1);
+#[cfg(test)]
+pub(crate) static COHORT_TESTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+#[cfg(test)]
+pub(crate) fn occupy_report_slot() -> tokio::sync::SemaphorePermit<'static> {
+    REPORT_SLOT.try_acquire().unwrap()
+}
 
 /// The only report window is a complete UTC week, followed through day 14.
 #[derive(Deserialize)]
@@ -235,6 +242,8 @@ fn purchases() -> Vec<Document> {
             ],"as":"orders",
         }},
         doc! {"$set":{"stripe":{"$first":"$orders.stripe_purchase"}}},
+        // Refund and dispute observations may cover the same money. Require
+        // one independently full reversal and keep partial adverse evidence pending.
         doc! {"$set":{
             "lost_dispute":{"$max":{"$map":{
                 "input":{"$ifNull":["$stripe.reversals",[]]},"as":"reversal",

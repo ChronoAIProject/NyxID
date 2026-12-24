@@ -37,6 +37,7 @@ async fn usage_and_purchase_cohorts_are_disjoint_bounded_and_privacy_suppressed(
         ("mixed_payment", 10),
         ("partial_funding", 10),
         ("partial_dispute", 10),
+        ("ambiguous_reversal", 10),
         ("warning_closed", 10),
         ("lago", 10),
         ("unknown", 10),
@@ -45,6 +46,11 @@ async fn usage_and_purchase_cohorts_are_disjoint_bounded_and_privacy_suppressed(
         ("org", 10),
         ("rare", 9),
         ("inactive", 10),
+        ("admin", 10),
+        ("operator", 10),
+        ("deleting", 10),
+        ("guest", 10),
+        ("incomplete_pool", 10),
     ] {
         for i in 0..count {
             let owner = format!("{kind}-{i}");
@@ -56,12 +62,30 @@ async fn usage_and_purchase_cohorts_are_disjoint_bounded_and_privacy_suppressed(
             if kind == "grant" {
                 user.remove("user_type");
             }
+            match kind {
+                "admin" => {
+                    user.insert("is_admin", true);
+                }
+                "operator" => {
+                    user.insert("is_operator", true);
+                }
+                "deleting" => {
+                    user.insert("platform_personal_deleting", true);
+                }
+                _ => {}
+            }
             users.push(user);
             let mut first = doc! {
                 "billing_owner_id": &owner, "actor_user_id": if kind == "org" {&other_actor} else {&owner},
                 "created_at": date(1), "finalized_at": date(1), "status":"finalized",
                 "layer":"platform","forwarded":true,"quantity":4,"metric":"requests",
             };
+            if kind == "guest" {
+                first.insert("org_channel_guest", doc! {"fixture": true});
+            }
+            if kind == "incomplete_pool" {
+                first.insert("pool_attempt", doc! {"completion_cause":"incomplete"});
+            }
             if matches!(
                 kind,
                 "stripe" | "mixed_payment" | "partial_funding" | "warning_closed"
@@ -104,7 +128,7 @@ async fn usage_and_purchase_cohorts_are_disjoint_bounded_and_privacy_suppressed(
             let id = format!("{owner}-order");
             match kind {
                 "stripe" | "mixed_payment" | "reversed" | "pending" | "unknown"
-                | "warning_closed" | "partial_dispute" => {
+                | "warning_closed" | "partial_dispute" | "ambiguous_reversal" => {
                     if kind == "mixed_payment" || kind == "warning_closed" {
                         ledger.push(doc! {"owner_id":&owner,"event_type":"wallet_credited","created_at":date(0)});
                     }
@@ -115,12 +139,15 @@ async fn usage_and_purchase_cohorts_are_disjoint_bounded_and_privacy_suppressed(
                             vec![doc! {"status":"warning_closed","amount_minor":200}]
                         }
                         "partial_dispute" => vec![doc! {"status":"lost","amount_minor":80}],
+                        "ambiguous_reversal" => {
+                            vec![doc! {"status":"charge_refunded","amount_minor":100}]
+                        }
                         _ => Vec::new(),
                     };
                     orders.push(doc! {"_id":&id,"owner_id":&owner,"stripe_purchase":{
                         "livemode":kind != "unknown", "credits_available_at":date(3),
                         "reversal_review_required":kind=="pending", "reversal_totals_agree":true,
-                        "total_minor":200, "refunded_minor":if kind=="reversed" {200} else {0},
+                        "total_minor":200, "refunded_minor":match kind {"reversed" => 200, "ambiguous_reversal" => 100, _ => 0},
                         "reversals":reversals,
                     }});
                 }
@@ -161,6 +188,14 @@ async fn usage_and_purchase_cohorts_are_disjoint_bounded_and_privacy_suppressed(
     // Same owner/date index already shipped by db/schema.rs. Verify the
     // correlated lookup uses it instead of scanning unrelated settlement rows.
     let ledger_rows = db.collection::<Document>(billing_ledger::COLLECTION_NAME);
+    db.collection::<Document>(usage_meter::COLLECTION_NAME)
+        .create_index(
+            mongodb::IndexModel::builder()
+                .keys(doc! {"billing_owner_id":1,"created_at":-1})
+                .build(),
+        )
+        .await
+        .unwrap();
     ledger_rows
         .create_index(
             mongodb::IndexModel::builder()
@@ -195,6 +230,26 @@ async fn usage_and_purchase_cohorts_are_disjoint_bounded_and_privacy_suppressed(
                 .is_ok_and(|from| from == billing_ledger::COLLECTION_NAME)
         })
         .expect("ledger lookup execution stage");
+    let usage_lookup = explanation
+        .get_array("stages")
+        .unwrap()
+        .iter()
+        .filter_map(bson::Bson::as_document)
+        .find(|stage| {
+            stage
+                .get_document("$lookup")
+                .and_then(|lookup| lookup.get_str("from"))
+                .is_ok_and(|from| from == usage_meter::COLLECTION_NAME)
+        })
+        .expect("usage lookup execution stage");
+    assert!(
+        usage_lookup
+            .get_array("indexesUsed")
+            .unwrap()
+            .contains(&bson::Bson::String(
+                "billing_owner_id_1_created_at_-1".into()
+            ))
+    );
     assert!(
         ledger_lookup
             .get_array("indexesUsed")
@@ -207,8 +262,9 @@ async fn usage_and_purchase_cohorts_are_disjoint_bounded_and_privacy_suppressed(
         "ledger lookups must not scan unrelated settlements: {scanned}"
     );
     println!("cohort explain used owner_id_1_created_at_-1, ledger documents examined={scanned}");
+    let _serial = COHORT_TESTS.lock().await;
     let result = report(&db, now()).await.unwrap();
-    assert_eq!(result.cells.len(), 9);
+    assert_eq!(result.cells.len(), 10);
     assert!(result.cells.iter().all(|cell| cell.owners >= MIN_CELL_SIZE));
     let find = |kind: &str, funding: &str, purchase: &str| {
         result
@@ -240,6 +296,14 @@ async fn usage_and_purchase_cohorts_are_disjoint_bounded_and_privacy_suppressed(
         find("person", "free_funded", "no_observed_purchase").activity,
         "observed_by_day7_only"
     );
+    assert_eq!(
+        find("person", "free_funded", "no_observed_purchase").owners,
+        10
+    );
+    assert_eq!(
+        find("person", "no_observed_core_usage", "no_observed_purchase").owners,
+        20
+    );
     find("person", "free_funded", "stripe_reversed");
     find("person", "free_funded", "stripe_pending_or_unverified");
     find("person", "unknown", "no_observed_purchase");
@@ -254,7 +318,7 @@ async fn usage_and_purchase_cohorts_are_disjoint_bounded_and_privacy_suppressed(
     );
     assert_eq!(
         find("person", "free_funded", "stripe_pending_or_unverified").owners,
-        20
+        30
     );
     assert_eq!(
         result
@@ -273,4 +337,25 @@ async fn usage_and_purchase_cohorts_are_disjoint_bounded_and_privacy_suppressed(
     for excluded in ["total", "reference_id", "rare-", "stripe-0", "member-"] {
         assert!(!json.contains(excluded));
     }
+}
+
+#[tokio::test]
+async fn cohort_report_rejects_more_than_the_owner_limit() {
+    let db = connect_transaction_test_database("admin_usage_cohort_owner_limit").await;
+    let (start, _) = window(now());
+    let users = db.collection::<Document>(user::COLLECTION_NAME);
+    users
+        .insert_many((0..=MAX_OWNERS).map(|index| {
+            doc! {
+                "_id": format!("owner-{index}"), "user_type": "person", "is_active": true,
+                "created_at": bson::DateTime::from_chrono(start),
+            }
+        }))
+        .await
+        .unwrap();
+    let _serial = COHORT_TESTS.lock().await;
+    assert!(matches!(
+        report(&db, now()).await,
+        Err(AppError::Conflict(_))
+    ));
 }

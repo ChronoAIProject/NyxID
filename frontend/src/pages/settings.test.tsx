@@ -916,6 +916,28 @@ it("can retry a failed pageview decline in Privacy while usage analytics stays o
   }
 });
 
+it("explains when a saved pageview opt-in is inactive without clearing the account choice", async () => {
+  const original = useConsentStore.getState();
+  useConsentStore.setState({ accountId: "owner", enabled: false, asked: true });
+  const send = transport.getMockImplementation()!;
+  transport.mockImplementation(async (url, options) => {
+    if (url !== "/api/v1/users/me/preferences/analytics") return send(url, options);
+    return new Response(JSON.stringify({
+      account_id: "owner", enabled: false, revision: "usage-off",
+      web_pageviews: { account_id: "owner", enabled: true, revision: "pageview-saved" },
+    }), { headers: { "Content-Type": "application/json" } });
+  });
+  try {
+    await open("/settings", "privacy");
+    expect(await screen.findByText("Web pageviews are enabled in your account but inactive in this browser.")).toBeVisible();
+    expect(screen.getByRole("switch", { name: "Allow web pageviews" })).toBeChecked();
+    expect(screen.getByRole("switch", { name: "Allow account usage analytics" })).not.toBeChecked();
+    expect(transport.mock.calls.some(([, options]) => options?.method === "PUT")).toBe(false);
+  } finally {
+    useConsentStore.setState(original);
+  }
+});
+
 it.each(["2",null])("account re-enable retains an acknowledged policy from account=%s or device",async(accountPolicy)=>{
   useConsentStore.getState().setConsent(false,2);
   transport.mockImplementation(async (_url,options)=>new Response(JSON.stringify({account_id:"owner",enabled:options?.method==="PUT",policy_version:accountPolicy,current_policy_version:"2",diagnostics_offered:true,diagnostics_status:"consent_required",diagnostics_available:false,revision:"r",changed_at:null}),{headers:{"Content-Type":"application/json"}}));

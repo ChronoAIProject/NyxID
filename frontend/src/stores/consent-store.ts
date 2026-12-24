@@ -13,6 +13,42 @@ const failedDenials = new Map<string, Choice>();
 const persistenceFailures = new Set<string>();
 const pendingPageviewChoices = new Map<string, boolean>();
 export const consentStorageKey = (accountId: string) => `nyxid.telemetry_consent.v3.${encodeURIComponent(accountId)}`;
+const pageviewDenialKey = (accountId: string) => `nyxid.web_pageviews_off.${encodeURIComponent(accountId)}`;
+
+/** This record can only narrow permission for this account on this browser. */
+export function hasWebPageviewDenial(accountId: string): boolean {
+  const key = pageviewDenialKey(accountId);
+  try {
+    if (localStorage.getItem(key) !== null) return true;
+  } catch {
+    return true;
+  }
+  try {
+    return sessionStorage.getItem(key) !== null;
+  } catch {
+    return true;
+  }
+}
+
+function pendingPageviewChoice(accountId: string | null): boolean | null {
+  if (!accountId) return null;
+  return hasWebPageviewDenial(accountId) ? false : pendingPageviewChoices.get(accountId) ?? null;
+}
+
+function writePageviewDenial(accountId: string) {
+  const key = pageviewDenialKey(accountId);
+  try {
+    localStorage.setItem(key, 'off');
+  } catch {
+    try { sessionStorage.setItem(key, 'off'); } catch { /* The in-memory denial still applies. */ }
+  }
+}
+
+function removePageviewDenial(accountId: string) {
+  const key = pageviewDenialKey(accountId);
+  try { localStorage.removeItem(key); } catch { /* Keep the restriction if cleanup fails. */ }
+  try { sessionStorage.removeItem(key); } catch { /* Keep the restriction if cleanup fails. */ }
+}
 function readChoice(accountId: string | null): Choice {
   if (!accountId) return OFF;
   const failedDenial = failedDenials.get(accountId);
@@ -48,25 +84,37 @@ export const useConsentStore = create<ConsentState>((set, get) => ({
   setPendingWebPageviewChoice(choice) {
     const { accountId, webPageviewGeneration } = get();
     if (!accountId) return;
-    if (choice === null) pendingPageviewChoices.delete(accountId);
-    else pendingPageviewChoices.set(accountId, choice);
-    set({ pendingWebPageviewChoice: choice, webPageviewGeneration: webPageviewGeneration + 1 });
+    if (choice === null) {
+      if (get().pendingWebPageviewChoice === false) removePageviewDenial(accountId);
+      pendingPageviewChoices.delete(accountId);
+    } else {
+      pendingPageviewChoices.set(accountId, choice);
+      if (!choice) writePageviewDenial(accountId);
+    }
+    set({ pendingWebPageviewChoice: pendingPageviewChoice(accountId), webPageviewGeneration: webPageviewGeneration + 1 });
   },
   bindAccount(accountId) {
     const state = get();
     const choice = readChoice(accountId);
     const persistenceError = !!accountId && persistenceFailures.has(accountId);
+    const pending = pendingPageviewChoice(accountId);
     // Routine profile refreshes preserve in-flight consent when the account
     // and its device choice are unchanged. Real choices and storage events
     // still invalidate pending work, even on withdraw/regrant cycles.
     if (accountId === state.accountId && choice.enabled === state.enabled
-        && choice.asked === state.asked && choice.policy === state.policy && choice.epoch === state.epoch && persistenceError === state.persistenceError) return;
+        && choice.asked === state.asked && choice.policy === state.policy && choice.epoch === state.epoch
+        && persistenceError === state.persistenceError) {
+      if (pending !== state.pendingWebPageviewChoice) {
+        set({ pendingWebPageviewChoice: pending, webPageviewGeneration: state.webPageviewGeneration + 1 });
+      }
+      return;
+    }
     set({
       accountId,
       persistenceError,
       ...choice,
       revision: state.revision + 1,
-      pendingWebPageviewChoice: accountId === null ? null : pendingPageviewChoices.get(accountId) ?? null,
+      pendingWebPageviewChoice: pending,
     });
   },
   setConsent(enabled, policy = 1, options) {
@@ -110,7 +158,13 @@ export function syncConsentStorage(): void {
 }
 if (typeof window !== 'undefined') {
   window.addEventListener('storage', (event) => {
-    const accountId = useConsentStore.getState().accountId;
+    const { accountId, webPageviewGeneration } = useConsentStore.getState();
     if (event.key === null || (accountId && event.key === consentStorageKey(accountId))) syncConsentStorage();
+    if (event.key === null || (accountId && event.key === pageviewDenialKey(accountId))) {
+      useConsentStore.setState({
+        pendingWebPageviewChoice: pendingPageviewChoice(accountId),
+        webPageviewGeneration: webPageviewGeneration + 1,
+      });
+    }
   });
 }

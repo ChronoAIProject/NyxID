@@ -1084,7 +1084,7 @@ function PrivacyTab() {
   const persistenceError = useConsentStore((s) => s.persistenceError);
   const setConsent = useConsentStore((s) => s.setConsent);
   const accountId = useAuthStore((s) => s.user?.id);
-  const { data: config } = usePublicConfig();
+  const { data: config } = usePublicConfig({ analyticsOnly: true });
   const pendingPageviewChoice = useConsentStore((s) => s.pendingWebPageviewChoice);
   const [savingPageviews, setSavingPageviews] = useState(false);
   const [saving, setSaving] = useState(false);
@@ -1299,7 +1299,16 @@ function PrivacyTab() {
       {permission.data?.web_pageviews && (config?.web_pageviews_offered || permission.data.web_pageviews.revision || pendingPageviewChoice !== null) && (
         <GroupedRow
           title={translateUi("Web pageview analytics")}
-          description={webPageviewDisclosure()}
+          description={
+            <>
+              <span>{webPageviewDisclosure()}</span>
+              {permission.data.web_pageviews.enabled && !canEnablePageviews && (
+                <span role="status" className="mt-1 block">
+                  {translateUi("Web pageviews are enabled in your account but inactive in this browser.")}
+                </span>
+              )}
+            </>
+          }
           accessory={
             <>
               {pendingPageviewChoice !== null && (
@@ -1312,8 +1321,8 @@ function PrivacyTab() {
                 >{translateUi("Retry web pageview choice")}</Button>
               )}
               <Switch
-                checked={permission.data.web_pageviews.enabled}
-                disabled={!canWritePageviews || (!permission.data.web_pageviews.enabled && !canEnablePageviews)}
+                checked={permission.data.web_pageviews.enabled && pendingPageviewChoice === null}
+                disabled={!canWritePageviews || pendingPageviewChoice === false || (!permission.data.web_pageviews.enabled && !canEnablePageviews)}
                 onCheckedChange={(next) => void handlePageviewToggle(next)}
                 aria-label={translateUi("Allow web pageviews")}
               />

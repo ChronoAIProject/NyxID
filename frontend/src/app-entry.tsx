@@ -141,6 +141,7 @@ function Root() {
       dsn: publicConfig.telemetry_dsn,
       host: publicConfig.telemetry_host,
       shareBack: publicConfig.telemetry_share_analytics === true,
+      webPageviewsOffered: publicConfig.web_pageviews_offered === true,
       consent: consentEnabled,
     });
     // Bind the relay to the confirmed account before considering this visit.

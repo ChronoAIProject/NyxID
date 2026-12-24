@@ -79,7 +79,7 @@ it("keeps declined public sessions free of configuration and diagnostic requests
 });
 
 it("loads configuration after a cross-tab opt-in on a previously declined page", async () => {
-  const fetch = vi.fn(async () => new Response(JSON.stringify({ telemetry_dsn: "configured" })));
+  const fetch = vi.fn(async () => new Response(JSON.stringify({ telemetry_dsn: "configured", web_pageviews_offered: true })));
   vi.stubGlobal("fetch", fetch);
   await startPublicSession(publicRouter());
   expect(fetch).not.toHaveBeenCalled();
@@ -89,19 +89,21 @@ it("loads configuration after a cross-tab opt-in on a previously declined page",
   await vi.waitFor(() => expect(runtime.initTelemetry).toHaveBeenCalledWith(expect.objectContaining({
     dsn: "configured",
     consent: true,
+    webPageviewsOffered: true,
   })));
   expect(fetch).toHaveBeenCalledExactlyOnceWith("/api/v1/public/config", { redirect: "error" });
 });
 
-it("passes the public discovery hint to the existing crash permission gate", async () => {
+it.each([undefined, false])("keeps absent or false pageview offer (%s) off and independently passes crash discovery", async (offer) => {
   runtime.consent.enabled = true;
-  const config = { crash_diagnostics_offered: true, telemetry_share_analytics: false };
+  const config = { crash_diagnostics_offered: true, telemetry_share_analytics: true, ...(offer === false && { web_pageviews_offered: false }) };
   const fetch = vi.fn(async () => new Response(JSON.stringify(config)));
   vi.stubGlobal("fetch", fetch);
 
   await startPublicSession(publicRouter());
 
   expect(fetch).toHaveBeenCalledExactlyOnceWith("/api/v1/public/config", { redirect: "error" });
+  expect(runtime.initTelemetry).toHaveBeenCalledWith(expect.objectContaining({ shareBack: true, webPageviewsOffered: false }));
   expect(runtime.subscribeCrashPermission).toHaveBeenCalledOnce();
   const client = runtime.subscribeCrashPermission.mock.calls[0]![0] as QueryClient;
   expect(client.getQueryData(["public-config"])).toEqual(config);

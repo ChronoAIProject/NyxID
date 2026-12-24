@@ -1,7 +1,7 @@
 import { apiClient } from './api-client';
 import { disableTelemetry } from './telemetry';
 import { useAuthStore } from '@/stores/auth-store';
-import { useConsentStore } from '@/stores/consent-store';
+import { hasWebPageviewDenial, useConsentStore } from '@/stores/consent-store';
 import { clearPageviewSession } from './web-pageview-session';
 import { translateUi } from '@/i18n/use-ui-translation';
 
@@ -93,6 +93,9 @@ export async function saveWebPageviewConsent(
   guard();
   const choice = useConsentStore.getState();
   if (choice.accountId !== accountId) throw new Error('Analytics account changed');
+  if (enabled && (choice.pendingWebPageviewChoice === false || hasWebPageviewDenial(accountId))) {
+    throw new Error('Retry the pending web pageview withdrawal first');
+  }
   // Silence this browser's pageviews during the write, including a withdrawal
   // that cannot reach the server. Other analytics keep their own permission.
   choice.setPendingWebPageviewChoice(enabled);
@@ -101,7 +104,8 @@ export async function saveWebPageviewConsent(
   const intentGuard = () => {
     guard();
     const current = useConsentStore.getState();
-    if (current.revision !== choice.revision || current.webPageviewGeneration !== webPageviewGeneration) {
+    if (current.revision !== choice.revision || current.webPageviewGeneration !== webPageviewGeneration
+        || (enabled && hasWebPageviewDenial(accountId))) {
       throw new Error('Web pageview choice changed');
     }
   };

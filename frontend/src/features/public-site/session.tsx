@@ -80,6 +80,7 @@ export async function startPublicSession(
         telemetry_dsn?: string;
         telemetry_host?: string;
         telemetry_share_analytics?: boolean;
+        web_pageviews_offered?: boolean;
         crash_diagnostics_offered?: boolean;
       }
     | undefined;
@@ -89,6 +90,7 @@ export async function startPublicSession(
         dsn: config.telemetry_dsn,
         host: config.telemetry_host,
         shareBack: config.telemetry_share_analytics === true,
+        webPageviewsOffered: config.web_pageviews_offered === true,
         consent: useConsentStore.getState().enabled,
       });
     const user = useAuthStore.getState().user;

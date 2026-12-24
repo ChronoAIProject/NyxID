@@ -584,14 +584,15 @@ relay separately. Keep the listener private and use a distinct Prometheus
 scrape job for each deployment.
 
 The production frontend's [anonymous public page-hit report](TELEMETRY.md#anonymous-public-page-hits)
-uses the frontend nginx log and generated label inventory. This measurement is
-independent of the PostHog destination and requires no additional environment variable.
+uses the frontend nginx log and generated label inventory. It requires
+`NYXID_PUBLIC_PAGE_HITS=true` on the frontend and is independent of the
+PostHog destination.
 
 | Variable | Default | Semantics |
 |---|---|---|
 | `NYXID_TELEMETRY_DSN` | unset | Backend PostHog ingestion key/project configuration. A configured destination never grants account/device permission; absent/false consent and pre-login events fail closed. |
 | `NYXID_TELEMETRY_HOST` | `https://us.i.posthog.com` | Backend ingestion base URL for an explicit `NYXID_TELEMETRY_DSN`; self-hosters can override it. The built-in share-back destination uses its compiled host. The default does not establish a hosted deployment's location or contracts. |
-| `NYXID_SHARE_ANALYTICS` | off | Enables the compiled analytics destination when no nonblank `NYXID_TELEMETRY_DSN` is supplied; an explicit DSN takes precedence. Still subject to the same account/device dispatch gate. |
+| `NYXID_SHARE_ANALYTICS` | off | Enables the compiled analytics destination when no nonblank `NYXID_TELEMETRY_DSN` is supplied. An explicit DSN takes precedence. Consented web pageviews sent to the shared project include the hostname from the deployment's configured `FRONTEND_URL`. All dispatch permission gates still apply. |
 | `NYXID_TELEMETRY_ERASURE_DESTINATIONS` | unset; empty inventory | JSON array of up to sixteen current/historical project APIs. Each object has only `id`, `api_host`, `project_id`, `personal_api_key`. `id` is 1–64 ASCII letters/digits/`-`/`_`, unique and not `unresolved`; `api_host` is an HTTPS origin without userinfo, path, query or fragment; `project_id` is 1–20 digits; the nonempty personal API key is at most 1024 bytes. Invalid configuration fails startup. Keys stay in runtime configuration; durable destination identities cannot be rebound to another project. Missing credentials leave erasure awaiting operator action; an empty list does not prove there is no historical vendor data. |
 
 The erasure credential is a project API credential, not the ingestion DSN. Preserve historical destination coverage and verify vendor processing; queue/HTTP acceptance is not deletion completion. See [TELEMETRY.md](TELEMETRY.md) for account/device controls, withdrawal, dispatch reconciliation and manual erasure evidence. `DO_NOT_TRACK` and `NYXID_TELEMETRY=off` further deny CLI events; `NYXID_TELEMETRY=on` does not grant consent.

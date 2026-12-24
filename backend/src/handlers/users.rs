@@ -2746,6 +2746,10 @@ mod analytics_ingress_tests {
 }
 
 #[cfg(test)]
+#[path = "analytics_route_tests.rs"]
+mod analytics_route_tests;
+
+#[cfg(test)]
 mod export_http_tests {
     use super::*;
     use crate::{

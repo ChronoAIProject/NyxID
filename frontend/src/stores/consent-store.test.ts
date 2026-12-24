@@ -59,7 +59,80 @@ beforeEach(() => {
   // AND a reset module graph so the store's `persist` middleware
   // re-initializes from the empty storage.
   installInMemoryLocalStorage();
+  sessionStorage.clear();
   vi.resetModules();
+});
+
+describe("pending web pageview withdrawal", () => {
+  it("keeps only the affected account denied after reload until withdrawal is acknowledged", async () => {
+    const store = await loadFreshStore();
+    store.getState().bindAccount("pageview-a");
+    store.getState().setConsent(true);
+    const browserChoice = localStorage.getItem("nyxid.telemetry_consent.v3.pageview-a");
+    store.getState().setPendingWebPageviewChoice(false);
+    expect(localStorage.getItem("nyxid.web_pageviews_off.pageview-a")).toBe("off");
+    expect(localStorage.getItem("nyxid.telemetry_consent.v3.pageview-a")).toBe(browserChoice);
+    vi.resetModules();
+    const reloaded = await loadFreshStore();
+    reloaded.getState().bindAccount("pageview-b");
+    reloaded.getState().setConsent(true);
+    expect(reloaded.getState()).toMatchObject({ pendingWebPageviewChoice: null, enabled: true });
+    reloaded.getState().bindAccount("pageview-a");
+    expect(reloaded.getState()).toMatchObject({ pendingWebPageviewChoice: false, enabled: true });
+    reloaded.getState().setPendingWebPageviewChoice(null);
+    expect(reloaded.getState().pendingWebPageviewChoice).toBeNull();
+    expect(localStorage.getItem("nyxid.web_pageviews_off.pageview-a")).toBeNull();
+  });
+
+  it("fences cross-tab offers without changing the browser usage grant", async () => {
+    const store = await loadFreshStore();
+    store.getState().bindAccount("pageview-cross-tab");
+    store.getState().setConsent(true);
+    const before = store.getState();
+    const key = "nyxid.web_pageviews_off.pageview-cross-tab";
+    localStorage.setItem(key, "off");
+    // A delayed notification must reflect the current record on disk.
+    window.dispatchEvent(new StorageEvent("storage", { key, newValue: null }));
+    expect(store.getState()).toMatchObject({
+      pendingWebPageviewChoice: false,
+      webPageviewGeneration: before.webPageviewGeneration + 1,
+      revision: before.revision,
+      enabled: true,
+    });
+  });
+
+  it("falls back to tab storage across reload when local storage rejects the denial", async () => {
+    const store = await loadFreshStore();
+    store.getState().bindAccount("pageview-storage");
+    store.getState().setConsent(true);
+    const blocked = vi.spyOn(localStorage, "setItem").mockImplementation(() => { throw new Error("blocked"); });
+    try {
+      store.getState().setPendingWebPageviewChoice(false);
+      vi.resetModules();
+      const reloaded = await loadFreshStore();
+      reloaded.getState().bindAccount("pageview-storage");
+      expect(reloaded.getState()).toMatchObject({ pendingWebPageviewChoice: false, enabled: true });
+      reloaded.getState().setPendingWebPageviewChoice(null);
+      expect(reloaded.getState().pendingWebPageviewChoice).toBeNull();
+    } finally { blocked.mockRestore(); }
+  });
+
+  it("keeps the active tab denied when both stores reject the write", async () => {
+    const store = await loadFreshStore();
+    store.getState().bindAccount("pageview-no-storage");
+    store.getState().setConsent(true);
+    const denied = () => { throw new Error("blocked"); };
+    const local = vi.spyOn(localStorage, "setItem").mockImplementation(denied);
+    const tab = vi.spyOn(sessionStorage, "setItem").mockImplementation(denied);
+    try {
+      store.getState().setPendingWebPageviewChoice(false);
+      store.getState().bindAccount("pageview-no-storage");
+      expect(store.getState()).toMatchObject({ pendingWebPageviewChoice: false, enabled: true });
+    } finally {
+      tab.mockRestore();
+      local.mockRestore();
+    }
+  });
 });
 
 describe("account-bound device restrictions", () => {

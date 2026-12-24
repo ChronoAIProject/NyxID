@@ -46,7 +46,22 @@ Web pageview sharing requires a separate affirmative account choice, plus existi
 
 Automatic web analytics configuration and permission requests, event relays and the dedicated pageview choice write handle failures locally. These requests do not confirm or clear the browser session, open an unrelated consent or billing flow, or follow HTTP redirects. Ordinary product requests retain their error handling.
 
+Choosing pageviews off records a per-account browser denial before the
+request. A failed withdrawal stays off across reloads and other open tabs
+with working local storage. If that write is blocked, the browser tries
+tab storage and always keeps the current page denied. If both stores reject
+the write, reload can lose the local denial. Retry the withdrawal in Settings
+to confirm it at the server. Only a confirmed withdrawal clears the browser
+denial. These restrictions do not change the device's usage analytics choice
+or persist any positive pageview permission.
+
 Once the current route is ready in the app or signed-in public site, the browser attempts one pageview for each eligible pathname visit. Completed Back/Forward navigation and reloads count as visits. Query and fragment changes, rerenders, redirect intermediates and failed or unknown routes do not create pageviews. Authentication, token handoff, approval links, previews and other unlisted paths are excluded. Opting in considers the current eligible view once. Pending auth or configuration does not create a backlog. Rapid completed views use separate bounded permission checks.
+
+Both browser entries require `web_pageviews_offered: true` in the runtime
+configuration before making a pageview permission request. Missing or disabled
+offers leave existing custom events available under their own permission.
+Settings shows a saved pageview choice as inactive when account usage, device
+usage, browser privacy controls or deployment configuration prevent capture.
 
 Public-route reporting uses the separately consented `$pageview` event. Earlier
 browsers attempted `public_page_view` and `solution_detail_view`, which the dev

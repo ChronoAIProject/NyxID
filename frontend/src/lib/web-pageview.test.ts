@@ -11,6 +11,7 @@ const mocked = vi.hoisted(() => ({
 vi.mock("./telemetry", () => ({
   capturePageview: mocked.capture,
   isTelemetryActive: () => mocked.active,
+  isWebPageviewOffered: () => true,
   isSensitivePath: (path: string) => path.startsWith("/login/device"),
 }));
 vi.mock("@/stores/consent-store", () => ({ useConsentStore: { getState: () => mocked.device } }));
