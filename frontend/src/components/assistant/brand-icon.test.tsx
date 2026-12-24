@@ -31,7 +31,7 @@ describe("brand marks", () => {
 
   it.each([
     ["openai", "openai"],
-    ["anthropic", "claude"],
+    ["anthropic", "anthropic"],
     ["tools-firecrawl", "firecrawl"],
     ["tools-elevenlabs", "elevenlabs"],
     ["platform-telnyx", "telnyx"],
@@ -50,6 +50,30 @@ describe("brand marks", () => {
     ["api-aws-cost-explorer", "aws-cost-explorer"],
   ])("resolves %s to %s", (slug, file) => {
     expect(brandFor(slug)?.file).toBe(file);
+  });
+
+  it("draws one glyph per brand: the same for services that share a mark, its own for every other", () => {
+    const shapes = new Map<string, Set<string>>();
+    for (const slug of [...SPEC_CATALOG_SLUGS, ...EXTRA]) {
+      const Glyph = SERVICE_ICONS[slug]!;
+      const { container, unmount } = render(<Glyph />);
+      const shape = [...container.querySelectorAll("path, polygon, rect, circle")]
+        .map((part) => ["d", "points", "x", "y", "width", "height", "cx", "cy", "r"].map((name) => part.getAttribute(name)).join()).join("|");
+      const { file } = brandFor(slug)!;
+      shapes.set(file, (shapes.get(file) ?? new Set()).add(shape));
+      unmount();
+    }
+    expect([...shapes].filter(([, drawn]) => drawn.size > 1).map(([file]) => file), "several glyphs for one mark").toEqual([]);
+    expect(new Set([...shapes.values()].flatMap((drawn) => [...drawn])).size, "one glyph for several marks").toBe(shapes.size);
+  });
+
+  it.each([
+    "aws-cost-explorer", "llm-google-ai", "llm-openrouter", "api-reddit", "api-zoom",
+  ])("draws the %s glyph from its colour mark", (slug) => {
+    const Glyph = SERVICE_ICONS[slug]!;
+    const { container } = render(<Glyph />);
+    const outline = container.querySelector("path")!.getAttribute("d")!;
+    expect(readFileSync(resolve(FOLDER, `${brandFor(slug)!.file}.svg`), "utf8")).toContain(outline);
   });
 
   it("leaves other services to the shared icon", () => {
@@ -139,8 +163,7 @@ describe("brand mark files", () => {
       readonly sharedWithLanding: { readonly files: readonly string[] };
       readonly marks: Readonly<Record<string, { readonly source: string }>>;
     };
-    // n8n predates the credits and its source was not recorded.
-    expect([...credits.sharedWithLanding.files, ...Object.keys(credits.marks), "n8n"].sort()).toEqual(files);
+    expect([...credits.sharedWithLanding.files, ...Object.keys(credits.marks)].sort()).toEqual(files);
   });
 
   it("treats a shared file the same way for every service", () => {

@@ -1405,7 +1405,10 @@ Learn, Automations, Machines, Plugins and Approvals share one shape inside the
   approaches, with a "Show more" button for keyboard access and a short end message. An app's details
   open in a side panel. Every service icon on Plugins (cards, connected pills, model providers and
   details) is one colour: `ServiceIcon` with the catalogue glyph, or the service's own image drawn in the
-  same grey. In the New agent app picker, the Approvals list and chat's connection dialog, every catalogue
+  same grey. A third-party glyph is one product mark, never a brand with a badge or a second logo; bot,
+  token and region variants use the plain mark, WhatsApp Business uses WhatsApp, Google Workspace uses
+  Google and a ChatGPT subscription uses OpenAI. The mobile app draws the same glyphs. Only our own
+  services combine a mark with a badge. In the New agent app picker, the Approvals list and chat's connection dialog, every catalogue
   service, plus n8n and Zoho Mail, shows its full-colour brand mark (`BrandIcon`, listed in
   `brand-marks.ts`, files and their sources in `public/assistant/brands/`). A brand whose own mark is
   black or white stays that way and inverts at night (`mono`); a coloured mark with dark details sits on
@@ -1577,6 +1580,7 @@ Get Started / Shortcuts = actionable setup steps inside the product. Quick Links
 ## Decisions Log
 | Date | Decision | Rationale |
 |------|----------|-----------|
+| 2026-12-24 | Third-party service glyphs are single product marks with no badges, on web and mobile (see Assistant workspace pages) | User-requested. Combined icons such as the AWS logo with a calculator for Cost Explorer read as wrong. Gmail, Gemini, Google Cloud and Cost Explorer have marks of their own; bot and token variants are told apart by name. The same review replaced marks that were out of date (Google Docs, Sheets, Slides and Calendar, OpenRouter, Stripe, Reddit, Zoom, IFTTT) or named the wrong product (Claude for the Anthropic API, Windows for Microsoft 365). |
 | 2026-12-24 | Every catalogue service has a full-colour brand mark in the app picker, Approvals and chat's connection dialog; Plugins stays one colour (see Assistant workspace pages) | User-requested. Only 17 brands had colours, so most platforms looked unfinished beside them. |
 | 2026-12-24 | Plugins icons are one colour, the sidebar groups agents and crews by owner, and Home carries a still dither beside its greeting (see Assistant workspace pages, Assistant sidebar and Assistant Home) | User-requested. Mixed colour and grey marks read as inconsistent on Plugins; brand colours stay in the app picker, Approvals and chat. A flat roster hid which organization an agent belongs to. The glow ties Home to the sign-in picture without a second animation. |
 | 2026-11-28 | Sign-in and sign-up use the assistant's look in one split card with a dithered NyxID mark (see Sign-in pages) | Chloe chose it from the mockup over the public site's painting layout. The pages fit one screen with no scrollbar; a short window scales the form column instead. The approval pages keep their own look. |

@@ -20,7 +20,7 @@ type BareSlug<Slug extends string> = Slug extends `${"api" | "llm"}-${infer Name
  */
 export const BRANDS = {
   airtable: { file: "airtable" },
-  anthropic: { file: "claude" },
+  anthropic: { file: "anthropic", mono: true },
   asana: { file: "asana" },
   attio: { file: "attio", mono: true },
   aurinko: { file: "aurinko" },

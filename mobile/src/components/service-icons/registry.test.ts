@@ -132,12 +132,39 @@ test("every web registry key, explicit alias and prefix alias exists natively an
     assert.deepEqual(geometry(Native), geometry(Web), key);
   }
 });
-test("composite marks retain their badge and requested native glyph size without clipping", () => {
+test("every third-party service is one product mark with no badge, on web and natively", () => {
+  for (const [platform, icons] of [
+    ["native", native],
+    ["web", web],
+  ]) {
+    const thirdParty = [
+      ...icons.SPEC_CATALOG_SLUGS,
+      // The other custom slugs are our own services.
+      ...icons.CUSTOM_SERVICE_SLUGS.filter((slug: string) =>
+        slug.startsWith("api-"),
+      ),
+    ];
+    for (const slug of thirdParty) {
+      const tree = flatten(
+        jsx(icons.SERVICE_ICONS[slug], { size: 32, color: "#444" }),
+      );
+      const label = `${platform} ${slug}`;
+      assert.equal(tree[0]!.type, "svg", label);
+      assert.equal(tree[0]!.props["data-slug"], slug, label);
+      if (platform === "native") assert.equal(tree[0]!.props.height, 32, label);
+      assert.equal(tree.filter((e) => e.type === "svg").length, 1, label);
+      assert.ok(
+        tree.every((e) => !/^lucide:|^View$|^span$/.test(String(e.type))),
+        label,
+      );
+    }
+  }
+});
+test("our own composite marks retain their badge and requested native glyph size without clipping", () => {
   for (const key of [
-    "api-github-pat",
-    "api-google-workspace",
-    "llm-google-ai",
     "chrono-llm",
+    "chrono-sandbox",
+    "cma-trigger-github-observer-staging",
     "llm-nyx",
   ]) {
     const tree = flatten(

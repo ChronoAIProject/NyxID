@@ -3,15 +3,14 @@
 // `FallbackIcon` (Lucide Globe with a `data-fallback="true"` test hook) renders
 // for unknown slugs.
 //
-// 2-tone discipline (checked in the test `add-key-dialog.test.tsx`):
+// Checked in `add-key-dialog.test.tsx` and `service-icon.test.tsx`:
 //  - The known slugs in `SPEC_CATALOG_SLUGS` carry `data-slug="<slug>"` on
-//    the rendered `<svg>` (or, for composites, on the brand `<svg>` nested
-//    inside the wrapper `<span>`).
+//    the rendered `<svg>`.
 //  - `FallbackIcon` carries `data-fallback="true"` instead — it MUST NOT carry
 //    any `data-slug` attribute.
-//  - The accent class `text-nyx-secondary-400` lives only on the Lucide badge
-//    wrapper of composite icons; the primary brand glyph stays
-//    `currentColor` only.
+//  - A third-party service is one product mark in `currentColor`, with no badge
+//    or second logo. Bot, token and region variants use the plain mark. Only our
+//    own services combine a mark with a badge.
 
 import type { ComponentType, SVGProps } from "react";
 import { Globe } from "lucide-react";

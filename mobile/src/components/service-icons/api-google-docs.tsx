@@ -1,6 +1,7 @@
 import { Path } from "react-native-svg";
 import { GlyphSvg } from "./_shared";
-// Google Docs mark from Simple Icons (CC0), in the catalog's monochrome style.
+// Google Docs mark: the outline of the full-colour one
+// (frontend/public/assistant/brands/google-docs.svg), with the lines cut out.
 export default function ApiGoogleDocsIcon({
   size = 20,
   color,
@@ -10,13 +11,13 @@ export default function ApiGoogleDocsIcon({
 }) {
   return (
     <GlyphSvg
-      viewBox="0 0 24 24"
+      viewBox="32 8 128 176"
       fill="currentColor"
       data-slug="api-google-docs"
       size={size}
       color={color}
     >
-      <Path d="M14.727 6.727H14V0H4.91c-.905 0-1.637.732-1.637 1.636v20.728c0 .904.732 1.636 1.636 1.636h14.182c.904 0 1.636-.732 1.636-1.636V6.727h-6zm-.545 10.455H7.09v-1.364h7.09v1.364zm2.727-3.273H7.091v-1.364h9.818v1.364zm0-3.273H7.091V9.273h9.818v1.363zM14.727 6h6l-6-6v6z" />
+      <Path d="M130.334 184L61.6 184C52.6565 184 48.1848 184 44.6375 182.596C39.5029 180.563 35.4374 176.497 33.4045 171.362C32 167.815 32 163.343 32 154.4L32 37.6C32 28.6565 32 24.1848 33.4045 20.6375C35.4374 15.5029 39.5029 11.4374 44.6375 9.40447C48.1848 8 52.6565 8 61.6 8L100 8L154.793 62.7933L154.793 62.7934C156.454 64.4543 157.285 65.2848 157.923 66.2239C158.845 67.5811 159.479 69.1131 159.785 70.725C159.997 71.8404 159.997 73.0264 159.995 75.3985C159.96 124.317 159.938 124.799 159.937 154.366C159.937 163.332 159.937 167.816 158.532 171.363C156.499 176.498 152.434 180.562 147.299 182.596C143.752 184 139.279 184 130.334 184ZM70.001 114a6 6 0 0 0 0 12h52a6 6 0 0 0 0-12zM70.001 143a6 6 0 0 0 0 12h36a6 6 0 0 0 0-12z" />
     </GlyphSvg>
   );
 }

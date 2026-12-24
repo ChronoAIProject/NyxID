@@ -1,6 +1,28 @@
 import { act, fireEvent, render } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ServiceIcon } from "./service-icon";
+import { CUSTOM_SERVICE_SLUGS, SERVICE_ICONS, SPEC_CATALOG_SLUGS } from "./service-icons";
+
+/** Every third-party service with a glyph; the other custom slugs are our own. */
+const THIRD_PARTY = [...SPEC_CATALOG_SLUGS, ...CUSTOM_SERVICE_SLUGS.filter((slug) => slug.startsWith("api-"))];
+
+describe("third-party glyphs", () => {
+  it.each(THIRD_PARTY)("draws %s as one product mark with no badge", (slug) => {
+    const Glyph = SERVICE_ICONS[slug]!;
+    const { container } = render(<Glyph className="!h-5 !w-5" />);
+    expect(container.children).toHaveLength(1);
+    const mark = container.firstElementChild!;
+    expect(mark.tagName.toLowerCase()).toBe("svg");
+    expect(mark).toHaveAttribute("data-slug", slug);
+    expect(mark).toHaveAttribute("aria-hidden", "true");
+    expect(mark).toHaveClass("!h-5", "!w-5");
+    expect(mark.querySelector("svg, image, use, text")).toBeNull();
+    const paints = [mark, ...mark.querySelectorAll("*")].flatMap((element) =>
+      ["fill", "stroke"].map((name) => element.getAttribute(name)).filter((paint) => paint !== null));
+    expect(paints).toContain("currentColor");
+    expect(paints.filter((paint) => paint !== "currentColor" && paint !== "none")).toEqual([]);
+  });
+});
 
 describe("ServiceIcon", () => {
   it.each([
