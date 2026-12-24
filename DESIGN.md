@@ -1405,11 +1405,14 @@ Learn, Automations, Machines, Plugins and Approvals share one shape inside the
   approaches, with a "Show more" button for keyboard access and a short end message. An app's details
   open in a side panel. Every service icon on Plugins (cards, connected pills, model providers and
   details) is one colour: `ServiceIcon` with the catalogue glyph, or the service's own image drawn in the
-  same grey. In the New agent app picker, the Approvals list and chat's connection dialog, well-known
-  services (OpenAI, Claude, GitHub, Gmail, Google Calendar,
-  Drive and Sheets, Slack, Discord, Notion, Stripe, n8n, Telegram, Twilio, WhatsApp, X, ElevenLabs) show
-  their full-colour brand mark (`BrandIcon`, files in `public/assistant/brands/`); black-only marks turn
-  white at night. Every other service keeps the shared monochrome catalogue icon.
+  same grey. In the New agent app picker, the Approvals list and chat's connection dialog, every catalogue
+  service, plus n8n and Zoho Mail, shows its full-colour brand mark (`BrandIcon`, listed in
+  `brand-marks.ts`, files and their sources in `public/assistant/brands/`). A brand whose own mark is
+  black or white stays that way and inverts at night (`mono`); a coloured mark with dark details sits on
+  a small white plate at night (`plate`); any other mark is the same on both themes. Slugs for one
+  service share a mark (GitHub OAuth and token, PostHog US and EU, Lark and Feishu apps and bots). Our
+  own services, other services outside the catalogue and a mark that fails to load use the monochrome
+  icon. A new catalogue service ships with a glyph, a brand mark and its source.
 - **Plugins, Skills tab.** An agent picker pill, then "Attached to {agent}" with the attached skills in one
   list box (up to 16, `n/16` beside the heading), then "Skill library" with the "Find a skill" box at its
   top, a card grid of results and "Show more" under them.
@@ -1574,6 +1577,7 @@ Get Started / Shortcuts = actionable setup steps inside the product. Quick Links
 ## Decisions Log
 | Date | Decision | Rationale |
 |------|----------|-----------|
+| 2026-12-24 | Every catalogue service has a full-colour brand mark in the app picker, Approvals and chat's connection dialog; Plugins stays one colour (see Assistant workspace pages) | User-requested. Only 17 brands had colours, so most platforms looked unfinished beside them. |
 | 2026-12-24 | Plugins icons are one colour, the sidebar groups agents and crews by owner, and Home carries a still dither beside its greeting (see Assistant workspace pages, Assistant sidebar and Assistant Home) | User-requested. Mixed colour and grey marks read as inconsistent on Plugins; brand colours stay in the app picker, Approvals and chat. A flat roster hid which organization an agent belongs to. The glow ties Home to the sign-in picture without a second animation. |
 | 2026-11-28 | Sign-in and sign-up use the assistant's look in one split card with a dithered NyxID mark (see Sign-in pages) | Chloe chose it from the mockup over the public site's painting layout. The pages fit one screen with no scrollbar; a short window scales the form column instead. The approval pages keep their own look. |
 | 2026-11-27 | The assistant has its own scoped theme, fonts and full-size type (see Assistant themes and Assistant type) | Tokens and fonts are scoped to `html.assistant-display`, so Studio keeps its own look. The assistant renders at a 100% root so its type matches the mockup's px. Controls with fixed sizes carry `assistant-ui` and skip the shared icon-row padding. Parts of the mockup with no backing data stay out of the UI rather than showing invented data. |
