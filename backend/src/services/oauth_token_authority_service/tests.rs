@@ -217,7 +217,7 @@ impl Fixture {
             &self.user,
             "proxy:*",
             "alias",
-            Some("platform-chat"),
+            Some("assistant-fixture"),
             Some(&restrictions),
         )
         .unwrap();
@@ -228,7 +228,7 @@ impl Fixture {
             &self.state.config,
             &auth.user_id,
             "proxy:*",
-            "platform-chat",
+            "assistant-fixture",
             jwt::MCP_DELEGATION_TOKEN_TTL_SECS,
             Some(&TokenRestrictionClaims::from_auth_user(&auth)),
         )

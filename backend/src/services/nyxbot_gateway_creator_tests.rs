@@ -240,7 +240,7 @@ async fn other_real_service_mints_and_ineligible_clients_do_not_read_catalog() {
         &state.config,
         &owner,
         "proxy",
-        "platform-chat",
+        "assistant-fixture",
         jwt::MCP_DELEGATION_TOKEN_TTL_SECS,
         Some(&jwt::TokenRestrictionClaims::from_auth_user(&auth)),
     )

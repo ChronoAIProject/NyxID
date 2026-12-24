@@ -7694,7 +7694,7 @@ mod tests {
         let creator = test_user(&uuid::Uuid::new_v4().to_string(), UserType::Person);
         let mut catalog = dummy_service();
         catalog.created_by.clone_from(&creator.id);
-        catalog.slug = "platform-chat".into();
+        catalog.slug = "assistant-fixture".into();
         catalog.auth_method = "none".into();
         catalog.service_category = "internal".into();
         catalog.requires_user_credential = false;
