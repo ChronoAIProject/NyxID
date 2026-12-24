@@ -4083,11 +4083,20 @@ async fn build_disconnect_plan(
     let use_grant_flow = grant_capable && !token_scope_requested && !initiating_is_legacy_copy;
 
     if !use_grant_flow {
+        // A credential that another active service still uses outlives this one.
+        let shared = match (primary_service.as_ref(), initiating_key.as_ref()) {
+            (Some(service), Some(key)) => {
+                let deleted = std::slice::from_ref(&service.id);
+                user_api_key_service::api_key_in_use(db, owner_id, &key.id, deleted).await?
+            }
+            _ => false,
+        };
+        let keys = initiating_key.iter().filter(|_| !shared).cloned();
         return Ok(DisconnectPlan {
             provider,
             scope: oauth_revocation::RevocationScope::Token,
             services: primary_service.into_iter().collect(),
-            keys: initiating_key.iter().cloned().collect(),
+            keys: keys.collect(),
             provider_token: initiating_token.clone(),
             initiating_key_id: initiating_key.map(|key| key.id),
             initiating_provider_token_id: initiating_token.map(|token| token.id),
@@ -7963,6 +7972,59 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[tokio::test]
+    async fn deleting_a_service_keeps_a_credential_another_active_service_uses() {
+        let Some(db) = connect_test_database("unified_delete_shared_credential").await else {
+            eprintln!("skipping integration test: no local MongoDB available");
+            return;
+        };
+        let encryption_keys = test_encryption_keys();
+        let user_id = uuid::Uuid::new_v4().to_string();
+        let provider = multi_conn_provider("api_key");
+        db.collection::<ProviderConfig>(PROVIDER_CONFIGS)
+            .insert_one(&provider)
+            .await
+            .unwrap();
+        for service in ["shared-one", "shared-two"] {
+            insert_provider_backed_service(&db, &user_id, &provider.id, service, "api_key").await;
+        }
+        let services = db.collection::<UserService>(USER_SERVICES);
+        services
+            .update_one(
+                doc! { "_id": "shared-two" },
+                doc! { "$set": { "api_key_id": "key-shared-one" } },
+            )
+            .await
+            .unwrap();
+        let keys = db.collection::<UserApiKey>(USER_API_KEYS);
+        let endpoints = db.collection::<UserEndpoint>(USER_ENDPOINTS);
+
+        for (service, last) in [("shared-one", false), ("shared-two", true)] {
+            let result = super::disconnect_credentials(
+                &db,
+                &encryption_keys,
+                &user_id,
+                &test_audit_actor(&user_id),
+                super::DisconnectTarget::UserService(service),
+                super::DisconnectOptions::default(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(result.deleted_services.len(), 1);
+            let endpoint = endpoints
+                .find_one(doc! { "_id": format!("ep-{service}") })
+                .await
+                .unwrap();
+            assert!(endpoint.is_none());
+            let row = services.find_one(doc! { "_id": service }).await.unwrap();
+            assert!(!row.unwrap().is_active);
+            let key = keys.find_one(doc! { "_id": "key-shared-one" });
+            assert_eq!(key.await.unwrap().is_none(), last);
+            let other = services.find_one(doc! { "_id": "shared-two" }).await;
+            assert_eq!(other.unwrap().unwrap().is_active, !last);
+        }
     }
 
     #[tokio::test]
