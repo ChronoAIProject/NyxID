@@ -47,6 +47,14 @@ describe("apiClient credits opt-in", () => {
     expect(useCreditsDenialStore.getState().current).toBeNull();
   });
 
+  it("keeps analytics 402 failures local even with a foreground descriptor", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => response(402, denied)));
+    await expect(apiClient("/users/me/analytics/events", {
+      method: "POST", analyticsOnly: true, creditsDenial: optIn,
+    })).rejects.toMatchObject({ status: 402 });
+    expect(useCreditsDenialStore.getState().current).toBeNull();
+  });
+
   it("ignores a response that lands after the account switched", async () => {
     let resolve!: (value: Response) => void;
     vi.stubGlobal(

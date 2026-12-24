@@ -1,5 +1,6 @@
 import { useId, useRef, useState } from "react";
 import * as DialogPrimitive from "@radix-ui/react-dialog";
+import { X } from "lucide-react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
 import { useUiTranslation, translateUi } from "@/i18n/use-ui-translation";
@@ -24,7 +25,9 @@ export function ConsentBanner({ renewWebPageviews = false }: { renewWebPageviews
   const accountId = user?.id;
   const footerRef = useRef<HTMLDivElement>(null);
   const checkboxId = useId();
+  const renewalTitleId = useId();
   const [includedFor, setIncludedFor] = useState<string>();
+  const [dismissedFor, setDismissedFor] = useState<string>();
   const [pending, setPending] = useState<{ accountId: string; kind: "usage" | "pageviews" }>();
   const saving = pending?.accountId === accountId && pending !== undefined;
   // Read acknowledgement with the authenticated profile so a saved decision
@@ -33,8 +36,9 @@ export function ConsentBanner({ renewWebPageviews = false }: { renewWebPageviews
   // has no account acknowledgement. Neither signal grants a device opt-in.
   const answered = user?.profile_config?.analytics?.prompt_seen === true
     || (deviceAccountId === accountId && asked);
-  const canCheckRenewal = renewWebPageviews && answered && deviceEnabled && accountId === deviceAccountId;
-  const { data: cfg } = usePublicConfig({ enabled: !!accountId && (!answered || canCheckRenewal) });
+  const canCheckRenewal = renewWebPageviews && answered && deviceEnabled
+    && accountId === deviceAccountId && dismissedFor !== accountId;
+  const { data: cfg } = usePublicConfig({ analyticsOnly: true, enabled: !!accountId && (!answered || canCheckRenewal) });
   const telemetryActive = !!(cfg?.telemetry_dsn || cfg?.telemetry_share_analytics);
   const offerWebPageviews = cfg?.web_pageviews_offered === true && !isDntActive();
   const discoverRenewal = canCheckRenewal && offerWebPageviews;
@@ -56,15 +60,14 @@ export function ConsentBanner({ renewWebPageviews = false }: { renewWebPageviews
   const discovering = cfg?.crash_diagnostics_offered === true && permission.isPending;
 
   const choice = permission.data?.web_pageviews;
-  const renewal = saving ? pending?.kind === "pageviews"
-    : discoverRenewal && !pageviewsPaused && permission.data?.enabled === true && choice?.revision === null;
+  const renewal = dismissedFor !== accountId && (saving ? pending?.kind === "pageviews"
+    : discoverRenewal && !pageviewsPaused && permission.isSuccess && permission.data.enabled && choice?.revision === null);
   const showUsage = saving ? pending?.kind === "usage"
     : !(answered || permission.data?.prompt_seen === true) && !discovering && (telemetryActive || policy === 2);
 
   async function choose(enabled: boolean) {
     if (!accountId || saving) return;
-    // Keep focus inside the footer before both choice buttons become disabled.
-    footerRef.current?.focus();
+    if (!renewal) footerRef.current?.focus();
     setPending({ accountId, kind: renewal ? "pageviews" : "usage" });
     const queryKey = ["analytics-consent", accountId];
     try {
@@ -103,7 +106,34 @@ export function ConsentBanner({ renewWebPageviews = false }: { renewWebPageviews
     }
   }
 
-  if (!accountId || (!showUsage && !renewal)) return null;
+  if (!accountId) return null;
+
+  if (renewal) {
+    return (
+      <section
+        aria-labelledby={renewalTitleId}
+        aria-busy={saving}
+        className="fixed right-4 bottom-[max(1rem,var(--sab,0px))] left-4 z-50 ml-auto max-w-md rounded-xl border border-border bg-surface p-5 shadow-xl"
+      >
+        <div className="flex items-start justify-between gap-4">
+          <h2 id={renewalTitleId} className="type-group-heading text-foreground">{translateUi("Web pageview analytics")}</h2>
+          <Button
+            variant="ghost"
+            size="icon"
+            aria-label={translateUi("Dismiss")}
+            onClick={() => setDismissedFor(accountId)}
+          ><X aria-hidden="true" /></Button>
+        </div>
+        <p className="mt-2 type-body text-muted-foreground">{webPageviewDisclosure()}</p>
+        <div className="mt-4 flex justify-end gap-3">
+          <Button variant="outline" disabled={saving} onClick={() => void choose(false)}>{translateUi("No Thanks")}</Button>
+          <Button disabled={saving} aria-label={translateUi("Allow web pageviews")} onClick={() => void choose(true)}>{translateUi("Allow")}</Button>
+        </div>
+      </section>
+    );
+  }
+
+  if (!showUsage) return null;
 
   return (
     <DialogPrimitive.Root open>
@@ -120,14 +150,14 @@ export function ConsentBanner({ renewWebPageviews = false }: { renewWebPageviews
           <div className="mx-auto flex w-full max-w-6xl flex-col gap-4 sm:flex-row sm:items-center sm:justify-between sm:gap-8">
             <div className="min-w-0 space-y-2">
               <DialogPrimitive.Title className="type-group-heading text-foreground">
-                {renewal ? translateUi("Web pageview analytics") : translateUi("Usage analytics")}
+                {translateUi("Usage analytics")}
               </DialogPrimitive.Title>
               <DialogPrimitive.Description className="type-body text-muted-foreground">
-                {renewal ? webPageviewDisclosure() : policy === 2
+                {policy === 2
                   ? translateUi("Optional usage analytics are linked to your account. Allow enables account permission and this browser. Declining withdraws account permission across devices. Each other device still needs its own opt-in, and Do Not Track or Global Privacy Control always disables collection. Optional crash diagnostics include app version and sanitized code locations, without messages or URLs; reports are kept for up to 30 days. Change this in Settings → Privacy.")
                   : translateUi("Optional usage analytics are linked to your account. Allow enables account permission and this browser. Declining withdraws account permission across devices. Each other device still needs its own opt-in, and Do Not Track or Global Privacy Control always disables collection. Change this in Settings → Privacy.")}
               </DialogPrimitive.Description>
-              {!renewal && offerWebPageviews && (
+              {offerWebPageviews && (
                 <div className="mt-3 flex items-start gap-2">
                   <Checkbox
                     id={checkboxId}
@@ -148,12 +178,12 @@ export function ConsentBanner({ renewWebPageviews = false }: { renewWebPageviews
                 variant="outline"
                 disabled={saving}
                 onClick={() => void choose(false)}
-                aria-label={renewal ? undefined : translateUi("Decline telemetry")}
+                aria-label={translateUi("Decline telemetry")}
               >{translateUi("No Thanks")}</Button>
               <Button
                 disabled={saving}
                 onClick={() => void choose(true)}
-                aria-label={renewal ? translateUi("Allow web pageviews") : translateUi("Accept telemetry")}
+                aria-label={translateUi("Accept telemetry")}
               >{translateUi("Allow")}</Button>
             </div>
           </div>

@@ -181,7 +181,9 @@ describe('authenticated relay analytics', () => {
       { name: 'web.page_view', props: { route: 'key', session: offer.token, pageview_revision: 'web-revision' } },
       { name: 'web.page_view', props: { route: 'assistant', session: offer.token, pageview_revision: 'web-revision' } },
     ]);
-    expect(state.api.mock.calls.every(([, options]) => options.referrerPolicy === 'no-referrer')).toBe(true);
+    for (const [, options] of state.api.mock.calls) {
+      expect(options).toMatchObject({ analyticsOnly: true, referrerPolicy: 'no-referrer' });
+    }
   });
 
   it('requires an enabled account and a valid server session offer for pageviews', async () => {

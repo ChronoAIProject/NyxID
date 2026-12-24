@@ -83,9 +83,6 @@ pub(super) async fn ensure_users_indexes(db: &Database) -> mongodb::error::Resul
                 .build(),
         )
         .await?;
-    users
-        .create_index(IndexModel::builder().keys(doc! {"created_at":1}).build())
-        .await?;
     // Social login lookup: find user by (provider, provider_id)
     // Drop old sparse index if it exists (sparse doesn't work with null values from serde)
     ensure_named_index(

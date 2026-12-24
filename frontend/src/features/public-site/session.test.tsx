@@ -90,7 +90,7 @@ it("loads configuration after a cross-tab opt-in on a previously declined page",
     dsn: "configured",
     consent: true,
   })));
-  expect(fetch).toHaveBeenCalledExactlyOnceWith("/api/v1/public/config");
+  expect(fetch).toHaveBeenCalledExactlyOnceWith("/api/v1/public/config", { redirect: "error" });
 });
 
 it("passes the public discovery hint to the existing crash permission gate", async () => {
@@ -101,7 +101,7 @@ it("passes the public discovery hint to the existing crash permission gate", asy
 
   await startPublicSession(publicRouter());
 
-  expect(fetch).toHaveBeenCalledExactlyOnceWith("/api/v1/public/config");
+  expect(fetch).toHaveBeenCalledExactlyOnceWith("/api/v1/public/config", { redirect: "error" });
   expect(runtime.subscribeCrashPermission).toHaveBeenCalledOnce();
   const client = runtime.subscribeCrashPermission.mock.calls[0]![0] as QueryClient;
   expect(client.getQueryData(["public-config"])).toEqual(config);

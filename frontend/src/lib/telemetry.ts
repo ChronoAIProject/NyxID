@@ -110,7 +110,10 @@ function relay(event: UiEvent | WebPageviewRoute): Promise<void> {
   const isPageview = 'route' in event;
   if (isPageview && pendingWebPageviewChoice !== null) return Promise.resolve();
   const order = isPageview ? ++pageviewOrder : undefined;
-  const requestOptions = order === undefined ? {} : { referrerPolicy: 'no-referrer' as const };
+  const requestOptions = {
+    analyticsOnly: true,
+    ...(isPageview && { referrerPolicy: 'no-referrer' as const }),
+  };
   admissions++;
   return (async () => {
     const guard = () => {

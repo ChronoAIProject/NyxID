@@ -40,7 +40,9 @@ export function accountGuard(accountId: string): () => void {
 
 /** Display state only. Event admission must obtain a fresh revision per event. */
 export async function readAnalyticsConsent(accountId: string): Promise<AnalyticsConsent> {
-  const result = await apiClient<AnalyticsConsent>('/users/me/preferences/analytics', { authorityGuard: accountGuard(accountId) });
+  const result = await apiClient<AnalyticsConsent>('/users/me/preferences/analytics', {
+    analyticsOnly: true, authorityGuard: accountGuard(accountId),
+  });
   if (result.account_id !== accountId) throw new Error('Account preference response did not match.');
   return result;
 }
@@ -106,6 +108,8 @@ export async function saveWebPageviewConsent(
   const saved = await apiClient<WebPageviewPreference>('/users/me/preferences/analytics/web-pageviews', {
     method: 'PUT',
     body: { account_id: accountId, enabled, expected_revision: expectedRevision },
+    analyticsOnly: true,
+    signal: AbortSignal.timeout(5_000),
     authorityGuard: intentGuard,
   });
   intentGuard();

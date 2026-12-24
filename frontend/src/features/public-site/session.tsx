@@ -102,7 +102,7 @@ export async function startPublicSession(
     if (!configRequest) {
       configRequest = (async () => {
         try {
-          const response = await fetch("/api/v1/public/config");
+          const response = await fetch("/api/v1/public/config", { redirect: "error" });
           if (response.ok) {
             config = await response.json();
             queryClient.setQueryData(["public-config"], config);

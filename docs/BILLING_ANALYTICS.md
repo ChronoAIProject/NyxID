@@ -88,6 +88,11 @@ report per API process. Contention returns 429 with a retry delay, exceeding
 the owner limit returns 409, and deadline expiry returns 503. There are no account drill-downs or
 identifiers in the response.
 
+The report requires no new index at API startup. On large deployments an
+operator may evaluate an index on `users.created_at` using the query plan and
+normal database change procedures. The same deadline and owner limit apply
+with or without that index.
+
 The report uses the most recent UTC Monday-to-Monday creation cohort with
 14 complete follow-up days for every entrant. It includes currently active
 personal and organization owners, using the model default for legacy documents

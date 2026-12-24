@@ -105,11 +105,11 @@ function Root() {
   const consentRevision = useConsentStore((s) => s.revision);
   const pageviewGeneration = useConsentStore((s) => s.webPageviewGeneration);
 
-  // Share runtime configuration with the rest of the app. A declined local
-  // choice needs no telemetry config lookup until the person opts in.
+  // A declined local choice needs no telemetry config lookup until opt-in.
   const telemetryMightInit = !consentAsked || consentEnabled;
   const { data: publicConfig } = usePublicConfig({
     enabled: telemetryMightInit && !agentKeyLogin,
+    analyticsOnly: true,
   });
 
   useEffect(() => {

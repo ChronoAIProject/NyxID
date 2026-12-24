@@ -96,6 +96,7 @@ See [Browser SSO operations](BROWSER_SSO_OPERATIONS.md) for client setup, enroll
 | `BACKEND_URL` | `http://backend:3001` | Internal HTTP(S) upstream origin, without path/credentials/query/fragment. |
 | `NYXID_PUBLIC_ORIGIN` | `http://localhost:8080` | Trusted public frontend origin. HTTPS enables HSTS; production Compose passes `FRONTEND_URL`. |
 | `NYXID_BROWSER_CONNECT_ORIGINS` | *(empty)* | At most 16 space-separated HTTP(S) origins for custom runtime API destinations (analytics uses the authenticated same-origin relay); matching WS(S) origins are derived. Origin values are validated, never substituted as CSP/nginx fragments. |
+| `NYXID_PUBLIC_PAGE_HITS` | `false` | Set to exactly `true` on the frontend to use the [anonymous hit format](TELEMETRY.md#anonymous-public-page-hits) for qualifying published HTML requests in the existing access log. All values besides `true` retain ordinary access logging for every request. |
 
 See [Production browser policy](BROWSER_SECURITY_POLICY.md) for response-specific
 CSP, supported resources, split credential routing and the production harness.

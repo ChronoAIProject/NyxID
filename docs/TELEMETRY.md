@@ -17,6 +17,11 @@ Web pageviews share that admission, dispatch and erasure path. An eligible cooki
 
 The asynchronous `emit_event` and `track` APIs await admission, which may take up to 250ms. Product handlers do not wait for vendor delivery. Queue overflow and read failures drop optional events; they do not block the product operation or create a persistent analytics backlog.
 
+Pageviews and custom events share the existing durable limit of 32 in-flight
+or uncertain dispatch records per account across API replicas. Uncertain
+records remain until reconciliation. An outage can fill that account's
+limit and prevent both streams from dispatching further events.
+
 Private API CORS permits `X-NyxID-Client`, `X-NyxID-Client-Version`, `X-NyxID-Analytics`, `X-NyxID-Analytics-Account` and `DNT` from configured origins. This support is implemented; these headers classify or narrow requests and never grant account permission. Earlier telemetry rollout observations belong to the [dated planning record](TELEMETRY_CONSENT_FIX.md), not current deployment instructions.
 
 ## Client controls and account isolation
@@ -37,9 +42,17 @@ destination.
 
 Web Settings has independent account and device controls, loading/error state and a permission retry action. Local OFF remains available during server failure. Browser DNT and Global Privacy Control narrow collection. Local choices use separate records per account. Cross-tab synchronization reads current storage without writing it and invalidates pending events even for delayed/out-of-order notifications. A delayed account opt-in response cannot overwrite a newer device choice. A failed local withdrawal remains denied in the current session; Settings reports a persistence failure so the user can retry. Legacy unbound positive preferences are not assigned to a logged-in account.
 
-Web pageview sharing requires a separate affirmative account choice, plus existing account and browser usage permission. Earlier usage grants leave pageview sharing off. The app asks once when an existing opted-in person is eligible. The first usage prompt offers a separate unchecked choice in the same dialog. Settings → Privacy lets people change the pageview choice independently of feedback, mobile or CLI analytics and crash diagnostics. DNT and GPC continue to deny collection. During a save the browser pauses pageviews. If the save fails, the prompt dismisses for the current visit and Settings offers a retry while the browser remains paused.
+Web pageview sharing requires a separate affirmative account choice, plus existing account and browser usage permission. Earlier usage grants leave pageview sharing off. An eligible existing user sees a dismissible notice that leaves focus and other app controls available. Dismissing it for the current visit leaves permission undecided. The first usage prompt offers a separate unchecked choice in the same dialog. Settings → Privacy lets people change the pageview choice independently of feedback, mobile or CLI analytics and crash diagnostics. DNT and GPC continue to deny collection. During a pageview choice save the browser pauses pageviews. The request has a five-second deadline. If it fails, the renewal notice dismisses for the current visit and Settings offers a retry while the browser remains paused.
+
+Automatic web analytics configuration and permission requests, event relays and the dedicated pageview choice write handle failures locally. These requests do not confirm or clear the browser session, open an unrelated consent or billing flow, or follow HTTP redirects. Ordinary product requests retain their error handling.
 
 Once the current route is ready in the app or signed-in public site, the browser attempts one pageview for each eligible pathname visit. Completed Back/Forward navigation and reloads count as visits. Query and fragment changes, rerenders, redirect intermediates and failed or unknown routes do not create pageviews. Authentication, token handoff, approval links, previews and other unlisted paths are excluded. Opting in considers the current eligible view once. Pending auth or configuration does not create a backlog. Rapid completed views use separate bounded permission checks.
+
+Public-route reporting uses the separately consented `$pageview` event. Earlier
+browsers attempted `public_page_view` and `solution_detail_view`, which the dev
+relay did not accept. Accepted custom events keep their existing behavior.
+Use the standardized pathname for public-page and solution breakdowns after
+rollout. The browser sends one eligible view and does not backfill older visits.
 
 The browser keeps one analytics session for the current tab in session storage, with memory-only grouping when that storage is unavailable. The analytics session and last pageview time use server-issued timestamps. A different account, login or consent epoch, logout, withdrawal and regrant, 30 minutes without a pageview, 24 hours total, or a server clock reading more than 30 seconds behind the last observed pageview time starts a new session. Smaller backward differences preserve the session and its latest pageview time. Storage contains a bounded session record and no route history. Cross-tab device preference changes invalidate pending admissions. Device opt-in has a generation stored with the existing per-account choice.
 
@@ -70,22 +83,28 @@ The backend's `telemetry::dispatch_inventory_tests` enumerates direct `track` ca
 
 ## Anonymous public page hits
 
-The production frontend's nginx counts GET requests that serve published HTML
-with status 200 or 304. Labels come from canonical public locations generated
+Set `NYXID_PUBLIC_PAGE_HITS=true` on the frontend to enable nginx public hit
+logging. The default keeps the established operational access format for
+every request. When enabled, nginx counts GET requests that serve published
+HTML with status 200 or 304. Labels come from canonical public locations generated
 from the publication and documentation inventories. Supported locales are
 separate and documentation paths share a label. Legacy or locale redirects
 count only when followed to their final canonical document. HEAD, errors,
 probes, assets, API routes, previews, private routes and unknown routes are
 excluded. A supplied Fetch Metadata destination must be `document`.
 
-For qualifying requests, nginx replaces the operational access record with a
-JSON line containing only `event: nyxid.public_page_hit` and a fixed `page`
+When enabled, qualifying requests produce one JSON line in
+the existing access log containing only
+`event: nyxid.public_page_hit` and a fixed `page`
 label. The hit record contains no browser identifier, IP, referrer, user agent,
 timestamp, request path or query. Other nginx records serve operational and
-security purposes and are outside the hit report. Browsers make no additional
-request for this measurement.
+security purposes and keep the ordinary access format. The opted-in sink
+therefore contains both formats. A qualifying hit does not also produce an
+identifying operational record. Use the report to extract anonymous totals
+from the mixed stream. Browsers make no additional request for this measurement.
 
-Run the report with the label inventory from the serving frontend build:
+Run the report on the access stream for the chosen window with the label
+inventory from the serving frontend build:
 
 ```sh
 docker logs --since 24h <frontend-container> |

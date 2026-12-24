@@ -280,6 +280,29 @@ it("failed discovery does not retry on remount, focus or reconnect", async () =>
 });
 
 
+it("lets an existing user keep using the page and dismiss renewal without choosing", async () => {
+  mocks.webOffered = true;
+  useConsentStore.getState().setConsent(true);
+  mocks.permission = {
+    ...mocks.permission, enabled: true, revision: "usage-existing",
+    web_pageviews: { account_id: owner.id, enabled: false, revision: null },
+  };
+  const action = vi.fn();
+  render(<><button onClick={action}>Continue task</button><ConsentBanner renewWebPageviews /></>,
+    { wrapper: ({ children }) => <QueryClientProvider client={client}>{children}</QueryClientProvider> });
+  const productButton = screen.getByRole("button", { name: "Continue task" });
+  productButton.focus();
+  const renewal = await screen.findByRole("region", { name: "Web pageview analytics" });
+  expect(productButton).toHaveFocus();
+  expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+  await userEvent.click(productButton);
+  expect(action).toHaveBeenCalledOnce();
+  await userEvent.click(screen.getByRole("button", { name: "Dismiss" }));
+  expect(renewal).not.toBeInTheDocument();
+  expect(mocks.api.mock.calls.every(([, options]) => options.method !== "PUT")).toBe(true);
+  expect(useConsentStore.getState()).toMatchObject({ enabled: true, pendingWebPageviewChoice: null });
+});
+
 it.each([false, true])("dismisses renewal after an offline write (allow=%s) and permits a Settings retry", async (enabled) => {
   mocks.webOffered = true;
   useConsentStore.getState().setConsent(true);
@@ -295,12 +318,12 @@ it.each([false, true])("dismisses renewal after an offline write (allow=%s) and 
     return mocks.permission;
   });
   show(true);
-  const renewal = await screen.findByRole("dialog", { name: "Web pageview analytics" });
+  const renewal = await screen.findByRole("region", { name: "Web pageview analytics" });
   expect(renewal).toHaveTextContent("To see which pages people use");
   expect(renewal).toHaveTextContent("linked to your account");
   offline = true;
   await userEvent.click(screen.getByRole("button", { name: enabled ? "Allow web pageviews" : "No Thanks" }));
-  await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+  await waitFor(() => expect(renewal).not.toBeInTheDocument());
   await waitFor(() => expect(client.getQueryState(["analytics-consent", owner.id])?.status).toBe("error"));
   expect(useConsentStore.getState()).toMatchObject({ enabled: true, pendingWebPageviewChoice: enabled });
   expect(mocks.api.mock.calls.filter(([, options]) => options.method === "PUT")).toEqual([
@@ -313,6 +336,33 @@ it.each([false, true])("dismisses renewal after an offline write (allow=%s) and 
   const retry = await saveWebPageviewConsent(owner.id, enabled, null);
   expect(retry).toMatchObject({ enabled, revision: "web-saved" });
   expect(useConsentStore.getState()).toMatchObject({ enabled: true, pendingWebPageviewChoice: null });
+});
+
+it("ends the original usage prompt when an added pageview save times out", async () => {
+  mocks.webOffered = true;
+  const deadline = new AbortController();
+  const timeout = vi.spyOn(AbortSignal, "timeout").mockReturnValue(deadline.signal);
+  const fallback = mocks.api.getMockImplementation()!;
+  mocks.api.mockImplementation(async (path, options) => {
+    if (!path.endsWith("/web-pageviews")) return fallback(path, options);
+    expect(options.signal).toBe(deadline.signal);
+    return new Promise((_, reject) => {
+      options.signal.addEventListener("abort", () => reject(options.signal.reason), { once: true });
+    });
+  });
+  try {
+    show(true);
+    await userEvent.click(screen.getByRole("checkbox", { name: "Allow web pageviews" }));
+    await userEvent.click(screen.getByRole("button", { name: "Accept telemetry" }));
+    expect(timeout).toHaveBeenCalledWith(5_000);
+    expect(screen.getByRole("dialog", { name: "Usage analytics" })).toHaveAttribute("aria-busy", "true");
+    deadline.abort(new DOMException("Timed out", "TimeoutError"));
+    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+    expect(screen.queryByRole("region", { name: "Web pageview analytics" })).not.toBeInTheDocument();
+    expect(useConsentStore.getState()).toMatchObject({ enabled: true, pendingWebPageviewChoice: true });
+  } finally {
+    timeout.mockRestore();
+  }
 });
 
 it.each([false, true])("records the unchecked or checked pageview choice in the first prompt (allow=%s)", async (allow) => {

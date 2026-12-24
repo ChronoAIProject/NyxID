@@ -13,6 +13,7 @@ stops inheriting `add_header` when a child defines one.
 | `BACKEND_URL` | Internal HTTP(S) origin, default `http://backend:3001`; no path, credentials, query or fragment. |
 | `NYXID_PUBLIC_ORIGIN` | Public frontend HTTP(S) origin, default `http://localhost:8080`. HTTPS enables `Strict-Transport-Security: max-age=31536000`. Compose production supplies `FRONTEND_URL`. |
 | `NYXID_BROWSER_CONNECT_ORIGINS` | Up to 16 additional HTTP(S) origins separated by spaces; matching WS(S) origins are derived. Set for custom API origins; analytics uses the same-origin relay. These are destinations, never directive text. |
+| `NYXID_PUBLIC_PAGE_HITS` | Defaults to off. Exactly `true` enables mixed-format access logging with anonymous records for qualifying public documents. |
 | Backend `BASE_URL` | Trusted public backend URL. HTTPS enables backend HSTS; request `Host` and forwarded proto headers never enable it. |
 
 HSTS has neither `includeSubDomains` nor `preload`. A TLS terminator should
@@ -76,9 +77,11 @@ expiration of the HttpOnly session. Failed revocation is reported as an error.
 | Voice / dictation | Self websocket transports, plus explicit deployment WS(S) origins. Microphone allowed only for self; both PCM paths load the shipped self AudioWorklet through `worker-src 'self'`. Voice WebRTC uses negotiated media, which CSP does not turn into an HTTP allowlist. |
 | Standalone credential accept | Backend-packaged HTML, script bytes and release manifest, independently generated strict SRI CSP and `no-referrer`. Both Docker builds use the same Node, npm lockfile, source commit and epoch inputs. Release publication must additionally compare actual shipped manifests (see RELEASE_INTEGRITY.md). |
 
-Successful published HTML requests can produce [minimal anonymous hit
-records](TELEMETRY.md#anonymous-public-page-hits) at nginx. These records have
-no browser egress and are separate from operational access records.
+When operators opt in, successful published HTML requests produce
+[minimal anonymous hit records](TELEMETRY.md#anonymous-public-page-hits) in
+the existing nginx access sink. Those requests generate one record each, and the
+browser makes no additional request. By default nginx keeps the existing
+operational access format for every request.
 
 ## Reproducible production harness
 
@@ -122,6 +125,10 @@ NYXID_PRODUCTION_RESULTS="$NYXID_POLICY_EVIDENCE/browser.json" \
 NYXID_CHROME_EXECUTABLE=/path/to/chrome \
 npm exec playwright test -- --config playwright.production.config.ts
 ```
+
+To test the opt-in format, start the same harness with `--public-page-hits`
+and pass `NYXID_PUBLIC_PAGE_HITS=true` to Playwright. The default test mode
+asserts ordinary access records for the same public requests.
 
 The analytics probe restores an authenticated fixture account, observes its
 pageview and submits real reply feedback through the built UI. It verifies fresh consent admission, the

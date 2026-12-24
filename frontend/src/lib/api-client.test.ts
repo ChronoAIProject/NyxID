@@ -3,9 +3,11 @@ import { apiClient, ApiError, api } from "./api-client";
 import { advanceAuthRevision } from "./auth-revision";
 
 const mockFetch = vi.fn();
-const { mockSetUser } = vi.hoisted(() => ({
+const { mockSetUser, mockOpenExternal } = vi.hoisted(() => ({
   mockSetUser: vi.fn(),
+  mockOpenExternal: vi.fn(),
 }));
+vi.mock("./navigation", () => ({ openExternal: mockOpenExternal }));
 
 vi.mock("@/stores/auth-store", () => ({
   useAuthStore: {
@@ -34,6 +36,7 @@ beforeEach(() => {
   vi.setSystemTime(testClock);
   mockFetch.mockReset();
   mockSetUser.mockReset();
+  mockOpenExternal.mockReset();
 });
 
 afterEach(() => {
@@ -196,6 +199,30 @@ describe("apiClient", () => {
 });
 
 describe("401 auth state handling", () => {
+  it("surfaces an analytics 401 without confirming or changing identity", async () => {
+    mockFetch.mockResolvedValueOnce(jsonResponse({ error: "unauthorized", message: "Unauthorized" }, 401));
+    await expect(apiClient("/users/me/preferences/analytics", { analyticsOnly: true }))
+      .rejects.toMatchObject({ status: 401 });
+    expect(mockFetch).toHaveBeenCalledExactlyOnceWith(
+      "/api/v1/users/me/preferences/analytics",
+      expect.objectContaining({ redirect: "error", credentials: "include" }),
+    );
+    expect(mockSetUser).not.toHaveBeenCalled();
+  });
+
+  it("suppresses consent navigation only for an analytics request", async () => {
+    const consent_url = "https://example.test/consent";
+    const error = { error: "consent_required", consent_url, message: "Consent required" };
+    mockFetch.mockResolvedValueOnce(jsonResponse(error, 403)).mockResolvedValueOnce(jsonResponse(error, 403));
+    await expect(apiClient("/users/me/analytics/events", { method: "POST", analyticsOnly: true }))
+      .rejects.toMatchObject({ status: 403 });
+    await vi.dynamicImportSettled();
+    expect(mockOpenExternal).not.toHaveBeenCalled();
+    await expect(apiClient("/protected")).rejects.toMatchObject({ status: 403 });
+    await vi.dynamicImportSettled();
+    expect(mockOpenExternal).toHaveBeenCalledExactlyOnceWith(consent_url);
+    expect(mockFetch.mock.lastCall?.[1].redirect).toBeUndefined();
+  });
   it("does not let a delayed profile 401 clear a newly confirmed session", async () => {
     let release!: (response: Response) => void;
     mockFetch.mockReturnValueOnce(new Promise<Response>(resolve => { release = resolve; }));

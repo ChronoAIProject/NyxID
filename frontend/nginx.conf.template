@@ -96,8 +96,7 @@ server {
     # Evaluate the cached map on the normalized path before an index redirect.
     set $nyxid_access_path $nyxid_route_label;
     set $nyxid_public_page "";
-    access_log /var/log/nginx/access.log nyxid_frontend if=$nyxid_operational_log;
-    access_log /var/log/nginx/access.log nyxid_public_page_hit if=$nyxid_public_page_hit;
+    @@ACCESS_LOGS@@
     # Request diagnostics come from the formatted access log, which records route labels.
     error_log /dev/null;
 
