@@ -956,6 +956,21 @@ async fn capacity_backoff_only_accumulates_elapsed_refusal_sleep() {
 }
 
 #[tokio::test]
+async fn private_scrapes_reuse_background_counts_without_database_commands() {
+    let jobs = Arc::new(Jobs::new(&test_app_config()));
+    let runtime = Runtime::default();
+    mongo::DbJob::Schedules.scope(async {
+        jobs.mongodb.command(Some("users"), "find", false, Duration::ZERO);
+        let before = mongo::Usage::current();
+        for _ in 0..2 {
+            let text = scrape(&jobs, &runtime).await;
+            assert_eq!(sample(&text, r#"nyxid_background_mongodb_commands_total{worker="schedules",command="find"}"#), 1.0);
+        }
+        assert_eq!(mongo::Usage::current(), before);
+    }).await;
+}
+
+#[tokio::test]
 async fn mongo_admission_excludes_auth_and_forwarding_and_includes_nested_phases() {
     use crate::mw::request_trace::{self, Phase, PhaseTimer};
     let jobs = Jobs::new(&test_app_config());

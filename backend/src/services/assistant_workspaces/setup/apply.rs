@@ -1,6 +1,7 @@
 //! One persisted job per explicit Create. A worker owns one bounded step at
 //! a time. Earlier approvals have neither a job nor a way to acquire one.
 use super::{schema::Kind, *};
+use crate::services::job_health::mongo::DbJob;
 use crate::{
     models::workspace_proposal::{COLLECTION_NAME, Creation, Proposal, Step},
     services::{
@@ -862,7 +863,8 @@ async fn process(state: &AppState, id: Option<&str>) -> Result<()> {
 pub(super) fn kick(state: &AppState, id: &str) {
     let state = state.clone();
     let id = id.to_owned();
-    state.shutdown.clone().spawn_worker(async move {
+    let shutdown = state.shutdown.clone();
+    shutdown.spawn_recurring(DbJob::WorkspaceSetup, async move {
         if let Some(_work) = state.shutdown.background() {
             let _ = Box::pin(process(&state, Some(&id))).await;
         }
@@ -873,7 +875,8 @@ pub(crate) fn spawn(state: AppState) {
     if state.workspaces.is_none() {
         return;
     }
-    state.shutdown.clone().spawn_worker(async move {
+    let shutdown = state.shutdown.clone();
+    shutdown.spawn_recurring(DbJob::WorkspaceSetup, async move {
         let mut timer = tokio::time::interval(Duration::from_secs(15));
         timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         while let Some(_work) = state.shutdown.tick(&mut timer).await {

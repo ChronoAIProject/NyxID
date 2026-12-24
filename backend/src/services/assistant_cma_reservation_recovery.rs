@@ -1,4 +1,5 @@
 //! Bounded, read-only CMA reconciliation independent of owner activity.
+use crate::services::job_health::mongo::DbJob;
 use std::time::Duration;
 
 use futures::TryStreamExt;
@@ -27,7 +28,8 @@ const PAGE_BUDGET: Duration = Duration::from_secs(30);
 const REST_MILLIS: i64 = 300_000;
 
 pub fn spawn_worker(state: AppState) {
-    state.shutdown.clone().spawn_worker(async move {
+    let shutdown = state.shutdown.clone();
+    shutdown.spawn_recurring(DbJob::AssistantMaintenance, async move {
         let mut interval = tokio::time::interval(Duration::from_secs(30));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         while let Some(_work) = state.shutdown.tick(&mut interval).await {

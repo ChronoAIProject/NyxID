@@ -1,5 +1,6 @@
 //! Delivery adapters only; the service owns durable source/claim authorization.
 use super::*;
+use crate::services::job_health::mongo::DbJob;
 use crate::{
     models::channel_turn_preparation::Receipt,
     models::{
@@ -551,7 +552,8 @@ pub(crate) async fn for_turn(state: &AppState, turn: &str) {
 }
 
 pub(crate) fn spawn_sweep(state: AppState) {
-    state.shutdown.clone().spawn_worker(async move {
+    let shutdown = state.shutdown.clone();
+    shutdown.spawn_recurring(DbJob::LateDelivery, async move {
         let mut interval = tokio::time::interval(std::time::Duration::from_secs(15));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {

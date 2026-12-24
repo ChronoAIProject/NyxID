@@ -321,13 +321,20 @@ async fn actual_server_process(scenario: ProcessDrain) {
         );
         assert_eq!(response.headers()["cache-control"], "no-store");
         let text = response.text().await.unwrap();
+        let background = "nyxid_background_mongodb_commands_total";
+        assert!(text.contains(&format!("# TYPE {background} counter")));
+        assert!(
+            text.lines()
+                .any(|line| line.starts_with(background) && line.contains("worker="))
+        );
         // Count the original job-health samples exactly. HTTP and MongoDB command
         // series grow with use, allocator metrics vary by platform, and the
         // product and analytics families are checked separately below.
         assert_eq!(
             text.lines()
                 .filter(|line| !line.starts_with("nyxid_allocator_")
-                    && !line.starts_with("nyxid_mongodb_command"))
+                    && !line.starts_with("nyxid_mongodb_command")
+                    && !line.starts_with(background))
                 .filter(|line| !line.starts_with('#') && !line.starts_with("nyxid_http_"))
                 .filter(|line| {
                     !line.starts_with("nyxid_product_") && !line.starts_with("nyxid_analytics_")

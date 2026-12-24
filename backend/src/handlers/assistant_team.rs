@@ -6,6 +6,7 @@
 //! Every thread is an ordinary conversation, so a server-started turn is the
 //! same detached turn a browser starts, run with the owner's identity and
 //! billed to the owner.
+use crate::services::job_health::mongo::DbJob;
 use axum::{
     Json,
     extract::{Path, Query, State},
@@ -5252,7 +5253,8 @@ const SWEEP_SECS: u64 = 15;
 // Orphan recovery has its own cadence so a slow channel delivery or guest
 // migration in the maintenance loop cannot starve it.
 fn spawn_orphan_turn_sweep(state: AppState) {
-    state.shutdown.clone().spawn_worker(async move {
+    let shutdown = state.shutdown.clone();
+    shutdown.spawn_recurring(DbJob::TurnSweep, async move {
         let job = &state.jobs.turn_sweep;
         let mut interval = tokio::time::interval(Duration::from_secs(SWEEP_SECS));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -5320,7 +5322,8 @@ async fn sweep_orphan_turns(state: &AppState) -> AppResult<()> {
 // Receipt recovery has its own worker so scan failures and slow retained hooks
 // cannot hold the ordinary orphan scheduler or its post-commit hooks.
 fn spawn_completion_handoff_sweep(state: AppState) {
-    state.shutdown.clone().spawn_worker(async move {
+    let shutdown = state.shutdown.clone();
+    shutdown.spawn_recurring(DbJob::TurnSweep, async move {
         let mut interval = tokio::time::interval(Duration::from_secs(SWEEP_SECS));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
@@ -5356,7 +5359,8 @@ pub fn spawn_sweeps(state: AppState) {
     super::nyxbot::execution_delivery::spawn_sweep(state.clone());
     super::assistant_voice::spawn_dispatch(state.clone());
     crate::services::voice::runtime::spawn_recovery(state.clone());
-    state.shutdown.clone().spawn_worker(async move {
+    let shutdown = state.shutdown.clone();
+    shutdown.spawn_recurring(DbJob::AssistantMaintenance, async move {
         let mut guest_defaults = crate::services::org_channel_service::defaults::Sweep::default();
         let mut interval = tokio::time::interval(Duration::from_secs(SWEEP_SECS));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -5467,21 +5471,30 @@ pub fn spawn_sweeps(state: AppState) {
             if state.shutdown.is_draining() {
                 break;
             }
-            if let Err(error) = super::nyxbot::process_watches(&state).await {
+            if let Err(error) = DbJob::Watches
+                .scope(super::nyxbot::process_watches(&state))
+                .await
+            {
                 tracing::debug!(%error, "NyxBot watch sweep deferred");
             }
             // Linked chat apps whose messages stopped reaching their agent.
             if state.shutdown.is_draining() {
                 break;
             }
-            if let Err(error) = super::nyxbot::check_deliveries(&state).await {
+            if let Err(error) = DbJob::ChannelDelivery
+                .scope(super::nyxbot::check_deliveries(&state))
+                .await
+            {
                 tracing::debug!(%error, "NyxBot delivery sweep deferred");
             }
             // Reconcile personal and org bot transports against their linking person's flags.
             if state.shutdown.is_draining() {
                 break;
             }
-            if let Err(error) = super::nyxbot::switch_to_gateway(&state).await {
+            if let Err(error) = DbJob::TransportSwitch
+                .scope(super::nyxbot::switch_to_gateway(&state))
+                .await
+            {
                 tracing::debug!(%error, "NyxBot gateway switch-over deferred");
             }
             if state.shutdown.is_draining() {
@@ -5501,19 +5514,29 @@ pub fn spawn_sweeps(state: AppState) {
                     wake(&state, &row.user_id, &row.id).await;
                 }
             }
-            super::collaboration_group::sweep(&state).await;
+            DbJob::Collaboration
+                .scope(super::collaboration_group::sweep(&state))
+                .await;
             // Group members addressed while busy (or while the pool was full).
             if state.shutdown.is_draining() {
                 break;
             }
-            if let Ok(rows) =
-                crate::services::assistant_group_service::with_pending(&state.db).await
+            if let Ok(rows) = DbJob::GroupRetry
+                .scope(crate::services::assistant_group_service::with_pending(
+                    &state.db,
+                ))
+                .await
             {
                 for group in rows {
                     let Some(_claim) = state.shutdown.background() else {
                         break;
                     };
-                    super::assistant_group::advance_background(&state, &group.user_id, &group.id)
+                    DbJob::GroupRetry
+                        .scope(super::assistant_group::advance_background(
+                            &state,
+                            &group.user_id,
+                            &group.id,
+                        ))
                         .await;
                 }
             }

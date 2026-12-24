@@ -1,5 +1,6 @@
 //! Durable, exact-identity gateway retirement. Never retries channel creation.
 use super::{api_key_mutation_service as transactions, nyxbot_gateway_service as gateway};
+use crate::services::job_health::mongo::DbJob;
 use crate::{
     AppState,
     errors::{AppError, AppResult},
@@ -2574,7 +2575,8 @@ pub(crate) fn spawn_worker(
     state: AppState,
     transport: &'static dyn super::nyxbot_channel_connection_service::ConnectionTransport,
 ) -> tokio::task::JoinHandle<()> {
-    state.shutdown.clone().spawn_worker(async move {
+    let shutdown = state.shutdown.clone();
+    shutdown.spawn_recurring(DbJob::GatewayRelease, async move {
         let mut host_move = super::nyxbot_gateway_host_move::Reconciler::default();
         let mut tick = tokio::time::interval(std::time::Duration::from_secs(30));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);

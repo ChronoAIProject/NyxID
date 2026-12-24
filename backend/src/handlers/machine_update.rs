@@ -1,5 +1,6 @@
 //! Owner-authorized updates and durable reconnect watches. No credentials enter
 //! the setup guidance, tool result, card, audit or update request.
+use crate::services::job_health::mongo::DbJob;
 use crate::{
     AppState,
     errors::{AppError, AppResult},
@@ -492,7 +493,8 @@ pub async fn tool(
 }
 
 pub fn spawn(state: AppState) {
-    state.shutdown.clone().spawn_worker(async move {
+    let shutdown = state.shutdown.clone();
+    shutdown.spawn_recurring(DbJob::MachineUpdate, async move {
         let mut timer = tokio::time::interval(std::time::Duration::from_secs(10));
         loop {
             let Some(_work) = state.shutdown.tick(&mut timer).await else {

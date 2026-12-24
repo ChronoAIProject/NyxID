@@ -3,6 +3,7 @@
 use super::*;
 use crate::models::async_service_operation::AsyncServiceOperation;
 use crate::services::async_service_operation as watches;
+use crate::services::job_health::mongo::DbJob;
 
 pub(super) async fn call(
     state: &AppState,
@@ -541,7 +542,8 @@ pub(crate) async fn drain_cancellations(
 }
 
 pub(crate) fn spawn_sweep(state: AppState) {
-    state.shutdown.clone().spawn_worker(async move {
+    let shutdown = state.shutdown.clone();
+    shutdown.spawn_recurring(DbJob::McpSessions, async move {
         let mut interval = tokio::time::interval(Duration::from_secs(15));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {

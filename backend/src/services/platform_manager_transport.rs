@@ -1051,7 +1051,7 @@ pub(crate) async fn deliver_saved(
 }
 
 pub fn spawn_sweeps(state: AppState, producers: Arc<PlatformManagerProducers>) {
-    crate::services::platform_native_reply_service::spawn_native_worker(async move {
+    let sweep = async move {
         let mut ticks = tokio::time::interval(std::time::Duration::from_secs(15));
         ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut pending = false;
@@ -1132,7 +1132,10 @@ pub fn spawn_sweeps(state: AppState, producers: Arc<PlatformManagerProducers>) {
                 .await,
             );
         }
-    });
+    };
+    crate::services::platform_native_reply_service::spawn_native_worker(
+        crate::services::job_health::mongo::DbJob::PlatformManager.scope(sweep),
+    );
 }
 
 fn recovery_progress(component: &'static str, result: AppResult<RecoveryBatch>) -> bool {

@@ -1,5 +1,7 @@
 //! MongoDB client observations. Only constants below reach the private listener.
+mod background;
 use super::histogram::Histogram;
+pub(crate) use background::{DbJob, inherit};
 use std::{
     cell::Cell,
     fmt::Write,
@@ -139,6 +141,7 @@ pub(crate) struct Metrics {
     commands: [[[OnceLock<Box<Timer>>; 2]; COMMANDS.len()]; COLLECTIONS.len()],
     checkout: [Timer; 2],
     in_use: AtomicUsize,
+    background: background::Background,
     pub(crate) phases: Phases,
 }
 
@@ -155,6 +158,7 @@ impl Metrics {
             .position(|&v| Some(v) == collection)
             .unwrap_or(0);
         let op = COMMANDS.iter().position(|&v| v == name).unwrap_or(0);
+        self.background.command(op);
         self.commands[c][op][failed as usize]
             .get_or_init(Box::default)
             .observe(&MS, duration);
@@ -215,6 +219,7 @@ impl Metrics {
         }
         writeln!(text, "# HELP nyxid_mongodb_connection_checkout_failures_total Failed connection checkouts.\n# TYPE nyxid_mongodb_connection_checkout_failures_total counter\nnyxid_mongodb_connection_checkout_failures_total {failures}").unwrap();
         writeln!(text, "# HELP nyxid_mongodb_connections_in_use Currently checked out connections across pools.\n# TYPE nyxid_mongodb_connections_in_use gauge\nnyxid_mongodb_connections_in_use {}", self.in_use.load(Relaxed)).unwrap();
+        self.background.render(text);
         self.phases.render(text);
     }
 }
@@ -295,3 +300,6 @@ mod tests {
         assert_eq!(Usage::current(), Usage::default());
     }
 }
+
+#[cfg(test)]
+pub(crate) mod page_tests;

@@ -1,5 +1,6 @@
 //! Live machine policy. The editor flag selects defaults for new assignments;
 //! admission and renewal always enforce stored policy, live ACL and local ceilings.
+use crate::services::job_health::mongo::DbJob;
 use crate::{
     errors::{AppError, AppResult},
     models::{
@@ -2027,12 +2028,13 @@ async fn watch_revocations(state: crate::AppState) {
 }
 
 pub fn spawn(state: crate::AppState) {
-    state
-        .shutdown
-        .clone()
-        .spawn_worker(Box::pin(watch_revocations(state.clone())));
+    state.shutdown.clone().spawn_recurring(
+        DbJob::MachineRevocations,
+        Box::pin(watch_revocations(state.clone())),
+    );
     let renewal_state = state.clone();
-    state.shutdown.clone().spawn_worker(async move {
+    let shutdown = state.shutdown.clone();
+    shutdown.spawn_recurring(DbJob::MachineRenewal, async move {
         let mut timer = tokio::time::interval(std::time::Duration::from_secs(RENEW_INTERVAL_SECS));
         timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
@@ -2040,16 +2042,19 @@ pub fn spawn(state: crate::AppState) {
             if Box::pin(renew_leases(&renewal_state)).await.is_err() {
                 tracing::warn!("Machine authority renewal deferred; offline grace remains bounded");
             }
-            if Box::pin(super::machine_external_service::maintenance(&renewal_state))
-                .await
-                .is_err()
+            if Box::pin(
+                DbJob::ExternalLeases
+                    .scope(super::machine_external_service::maintenance(&renewal_state)),
+            )
+            .await
+            .is_err()
             {
                 tracing::warn!("External machine maintenance deferred; authority remains bounded");
             }
         }
     });
     let migration_state = state.clone();
-    state.shutdown.clone().spawn_worker(async move {
+    shutdown.spawn_recurring(DbJob::MachineMigration, async move {
         let mut timer = tokio::time::interval(std::time::Duration::from_secs(10));
         loop {
             let Some(_work) = migration_state.shutdown.tick(&mut timer).await else {
@@ -2059,7 +2064,7 @@ pub fn spawn(state: crate::AppState) {
         }
     });
     let source_state = state.clone();
-    state.shutdown.clone().spawn_worker(async move {
+    shutdown.spawn_recurring(DbJob::ExternalSources, async move {
         let mut cursor = None;
         let mut timer = tokio::time::interval(std::time::Duration::from_secs(10));
         timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -2077,7 +2082,7 @@ pub fn spawn(state: crate::AppState) {
             }
         }
     });
-    state.shutdown.clone().spawn_worker(async move {
+    shutdown.spawn_recurring(DbJob::MachineRevocations, async move {
         let mut interval = tokio::time::interval(std::time::Duration::from_secs(1));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {

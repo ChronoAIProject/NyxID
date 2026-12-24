@@ -3,6 +3,7 @@
 //! This phase deliberately stops at encrypted pending proposals. Review,
 //! Ornn publication and B2 pinning are PR-2. Every entry point is gated by
 //! `assistant:agent-learning`; absent rows and disabled owners are inert.
+use crate::services::job_health::mongo::DbJob;
 use std::{sync::LazyLock, time::Duration};
 
 use chrono::{Duration as ChronoDuration, Utc};
@@ -1540,7 +1541,8 @@ async fn tick(state: &AppState) -> AppResult<()> {
 }
 
 pub fn spawn(state: AppState) {
-    state.shutdown.clone().spawn_worker(async move {
+    let shutdown = state.shutdown.clone();
+    shutdown.spawn_recurring(DbJob::Learning, async move {
         let mut interval = tokio::time::interval(Duration::from_secs(60));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {

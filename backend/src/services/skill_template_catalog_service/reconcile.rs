@@ -2,6 +2,7 @@ use super::{
     projection,
     reader::{PublicCatalogOrnnReader, ReadFailure, ReadResult},
 };
+use crate::services::job_health::mongo::DbJob;
 use crate::{
     errors::{AppError, AppResult},
     models::skill_template_catalog::*,
@@ -329,7 +330,7 @@ pub async fn bring_forward(db: &Database, slug: &str) -> AppResult<()> {
 
 pub fn spawn_worker(db: Database) {
     let runtime = shutdown::process();
-    runtime.clone().spawn_worker(async move {
+    runtime.clone().spawn_recurring(DbJob::Catalog, async move {
         let mut interval = tokio::time::interval_at(
             tokio::time::Instant::now() + StdDuration::from_secs(30),
             StdDuration::from_secs(300),

@@ -78,6 +78,7 @@ fn scan(stream: TokenStream, file: &str, function: &str, found: &mut Inventory) 
             | "spawn_on"
             | "spawn_local_on"
             | "on_upgrade"
+            | "spawn_recurring"
             | "spawn_worker"
             | "spawn_cleanup"
             | "spawn_joined"
@@ -1104,7 +1105,7 @@ const ALLOWLIST: &[(&str, &str, &str, usize, &str)] = &[
     (
         "services/skill_template_catalog_service/reconcile.rs",
         "spawn_worker",
-        "method::spawn_worker",
+        "method::spawn_recurring",
         1,
         "runtime is shutdown::process(); each tick retains Work through leased reconciliation and stops taking work during drain.",
     ),

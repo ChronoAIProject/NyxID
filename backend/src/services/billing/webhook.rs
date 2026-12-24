@@ -3,6 +3,7 @@ use crate::errors::{AppError, AppResult};
 use crate::models::billing_wallet::{BillingWallet, COLLECTION_NAME as BILLING_WALLET};
 use crate::models::credits::Credits;
 use crate::models::usage_meter::COLLECTION_NAME as USAGE_METER;
+use crate::services::job_health::mongo::DbJob;
 use chrono::Utc;
 use mongodb::bson::{self, Bson, doc};
 use serde_json::Value;
@@ -274,7 +275,7 @@ pub fn spawn_refresh_worker(db: mongodb::Database, lago: Option<std::sync::Arc<d
     let Some(lago) = lago else {
         return;
     };
-    crate::services::shutdown::process().spawn_worker(async move {
+    crate::services::shutdown::process().spawn_recurring(DbJob::WalletRefresh, async move {
         let mut interval = tokio::time::interval(std::time::Duration::from_secs(1));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {

@@ -608,7 +608,12 @@ erasure fence, `BILLING_ENABLED`, provider configuration, personal billing rollo
 and exact-accounting cutover. Organizations and service accounts are not automatic
 targets. Disabled-rollout rows leave the active due queue; provider coordination
 checkpoints remain intact. Discovery/login re-enrolls later enablement, and
-disabled logins skip enqueue transactions. Discovery skips already queued owners.
+disabled logins skip enqueue transactions. Discovery reads existing wallet and
+setup owner keys by page and checks personal rollout and erasure candidates
+only for owners missing both. Each selected person is checked again before
+enqueue. The checkpoint follows the source page, including skipped owners.
+If candidate selection fails, the worker checks every owner individually,
+records individual failures and advances normally. Due setups still run.
 Eligible failures retain safe categories and retry with exponential delay from 5 to 300 seconds. No arbitrary retry cutoff
 can discard an uncertain provider effect. Lease loss/drain stops at owner boundaries;
 the current ensure protocol keeps its financial lease and checkpoint safeguards.

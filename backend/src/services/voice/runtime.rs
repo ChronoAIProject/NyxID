@@ -7,6 +7,7 @@ use super::{
     transport::{self, Close, Input, Transport, Usage},
 };
 use crate::errors::voice_start::Stage;
+use crate::services::job_health::mongo::DbJob;
 use crate::{
     AppState,
     errors::{AppError, AppResult},
@@ -1599,21 +1600,26 @@ async fn task_updates(
 }
 
 pub fn spawn_recovery(state: AppState) {
-    state.shutdown.clone().spawn_worker(Box::pin(async move {
-        let mut tick = tokio::time::interval(std::time::Duration::from_secs(5));
-        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        loop {
-            let Some(_work) = state.shutdown.tick(&mut tick).await else {
-                break;
-            };
-            if Box::pin(recover(&state)).await.is_err() {
-                tracing::warn!("Voice recovery deferred");
+    state.shutdown.clone().spawn_recurring(
+        DbJob::Voice,
+        Box::pin(async move {
+            let mut tick = tokio::time::interval(std::time::Duration::from_secs(5));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                let Some(_work) = state.shutdown.tick(&mut tick).await else {
+                    break;
+                };
+                if Box::pin(recover(&state)).await.is_err() {
+                    tracing::warn!("Voice recovery deferred");
+                }
+                if !state.shutdown.is_draining()
+                    && Box::pin(notify_completed(&state)).await.is_err()
+                {
+                    tracing::warn!("Voice completion notification deferred");
+                }
             }
-            if !state.shutdown.is_draining() && Box::pin(notify_completed(&state)).await.is_err() {
-                tracing::warn!("Voice completion notification deferred");
-            }
-        }
-    }));
+        }),
+    );
 }
 
 /// WebRTC has no documented REST close endpoint. Retry sideband closure under

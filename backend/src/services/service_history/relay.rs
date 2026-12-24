@@ -1,3 +1,4 @@
+use crate::services::job_health::mongo::DbJob;
 use bson::doc;
 use chrono::Utc;
 use futures::TryStreamExt;
@@ -132,7 +133,7 @@ pub fn mirror_matches(event: &ServiceChangeEvent, stored: &AuditLog) -> bool {
 }
 
 pub fn start(db: Database) {
-    crate::services::shutdown::process().spawn_worker(async move {
+    crate::services::shutdown::process().spawn_recurring(DbJob::SecurityMaintenance, async move {
         let mut interval = tokio::time::interval(std::time::Duration::from_secs(10));
         loop {
             let Some(_work) = crate::services::shutdown::process()
