@@ -379,6 +379,7 @@ async fn first_read_after_allow(echo_id: bool) {
     assert_eq!(claims["org_id"], f.org);
     assert_eq!(claims["api_key_id"], resumed.credential_api_key_id);
     assert_eq!(claims["agent_id"], resumed.agent_id.as_deref().unwrap());
+    crate::client_contract::assert_matches("/identity/agent", &claims);
     let replay = member_read(&f, &conversation, retry, true).await;
     assert_eq!(replay["code"], "acknowledgement_used", "{replay}");
     finish_member_turn(&f, &resumed).await;

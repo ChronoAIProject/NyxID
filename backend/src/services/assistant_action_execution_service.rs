@@ -193,7 +193,7 @@ async fn validate_personal_service_ids(
     Ok(())
 }
 
-fn duplicate_key(error: &mongodb::error::Error) -> bool {
+pub(super) fn duplicate_key(error: &mongodb::error::Error) -> bool {
     matches!(
         error.kind.as_ref(),
         mongodb::error::ErrorKind::Write(mongodb::error::WriteFailure::WriteError(write_error))

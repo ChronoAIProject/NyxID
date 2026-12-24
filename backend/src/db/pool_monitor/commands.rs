@@ -48,9 +48,11 @@ impl Active {
         self.0.remove(&socket);
     }
 
-    fn finish(&mut self, socket: u32, request: i32) {
-        if self.0.get(&socket).is_some_and(|c| c.request == request) {
-            self.release(socket);
+    fn finish(&mut self, socket: u32, request: i32) -> Option<Command> {
+        if self.0.get(&socket)?.request == request {
+            self.0.remove(&socket)
+        } else {
+            None
         }
     }
 
@@ -110,20 +112,26 @@ pub(super) fn install(options: &mut ClientOptions, monitor: Monitor, max: u32) {
     // MongoDB treats zero as unlimited. Still bound diagnostic storage.
     let max = if max == 0 { 1024 } else { max as usize };
     options.command_event_handler = Some(EventHandler::callback(move |event| {
-        let (connection, request, command) = match event {
+        let (connection, request, name, duration, failed) = match event {
             CommandEvent::Started(e) => {
                 let collection = collection(&e);
-                (
-                    e.connection,
-                    e.request_id,
-                    Some(Command {
-                        request: e.request_id,
-                        start: Instant::now(),
-                        name: e.command_name,
-                        db: e.db,
-                        collection,
-                    }),
-                )
+                let mut pools = monitor.pools.lock().unwrap_or_else(|e| e.into_inner());
+                pools
+                    .entry(e.connection.address)
+                    .or_default()
+                    .commands
+                    .start(
+                        e.connection.id,
+                        Command {
+                            request: e.request_id,
+                            start: Instant::now(),
+                            name: e.command_name,
+                            db: e.db,
+                            collection,
+                        },
+                        max,
+                    );
+                return;
             }
             CommandEvent::Succeeded(e) => {
                 monitor.completed();
@@ -135,7 +143,13 @@ pub(super) fn install(options: &mut ClientOptions, monitor: Monitor, max: u32) {
                     &e.connection.address,
                     e.request_id,
                 );
-                (e.connection, e.request_id, None)
+                (
+                    e.connection,
+                    e.request_id,
+                    e.command_name,
+                    e.duration,
+                    false,
+                )
             }
             CommandEvent::Failed(e) => {
                 warn_slow_command(
@@ -146,20 +160,22 @@ pub(super) fn install(options: &mut ClientOptions, monitor: Monitor, max: u32) {
                     &e.connection.address,
                     e.request_id,
                 );
-                (e.connection, e.request_id, None)
+                (e.connection, e.request_id, e.command_name, e.duration, true)
             }
             _ => return,
         };
-        let mut pools = monitor.pools.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(command) = command {
-            pools.entry(connection.address).or_default().commands.start(
-                connection.id,
-                command,
-                max,
-            );
-        } else if let Some(pool) = pools.get_mut(&connection.address) {
-            pool.commands.finish(connection.id, request);
-        }
+        let command = monitor
+            .pools
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_mut(&connection.address)
+            .and_then(|pool| pool.commands.finish(connection.id, request));
+        monitor.metrics.command(
+            command.as_ref().and_then(|c| c.collection.as_deref()),
+            &name,
+            failed,
+            duration,
+        );
     }));
 }
 

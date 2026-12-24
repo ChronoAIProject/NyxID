@@ -845,6 +845,8 @@ pub(crate) const ALLOWED_RESPONSE_HEADERS: &[&str] = &[
     "location",
     "operation-location",
     "content-location",
+    // Names an event stream, so that its reader can acknowledge what it got.
+    "stream-id",
 ];
 
 #[derive(Clone)]

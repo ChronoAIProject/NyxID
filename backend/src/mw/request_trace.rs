@@ -13,6 +13,7 @@ use axum::{
 use hyper::body::Body as _;
 use tokio::time::Instant;
 
+use crate::services::job_health::{Jobs, mongo};
 use crate::slow_log::WarningLimiter;
 
 pub(crate) const MAX_SERVICE_BYTES: usize = 100;
@@ -51,17 +52,23 @@ pub(super) static SLOW_REQUESTS: SlowRequestLog = SlowRequestLog::new(Duration::
 
 #[derive(Default)]
 struct Phases {
+    exchange_start: Cell<mongo::Usage>,
     per_ip: Cell<Option<Duration>>,
     global: Cell<Option<Duration>>,
     flag_read: Cell<Option<Duration>>,
     authentication: Cell<Option<Duration>>,
     connection_resolution: Cell<Option<Duration>>,
+    connection_resolution_db: Cell<mongo::Usage>,
     credential_load: Cell<Option<Duration>>,
     execution_permission: Cell<Option<Duration>>,
     assistant_admission: Cell<Option<Duration>>,
+    assistant_admission_db: Cell<mongo::Usage>,
     billing_admission: Cell<Option<Duration>>,
+    billing_admission_db: Cell<mongo::Usage>,
     funding_transaction: Cell<Option<Duration>>,
+    funding_transaction_db: Cell<mongo::Usage>,
     assistant_revalidation: Cell<Option<Duration>>,
+    assistant_revalidation_db: Cell<mongo::Usage>,
 }
 
 tokio::task_local! {
@@ -102,6 +109,7 @@ impl Phase {
 }
 
 pub(crate) struct PhaseTimer {
+    db_start: mongo::Usage,
     phase: Option<Phase>,
     start: Instant,
 }
@@ -110,6 +118,7 @@ impl PhaseTimer {
     pub(crate) fn start(phase: Phase) -> Self {
         Self {
             phase: Some(phase),
+            db_start: mongo::Usage::current(),
             start: Instant::now(),
         }
     }
@@ -125,20 +134,39 @@ impl PhaseTimer {
             return;
         };
         let _ = PHASES.try_with(|phases| {
-            let total = match phase {
-                Phase::PerIp => &phases.per_ip,
-                Phase::Global => &phases.global,
-                Phase::FlagRead => &phases.flag_read,
-                Phase::Authentication => &phases.authentication,
-                Phase::ConnectionResolution => &phases.connection_resolution,
-                Phase::CredentialLoad => &phases.credential_load,
-                Phase::ExecutionPermission => &phases.execution_permission,
-                Phase::AssistantAdmission => &phases.assistant_admission,
-                Phase::BillingAdmission => &phases.billing_admission,
-                Phase::FundingTransaction => &phases.funding_transaction,
-                Phase::AssistantRevalidation => &phases.assistant_revalidation,
+            let (total, database) = match phase {
+                Phase::PerIp => (&phases.per_ip, None),
+                Phase::Global => (&phases.global, None),
+                Phase::FlagRead => (&phases.flag_read, None),
+                Phase::Authentication => (&phases.authentication, None),
+                Phase::ConnectionResolution => (
+                    &phases.connection_resolution,
+                    Some(&phases.connection_resolution_db),
+                ),
+                Phase::CredentialLoad => (&phases.credential_load, None),
+                Phase::ExecutionPermission => (&phases.execution_permission, None),
+                Phase::AssistantAdmission => (
+                    &phases.assistant_admission,
+                    Some(&phases.assistant_admission_db),
+                ),
+                Phase::BillingAdmission => (
+                    &phases.billing_admission,
+                    Some(&phases.billing_admission_db),
+                ),
+                Phase::FundingTransaction => (
+                    &phases.funding_transaction,
+                    Some(&phases.funding_transaction_db),
+                ),
+                Phase::AssistantRevalidation => (
+                    &phases.assistant_revalidation,
+                    Some(&phases.assistant_revalidation_db),
+                ),
             };
             total.set(Some(total.get().unwrap_or_default() + elapsed));
+            let Some(target) = database else { return };
+            let mut usage = target.get();
+            usage.add(self.db_start.since());
+            target.set(usage);
         });
     }
 }
@@ -152,22 +180,63 @@ impl Drop for PhaseTimer {
     }
 }
 
-pub(crate) async fn proxy_phases<F: Future>(request: F) -> F::Output {
-    PHASES.scope(Phases::default(), request).await
+pub(crate) fn proxy_phases<F: Future>(request: F) -> impl Future<Output = F::Output> {
+    mongo::scope(PHASES.scope(Phases::default(), request))
+}
+
+pub(crate) fn start_exchange() -> std::time::Instant {
+    let _ = PHASES.try_with(|p| p.exchange_start.set(mongo::Usage::current()));
+    std::time::Instant::now()
+}
+
+/// Freeze before forwarding. Only successful direct model SSE responses
+/// publish this sample, after the headers reveal status and stream type.
+pub(crate) fn admission_usage() -> Option<mongo::Usage> {
+    PHASES.try_with(|p| p.exchange_start.get().since()).ok()
 }
 
 /// Keep missing phases out of distributions. The diagnostic log deliberately
 /// rounds to milliseconds and reports zero for skipped phases.
-pub(crate) fn observe_model_admission(metrics: &crate::services::job_health::assistant::Assistant) {
+pub(crate) fn observe_model_admission(jobs: &Jobs, admission: Option<mongo::Usage>) {
+    let metrics = &jobs.assistant;
+    let db = &jobs.mongodb.phases;
     let _ = PHASES.try_with(|p| {
-        for (phase, timer) in [
-            (&p.assistant_admission, &metrics.assistant_check),
-            (&p.billing_admission, &metrics.billing_admission),
-            (&p.funding_transaction, &metrics.funding_transaction),
-            (&p.assistant_revalidation, &metrics.assistant_revalidation),
+        if let Some(usage) = admission {
+            db.model_admission.observe(usage);
+        }
+        if p.connection_resolution.get().is_some() {
+            db.connection_resolution
+                .observe(p.connection_resolution_db.get());
+        }
+        for (phase, timer, usage, db_timer) in [
+            (
+                &p.assistant_admission,
+                &metrics.assistant_check,
+                &p.assistant_admission_db,
+                &db.assistant_check,
+            ),
+            (
+                &p.billing_admission,
+                &metrics.billing_admission,
+                &p.billing_admission_db,
+                &db.billing_admission,
+            ),
+            (
+                &p.funding_transaction,
+                &metrics.funding_transaction,
+                &p.funding_transaction_db,
+                &db.funding_transaction,
+            ),
+            (
+                &p.assistant_revalidation,
+                &metrics.assistant_revalidation,
+                &p.assistant_revalidation_db,
+                &db.assistant_revalidation,
+            ),
         ] {
             if let Some(elapsed) = phase.get() {
                 timer.observe(elapsed);
+                db_timer.observe(usage.get());
             }
         }
     });

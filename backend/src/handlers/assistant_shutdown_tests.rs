@@ -321,14 +321,15 @@ async fn actual_server_process(scenario: ProcessDrain) {
         );
         assert_eq!(response.headers()["cache-control"], "no-store");
         let text = response.text().await.unwrap();
-        // HTTP request series grow with each route the process has served, and only some
+        // HTTP and MongoDB command series grow with use, and only some
         // platforms report the allocator.
         assert_eq!(
             text.lines()
-                .filter(|line| !line.starts_with("nyxid_allocator_"))
+                .filter(|line| !line.starts_with("nyxid_allocator_")
+                    && !line.starts_with("nyxid_mongodb_command"))
                 .filter(|line| !line.starts_with('#') && !line.starts_with("nyxid_http_"))
                 .count(),
-            58 + 20 * 20
+            58 + 20 * 20 + 2 * 16 + 2 + 8 * (14 + 16)
         );
         for family in [
             "requests_in_flight",

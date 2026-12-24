@@ -15,6 +15,15 @@ and consent are independent requirements. Ordinary turns use the existing
 personal feature snapshot. Reading a conversation without workspace markers adds
 no database commands.
 
+Every other workspace flag takes its default from `assistant:guild`, person by
+person. Whoever has that flag also has the workspace page and setup in chat,
+and gets later parts without another switch. A global, organization or personal
+override of one of these flags wins over that default, so a global off still
+turns one part off for everyone without an override of their own. Add a new
+workspace flag to `FOLLOWED_FLAGS` in `feature_flag_service.rs`. A test
+enforces this. A followed flag never replaces the readiness or configuration
+that a part needs.
+
 [Readiness](../SECURITY_ROLLOUT_READINESS.md) advertises `assistant:guild-v1`
 for personal registration and doing assigned work, including receiving input
 for the assigned worker. Every supporting replica enforces the stored markers
@@ -37,8 +46,8 @@ runs and receipts, retire dedicated threads and revoke their keys.
 
 ## Assistant Workspaces
 
-The personal flag `assistant:workspaces` defaults off and follows the usual
-personal overrides. [Configuration](../ENV.md#workspaces) and a live first-party
+The personal flag `assistant:workspaces` follows
+[`assistant:guild`](#availability) and the usual personal overrides. [Configuration](../ENV.md#workspaces) and a live first-party
 human session are required for the page. For the directory alone the
 configured service account calls `findWorkspaces` with the session subject
 and active organization IDs read from the primary, up to 100 per call.
@@ -93,7 +102,8 @@ Each page makes one request. There is no privileged retry.
 - `usage` calls `getUsage` with `by` (workspace, root, department or agent)
   and inclusive UTC dates `from` and `to` spanning at most 92 days. Each
   breakdown is independent. A missing amount is private. Runs of unknown
-  cost and the start of counting qualify the reported spend.
+  cost qualify the reported spend, and so does a start of counting that is
+  later than both the first date and the workspace's creation.
 - `period_use` calls `getPeriodUse` for the workspace and deployment,
   optionally including one `department`. Current rolling run and spend
   meters include their duration, ceiling, visible use and remaining room,
@@ -156,12 +166,17 @@ A routing answer names an individual agent. No assignment accepts a person ID.
 
 ### Workspace setup in chat
 
-The personal flag `assistant:workspace-setup` defaults off. It requires
+The personal flag `assistant:workspace-setup` follows
+[`assistant:guild`](#availability). It requires
 Workspaces configuration, the personal Workspaces and NyxAgent flags, and
 [serving readiness](../SECURITY_ROLLOUT_READINESS.md) for proposal writes.
 Deploy readers first. Disable writers and drain proposals before downgrading.
 The private [NyxBot tools](09-nyxbot-orchestrator.md#7-native-tools) can
-read inventory and stage a new workspace. Only a live first-party human
+read inventory and stage a new workspace. They work in a live turn that the
+owner started with their own message. With
+[execution permissions](../EXECUTION_PERMISSIONS.md) on, that includes a turn
+whose task is the owner's private message. A task from a channel, a group or
+an invocation is refused. Only a live first-party human
 session for the owner can confirm or approve. These decisions create no
 workspace, agent, grant, department, share or goal.
 
@@ -280,6 +295,14 @@ ordinary overflow cannot evict them. A return uses a dedicated `Event`
 admission. Only the W19 events below permit a continuation.
 
 ## Personal sharing and consent
+
+The [sharing address](../API.md#open-the-sharing-choice-from-another-product)
+conveys no authority. The return check requires a live first-party person
+but is independent of workspace configuration, membership and personal
+flags. It reads only the local client registration. The OAuth redirect
+policy applies, with an additional exact string match even for public
+clients and loopback ports. It mints no token and contacts no destination.
+Older replicas without the read leave sharing usable without a return link.
 
 Only a first-party person may share their own NyxBot or live personal
 specialist with one workspace. Sharing starts off. The registration uses

@@ -1889,3 +1889,158 @@ async fn activity_rejects_unbounded_or_cross_view_queries_before_sending() {
     assert!(server.received_requests().await.unwrap().is_empty());
     state.db.drop().await.unwrap();
 }
+
+async fn check_return(app: &Router, token: &str, pair: Value) -> Response {
+    app.clone()
+        .oneshot(
+            Request::post("/api/v1/assistant/nyxagent/workspaces/share-return")
+                .header("authorization", format!("Bearer {token}"))
+                .header("content-type", "application/json")
+                .body(Body::from(pair.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn share_return_requires_exact_active_registration_even_for_public_clients() {
+    let (mut state, auth) = fixture("https://unused.invalid").await;
+    flag(&state, &auth, false).await;
+    state.workspaces = None;
+    let tokens = token_service::create_session_and_issue_tokens(
+        &state.db,
+        &state.config,
+        &state.jwt_keys,
+        &auth.user_id.to_string(),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    let token = &tokens.access_token;
+    let clients = state
+        .db
+        .collection::<bson::Document>(crate::models::oauth_client::COLLECTION_NAME);
+    let exact = "https://product.example/back?next=%2Fjobs&tab=a+b";
+    let local = "http://127.0.0.1:9000/back";
+    let native = "com.example.client:/back";
+    client(&state, "app").await.unwrap();
+    client(&state, "other").await.unwrap();
+    // Include legacy unsafe registrations to exercise the execution-time policy.
+    clients
+        .update_one(
+            doc! {"_id":"app"},
+            doc! {"$set":{
+                "client_type":"public","client_name":"<b>Studio</b>",
+                "redirect_uris":[exact,local,native,"javascript:alert(1)","//product.example/back"]
+            }},
+        )
+        .await
+        .unwrap();
+    let app = crate::routes::build_router_with_state(state.clone())
+        .1
+        .with_state(state.clone());
+    let pair = |id: &str, address: &str| json!({"client_id":id,"return_to":address});
+    for address in [exact, local, native] {
+        let response = check_return(&app, token, pair("app", address)).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()["cache-control"], "no-store");
+        assert_eq!(response.headers()["referrer-policy"], "no-referrer");
+        assert_eq!(
+            body(response).await,
+            json!({"client_name":"<b>Studio</b>", "return_to":address})
+        );
+    }
+    for invalid in [
+        pair("missing", exact),
+        pair("other", exact),
+        pair("app", "https://example.com/cb"),
+        pair("app", "http://127.0.0.1:9001/back"),
+        pair("app", "http://127.0.0.1:9000/another"),
+        pair("app", "http://127.0.0.1:9000/back?added=1"),
+        pair("app", "com.example.client:/another"),
+        pair("app", "https://product.example/back?next=%2fjobs&tab=a+b"),
+        pair("app", "javascript:alert(1)"),
+        pair("app", "//product.example/back"),
+        json!({"client_id":"app"}),
+        json!({"return_to":exact}),
+        Value::Null,
+    ] {
+        let response = check_return(&app, token, invalid).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(body(response).await, Value::Null);
+    }
+    clients
+        .update_one(doc! {"_id":"app"}, doc! {"$set":{"is_active":false}})
+        .await
+        .unwrap();
+    let response = check_return(&app, token, pair("app", exact)).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(body(response).await, Value::Null);
+}
+
+#[tokio::test]
+async fn share_return_rejects_oauth_and_limits_the_person_across_clients() {
+    let (state, auth) = fixture("https://unused.invalid").await;
+    let app = crate::routes::build_router_with_state(state.clone())
+        .1
+        .with_state(state.clone());
+    client(&state, "app").await.unwrap();
+    let oauth = jwt::generate_oauth_access_token(
+        &state.jwt_keys,
+        &state.config,
+        &auth.user_id,
+        "openid",
+        None,
+        None,
+        None,
+        None,
+        None,
+        "app",
+    )
+    .unwrap();
+    let pair = json!({"client_id":"app","return_to":"https://example.com/cb"});
+    let response = check_return(&app, &oauth, pair.clone()).await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        body(response).await["details"]["credential_type"],
+        "oauth_client"
+    );
+
+    let tokens = token_service::create_session_and_issue_tokens(
+        &state.db,
+        &state.config,
+        &state.jwt_keys,
+        &auth.user_id.to_string(),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    for _ in 0..30 {
+        assert_eq!(
+            check_return(&app, &tokens.access_token, Value::Null)
+                .await
+                .status(),
+            StatusCode::OK
+        );
+    }
+    assert_eq!(
+        check_return(&app, &tokens.access_token, pair)
+            .await
+            .status(),
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    let other = login(&state, false).await;
+    let person = Person::authenticated(&other).unwrap();
+    assert!(share_return(&state, person, None).await.is_ok());
+    let ended = Person {
+        sid: Uuid::new_v4(),
+        ..person
+    };
+    assert!(matches!(
+        share_return(&state, ended, None).await,
+        Err(operations::Error::Refused)
+    ));
+}

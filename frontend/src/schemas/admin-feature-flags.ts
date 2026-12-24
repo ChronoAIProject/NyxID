@@ -68,6 +68,8 @@ export const adminFeatureFlagSchema = z.object({
   metadata_updated_at: z.string().nullable(),
   metadata_updated_by: z.string().nullable(),
   default_enabled: z.boolean(),
+  /** The flag that decides the default of this one, person by person. */
+  follows: z.string().optional(),
   created_by: z.string().nullable().optional(),
   can_edit: z.boolean().optional(),
   global_override: z.boolean().nullable(),

@@ -120,6 +120,9 @@ pub struct AdminFeatureFlagItem {
     pub metadata_updated_at: Option<String>,
     pub metadata_updated_by: Option<String>,
     pub default_enabled: bool,
+    /// The flag that decides the default of this one, person by person.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub follows: Option<String>,
     pub created_by: Option<String>,
     pub can_edit: bool,
     pub global_override: Option<bool>,
@@ -507,6 +510,12 @@ pub async fn list_feature_flags(
             metadata_updated_at: meta.map(|row| row.updated_at.to_rfc3339()),
             metadata_updated_by: meta.map(|row| row.updated_by.clone()),
             default_enabled: def.default_enabled,
+            follows: def
+                .id
+                .is_none()
+                .then(|| feature_flag_service::followed_flag(&def.key))
+                .flatten()
+                .map(str::to_owned),
             created_by: def.created_by.clone(),
             can_edit: access.manage_all
                 || (access.manage_own && def.created_by.as_deref() == Some(actor.as_str())),
