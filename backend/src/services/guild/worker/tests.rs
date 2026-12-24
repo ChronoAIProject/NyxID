@@ -473,6 +473,7 @@ impl Engine for Driver {
         start.conversation_id = row.conversation_id.clone();
         start.agent_id = Some(row.agent_id.clone());
         self.reports.lock().unwrap().push(text.clone());
+        start.note = claim.decision.clone();
         start.title = Some("Workspace task".into());
         start.text = text;
         start.guild = Some(crate::services::guild::Start::Worker(claim));

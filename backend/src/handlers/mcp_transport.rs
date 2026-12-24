@@ -3569,6 +3569,10 @@ async fn handle_tools_call_inner(
         .await
         {
             Ok(value) => Some(value),
+            // The agent has to read why, and which card an approved call needs.
+            Err(crate::errors::AppError::Conflict(text)) => {
+                return tool_result(request.id.clone(), &text, true);
+            }
             Err(error) => return app_error_to_rpc(request.id.clone(), &error),
         }
     } else {

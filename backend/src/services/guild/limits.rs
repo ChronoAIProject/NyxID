@@ -39,6 +39,8 @@ pub(super) const METER_GRACE: std::time::Duration = std::time::Duration::from_se
 pub(super) const MAX_PENDING: usize = 200;
 pub(super) const CAPACITY_WAIT_SECONDS: i64 = 60;
 pub(super) const MAX_INPUT_BYTES: usize = 96 * 1024;
+/// The workspace note with an owner's decision, uncut.
+pub(crate) const MAX_NOTE_CHARS: usize = 3000;
 pub(super) const MAX_SUMMARY_CHARS: usize = 20_000;
 pub(crate) const MAX_LIVE_INPUTS: usize = 20;
 pub(super) const REPLAY_DAYS: i64 = 7;

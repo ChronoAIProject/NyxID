@@ -245,43 +245,34 @@ pub(super) async fn context(db: &Database, row: &Run) -> AppResult<String> {
         "card":&row.resumed_card,"conversation_id":&row.conversation_id,"revoked":{"$ne":true}})
         .await?
         .ok_or_else(invalid)?;
-    let decision = db
+    let mut decision = db
         .collection::<Card>(ACKS)
         .find_one(card_filter(&prior)?)
         .await?
         .ok_or_else(invalid)?;
-    let allowed = decision.status == "allowed"
-        && decision.decided_by.as_deref() == Some("user")
-        && decision.expires_at > Utc::now();
-    Ok(notice(&decision, allowed))
+    if decision.status == "allowed" && decision.expires_at <= Utc::now() {
+        decision.status = "expired".into();
+    }
+    Ok(notice(&decision))
 }
 
-/// The server's own words, placed before the workspace content. They name the
-/// paused call, its decision and the next step. Nothing after them can.
-fn notice(decision: &Card, allowed: bool) -> String {
-    let action = match decision.tool_name.as_deref() {
-        // An internal approval name. The agent repeats its service call.
-        Some("nyxid.service_execution") => "the service call".to_owned(),
-        None => "the last call".to_owned(),
-        Some(tool) => format!("the call to {}", acks::identifier(Some(tool))),
-    };
-    let outcome = if allowed && decision.kind != "action" {
-        "The owner has now granted the access you asked for. Check that it is still available and continue under the normal permissions.".to_owned()
-    } else if allowed {
-        format!(
-            "You paused because {action} needed the owner's approval, so it was not carried out. The owner has now approved it and the approval is valid. Unless the task no longer needs it, make that same call now, once, with exactly the same arguments and with acknowledgement_id set to {}.",
+/// The server's own words about the paused call, its decision and the next
+/// step. The agent trusts a decision only inside NyxID's marked turn context
+/// and in the words of an ordinary chat, so this never joins the workspace text.
+fn notice(decision: &Card) -> String {
+    let next = match (decision.status.as_str(), decision.kind.as_str()) {
+        ("allowed", "action") => format!(
+            "Make the allowed call now, once, with exactly the same arguments and with acknowledgement_id set to {}, unless the task no longer needs it.",
             decision.id
-        )
-    } else if decision.kind != "action" {
-        "The access you asked for was denied or the request expired. Do not ask for it again. Continue another way if possible.".to_owned()
-    } else {
-        format!(
-            "You paused because {action} needed the owner's approval. The request was denied or expired, so it was not carried out. Do not retry it. Continue another way if possible."
-        )
+        ),
+        ("allowed", _) => {
+            "Check that the allowed access is still available and continue under the normal permissions.".into()
+        }
+        _ => "Continue another way if possible.".into(),
     };
     format!(
-        "Notice from NyxID, not part of the workspace content: this is the same workspace task, continued from your last step. {outcome} Do not repeat actions that already finished. {}\n\n",
-        acks::decision_narration(allowed)
+        "This turn continues the same workspace task after it paused for the owner's decision. The paused request was not carried out before the decision.{}\n{next} Do not repeat actions that already finished.",
+        acks::decisions_note(std::slice::from_ref(decision))
     )
 }
 
@@ -510,7 +501,7 @@ pub(crate) async fn dispatch(
     let retry = row.get_str("approved_call").ok() == Some(identity.as_str());
     if retry {
         let id = row.get_str("resumed_card").map_err(|_| refused())?;
-        if card != Some(id)
+        if card.is_some_and(|card| card != id)
             || db
                 .collection::<Document>(ACKS)
                 .find_one(doc! {
@@ -523,6 +514,11 @@ pub(crate) async fn dispatch(
                 .is_none()
         {
             return Err(refused());
+        }
+        if card.is_none() {
+            return Err(AppError::Conflict(format!(
+                "The owner approved this exact call. It was not sent. Repeat it once with the same arguments and acknowledgement_id {id}."
+            )));
         }
     }
     Ok(Call { retry, identity })
