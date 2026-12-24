@@ -9,8 +9,9 @@
 //! | `Authorization: Bearer` with an agent key | [`NyxId::agent_key`] |
 //! | A browser that wants to sign in | [`NyxId::start_sign_in`] and [`NyxId::finish_sign_in`] |
 //!
-//! [`NyxId::memberships`] and [`NyxId::profile`] say who belongs to an organization, and
-//! [`events::read`] reads what NyxID sends when something that you remember is no longer true.
+//! [`NyxId::memberships`] and [`NyxId::profile`] say who belongs to an organization,
+//! [`NyxId::can_sign_in`] says whether somebody's account still works, and [`events::read`] reads what
+//! NyxID sends when something that you remember is no longer true.
 //!
 //! The library says who is calling. What they may do is for your server to decide. It keeps no
 //! session, stores nothing except NyxID's public keys, and depends on no web framework.
