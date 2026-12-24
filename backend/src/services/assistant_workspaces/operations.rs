@@ -12,8 +12,8 @@ use guild_client::contract::{
     lifecycle::Status,
     operation::{Method, OPERATIONS, Repeat},
     org::{
-        CreateDepartment, CreateWorkspace, Lifecycle, Owner, Role, Routing, UpdateDepartment,
-        UpdateWorkspace,
+        CreateDepartment, CreateWorkspace, FindWorkspaces, Lifecycle, OrganizationAccess, Owner,
+        Role, Routing, UpdateDepartment, UpdateWorkspace,
     },
     runtime::{AgentAccess, AgentOwner, AgentState, DeliveryState, Scope},
     work::{Assign, Close, CloseAs, CreateComment, CreateWorkItem, Hold, Resume, RunState},
@@ -296,6 +296,15 @@ enum Access {
     InviteOnly,
 }
 
+impl From<Access> for OrganizationAccess {
+    fn from(value: Access) -> Self {
+        match value {
+            Access::Members => Self::Members,
+            Access::InviteOnly => Self::InviteOnly,
+        }
+    }
+}
+
 #[derive(Deserialize)]
 struct Me {
     subject: String,
@@ -539,6 +548,7 @@ pub(super) fn call(
     let request = match (op.method, op.repeat) {
         (Method::Get, Repeat::Safe) => config.http.get(url),
         (Method::Post, Repeat::Key) => config.http.post(url),
+        (Method::Post, Repeat::Natural) if name == "findWorkspaces" => config.http.post(url),
         (Method::Put, Repeat::Natural) if name == "putConnection" => config.http.put(url),
         (Method::Patch, Repeat::KeyAndRevision)
             if matches!(name, "updateWorkspace" | "updateDepartment") =>
@@ -601,14 +611,7 @@ impl Call {
     }
 }
 
-// This is the only operation which may name a person. Its operation and
-// request type postdate the worker's client pin. No browser-supplied fields.
-#[derive(Serialize)]
-struct FindWorkspaces<'a> {
-    subject: &'a str,
-    organization_ids: &'a [&'a str],
-}
-
+// Only this operation may name a person. No browser-supplied fields.
 async fn directory(state: &AppState, person: Person) -> Result<Value> {
     use crate::services::{
         organization_directory::{self, Audience},
@@ -617,7 +620,6 @@ async fn directory(state: &AppState, person: Person) -> Result<Value> {
     use std::collections::{HashMap, HashSet};
 
     person.check(state).await?;
-    let config = state.workspaces.as_ref().ok_or(Error::Refused)?;
     let account = state.guild.as_ref().ok_or(Error::Refused)?;
     let subject = person.user.to_string();
     let memberships = organization_directory::lookup(
@@ -649,18 +651,12 @@ async fn directory(state: &AppState, person: Person) -> Result<Value> {
     for start in (0..ids.len().max(1)).step_by(100) {
         let organization_ids = &ids[start..ids.len().min(start + 100)];
         person.check(state).await?;
-        let bytes = Call {
-            request: config
-                .http
-                .post(format!("{}/v1/people/workspaces", config.base))
-                .json(&FindWorkspaces {
-                    subject: &subject,
-                    organization_ids,
-                }),
-            success: 200,
-        }
-        .send_with(bearer.clone())
-        .await?;
+        let mut request = call(state, "findWorkspaces", None, None)?;
+        request.request = request.request.json(&FindWorkspaces {
+            subject: subject.clone(),
+            organization_ids: organization_ids.iter().map(|id| (*id).to_owned()).collect(),
+        });
+        let bytes = request.send_with(bearer.clone()).await?;
         total += bytes.len();
         if total > MAX_REPLY {
             return Err(Error::Unavailable);
@@ -981,7 +977,7 @@ pub(crate) async fn change(state: &AppState, person: Person, change: Change) -> 
             call(state, "answerAsk", ws, Some(Resource::Ask(&ask)))?,
             value(AnswerAsk {
                 answer: Answer::Routing {
-                    assignee: Party::Agent(assignee),
+                    assignee: Assignee::Agent(assignee),
                     note: String::new(),
                 },
                 usage: None,
@@ -1028,7 +1024,8 @@ pub(crate) async fn change(state: &AppState, person: Person, change: Change) -> 
                 Some(id) => Owner::Organization(id.to_string()),
                 None => Owner::Person(person.user.to_string()),
             };
-            let mut body = value(CreateWorkspace {
+            let body = value(CreateWorkspace {
+                organization_access: access.map(Into::into),
                 owner,
                 name: text(name, 100)?,
                 key_prefix,
@@ -1036,9 +1033,6 @@ pub(crate) async fn change(state: &AppState, person: Person, change: Change) -> 
                 limits: Default::default(),
                 extensions: Default::default(),
             })?;
-            if let Some(access) = access {
-                body["organization_access"] = value(access)?;
-            }
             (call(state, "createWorkspace", None, None)?, body)
         }
         Action::Settings {
@@ -1047,13 +1041,11 @@ pub(crate) async fn change(state: &AppState, person: Person, change: Change) -> 
             access,
         } => {
             let request = call(state, "updateWorkspace", ws, None)?.at_revision(revision)?;
-            let mut body = value(UpdateWorkspace {
+            let body = value(UpdateWorkspace {
+                organization_access: access.map(Into::into),
                 name: Some(text(name, 100)?),
                 ..Default::default()
             })?;
-            if let Some(access) = access {
-                body["organization_access"] = value(access)?;
-            }
             (request, body)
         }
         Action::Create {

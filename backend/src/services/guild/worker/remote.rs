@@ -150,6 +150,7 @@ pub(super) async fn claim(
             db,
             row,
             doc! {"phase":"held","run_id":r.id.as_str(),"fence":r.fence.0 as i64,
+            "external_spend_reporter":r.spend_reporter.is_some(),
             "earlier_usage":bson::to_bson(&earlier).map_err(|_|invalid())?,
             "creator_hash":input::creator_hash(&w.created_by),
             "parent_hash":w.parent_id.as_ref().map(|id|super::super::routing::digest(id.as_str())),
