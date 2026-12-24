@@ -6,7 +6,7 @@ use sha2::{Digest, Sha256};
 
 use crate::{
     Caller, Error, Holder, NyxId, Refusal, Secret, SeenOnce, Service,
-    nyxid::Inner,
+    nyxid::{Inner, name},
     once::now,
     rules::{self, Marks, Stated},
 };
@@ -148,6 +148,7 @@ struct AssertionClaims {
     /// Other kinds of token have it, and an identity token never does.
     token_type: Option<IgnoredAny>,
     email: Option<String>,
+    #[serde(default, deserialize_with = "name")]
     name: Option<String>,
     #[serde(default)]
     roles: Vec<String>,
@@ -169,8 +170,8 @@ struct AccessClaims {
     token_type: String,
     client_id: Option<String>,
     scope: Option<String>,
-    /// Any value, because a wrong one must not make the token useless.
-    name: Option<serde_json::Value>,
+    #[serde(default, deserialize_with = "name")]
+    name: Option<String>,
     sa: Option<bool>,
     delegated: Option<bool>,
     act: Option<IgnoredAny>,
@@ -270,11 +271,7 @@ impl NyxId {
                 .split_whitespace()
                 .map(str::to_owned)
                 .collect(),
-            name: claims
-                .name
-                .as_ref()
-                .and_then(serde_json::Value::as_str)
-                .map(str::to_owned),
+            name: claims.name,
             expires: claims.exp,
             token: Secret::new(token),
         })

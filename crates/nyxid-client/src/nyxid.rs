@@ -1,6 +1,8 @@
 use std::{sync::Arc, time::Duration};
 
 use reqwest::{RequestBuilder, StatusCode, redirect::Policy};
+use serde::{Deserialize, Deserializer};
+use serde_json::Value;
 use tokio::sync::Semaphore;
 use url::Url;
 
@@ -225,6 +227,14 @@ impl Inner {
             .await
             .unwrap_or(Err(Error::Unavailable))
     }
+}
+
+/// Reads a name. It is for people to read and decides nothing, so one that is no text is only absent.
+pub(crate) fn name<'de, D: Deserializer<'de>>(from: D) -> Result<Option<String>, D::Error> {
+    Ok(match Value::deserialize(from)? {
+        Value::String(name) => Some(name),
+        _ => None,
+    })
 }
 
 /// Reads an answer. One that cannot be read is no answer.
