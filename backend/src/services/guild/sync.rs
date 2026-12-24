@@ -28,6 +28,7 @@ use crate::{
 };
 
 use super::{
+    card::{self, Card},
     directory::{Directory, Unavailable},
     limits, registration,
 };
@@ -97,18 +98,33 @@ fn handle_hash(name: Option<&str>) -> Option<String> {
     name.map(|name| hex::encode(Sha256::digest(name.as_bytes())))
 }
 
-async fn local_name(db: &Database, row: &Share) -> AppResult<Option<String>> {
+fn card_hash(card: Option<&Card>) -> Option<String> {
+    let card = card?;
+    // Preserve the existing digest on unchanged, private shares.
+    if card.description == card::DEFAULT_DESCRIPTION
+        && card.model.is_none()
+        && card.skills.is_empty()
+    {
+        return handle_hash(Some(&card.name));
+    }
+    Some(crate::services::assistant_continuation::canonical_digest(
+        &serde_json::json!(card),
+    ))
+}
+
+async fn local_card(db: &Database, row: &Share) -> AppResult<Option<Card>> {
     if !row.desired || !registration::enabled(db, &row.user_id).await? {
         return Ok(None);
     }
-    Ok(registration::agent(db, &row.user_id, &row.agent_id)
-        .await?
-        .map(|a| a.name))
+    let Some(agent) = registration::agent(db, &row.user_id, &row.agent_id).await? else {
+        return Ok(None);
+    };
+    card::load(db, row, agent.name).await
 }
 
 async fn reconcile(state: &AppState, row: &Share) -> Result<Outcome, Unavailable> {
     let db = transaction_service::durable_database(&state.db);
-    let name = local_name(&db, row).await.map_err(|_| Unavailable)?;
+    let card = local_card(&db, row).await.map_err(|_| Unavailable)?;
     let mut inactive = Outcome {
         status: if row.desired {
             Status::Paused
@@ -116,16 +132,16 @@ async fn reconcile(state: &AppState, row: &Share) -> Result<Outcome, Unavailable
             Status::Archived
         },
         remote_id: row.remote_id.clone(),
-        handle_hash: handle_hash(name.as_deref()),
+        handle_hash: card_hash(card.as_ref()),
         live: false,
     };
-    if name.is_none() && !row.may_be_live {
+    if card.is_none() && !row.may_be_live {
         return Ok(inactive);
     }
     let directory = Directory::connect(state).await?;
     let workspace = WorkspaceId::try_from(row.workspace_id.clone()).map_err(|_| Unavailable)?;
     let binding = directory.binding(workspace, &row.user_id).await?;
-    if name.is_some() {
+    if card.is_some() {
         inactive.status = Status::Blocked;
     }
     let Some(binding) = binding else {
@@ -134,7 +150,7 @@ async fn reconcile(state: &AppState, row: &Share) -> Result<Outcome, Unavailable
     if binding.member.as_str() != row.member_id {
         return Err(Unavailable);
     }
-    let publish = name.is_some() && binding.publish;
+    let publish = card.is_some() && binding.publish;
     if !publish && !row.may_be_live {
         return Ok(inactive);
     }
@@ -144,7 +160,7 @@ async fn reconcile(state: &AppState, row: &Share) -> Result<Outcome, Unavailable
 
     // Mark even the first attempt before sending. A timeout, crash or
     // revocation between this write and the reply leaves a cleanup duty.
-    if publish && local_name(&db, row).await.map_err(|_| Unavailable)? != name {
+    if publish && local_card(&db, row).await.map_err(|_| Unavailable)? != card {
         return Err(Unavailable);
     }
     if db
@@ -157,15 +173,27 @@ async fn reconcile(state: &AppState, row: &Share) -> Result<Outcome, Unavailable
     {
         return Err(Unavailable);
     }
+    // Never emit a name-only skill or model on the strength of an earlier
+    // consent check. A retry may run against a different serving fleet.
+    if publish
+        && card
+            .as_ref()
+            .is_some_and(|c| c.model.is_some() || !c.skills.is_empty())
+        && !registration::capability_ready(&db, super::CARD_READINESS)
+            .await
+            .map_err(|_| Unavailable)?
+    {
+        return Err(Unavailable);
+    }
     let (remote, enabled) = directory
-        .put(row, &binding, if publish { name.as_deref() } else { None })
+        .put(row, &binding, if publish { card.as_ref() } else { None })
         .await?;
     if !publish {
         inactive.remote_id = Some(remote);
         return Ok(inactive);
     }
     Ok(Outcome {
-        status: if local_name(&db, row).await.map_err(|_| Unavailable)? != name {
+        status: if local_card(&db, row).await.map_err(|_| Unavailable)? != card {
             Status::Pending
         } else if enabled {
             Status::Active
@@ -254,9 +282,17 @@ async fn check_local(db: &Database, runtime: &str) -> AppResult<()> {
             .await?;
         let Some(last) = rows.last() else { break };
         after.clone_from(&last.id);
-        let names = registration::eligible_names(db, &rows).await?;
-        let changes:Vec<_> = rows.iter().filter(|row|row.handle_hash != handle_hash(names.get(&row.agent_id).map(String::as_str)))
-            .map(|row|doc!{"_id":&row.id,"generation":row.generation,"sync_revision":row.sync_revision}).collect();
+        let mut names = registration::eligible_names(db, &rows).await?;
+        let mut changes = Vec::new();
+        for row in &rows {
+            let card = match names.remove(&row.agent_id) {
+                Some(name) => card::load(db, row, name).await?,
+                None => None,
+            };
+            if row.handle_hash != card_hash(card.as_ref()) {
+                changes.push(doc!{"_id":&row.id,"generation":row.generation,"sync_revision":row.sync_revision});
+            }
+        }
         if !changes.is_empty() {
             shares
                 .update_many(doc! {"$or":changes,"due_at":null,"desired":true}, dirty())
@@ -312,12 +348,40 @@ async fn warn_unconfigured(db: Database) {
     }
 }
 
+// A private edit must not republish or temporarily suspend a healthy
+// registration. Compare the same public fields as the recovery sweep.
+async fn agent_changed(db: &Database, id: &str) -> AppResult<()> {
+    let shares = db.collection::<Share>(COLLECTION_NAME);
+    let Some(row) = shares
+        .find_one(doc! {"agent_id":id, "desired":true, "due_at":null})
+        .await?
+    else {
+        return Ok(());
+    };
+    let card = local_card(db, &row).await?;
+    if row.handle_hash != card_hash(card.as_ref()) {
+        shares
+            .update_one(
+                doc! {"_id":&row.id, "generation":row.generation, "sync_revision":row.sync_revision,
+                "desired":true, "due_at":null},
+                dirty(),
+            )
+            .await?;
+    }
+    Ok(())
+}
+
 async fn listen(db: &Database, wake: &Notify) -> AppResult<()> {
     let mut stream = db.watch().pipeline([
         doc! {"$match":{"$or":[
             {"ns.coll":COLLECTION_NAME, "operationType":{"$in":["replace","insert"]}},
             {"ns.coll":COLLECTION_NAME, "updateDescription.updatedFields.due_at":{"$type":"date"}},
-            {"ns.coll":assistant_agent::COLLECTION_NAME, "updateDescription.updatedFields.name":{"$exists":true}}
+            {"ns.coll":assistant_agent::COLLECTION_NAME, "$or":[
+                {"updateDescription.updatedFields.name":{"$exists":true}},
+                {"updateDescription.updatedFields.model":{"$exists":true}},
+                {"updateDescription.updatedFields.model_choice":{"$exists":true}},
+                {"updateDescription.updatedFields.skills_revision":{"$exists":true}}
+            ]}
         ]}},
         doc! {"$project":{"ns":1,"operationType":1,"documentKey":1}},
     ]).await?;
@@ -330,9 +394,7 @@ async fn listen(db: &Database, wake: &Notify) -> AppResult<()> {
                 .as_ref()
                 .and_then(|key| key.get_str("_id").ok())
         {
-            db.collection::<Share>(COLLECTION_NAME)
-                .update_one(doc! {"agent_id":id,"desired":true}, dirty())
-                .await?;
+            agent_changed(db, id).await?;
         }
         wake.notify_one();
     }

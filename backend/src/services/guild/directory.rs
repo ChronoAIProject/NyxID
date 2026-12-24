@@ -8,7 +8,7 @@ use guild_client::{
         org::Lifecycle,
         runtime::{
             AgentAccess, AgentOwner, AgentState, Delivery, DeliveryState, NewAgentOwner, PutAgent,
-            RuntimeVisibility, Scope,
+            RuntimeVisibility, Scope, SkillRef,
         },
     },
 };
@@ -212,36 +212,41 @@ impl Directory {
         &self,
         row: &Share,
         binding: &Binding,
-        name: Option<&str>,
+        card: Option<&super::card::Card>,
     ) -> Result<(String, bool), Unavailable> {
         if !binding.manage
-            || (name.is_some() && !binding.publish)
+            || (card.is_some() && !binding.publish)
             || binding.workspace.as_str() != row.workspace_id
             || self.runtime.as_str() != row.runtime_id
             || binding.member.as_str() != row.member_id
         {
             return Err(Unavailable);
         }
-        let state = if name.is_some() {
+        let state = if card.is_some() {
             AgentState::Active
         } else {
             AgentState::Archived
         };
         let request = PutAgent {
-            name: name.unwrap_or("Archived agent").to_owned(),
-            description: if name.is_some() {
-                "Personal NyxID agent".into()
-            } else {
-                String::new()
-            },
+            name: card.map_or("Archived agent", |c| &c.name).to_owned(),
+            description: card.map_or_else(String::new, |c| c.description.clone()),
             owner: NewAgentOwner::Person(row.user_id.clone()),
             access: Some(AgentAccess::Owner),
             state: Some(state),
             max_concurrent_runs: Some(ACTIVE_PER_AGENT),
             capabilities: vec![],
-            skills: vec![],
+            model: card.and_then(|c| c.model.clone()),
+            skills: card
+                .into_iter()
+                .flat_map(|c| &c.skills)
+                .map(|name| SkillRef {
+                    name: name.clone(),
+                    uri: None,
+                    version: None,
+                })
+                .collect(),
             extensions: Default::default(),
-            resources: if name.is_some() {
+            resources: if card.is_some() {
                 vec![ResourceRef {
                     kind: "memory".into(),
                     name: "Memory".into(),
@@ -260,6 +265,9 @@ impl Directory {
         if agent.runtime_id != self.runtime
             || agent.external_id != row.agent_id
             || agent.name != request.name
+            || agent.description != request.description
+            || agent.model != request.model
+            || agent.skills != request.skills
             || agent.owner != AgentOwner::Member(binding.member.clone())
             || agent.state != state
             || agent.access != AgentAccess::Owner

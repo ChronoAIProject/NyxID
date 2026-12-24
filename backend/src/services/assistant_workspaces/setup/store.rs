@@ -99,6 +99,43 @@ pub(super) async fn open(
     let row = state.db.collection::<Proposal>(COLLECTION_NAME)
         .find_one(doc!{"user_id":&head.user_id,"proposal_id":&head.id,"phase":"proposal","generation":version})
         .await?.ok_or(Error::Missing)?;
+    let payload = unseal(state, &row).await?;
+    if row.conversation_id != head.conversation_id
+        || row.turn_id != head.turn_id
+        || row.draft_expires_at.unwrap_or(row.expires_at)
+            != head.draft_expires_at.unwrap_or(head.expires_at)
+        || digest(&row, &payload) != row.digest
+        || (version == head.generation && head.digest != row.digest)
+    {
+        return Err(Error::Unavailable);
+    }
+    Ok((row, payload))
+}
+
+async fn seal(state: &AppState, row: &mut Proposal, payload: &Value) -> Result<()> {
+    let plain = Zeroizing::new(serde_json::to_vec(payload).map_err(|_| Error::Invalid)?);
+    if plain.len() > 2 * 1024 * 1024 {
+        return Err(Error::Invalid);
+    }
+    row.sealed = Some(bson::Binary {
+        subtype: bson::spec::BinarySubtype::Generic,
+        bytes: state
+            .encryption_keys
+            .encrypt_record(
+                &plain,
+                &RecordContext::new(
+                    COLLECTION_NAME,
+                    &row.id,
+                    &row.user_id,
+                    &record::path("proposal", &row.generation.to_string()),
+                )?,
+            )
+            .await?,
+    });
+    Ok(())
+}
+
+async fn unseal(state: &AppState, row: &Proposal) -> Result<Value> {
     let sealed = row.sealed.as_ref().ok_or(Error::Unavailable)?;
     let plain = state
         .encryption_keys
@@ -113,16 +150,7 @@ pub(super) async fn open(
         )
         .await?;
     let payload = serde_json::from_slice(&plain).map_err(|_| Error::Unavailable)?;
-    if row.conversation_id != head.conversation_id
-        || row.turn_id != head.turn_id
-        || row.draft_expires_at.unwrap_or(row.expires_at)
-            != head.draft_expires_at.unwrap_or(head.expires_at)
-        || digest(&row, &payload) != row.digest
-        || (version == head.generation && head.digest != row.digest)
-    {
-        return Err(Error::Unavailable);
-    }
-    Ok((row, payload))
+    Ok(payload)
 }
 
 pub(super) fn initial(chat: &ChatAuthority) -> Result<Proposal> {
@@ -174,25 +202,7 @@ pub(super) async fn save(
             row.id = Uuid::new_v4().to_string();
             row.phase = "proposal".into();
             row.created_at = bson::DateTime::now().to_chrono();
-            let plain = Zeroizing::new(serde_json::to_vec(payload).map_err(|_| Error::Invalid)?);
-            if plain.len() > 2 * 1024 * 1024 {
-                return Err(Error::Invalid);
-            }
-            row.sealed = Some(bson::Binary {
-                subtype: bson::spec::BinarySubtype::Generic,
-                bytes: state
-                    .encryption_keys
-                    .encrypt_record(
-                        &plain,
-                        &RecordContext::new(
-                            COLLECTION_NAME,
-                            &row.id,
-                            &row.user_id,
-                            &record::path("proposal", &row.generation.to_string()),
-                        )?,
-                    )
-                    .await?,
-            });
+            seal(state, &mut row, payload).await?;
             version = Some(row);
             if old.generation == 0 {
                 "workspace_proposal_drafted"
@@ -310,7 +320,13 @@ async fn persist(
     let owner = &old.user_id;
     recheck(tx, db, owner, actor).await?;
     let rows = db.collection::<Proposal>(COLLECTION_NAME);
-    if old.generation == 0 {
+    if next.generation == 0 {
+        // One replaceable sealed suggestion. There is no approvable head.
+        rows.delete_one(sharing_filter(owner, &next.conversation_id))
+            .session(&mut *tx)
+            .await?;
+        rows.insert_one(next).session(&mut *tx).await?;
+    } else if old.generation == 0 {
         // The chat fence above serializes admissions from all replicas.
         let open = rows
             .count_documents(doc! {
@@ -378,4 +394,106 @@ pub(super) async fn audit(
     let details = json!({"proposal_id":next.id,"version":next.generation,"conversation_id":next.conversation_id,
         "turn_id":next.turn_id,"confirmed_indices":next.confirmed,"start_goal":next.creation.as_ref().map(|c|c.start_goal)});
     audit_service::log_actor_event_in_session(db, tx, key, &audit, event, details).await
+}
+
+// Ordinary immutable plan versions start at one and always have a separate
+// head. Generation zero keeps this draft invisible to older proposal readers.
+fn sharing_filter(owner: &str, conversation: &str) -> Document {
+    doc! {"user_id":owner,"conversation_id":conversation,"phase":"proposal","generation":0_i64}
+}
+
+pub(super) async fn draft_share(
+    state: &AppState,
+    chat: &ChatAuthority,
+    args: &Value,
+) -> Result<Value> {
+    use crate::services::guild::registration;
+    use guild_client::contract::ids::WorkspaceId;
+    let owner = &chat.user_id;
+    let db = &state.db;
+    let id = args["agent_id"].as_str().ok_or(Error::Invalid)?;
+    let description = args["description"].as_str();
+    if description.is_none()
+        && args.get("show_model").is_none()
+        && args.get("show_skills").is_none()
+    {
+        return Err(Error::Invalid);
+    }
+    if description.is_some_and(|text| !registration::valid_description(text)) {
+        return Err(schema::issue("description", "invalid_value"));
+    }
+    let workspace = args["workspace_id"].as_str();
+    if workspace.is_some_and(|s| WorkspaceId::try_from(s.to_owned()).is_err()) {
+        return Err(schema::issue("workspace_id", "invalid_value"));
+    }
+    if state.guild.is_none() || !registration::can_draft(db, owner).await? {
+        return Err(Error::Refused);
+    }
+    let agent = registration::agent(db, owner, id)
+        .await?
+        .ok_or(Error::Refused)?;
+    let existing = registration::current(db, owner, id).await?;
+    let mut row = initial(chat)?;
+    row.phase = "proposal".into();
+    let active = existing.as_ref().filter(|s| s.desired);
+    let mut payload = json!({"id":row.id,"agent_id":id,"agent_name":agent.name,
+        "workspace_id":workspace.or_else(||active.map(|s|s.workspace_id.as_str())),
+        "description":description.map(str::trim),
+        "generation":existing.as_ref().map_or(0,|s|s.generation),"expires_at":row.expires_at});
+    for key in ["show_skills", "show_model"] {
+        if let Some(value) = args[key].as_bool() {
+            payload[key] = json!(value);
+        }
+    }
+    row.digest = digest(&row, &payload);
+    seal(state, &mut row, &payload).await?;
+    let actor = Actor::Chat(chat);
+    actor.check(state, true).await?;
+    let inputs = (db, actor, &row);
+    transaction_service::run_db_only(db, &inputs, |tx, &(db, actor, row)| {
+        Box::pin(persist(
+            tx,
+            db,
+            actor,
+            row,
+            row,
+            None,
+            "workspace_sharing_drafted",
+        ))
+    })
+    .await?;
+    Ok(json!({"draft_id":row.id,"owner_review_required":true}))
+}
+
+pub(super) async fn sharing(
+    state: &AppState,
+    owner: &str,
+    conversation: &str,
+) -> Result<Option<Value>> {
+    use crate::services::guild::registration;
+    let mut filter = sharing_filter(owner, conversation);
+    filter.insert("expires_at", doc! {"$gt":bson::DateTime::now()});
+    let Some(row) = state
+        .db
+        .collection::<Proposal>(COLLECTION_NAME)
+        .find_one(filter)
+        .await?
+    else {
+        return Ok(None);
+    };
+    if state.guild.is_none() || !registration::can_draft(&state.db, owner).await? {
+        return Ok(None);
+    }
+    let draft = unseal(state, &row).await?;
+    if digest(&row, &draft) != row.digest {
+        return Err(Error::Unavailable);
+    }
+    let id = draft["agent_id"].as_str().ok_or(Error::Unavailable)?;
+    let current = registration::current(&state.db, owner, id).await?;
+    if draft["generation"] != current.map_or(0, |s| s.generation)
+        || registration::agent(&state.db, owner, id).await?.is_none()
+    {
+        return Ok(None);
+    }
+    Ok(Some(draft))
 }

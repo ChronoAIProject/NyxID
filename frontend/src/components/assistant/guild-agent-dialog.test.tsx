@@ -2,6 +2,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { cleanup, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, expect, it, vi } from "vitest";
+import { ApiError } from "@/lib/api-error";
 import { assistantAgentSchema } from "@/schemas/assistant-nyxagent";
 import { confirmChanges } from "@/test-helpers/confirm-changes";
 import { GuildAgentDialog } from "./guild-agent-dialog";
@@ -100,4 +101,62 @@ it("picks a named workspace, enters it as the owner, and still requires consent"
   await confirmChanges();
   await waitFor(() => expect(api.write).toHaveBeenCalledWith(path, expect.objectContaining({method:"PUT", body:{workspace_id:workspace,tools:"off"}})));
   expect(api.get).toHaveBeenCalledWith(expect.stringContaining("?view=workspace&workspace="+workspace), expect.objectContaining({reportErrors:false}));
+});
+
+it("reviews a workspace-specific description and clears it with the current generation", async () => {
+  api.get.mockResolvedValue({ ...on, can_describe: true, description: "Writes documentation", generation: 6 });
+  const user = userEvent.setup();
+  mount();
+  await user.click(screen.getByRole("button", { name: "Workspace sharing" }));
+  const description = await screen.findByLabelText("Workspace description");
+  expect(description).toHaveValue("Writes documentation");
+  await user.clear(description);
+  await user.click(screen.getByRole("button", { name: "Save changes" }));
+  expect(api.write).not.toHaveBeenCalled();
+  await confirmChanges();
+  await waitFor(() => expect(api.write).toHaveBeenCalledWith(path, {
+    method: "PUT", body: { workspace_id: workspace, generation: 6, description: "", tools: "off" },
+  }));
+});
+
+it("only offers supported disclosures and lets the owner take one back independently", async () => {
+  api.get.mockResolvedValue({ ...on, can_describe: true, generation: 7, can_show_details: true,
+    description: "Design", show_model: true, show_skills: false });
+  const user = userEvent.setup();
+  mount();
+  await user.click(screen.getByRole("button", { name: "Workspace sharing" }));
+  const model = await screen.findByRole("switch", { name: "Show the model on the agent and its runs" });
+  const skills = screen.getByRole("switch", { name: "Show skill names" });
+  expect(model).toBeChecked();
+  expect(skills).not.toBeChecked();
+  await user.click(model);
+  await user.click(skills);
+  await user.click(screen.getByRole("button", { name: "Save changes" }));
+  await confirmChanges();
+  await waitFor(() => expect(api.write).toHaveBeenCalledWith(path, {
+    method: "PUT", body: { workspace_id: workspace, generation: 7, description: "Design", tools: "off", show_model: false, show_skills: true },
+  }));
+});
+
+it("keeps a rejected description editable and offers no unsupported switches", async () => {
+  api.get.mockResolvedValue({ ...on, can_describe: true, generation: 8 });
+  api.write.mockRejectedValueOnce(new ApiError(400, {
+    error: "bad_request", error_code: 1, message: "Bad request: Invalid workspace description",
+  }));
+  const user = userEvent.setup();
+  mount();
+  await user.click(screen.getByRole("button", { name: "Workspace sharing" }));
+  const field = await screen.findByLabelText("Workspace description");
+  expect(screen.queryByRole("switch", { name: "Show skill names" })).toBeNull();
+  expect(screen.queryByRole("switch", { name: /Show the model/ })).toBeNull();
+  await user.click(field);
+  await user.paste("界".repeat(2001));
+  expect(await screen.findByText("Use at most 2,000 characters.")).toBeVisible();
+  expect(api.write).not.toHaveBeenCalled();
+  await user.clear(field);
+  await user.type(field, "Rejected text");
+  await user.click(screen.getByRole("button", { name: "Save changes" }));
+  await confirmChanges();
+  expect(await screen.findByText(/Use plain text and remove any passwords/)).toBeVisible();
+  expect(field).toHaveValue("Rejected text");
 });

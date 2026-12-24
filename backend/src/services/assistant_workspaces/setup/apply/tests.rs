@@ -151,6 +151,8 @@ fn respond(
         }
         ("GET", p) if p.ends_with("/agents") => json!({"items":r.agents}),
         ("PUT", p) if p.contains("/agents/") && p.contains("/runtimes/") => {
+            assert!(body.get("model").is_none());
+            assert_eq!(body["skills"], json!([]));
             let rt = req.headers["acting-as"].to_str().unwrap();
             assert!(p.contains(rt));
             let v = json!({"id":format!("agt_{:026}",r.agents.len()+1),"revision":1,"runtime_id":rt,"external_id":p.rsplit('/').next().unwrap(),
@@ -486,6 +488,16 @@ async fn creation_crash_after_every_receipt_two_replicas_share_and_goal_once() {
     assert_eq!(data.place["limits"]["max_runs_per_period"], 30);
     assert_eq!(data.connections.len(), 2);
     assert_eq!(data.agents.len(), 3);
+    for index in [0, 1] {
+        let agent = data
+            .agents
+            .iter()
+            .find(|a| a["name"] == if index == 0 { "NyxBot" } else { "writer" })
+            .unwrap();
+        assert_eq!(agent["description"], p["agents"][index]["job"]);
+        assert_eq!(agent["skills"], json!([]));
+        assert!(agent.get("model").is_none());
+    }
     assert_eq!(data.agents[2]["key_ids"], json!([key]));
     assert_eq!(data.departments.len(), 1);
     assert_eq!(data.goals.len(), 1);

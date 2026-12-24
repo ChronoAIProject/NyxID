@@ -32,6 +32,7 @@ const ROUTE_SEARCH_KEYS: Record<AssistantShellRoute, readonly string[]> = {
   "/assistant/automations": ["agent", "setup"],
   "/assistant/machines": ["machine", "tab"],
   "/assistant/workspaces": ["workspace", "item"],
+  "/assistant/workspaces/agent": ["agent", "tab", "client_id", "return_to"],
   "/assistant/workspaces/share": ["workspace", "client_id", "return_to"],
   "/assistant/machines/new": ["setup"],
   "/assistant/machines/pair": ["code"],

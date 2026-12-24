@@ -234,7 +234,9 @@ impl Plan {
             if !refs.insert(&a.reference) {
                 return Err(bad("ref", "duplicate_ref"));
             }
-            if !label(&a.job, 240) {
+            if !label(&a.job, 240)
+                || !crate::services::guild::registration::valid_description(&a.job)
+            {
                 return Err(bad("job", "invalid_job"));
             }
             if !distinct(&a.skill_ids) {
@@ -347,6 +349,12 @@ pub(crate) fn tool_schema(name: &str) -> Value {
     let object = |properties: Value, required: Value| json!({"type":"object","properties":properties,"required":required,"additionalProperties":false});
     let string = |max: usize| json!({"type":"string","minLength":1,"maxLength":max});
     let strings = json!({"type":"array","items":string(256),"uniqueItems":true});
+    if name == "draft_workspace_share" {
+        let fields = json!({"agent_id":string(64),"workspace_id":string(30),
+            "description":{"type":"string","maxLength":2000},
+            "show_skills":{"type":"boolean"},"show_model":{"type":"boolean"}});
+        return object(fields, json!(["agent_id"]));
+    }
     if name == "inspect_workspace_setup" {
         return object(json!({"proposal_id":string(36)}), json!([]));
     }

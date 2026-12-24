@@ -8,6 +8,11 @@ tools are separate from the tools available during a workspace assignment.
 
 ## Availability
 
+The server pins the workspace client and contract to
+`51f5940e8081d5020005731817a9e63a74e6f6d4`. The receiver and all
+workspace readers must support the [disclosure fields](#personal-sharing-and-consent)
+before deployment. A draft version alone does not identify this change.
+
 The personal flag `assistant:guild` defaults off. It follows the usual global,
 organization, role, organization member and individual overrides. A deny wins
 a tie between organizations. [Configuration](../ENV.md#workspaces), flag, readiness
@@ -262,7 +267,10 @@ the entire record set.
 ### Planning and invitations
 
 The server forwards assignment, start and answers to the receiver as the
-person. Agent rows include access and ownership. Item detail resolves the
+person. Agent rows include access, ownership and the public workspace
+description, plus any model label and skill names supplied by the runtime.
+Run history uses only the label on that run. Skill URIs, versions, private
+profile data and extensions stay out of both views. Item detail resolves the
 active department leader and, for failed child work, whether its parent is
 still open. These facts guide the controls. The receiver checks authority,
 the current status, the chosen assignee and the options of an open decision.
@@ -287,7 +295,9 @@ the route is absent. The receiver verifies the original bytes with the workspace
 client before decoding. A batch contains 1–100 events in increasing sequence
 order from one workspace. Gaps are normal. Reject inconsistent subjects,
 malformed known events and invalid envelopes. A future type with a valid
-envelope receives a receipt only.
+envelope receives a receipt only. The `work_item.unrouted` and
+`work_item.unclaimed` notices require the exact item ID as subject and
+produce receipts without a route or offer.
 
 One journaled majority transaction records the batch in `guild_events`.
 Each event ID is unique, as is each runtime, workspace and sequence position.
@@ -354,10 +364,56 @@ local use and requires archive. Neither a connection nor an offer is consent.
 The [personal sharing API](../API.md#personal-workspace-sharing) records the
 choice in `guild_shares`. Agent settings show the workspace, audience,
 billing, retained history and child-work rule before saving. Members see the
-agent handle, stable agent ID, owner membership and the fixed description
-“Personal NyxID agent”. The handle tracks renames. The opaque memory
-reference conveys no authority. No profile, instructions, tool grants,
-credentials, notes or chat content enter the directory.
+agent handle, stable agent ID, owner membership and the owner's plain-text
+description for this workspace (up to 2,000 characters). Blank or absent
+text uses “Personal NyxID agent”. Reject descriptions with non-text controls
+or known credential patterns. The handle tracks renames. The opaque
+memory reference conveys no authority. Never copy the agent's profile,
+instructions, tool grants, credentials, notes or chat into the directory.
+
+Skill names and the model label require separate, initially off choices.
+Resolve enabled pins and effective built-ins after shadowing and inheritance.
+Only names may leave. Automatic choices use “Default model”. Explicit
+choices use the public display name, never a connection ID or backing route.
+Bind the permitted label at first run admission and check the active share
+and exact generation again before every heartbeat and result, including
+retries. Withdrawal stops further disclosure. History can retain previously
+reported values. A full agent replacement omits a hidden `model` and sends
+an empty skills list when hidden. Send up to 50 distinct skill names without
+a URI or version. Omit names and model labels that cannot be resolved safely
+or exceed 100 characters. A heartbeat or submission carries the run's `model`
+beside `usage`. Omission preserves the last reported run label. Never put a
+label into spend, usage totals, a routing decision or sealed retry contents.
+
+Require `assistant:workspace-agent-card-v1` across the serving fleet at
+publication and before reporting a model. Recheck after a retry or restart.
+If an old replica joins, omit the labels and skill names until readiness
+returns. Do not change the owner's stored choices.
+
+Upgrade every workspace reader to support skills without a URI before
+publishing names. Upgrade the receiver before publishing a model. Older
+receivers reject that field and older readers can fail to read an entire
+list or briefing that contains a name-only skill. Before downgrading readers,
+clear published skills that lack URIs.
+
+Each edit advances the consent generation. On the same active binding,
+omitted disclosure fields preserve the current choices. Revocation clears
+them. Require fleet support for new choices because earlier writers replace
+the share document and publish the fixed description. The audit records
+the choices as booleans, never the description, skill names or model.
+
+In a [private setup chat](#workspace-setup-in-chat), the agent's job is
+its proposed workspace description. Create uses the reviewed description
+in the consent transaction with skill and model disclosure off. Versions
+prepared before support have no reviewed description and keep the original
+fixed text. Never derive a new disclosure from an older approval.
+A separate sharing draft for an existing
+workspace uses the same chat, owner and readiness checks. Store one sealed
+draft per conversation in `workspace_proposals` as a generation-zero proposal
+without a decision pointer. Replacement is transactional. It expires after
+seven days and never appears in proposal version history. The tool returns
+only a reference. Only a first-party owner may open the draft, select a
+destination and save using the ordinary sharing API. Reject stale generations.
 
 Consent must say the following.
 
@@ -411,8 +467,9 @@ remote binding uniquely when present. A change stream wakes the worker
 after commit. Local sweeps every 15 seconds recover missed wakes. One
 replica checks personal eligibility once a minute under a renewed cluster
 lease, reading at most 100 shares per page and batching membership, flag,
-person and agent lookups. A digest of the last eligible handle detects missed
-renames without storing another copy of the name. Replay choices on startup and refresh after renames,
+person and agent lookups. A digest of the disclosed fields detects missed
+renames, skill and model changes without storing another copy of the names.
+Replay choices on startup and refresh after renames,
 connection, membership, workspace or enabled-switch changes. Directory
 events require a fresh check regardless of delivery order. Never poll the workspace
 for work, messages or status.
@@ -420,7 +477,8 @@ for work, messages or status.
 Register with `putAgent` under the chosen workspace and configured runtime.
 Use the durable agent ID as `external_id`, the person's subject as owner,
 one concurrent run and owner-only access. Preserve the remote enabled
-switch. Check the returned identity, member, state, access and concurrency
+switch. Check the returned identity, description, model, skills, member,
+state, access and concurrency
 before activating the same consent generation and lease. Bound directory
 operations to 15 seconds. Retry uncertain writes after one minute.
 

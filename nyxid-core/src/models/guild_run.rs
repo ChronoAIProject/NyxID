@@ -12,6 +12,9 @@ pub struct Run {
     pub user_id: String,
     pub agent_id: String,
     pub generation: i64,
+    /// Frozen at first admission only if the share permits disclosure.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_label: Option<String>,
     pub runtime_id: String,
     pub workspace_id: String,
     pub remote_id: String,

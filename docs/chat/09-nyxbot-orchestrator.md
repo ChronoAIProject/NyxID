@@ -231,6 +231,13 @@ See [operation discovery pagination](../AGENT_OPERATION_SCOPES.md#native-discove
 A live owner turn in a private NyxBot conversation can use
 `nyxid__inspect_workspace_setup`, `nyxid__draft_workspace` and
 `nyxid__revise_workspace` for [workspace proposals](14-guild.md#workspace-setup-in-chat).
+With personal sharing available, `nyxid__draft_workspace_share` prepares
+the [sharing dialog](14-guild.md#personal-sharing-and-consent) for an owned
+agent. Supply its ID and at least one of a public description (blank to
+reset), `show_skills` and `show_model`. Only propose changing the two
+permissions when the owner asks. The owner chooses the workspace when omitted. Only a person can save the choice. The tool cannot publish,
+revoke or change tool access. The proposal job supplies the public description
+when planning a new workspace.
 Discovery and dispatch require the rollout gates and the original live
 thread key. Event, assignment, automation, guest, channel, shared, group,
 invocation and workspace turns have no proposal authority. A successful

@@ -84,7 +84,7 @@ The shared `guild_events` [receipts](../chat/14-guild.md#signed-event-receipts)
 have no encrypted fields. They retain no webhook bodies, signatures, signing
 keys, actor IDs, raw creator references or message content. Routing may
 include digests of the opaque creator reference and recipient. Personal
-`guild_shares` stores identifiers, consent, sync state (including a handle
+`guild_shares` stores identifiers, consent (including the public workspace description), sync state (including a disclosure
 digest) and timestamps only.
 It contains no encrypted fields or service account credentials.
 

@@ -372,7 +372,18 @@ struct Workspace {
 }
 
 #[derive(Deserialize, Serialize)]
+struct SkillName {
+    name: String,
+}
+
+#[derive(Deserialize, Serialize)]
 struct Agent {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    model: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    skills: Vec<SkillName>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    description: String,
     id: AgentId,
     name: String,
     runtime_id: RuntimeId,
@@ -461,6 +472,8 @@ struct Failure {
 
 #[derive(Deserialize, Serialize)]
 struct Run {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    model: Option<String>,
     id: RunId,
     state: RunState,
     holder: Party,

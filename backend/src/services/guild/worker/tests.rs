@@ -46,6 +46,7 @@ pub(in crate::services::guild) struct Remote {
     pub(in crate::services::guild) taken: AtomicUsize,
     pub(in crate::services::guild) reads: AtomicUsize,
     beats: AtomicUsize,
+    heartbeat_bodies: Mutex<Vec<Value>>,
     finishes: Mutex<Vec<(String, Value)>>,
 }
 pub(in crate::services::guild) fn id(prefix: &str) -> String {
@@ -218,6 +219,11 @@ impl Remote {
         assert_eq!(headers["fencing-token"], fence.to_string());
         if path.ends_with("/heartbeat") {
             self.beats.fetch_add(1, SeqCst);
+            let bytes = axum::body::to_bytes(req.into_body(), 8192).await.unwrap();
+            self.heartbeat_bodies
+                .lock()
+                .unwrap()
+                .push(serde_json::from_slice(&bytes).unwrap());
             if self.heartbeat_unavailable.swap(false, SeqCst) {
                 return StatusCode::SERVICE_UNAVAILABLE.into_response();
             }
@@ -541,6 +547,8 @@ async fn duplicate_offer_input_before_response_and_fenced_settlement() {
         remote::settle(&state,db,&row,None).await.unwrap();
         assert!(acks::chat_for_conversation(db,&thread).await.ok().flatten().is_none());
         assert_eq!(stub.finishes.lock().unwrap()[0].1["result"]["summary"],"Final answer");
+        assert!(row.model_label.is_none());
+        assert!(stub.finishes.lock().unwrap()[0].1.get("model").is_none());
         assert_eq!(driver.starts.load(SeqCst),1);
         assert_eq!(owner,thread.user_id);
         server.abort();db.drop().await.unwrap();
@@ -1280,4 +1288,181 @@ async fn ask_every_time_overrides_child_consent_before_dispatch() {
             db.drop().await.unwrap();
         })
         .await
+}
+
+#[tokio::test]
+async fn run_label_is_frozen_once_and_requires_current_exact_consent() {
+    registration::TEST_READY
+        .scope((), async {
+            let (state, _, stub, server) = guild::sync::tests::fixture().await;
+            let db = &state.db;
+            let shares = db.collection::<Document>(guild_share::COLLECTION_NAME);
+            shares
+                .update_one(doc! {}, doc! {"$set":{"show_model":true}})
+                .await
+                .unwrap();
+            let (held, session) = ready(&state).await;
+            let heartbeat = || {
+                stub.heartbeat_bodies
+                    .lock()
+                    .unwrap()
+                    .last()
+                    .unwrap()
+                    .clone()
+            };
+            assert!(heartbeat().get("model").is_none());
+            let (row, thread) = start(&state, &Driver::default(), &held, &session).await;
+            assert_eq!(row.model_label.as_deref(), Some("Default model"));
+            db.collection::<Document>(crate::models::assistant_agent::COLLECTION_NAME)
+                .update_one(
+                    doc! {"_id":&row.agent_id},
+                    doc! {"$set":{
+                        "model":"nyxagent/changed","model_choice":"nyxagent/changed"
+                    }},
+                )
+                .await
+                .unwrap();
+            remote::Session::resume(&state, db, &row)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(heartbeat()["model"], "Default model");
+            assert!(heartbeat()["usage"].get("model").is_none());
+
+            let result = engine::TurnResult {
+                text: "Final answer".into(),
+                session_id: None,
+                response_id: None,
+                error: None,
+            };
+            Box::pin(engine::finish_turn(
+                db,
+                &thread,
+                &thread.credential_api_key_id,
+                &Uuid::new_v4().to_string(),
+                &result,
+            ))
+            .await
+            .unwrap();
+            let row = jobs(db)
+                .find_one(store::local(&row))
+                .await
+                .unwrap()
+                .unwrap();
+            stub.finish_unavailable.store(true, SeqCst);
+            remote::settle(&state, db, &row, None).await.unwrap();
+            assert_eq!(stub.finishes.lock().unwrap()[0].1["model"], "Default model");
+
+            // Even before the generation changes, never replay a label from
+            // sealed state after a withdrawal.
+            shares
+                .update_one(doc! {}, doc! {"$set":{"show_model":false}})
+                .await
+                .unwrap();
+            jobs(db)
+                .update_one(doc! {"_id":&row.id}, doc! {"$currentDate":{"due_at":true}})
+                .await
+                .unwrap();
+            let retry = acquire(&state).await;
+            remote::finish(&state, db, &retry).await.unwrap();
+            {
+                let attempts = stub.finishes.lock().unwrap();
+                assert_eq!(attempts.len(), 2);
+                assert_eq!(attempts[0].0, attempts[1].0);
+                assert!(attempts[1].1.get("model").is_none());
+                assert_eq!(attempts[0].1["usage"], attempts[1].1["usage"]);
+            }
+            server.abort();
+            db.drop().await.unwrap();
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn heartbeat_omits_model_after_withdrawal_and_later_reconsent() {
+    registration::TEST_READY
+        .scope((), check_heartbeat_consent())
+        .await;
+}
+
+async fn check_heartbeat_consent() {
+    let (state, _, stub, server) = guild::sync::tests::fixture().await;
+    let db = &state.db;
+    let shares = db.collection::<Document>(guild_share::COLLECTION_NAME);
+    shares
+        .update_one(doc! {}, doc! {"$set":{"show_model":true}})
+        .await
+        .unwrap();
+    db.collection::<Document>(crate::models::assistant_agent::COLLECTION_NAME)
+        .update_one(
+            doc! {},
+            doc! {"$set":{
+                "model":"nyxagent/research", "model_choice":"nyxagent/research"
+            }},
+        )
+        .await
+        .unwrap();
+    let (held, session) = ready(&state).await;
+    let (row, _) = start(&state, &Driver::default(), &held, &session).await;
+    assert_eq!(row.model_label.as_deref(), Some("Research"));
+    remote::Session::resume(&state, db, &row)
+        .await
+        .unwrap()
+        .unwrap();
+    let heartbeat = || {
+        stub.heartbeat_bodies
+            .lock()
+            .unwrap()
+            .last()
+            .unwrap()
+            .clone()
+    };
+    assert_eq!(heartbeat()["model"], "Research");
+    for update in [
+        doc! {"$set":{"show_model":false}},
+        doc! {"$inc":{"generation":1_i64,"observed_generation":1_i64},"$set":{"show_model":true}},
+    ] {
+        shares.update_one(doc! {}, update).await.unwrap();
+        remote::Session::resume(&state, db, &row)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(heartbeat().get("model").is_none());
+    }
+    server.abort();
+    db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn returning_older_replica_suppresses_an_already_bound_model() {
+    use crate::services::security_readiness_service as readiness;
+    let (state, _, stub, server) = registration::TEST_READY
+        .scope((), guild::sync::tests::fixture())
+        .await;
+    let db = &state.db;
+    readiness::ready_test_replica(db).await;
+    db.collection::<Document>(guild_share::COLLECTION_NAME)
+        .update_one(doc! {}, doc! {"$set":{"show_model":true}})
+        .await
+        .unwrap();
+    let (held, session) = ready(&state).await;
+    let (row, _) = start(&state, &Driver::default(), &held, &session).await;
+    assert!(row.model_label.is_some());
+    let older = readiness::overlapping_test_replica(db).await;
+    readiness::remove_test_replica_capability(db, &older, guild::CARD_READINESS).await;
+    remote::Session::resume(&state, db, &row)
+        .await
+        .unwrap()
+        .unwrap();
+    let body = stub
+        .heartbeat_bodies
+        .lock()
+        .unwrap()
+        .last()
+        .unwrap()
+        .clone();
+    assert!(body.get("model").is_none());
+    server.abort();
+    readiness::stop_test_replica(db).await;
+    db.drop().await.unwrap();
 }

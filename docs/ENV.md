@@ -222,6 +222,10 @@ client and people lists. Set `GUILD_INTROSPECTION_CLIENT_ID` to the receiver's
 separate confidential OAuth registration. The reserved identifier has no OAuth
 registration. The receiver lists the configured service account subject for both
 service and directory access. Use the same settings across replicas.
+Point the runtime only at a receiver supporting the [pinned workspace
+contract](chat/14-guild.md#availability). Verify the deployed commit on
+each receiver before enabling publication. The draft number alone does
+not establish support for model labels or name-only skills.
 Missing or invalid settings hide the page. The worker uses `GUILD_CONFIG_PATH`
 independently.
 It points to a mounted JSON secret file read once at startup, at most 16 KiB.

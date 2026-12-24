@@ -1,3 +1,4 @@
+mod card;
 mod config;
 mod directory;
 pub(crate) mod ingress;
@@ -45,6 +46,7 @@ pub(crate) enum Start {
     Return(Box<requester::Admission>),
 }
 
+pub const CARD_READINESS: &str = "assistant:workspace-agent-card-v1";
 pub const READINESS: &str = "assistant:guild-v1";
 pub const RECOVERY_READINESS: &str = "assistant:guild-recovery-v1";
 

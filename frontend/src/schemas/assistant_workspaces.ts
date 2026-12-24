@@ -28,7 +28,8 @@ export const workspace = z.object({
   created_at: z.iso.datetime({ offset: true }).nullish(),
 });
 export const agent = z.object({
-  id: id("agt"), name: z.string(), runtime_id: id("rtm"), owner: actor,
+  id: id("agt"), name: z.string(), description: z.string().optional(), runtime_id: id("rtm"), owner: actor,
+  model: z.string().optional(), skills: z.array(z.object({ name: z.string() })).optional(),
   state: z.string(), enabled: z.boolean(), access: z.string().optional(),
 });
 export const member = z.object({
@@ -66,7 +67,7 @@ export const workItem = z.object({
   waiting_for: z.object({ type: z.string(), reason: z.string().nullish(), until: z.string().nullish() }).nullish(),
 });
 export const run = z.object({
-  id: id("run"), state: z.string(), holder: actor, started_at: z.string(),
+  id: id("run"), state: z.string(), holder: actor, started_at: z.string(), model: z.string().optional(),
   progress: z.object({ message: z.string(), percent: z.number().nullish() }).nullish(),
   note: z.string().nullish(), result, failure,
 });

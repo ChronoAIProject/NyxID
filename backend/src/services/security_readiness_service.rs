@@ -170,6 +170,7 @@ pub const CAPABILITIES: &[&str] = &[
     super::billing::schedules::recipients::READINESS,
     super::assistant_wake_service::READINESS,
     super::guild::READINESS,
+    super::guild::CARD_READINESS,
     super::assistant_workspaces::setup::READINESS,
     super::assistant_workspaces::setup::CREATE_READY,
     super::guild::REQUESTER_READINESS,

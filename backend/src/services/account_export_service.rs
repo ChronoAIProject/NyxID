@@ -742,6 +742,7 @@ fn fields_for(collection: &str) -> Result<&'static [&'static str], ExportSpecErr
             "turn_id",
             "created_at",
             "admitted_at",
+            "model_label",
         ],
         "guild_shares" => &[
             "user_id",
@@ -749,6 +750,9 @@ fn fields_for(collection: &str) -> Result<&'static [&'static str], ExportSpecErr
             "workspace_id",
             "desired",
             "tools",
+            "description",
+            "show_skills",
+            "show_model",
             "status",
             "created_at",
             "updated_at",

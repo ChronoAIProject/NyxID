@@ -142,9 +142,12 @@ it("shows only the organization name after People with access", async () => {
 });
 
 it("confirms the displayed access one agent at a time and requires explicit coordinator approval", async () => {
+  current.agents[2]!.sharing = { description: "Write", show_model: false, show_skills: false };
   const u = mount();
   await u.click(await screen.findByRole("button", { name: /Writer.*Write/ }));
   const dialog = within(screen.getByRole("dialog"));
+  expect(dialog.getByText("Workspace description")).toBeVisible();
+  expect(dialog.getByText("Workspace members will see this description. The model and skill names stay private.")).toBeVisible();
   for (const text of ["GET /docs", "Brand voice · 1.1", "File tools", "NyxBot (coordinator)", "Pixel (lead)", "You · Personal credits"])
     expect(dialog.getByText(text, { exact: false })).toBeVisible();
   expect(dialog.getByRole("radio", { name: "Auto" })).toBeChecked();
@@ -441,4 +444,47 @@ it("keeps the stop result on the workspace page and offers retry only for other 
   expect(screen.getByText(/Check your workspaces first/)).toBeVisible();
   expect(screen.queryByRole("button", {name:"Retry other steps"})).toBeNull();
   expect(writes).toEqual([{path:"/"+id+"/stop",data:{version:1,digest:"server-1"}}]);
+});
+
+it.each([0, 1])("requires review of the current sharing generation (%i) before saving a private suggestion", async generation => {
+  useAuthStore.setState({ user: { ...user(), capabilities: { ...user().capabilities!, enabled_features: [...flags, "assistant:guild"] } } });
+  const workspace = "wsp_00000000000000000000000000";
+  const description = "Edits <scripts>";
+  const draft = { id, agent_id: id, agent_name: "NyxBot", description, workspace_id: workspace,
+    show_model: true, show_skills: true, generation: 0, expires_at: new Date(Date.now()+60000).toISOString() };
+  const choice = { enabled: false, workspace_id: null, generation, can_describe: true, can_show_details: true, status: "archived", tools: "off" };
+  globalThis.__nyxidAssistantHttpMock = ({ endpoint, init }) => {
+    if (init.method === "PUT") {
+      writes.push({ path: endpoint, data: JSON.parse(String(init.body)) });
+      return new Response(null, { status: 202 });
+    }
+    if (endpoint.endsWith("/guild")) return Response.json(choice);
+    if (endpoint.includes("view=mine")) return Response.json({ workspaces: [
+      { id: workspace, name: "Studio", role: "member", state: "active", entered: true, owner: { type: "person" } },
+    ], organizations: {}, can_create_for: [] });
+    if (endpoint.includes("include_destroyed=false")) return Response.json({
+      agents: [{ id, owner_id: owner, name: "NyxBot", kind: "nyxbot", status: "idle", created_at: "", last_active_at: "" }],
+      limits: { skip_destructive_confirmation: false, max_live_subagents: 5, max_concurrent_subagent_turns: 3, max_live_subagents_limit: 10, max_concurrent_subagent_turns_limit: 5 },
+    });
+    return Response.json({ proposals: [], sharing: draft });
+  };
+  const actor = mount();
+  expect(await screen.findByText(description)).toBeVisible();
+  await waitFor(() => expect(click("Review sharing")).toBeEnabled());
+  await actor.click(click("Review sharing"));
+  if (generation !== draft.generation) {
+    expect(await screen.findByText(/This draft is out of date/)).toBeVisible();
+    expect(screen.queryByRole("button", { name: "Share" })).toBeNull();
+    expect(writes).toEqual([]);
+    return;
+  }
+  expect(await screen.findByLabelText("Workspace description")).toHaveValue(description);
+  const model = screen.getByRole("switch", { name: "Show the model on the agent and its runs" });
+  expect(model).toBeChecked();
+  expect(screen.getByRole("switch", { name: "Show skill names" })).toBeChecked();
+  await actor.click(model);
+  expect(writes).toEqual([]);
+  await actor.click(click("Share"));
+  await waitFor(() => expect(writes).toEqual([{ path: "/assistant/nyxagent/agents/" + id + "/guild",
+    data: { workspace_id: workspace, generation: 0, description, show_model: false, show_skills: true } }]));
 });

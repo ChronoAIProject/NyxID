@@ -1,0 +1,50 @@
+import { useEffect, useState } from "react";
+import { useFeature } from "@/hooks/use-feature-flag";
+import { useWorkspaceRead } from "@/hooks/use-assistant-workspaces";
+import type { Scope } from "@/hooks/use-workspace-setup";
+import { FEATURE_FLAG } from "@/lib/feature-flags";
+import { translateUi as t } from "@/i18n/use-ui-translation";
+import { directory } from "@/schemas/assistant_workspaces";
+import type { Sharing } from "@/schemas/workspace-setup";
+import { Label } from "@/components/ui/label";
+import { NativeSelect } from "@/components/ui/native-select";
+import { AssistantButton as Button } from "../ui/button";
+import { WorkspaceAgentPicker } from "../workspace-agents";
+
+export function SharingDraft({ draft, scope }: { draft: Sharing; scope: Scope }) {
+  const enabled = useFeature(FEATURE_FLAG.ASSISTANT_GUILD);
+  const [selected, select] = useState(draft.workspace_id ?? "");
+  const [opener, open] = useState<HTMLButtonElement>();
+  const [saved, setSaved] = useState(false);
+  const expires = Date.parse(draft.expires_at);
+  const [expired, expire] = useState(() => Date.now() >= expires);
+  useEffect(() => {
+    const timer = setTimeout(() => expire(true), Math.max(0, expires - Date.now()));
+    return () => clearTimeout(timer);
+  }, [expires]);
+  const session = { user: scope.owner, revision: scope.revision };
+  const list = useWorkspaceRead({ ...session, view: "mine" }, directory, { enabled: enabled && !expired && !saved });
+  if (!enabled || expired || saved) return null;
+  const places = list.data?.workspaces.filter(p => p.state === "active" && p.role !== "viewer") ?? [];
+  const workspace = places.find(p => p.id === selected);
+  return <section className="space-y-3 rounded-2xl border border-line bg-panel p-4 [overflow-wrap:anywhere]">
+    <h3 className="type-section-heading">{t("Workspace sharing")} · {draft.agent_name}</h3>
+    {draft.description !== null && <p className="whitespace-pre-wrap type-body">{draft.description || t("The default description is “Personal NyxID agent”.")}</p>}
+    {list.isError ? <Button onClick={() => void list.refetch()}>{t("Retry")}</Button>
+      : list.isPending ? <p role="status">{t("Loading…")}</p>
+      : !places.length ? <p>{t("Join a workspace as a member to share your agent.")}</p>
+      : <Label className="block space-y-1">
+          <span>{t("Workspace")}</span>
+          <NativeSelect value={workspace?.id ?? ""} onChange={e => select(e.target.value)}>
+            <option value="">{t("Choose a workspace")}</option>
+            {places.map(p => <option key={p.id} value={p.id}>{p.name} · {
+              p.owner.type === "organization" ? (p.owner.id && list.data.organizations[p.owner.id]) || t("Organization") : t("Personal")
+            }</option>)}
+          </NativeSelect>
+        </Label>}
+    <Button disabled={!workspace || !list.isSuccess} aria-haspopup="dialog" onClick={event => open(event.currentTarget)}>{t("Review sharing")}</Button>
+    {opener && workspace && <WorkspaceAgentPicker board={{ ...session, workspace: workspace.id }}
+      workspace={workspace} places={places} opener={opener} suggestion={draft}
+      close={done => { open(undefined); setSaved(!!done); }} />}
+  </section>;
+}

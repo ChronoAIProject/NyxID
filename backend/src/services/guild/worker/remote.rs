@@ -2,6 +2,21 @@ use super::*;
 use guild_client::contract::runtime::{AgentAccess, AgentOwner, AgentState};
 use tokio::time::Instant;
 
+// The first admission freezes the name. Only a freshly checked share
+// authorizes disclosure, even after reopening a sealed retry.
+async fn report_model(db: &Database, row: &Run, share: Option<&Share>) -> Option<String> {
+    if row.model_label.is_some()
+        && share.is_some_and(|s| s.show_model)
+        && registration::capability_ready(db, super::super::CARD_READINESS)
+            .await
+            .unwrap_or(false)
+    {
+        row.model_label.clone()
+    } else {
+        None
+    }
+}
+
 fn agent(row: &Run, directory: &Directory) -> AppResult<Client> {
     Ok(directory
         .client
@@ -247,7 +262,8 @@ impl Session {
         };
         let client = agent(row, &directory)?;
         let held = held(row)?;
-        let body = Heartbeat {
+        let mut body = Heartbeat {
+            model: None,
             lease_seconds: Some(limits::LEASE_SECONDS),
             progress: None,
             percent: None,
@@ -266,6 +282,9 @@ impl Session {
             != 1
         {
             return Err(invalid());
+        }
+        if row.model_label.is_some() {
+            body.model = report_model(db, row, store::share(db, row).await?.as_ref()).await;
         }
         match client.heartbeat_run(&held, &body).await {
             Ok(run)
@@ -399,6 +418,7 @@ pub(super) async fn settle(
                             output: None,
                         },
                         artifacts: vec![],
+                        model: None,
                         usage,
                         continuation: None,
                     })
@@ -433,7 +453,7 @@ pub(super) async fn finish(state: &AppState, db: &Database, row: &Run) -> AppRes
     if store::revoked(db, row).await? {
         return turn::lost(db, row).await;
     }
-    let action: Finish = store::open(state, row, "finish").await?;
+    let mut action: Finish = store::open(state, row, "finish").await?;
     let directory = Directory::connect(state).await.map_err(|_| invalid())?;
     let client = agent(row, &directory)?;
     let held = held(row)?;
@@ -445,11 +465,12 @@ pub(super) async fn finish(state: &AppState, db: &Database, row: &Run) -> AppRes
     if jobs(db).find_one(store::local(row)).await?.is_none() {
         return Err(invalid());
     }
-    let result = match &action {
+    let result = match &mut action {
         Finish::Submit(submit) => {
-            if store::share(db, row).await?.is_none() {
+            let Some(share) = store::share(db, row).await? else {
                 return end(db, row, "authority_lost").await;
-            }
+            };
+            submit.model = report_model(db, row, Some(&share)).await;
             client.submit_run(&held, submit, &key).await
         }
         Finish::Pause(pause) => client.pause_run(&held, pause, &key).await,

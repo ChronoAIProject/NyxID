@@ -51,6 +51,21 @@ const heading = "type-compact-page-title sm:type-page-title tracking-tight";
 const prose = "whitespace-pre-wrap [overflow-wrap:anywhere] type-body";
 const row = "flex min-w-0 items-center gap-3 border-b border-hairline py-3.5";
 
+function ModelLabel({ model }: { model?: string }) {
+  if (!model) return null;
+  return <p className="type-secondary text-text-secondary [overflow-wrap:anywhere]">
+    {translateUi("Model")} · <bdi>{model === "Default model" ? translateUi("Default model") : model}</bdi>
+  </p>;
+}
+
+function PublicDetails({ agent }: { agent: Agent }) {
+  return <div className="type-secondary text-text-secondary [overflow-wrap:anywhere]">
+    {agent.description && <p className="whitespace-pre-wrap">{agent.description}</p>}
+    <ModelLabel model={agent.model} />
+    {!!agent.skills?.length && <p>{translateUi("Skills")} · <bdi>{agent.skills.map(s => s.name).join(" · ")}</bdi></p>}
+  </div>;
+}
+
 function label(code: string): string {
   const labels: Record<string, string> = {
     owner: translateUi("Owner"), admin: translateUi("Admin"), member: translateUi("Member"), viewer: translateUi("Viewer"),
@@ -158,17 +173,9 @@ export function WorkspacesPage() {
   </div>;
 }
 
-export function WorkspaceSharePage() {
-  useUiTranslation();
-  const { workspace, client_id, return_to } = useSearch({ from: "/assistantLayout/assistant/workspaces/share" });
-  const user = useAuthStore((s) => s.user?.id);
-  const enabled = useFeature(FEATURE_FLAG.ASSISTANT_WORKSPACES);
-  const sharing = useFeature(FEATURE_FLAG.ASSISTANT_GUILD);
-  const engine = useFeature(FEATURE_FLAG.NYXAGENT_ENGINE);
-  const revision = getAssistantIdentityRevision();
+function useReturnLink(user: string | undefined, revision: number, client_id?: string, return_to?: string) {
   const link = useShareReturn({ user: user ?? "", revision }, client_id, return_to);
-  if (!user) return null;
-  const returnLink = link.isSuccess && link.isFetchedAfterMount && link.data && <div className="border-t border-hairline py-3">
+  return link.isSuccess && link.isFetchedAfterMount && link.data && <div className="border-t border-hairline py-3">
     <a href={link.data.href} rel="noreferrer" referrerPolicy="no-referrer"
       className="inline-flex max-w-full flex-wrap items-center gap-x-3 gap-y-1 rounded-sm focus-visible:outline-2 focus-visible:outline-violet-deep">
       <span className="flex min-w-0 items-center gap-1.5 type-action-link text-violet-deep">
@@ -178,6 +185,39 @@ export function WorkspaceSharePage() {
       <bdi dir="ltr" className="min-w-0 type-secondary text-text-secondary">{link.data.host}</bdi>
     </a>
   </div>;
+}
+
+const AgentSettings = lazy(() => import("@/components/assistant/workspace-agent-settings"));
+
+export function WorkspaceAgentPage() {
+  useUiTranslation();
+  const { agent, tab = "overview", client_id, return_to } = useSearch({ from: "/assistantLayout/assistant/workspaces/agent" });
+  const user = useAuthStore((s) => s.user?.id);
+  const engine = useFeature(FEATURE_FLAG.NYXAGENT_ENGINE);
+  const revision = getAssistantIdentityRevision();
+  const returnLink = useReturnLink(user, revision, client_id, return_to);
+  if (!user) return null;
+  return <div className="mx-auto w-full max-w-xl space-y-5 [overflow-wrap:anywhere]">
+    <h1 className={heading}>{translateUi("Agent details")}</h1>
+    {engine && agent && /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(agent) && (tab === "overview" || tab === "skills")
+      ? <Suspense fallback={<p role="status">{translateUi("Loading…")}</p>}>
+          <AgentSettings key={JSON.stringify([user, revision, agent, tab])} owner={user} id={agent} tab={tab} />
+        </Suspense>
+      : <p role="alert">{translateUi("This agent is not available to you.")}</p>}
+    {returnLink}
+  </div>;
+}
+
+export function WorkspaceSharePage() {
+  useUiTranslation();
+  const { workspace, client_id, return_to } = useSearch({ from: "/assistantLayout/assistant/workspaces/share" });
+  const user = useAuthStore((s) => s.user?.id);
+  const enabled = useFeature(FEATURE_FLAG.ASSISTANT_WORKSPACES);
+  const sharing = useFeature(FEATURE_FLAG.ASSISTANT_GUILD);
+  const engine = useFeature(FEATURE_FLAG.NYXAGENT_ENGINE);
+  const revision = getAssistantIdentityRevision();
+  const returnLink = useReturnLink(user, revision, client_id, return_to);
+  if (!user) return null;
   const message = !workspace || !schema.workspaceId.safeParse(workspace).success
     ? translateUi("This link needs a valid workspace ID.")
     : !enabled || !sharing || !engine
@@ -397,6 +437,7 @@ function BoardView({ board, work, item, initial, workspace, role, places, activi
             return <div key={a.id} className={row}>
               <Bot className="size-4 shrink-0 text-text-tertiary" />
               <div className="min-w-0"><p className="type-secondary-emphasis">{a.name}</p>
+                <PublicDetails agent={a} />
                 <p className={secondary}>{a.enabled ? label(a.state) : translateUi("Disabled")} · {connection ? label(connection.delivery_state) : translateUi("Connection unknown")}</p>
               </div>
             </div>;
@@ -558,6 +599,7 @@ function Detail({ board, id, picker, writable }: { board: Board; id: string; pic
           {runs.rows.map((run) => <div key={run.id} className="space-y-1">
             <p className="type-secondary-emphasis">{who(run.holder)} · {label(run.state)}</p>
             <p className={secondary}>{date(run.started_at)}</p>
+            <ModelLabel model={run.model} />
             {run.progress && <p className={prose}>{run.progress.percent != null && `${run.progress.percent}% · `}{run.progress.message}</p>}
             {run.note && <p className={prose}>{run.note}</p>}
             {run.result && <p className={prose}>{run.result.summary}</p>}
@@ -740,6 +782,7 @@ function Change({ board, kind, target = "", picker, choices = [], options = [], 
             </p>}
             {startingAgent && !selected && !picker.agents.hasNextPage && !picker.agents.isPending && !picker.agents.isError &&
               <p role="alert" className={secondary}>{translateUi("The assignee is no longer available.")}</p>}
+            {agent && <PublicDetails agent={agent} />}
             {agent && <p role="status" className={secondary}>
               {agent.owner.type === "workspace"
                 ? translateUi("The organization pays for this agent’s work.")

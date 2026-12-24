@@ -389,11 +389,17 @@ pub async fn virtual_service_for(
         .await
         .unwrap_or(false)
     {
+        let sharing = super::guild::registration::can_draft(db, &chat.user_id)
+            .await
+            .unwrap_or(false);
+        let visible: Vec<_> = super::assistant_workspaces::setup::TOOLS
+            .iter()
+            .copied()
+            .filter(|name| *name != "draft_workspace_share" || sharing)
+            .collect();
         service
             .endpoints
-            .extend(super::assistant_team_tools::endpoints_for(
-                super::assistant_workspaces::setup::TOOLS,
-            ));
+            .extend(super::assistant_team_tools::endpoints_for(&visible));
     }
     if super::assistant_group_task::proposal::visible(db, chat)
         .await

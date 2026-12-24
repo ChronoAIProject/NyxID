@@ -868,7 +868,11 @@ the transcript. The most recent proposal opens first. Conversation changes
 and live stream resyncs refresh the open proposal without polling. Message
 text cannot supply a card or authorize an action. The card renders server
 labels, jobs and explanations as text. The Team diagram and phone tree show
-agents only. Audience and payer appear separately.
+agents only. Audience and payer appear separately. Each supported agent’s
+job supplies the proposed workspace description in access review. A separate
+private sharing draft lets the owner choose a destination, review the same
+sharing dialog as the board and explicitly save it. Chat text cannot open
+this dialog or change sharing by itself.
 
 A change in chat or in the editor creates a version and clears confirmations.
 Earlier versions are read-only. Review shows each agent's existing and added
@@ -977,7 +981,12 @@ The dialog shows progress and errors in place. Acceptance queues registration.
 While registration or withdrawal is pending, the open dialog checks only
 the local sharing status. Confirmation refreshes the workspace agent list
 and closes the dialog. An existing share shows its state and offers **Save**
-for changed specialist tools. **Stop sharing** asks for one confirmation.
+for changed specialist tools, description or visibility choices. Owners can replace the
+default description with plain text for this workspace in either sharing
+dialog. Show skill and model controls only when publishing is supported.
+The [agent address](../API.md#open-one-agents-settings-from-another-product)
+opens Overview or Skills after a fresh personal ownership check and keeps
+the same optional Back link as the sharing address. **Stop sharing** asks for one confirmation.
 A share elsewhere identifies that workspace by directory name, falling back
 to its ID if access is lost. The owner must stop sharing there and wait for
 archive before choosing **Share** here. Moving an agent always requires

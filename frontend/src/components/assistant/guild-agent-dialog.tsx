@@ -1,5 +1,7 @@
 import { useEffect, useEffectEvent, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import type { UseFormReturn } from "react-hook-form";
+import { Textarea } from "@/components/ui/textarea";
 import { zodResolver } from "@hookform/resolvers/zod";
 import { z } from "zod";
 import { ErrorBanner } from "@/components/shared/error-banner";
@@ -30,9 +32,18 @@ const selection = z.object({
   enabled: z.boolean(),
   workspace_id: z.string().nullable(),
   tools,
+  generation: z.number().int().nonnegative().optional(),
+  description: z.string().nullish(),
+  can_describe: z.boolean().default(false),
+  can_show_details: z.boolean().default(false),
+  show_skills: z.boolean().default(false),
+  show_model: z.boolean().default(false),
   status: z.enum(["pending", "active", "disabled", "paused", "blocked", "retrying", "archiving", "archived"]),
 });
-const draft = z.object({ enabled: z.boolean(), workspace_id: z.string().trim(), tools })
+const draft = z.object({ enabled: z.boolean(), workspace_id: z.string().trim(), tools,
+  show_skills: z.boolean(), show_model: z.boolean(),
+  description: z.string().trim().refine((text) => [...text].length <= 2000),
+})
   .refine((v) => !v.enabled || /^wsp_[0-7][0-9a-hjkmnp-tv-z]{25}$/.test(v.workspace_id), {
     path: ["workspace_id"], message: "Enter a valid workspace ID.",
   });
@@ -42,6 +53,7 @@ type Target = {
   id: string;
   name: string;
   places: Membership[];
+  suggestion?: { description: string | null; generation: number; expires_at: string; show_model?: boolean; show_skills?: boolean };
   refresh?: () => Promise<{ isError: boolean }>;
   close: (saved?: boolean) => void;
 };
@@ -72,6 +84,7 @@ export function GuildAgentDialog({ agent, target }: { readonly agent: AssistantA
     },
   });
   const save = useMutation({
+    gcTime: 0, networkMode: "always",
     retry: false,
     mutationFn: async (values: Draft) => {
       const authorityGuard = picker && owner ? guard({ user: owner, revision }) : undefined;
@@ -83,7 +96,9 @@ export function GuildAgentDialog({ agent, target }: { readonly agent: AssistantA
           throw new Error("Sharing changed");
         }
       }
-      if (picker && values.enabled && !query.data?.enabled && !target) {
+      if (target?.suggestion && (Date.parse(target.suggestion.expires_at) <= Date.now()
+          || query.data?.generation !== target.suggestion.generation)) throw new Error("Expired");
+      if (picker && values.enabled && !query.data?.enabled && (!target || target.suggestion)) {
         // Enter an open organization workspace as this person before the
         // registration worker verifies their membership independently.
         await assistantJson("/assistant/nyxagent/workspaces?view=workspace&workspace=" + encodeURIComponent(values.workspace_id),
@@ -92,7 +107,11 @@ export function GuildAgentDialog({ agent, target }: { readonly agent: AssistantA
       return assistantHttp(endpoint, values.enabled ? {
         authorityGuard,
         method: "PUT",
-        body: { workspace_id: values.workspace_id, ...(agent.kind === "specialist" ? { tools: values.tools } : {}) },
+        body: {
+          workspace_id: values.workspace_id, ...(agent.kind === "specialist" ? { tools: values.tools } : {}),
+          ...(query.data?.can_describe && { generation: query.data.generation, description: values.description }),
+          ...(query.data?.can_show_details && { show_skills: values.show_skills, show_model: values.show_model }),
+        },
       } : { method: "DELETE", authorityGuard });
     },
     onSuccess: () => client.invalidateQueries({ queryKey }),
@@ -115,10 +134,19 @@ export function GuildAgentDialog({ agent, target }: { readonly agent: AssistantA
       const confirmed = saved.enabled
         ? current.enabled && current.workspace_id === target.id && current.status === "active"
           && (agent.kind === "nyxbot" || current.tools === saved.tools)
+          && (!current.can_describe || (current.description ?? "") === saved.description)
+          && (!current.can_show_details || (current.show_model === saved.show_model && current.show_skills === saved.show_skills))
         : !current.enabled && !current.workspace_id && current.status === "archived" && saved.workspace_id === target.id;
       if (confirmed) return <RefreshAgents refresh={target.refresh} close={target.close} />;
     }
-    return <WorkspaceConsent key={JSON.stringify([current.enabled, current.workspace_id, current.tools])}
+    if (target.suggestion && !save.isSuccess && (!current.can_describe ||
+        current.generation !== target.suggestion.generation)) {
+      return <DialogHeader>
+        <DialogTitle>{translateUi("Workspace sharing")}</DialogTitle>
+        <DialogDescription role="alert">{translateUi("This draft is out of date. Ask NyxBot for a new one.")}</DialogDescription>
+      </DialogHeader>;
+    }
+    return <WorkspaceConsent key={JSON.stringify([current.enabled, current.workspace_id, current.tools, current.generation, current.can_describe, current.can_show_details])}
       target={target} agent={agent} choice={current} pending={save.isPending}
       submit={save.mutate} error={save.error} resetError={save.reset} />;
   }
@@ -142,11 +170,11 @@ export function GuildAgentDialog({ agent, target }: { readonly agent: AssistantA
           {query.error && <ErrorBanner message={translateUi("Could not load workspace sharing settings. Try again.")} />}
           {query.data && !query.error && <ChoiceWithDirectory
             session={picker ? { user: owner, revision } : undefined}
-            key={JSON.stringify([query.data.enabled, query.data.workspace_id, query.data.tools])}
+            key={JSON.stringify([query.data.enabled, query.data.workspace_id, query.data.tools, query.data.generation, query.data.can_describe, query.data.can_show_details])}
             agent={agent} choice={query.data} pending={save.isPending} submit={save.mutateAsync} />}
           {save.error && <ErrorBanner message={
             save.error instanceof ApiError && save.error.status === 400
-              ? translateUi("Check the workspace ID and your membership before sharing.")
+              ? invalidChoice(save.error, false)
               : save.error instanceof ApiError && save.error.status === 409
                 ? translateUi("Could not confirm workspace sharing. Reopen the settings to check the current status.")
                 : translateUi("Could not save workspace sharing settings. Try again.")
@@ -192,7 +220,8 @@ function GuildChoice({ agent, choice, pending, submit, places }: ChoiceProps & {
   useUiTranslation();
   const form = useAppForm<Draft>({
     mode: "onChange", resolver: zodResolver(draft),
-    defaultValues: { enabled: choice.enabled, workspace_id: choice.workspace_id ?? "", tools: choice.tools },
+    defaultValues: { description: choice.description ?? "", show_skills: choice.show_skills, show_model: choice.show_model,
+      enabled: choice.enabled, workspace_id: choice.workspace_id ?? "", tools: choice.tools },
   });
   const active = form.watch("enabled");
   const selected = form.watch("workspace_id");
@@ -235,7 +264,7 @@ function GuildChoice({ agent, choice, pending, submit, places }: ChoiceProps & {
         </GroupedRow>}
       </GroupedList>
       {active && <div className="space-y-3 type-secondary text-text-secondary">
-        <p>{translateUi("Workspace members can see {{name}}, its agent ID, your membership and the description “Personal NyxID agent”. Name changes sync to the workspace. A private memory reference gives no access to your chats or notes.", { name: agent.name })}</p>
+        <Disclosure form={form} choice={choice} name={agent.name} pending={pending} />
         <p>{translateUi("Sharing NyxBot, or giving a shared specialist read and create access, lets it create child work without a card only for an agent you own, under the item it currently holds, within depth, count and budget limits. Ask every time still requires a card. A workspace run that needs a card fails and shows you why. All other changes keep their confirmation rules.")}</p>
       </div>}
       <GroupedFormActions label={translateUi("Workspace sharing")} dirty={form.formState.isDirty}
@@ -243,10 +272,38 @@ function GuildChoice({ agent, choice, pending, submit, places }: ChoiceProps & {
         changes={() => describeChanges(form.formState.defaultValues, form.getValues(), [
           { key: "enabled", label: translateUi("Share with a workspace") },
           { key: "workspace_id", label: translateUi("Workspace"), format: (id) => places?.find((p) => p.id === id)?.name ?? String(id ?? "") },
+          { key: "show_skills", label: translateUi("Show skill names") },
+          { key: "show_model", label: translateUi("Show the model on the agent and its runs") },
+          { key: "description", label: translateUi("Workspace description") },
           { key: "tools", label: translateUi("Workspace tools"), format: labelValue(labels, labels.off) },
         ])} />
     </form>
   </Form>;
+}
+
+function Disclosure({ form, choice, name, pending }: {
+  form: UseFormReturn<Draft>; choice: ChoiceProps["choice"]; name: string; pending: boolean;
+}) {
+  const { t } = useUiTranslation();
+  return <section className="space-y-2">
+    <h3 className="type-secondary-emphasis text-foreground">{t("What members see")}</h3>
+    <p>{t("Members see {{name}}, its agent ID, your membership and the workspace description. Renames sync automatically. The memory reference gives no access to chats or notes.", { name })}</p>
+    {choice.can_describe && <Label className="block space-y-1 text-foreground">
+      <span>{t("Workspace description")}</span>
+      <Textarea rows={2} className="min-h-16 resize-y" autoComplete="off" disabled={pending}
+        aria-invalid={!!form.formState.errors.description} {...form.register("description")} />
+    </Label>}
+    {form.formState.errors.description && <p role="alert" className="text-destructive">{t("Use at most 2,000 characters.")}</p>}
+    <p>{t("The default description is “Personal NyxID agent”.")}</p>
+    {choice.can_show_details && <>
+      {(["show_skills", "show_model"] as const).map(key => <Label key={key} className="flex items-center justify-between gap-3 text-foreground">
+        {key === "show_skills" ? t("Show skill names") : t("Show the model on the agent and its runs")}
+        <Switch checked={form.watch(key)} disabled={pending}
+          onCheckedChange={value => form.setValue(key, value, { shouldDirty: true, shouldValidate: true })} />
+      </Label>)}
+      <p>{t("Only enabled skill names are shared. Automatic choices show “Default model”. Past runs can keep a model name already shared.")}</p>
+    </>}
+  </section>;
 }
 
 function sharingSummary() {
@@ -319,13 +376,18 @@ function WorkspaceConsent({ target, agent, choice, pending, submit, error, reset
   const specialist = agent.kind === "specialist";
   const form = useAppForm<Draft>({
     resolver: zodResolver(draft),
-    defaultValues: { enabled: true, workspace_id: target.id, tools: creating ? "off" : choice.tools },
+    defaultValues: { enabled: true, workspace_id: target.id, tools: creating ? "off" : choice.tools,
+      show_skills: target.suggestion?.show_skills ?? choice.show_skills,
+      show_model: target.suggestion?.show_model ?? choice.show_model,
+      description: target.suggestion?.description ?? choice.description ?? "" },
   });
   const title = confirming ? t("Stop sharing {{agent}} with {{workspace}}?", { agent: name, workspace })
     : creating ? t("Share {{agent}} with {{workspace}}", { agent: name, workspace })
     : t("{{agent}} in {{workspace}}", { agent: name, workspace });
   const editable = !stopping && !other && !confirming;
-  const canSave = editable && !pending && (creating || (specialist && form.formState.isDirty));
+  const canSave = editable && !pending && (creating || form.watch("tools") !== choice.tools ||
+    form.watch("description").trim() !== (choice.description ?? "") ||
+    form.watch("show_model") !== choice.show_model || form.watch("show_skills") !== choice.show_skills);
   const save = form.handleSubmit((values) => {
     if (canSave) submit(values);
   });
@@ -336,7 +398,7 @@ function WorkspaceConsent({ target, agent, choice, pending, submit, error, reset
       setConfirming(true);
       return;
     }
-    submit({ enabled: false, workspace_id: choice.workspace_id, tools: "off" });
+    submit({ enabled: false, workspace_id: choice.workspace_id, tools: "off", description: "", show_skills: false, show_model: false });
   };
   const labels = toolLabels();
   return <>
@@ -359,10 +421,7 @@ function WorkspaceConsent({ target, agent, choice, pending, submit, error, reset
           </NativeSelect>
         </Label>}
         <div className="space-y-3 type-secondary text-text-secondary">
-          <section>
-            <h3 className="type-secondary-emphasis text-foreground">{t("What members see")}</h3>
-            <p>{t("Members see {{name}}, its agent ID, your membership and “Personal NyxID agent”. Renames sync automatically. The memory reference gives no access to your chats or notes.", { name: agent.name })}</p>
-          </section>
+          <Disclosure form={form} choice={choice} name={agent.name} pending={pending} />
           <section>
             <h3 className="type-secondary-emphasis text-foreground">{t("When agents can create work")}</h3>
             <p>{t("NyxBot and specialists with read and create access can skip the confirmation card only for child work under their current item, assigned to your own agents. Depth, count and budget limits apply.")}</p>
@@ -376,9 +435,9 @@ function WorkspaceConsent({ target, agent, choice, pending, submit, error, reset
         {confirming ? <Button type="button" variant="ghost" disabled={pending}
           onClick={() => { resetError(); setConfirming(false); }}>{t("Cancel")}</Button>
           : creating && <Button type="button" variant="ghost" disabled={pending} onClick={() => target.close()}>{t("Cancel")}</Button>}
-        {choice.enabled && <Button type="button" variant={confirming ? "destructive" : "outline"}
+        {choice.enabled && !target.suggestion && <Button type="button" variant={confirming ? "destructive" : "outline"}
           disabled={pending} isLoading={confirming && pending} onClick={stop}>{t("Stop sharing")}</Button>}
-        {editable && (creating || specialist) &&
+        {editable && (creating || specialist || choice.can_describe) &&
           <Button type="submit" variant="primary" isLoading={pending} disabled={!canSave}>
             {creating ? t("Share") : t("Save")}
           </Button>}
@@ -392,9 +451,17 @@ function focusTitle(node: HTMLHeadingElement | null) {
   node?.focus();
 }
 
+function invalidChoice(error: ApiError, fromWorkspace: boolean) {
+  if (error.errorResponse.message.endsWith("Invalid workspace description")) {
+    return translateUi("Use plain text and remove any passwords or keys from the workspace description.");
+  }
+  return fromWorkspace ? translateUi("Ask a workspace administrator to check your access and the agent permissions.")
+    : translateUi("Check the workspace ID and your membership before sharing.");
+}
+
 function shareError(error: Error) {
   if (error instanceof ApiError) {
-    if (error.status === 400) return translateUi("Ask a workspace administrator to check your access and the agent permissions.");
+    if (error.status === 400) return invalidChoice(error, true);
     if (error.status === 409) return translateUi("Could not confirm workspace sharing. Check the current status and try again.");
     if (error.status === 404) return translateUi("Agent sharing is unavailable in this workspace.");
     if (error.status === 403) return translateUi("You don’t have access to this workspace or action.");

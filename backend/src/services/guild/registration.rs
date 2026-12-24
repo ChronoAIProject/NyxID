@@ -70,6 +70,10 @@ pub(crate) struct Choice {
     workspace_id: WorkspaceId,
     #[serde(default)]
     tools: Option<Tools>,
+    generation: Option<i64>,
+    description: Option<String>,
+    show_skills: Option<bool>,
+    show_model: Option<bool>,
 }
 
 #[derive(Serialize)]
@@ -78,29 +82,16 @@ pub(crate) struct Selection {
     pub workspace_id: Option<String>,
     pub tools: Tools,
     pub status: Status,
-}
-
-impl From<Option<Share>> for Selection {
-    fn from(row: Option<Share>) -> Self {
-        match row {
-            None => Self {
-                enabled: false,
-                workspace_id: None,
-                tools: Tools::Off,
-                status: Status::Archived,
-            },
-            Some(row) => Self {
-                enabled: row.desired,
-                tools: row.tools,
-                workspace_id: (row.desired || row.may_be_live).then_some(row.workspace_id),
-                status: row.status,
-            },
-        }
-    }
+    pub generation: i64,
+    pub description: Option<String>,
+    pub show_skills: bool,
+    pub show_model: bool,
+    pub can_describe: bool,
+    pub can_show_details: bool,
 }
 
 #[derive(Deserialize)]
-pub(super) struct Agent {
+pub(crate) struct Agent {
     pub(super) kind: AgentKind,
     pub name: String,
 }
@@ -113,7 +104,7 @@ fn live_agent(owner: &str, id: &str) -> bson::Document {
     doc! {"_id":id, "user_id":owner, "destroyed_at":null, "kind":{"$in":["nyxbot","specialist"]}}
 }
 
-pub(super) async fn agent(db: &Database, owner: &str, id: &str) -> AppResult<Option<Agent>> {
+pub(crate) async fn agent(db: &Database, owner: &str, id: &str) -> AppResult<Option<Agent>> {
     let person = db
         .collection::<bson::Document>(USERS)
         .find_one(
@@ -236,7 +227,7 @@ pub(super) async fn capability_ready(db: &Database, capability: &str) -> AppResu
     }
 }
 
-async fn current(db: &Database, owner: &str, id: &str) -> AppResult<Option<Share>> {
+pub(crate) async fn current(db: &Database, owner: &str, id: &str) -> AppResult<Option<Share>> {
     Ok(db
         .collection(COLLECTION_NAME)
         .find_one(doc! {"agent_id":id, "user_id":owner})
@@ -247,7 +238,24 @@ pub(crate) async fn get(db: &Database, auth: &AuthUser, id: &str) -> AppResult<S
     require_first_party_human(auth)?;
     let owner = auth.user_id.to_string();
     agent(db, &owner, id).await?.ok_or_else(absent)?;
-    Ok(current(db, &owner, id).await?.into())
+    let row = current(db, &owner, id).await?;
+    let active = row.as_ref().filter(|s| s.desired);
+    let can_describe = capability_ready(db, super::CARD_READINESS).await?;
+    Ok(Selection {
+        enabled: active.is_some(),
+        workspace_id: row
+            .as_ref()
+            .filter(|s| s.desired || s.may_be_live)
+            .map(|s| s.workspace_id.clone()),
+        tools: active.map_or(Tools::Off, |s| s.tools),
+        status: row.as_ref().map_or(Status::Archived, |s| s.status),
+        generation: row.as_ref().map_or(0, |s| s.generation),
+        description: active.and_then(|s| s.description.clone()),
+        show_skills: active.is_some_and(|s| s.show_skills),
+        show_model: active.is_some_and(|s| s.show_model),
+        can_describe,
+        can_show_details: can_describe,
+    })
 }
 
 use crate::services::assistant_workspaces::setup::apply::Ticket;
@@ -266,6 +274,21 @@ struct Target {
     workspace_id: String,
     member_id: String,
     tools: Tools,
+    description: Option<String>,
+    show_skills: bool,
+    show_model: bool,
+}
+
+pub(crate) async fn can_draft(db: &Database, owner: &str) -> AppResult<bool> {
+    Ok(enabled(db, owner).await? && capability_ready(db, super::CARD_READINESS).await?)
+}
+
+pub(crate) fn valid_description(text: &str) -> bool {
+    text.chars().count() <= 2000
+        && !team::looks_secret(text)
+        && !text
+            .chars()
+            .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
 }
 
 fn changed() -> AppError {
@@ -289,6 +312,7 @@ pub(crate) async fn share_for_setup(
     workspace_id: WorkspaceId,
     ticket: &Ticket,
     previous: Option<i64>,
+    description: Option<&str>,
 ) -> AppResult<()> {
     let actor = ticket.actor(state).await?;
     update_as(
@@ -298,6 +322,10 @@ pub(crate) async fn share_for_setup(
         Some(Choice {
             workspace_id,
             tools: None,
+            generation: previous,
+            description: description.map(str::to_owned),
+            show_skills: None,
+            show_model: None,
         }),
         Some((ticket, previous)),
     )
@@ -335,6 +363,26 @@ async fn update_as(
         }) {
             return Err(changed());
         }
+        if choice
+            .generation
+            .is_some_and(|g| g != previous.as_ref().map_or(0, |s| s.generation))
+        {
+            return Err(changed());
+        }
+        if choice
+            .description
+            .as_deref()
+            .is_some_and(|s| !valid_description(s))
+        {
+            return Err(AppError::BadRequest("Invalid workspace description".into()));
+        }
+        if (choice.description.is_some()
+            || choice.show_skills.is_some()
+            || choice.show_model.is_some())
+            && !capability_ready(db, super::CARD_READINESS).await?
+        {
+            return Err(changed());
+        }
         let tools = match agent.kind {
             AgentKind::Specialist => choice.tools.unwrap_or_default(),
             AgentKind::Nyxbot if choice.tools.is_none() => Tools::ReadAndCreate,
@@ -358,7 +406,28 @@ async fn update_as(
         if !enabled(db, owner).await? {
             return Err(absent());
         }
+        // Only an edit of this exact consent can inherit omitted fields.
+        let same = previous.as_ref().filter(|s| {
+            s.desired
+                && s.runtime_id == config.runtime_id
+                && s.workspace_id == choice.workspace_id.as_str()
+                && s.member_id == binding.member.as_str()
+        });
+        let description = choice
+            .description
+            .as_deref()
+            .map(str::trim)
+            .or_else(|| same.and_then(|s| s.description.as_deref()))
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
         Some(Target {
+            description,
+            show_skills: choice
+                .show_skills
+                .unwrap_or_else(|| same.is_some_and(|s| s.show_skills)),
+            show_model: choice
+                .show_model
+                .unwrap_or_else(|| same.is_some_and(|s| s.show_model)),
             runtime_id: config.runtime_id.clone(),
             workspace_id: choice.workspace_id.into(),
             member_id: binding.member.into(),
@@ -429,6 +498,9 @@ async fn apply(tx: &mut ClientSession, change: &Change<'_>) -> AppResult<()> {
             remote_id: None,
             desired: false,
             tools: Tools::Off,
+            description: None,
+            show_skills: false,
+            show_model: false,
             generation: 0,
             sync_revision: 0,
             observed_generation: None,
@@ -456,6 +528,9 @@ async fn apply(tx: &mut ClientSession, change: &Change<'_>) -> AppResult<()> {
         row.generation += 1;
         row.desired = true;
         row.tools = target.tools;
+        row.description.clone_from(&target.description);
+        row.show_skills = target.show_skills;
+        row.show_model = target.show_model;
         row.status = Status::Pending;
         row.due_at = Some(now);
         row.updated_at = now;
@@ -477,6 +552,9 @@ async fn apply(tx: &mut ClientSession, change: &Change<'_>) -> AppResult<()> {
         "assistant.guild.consent",
         Some(json!({
             "owner_id":owner, "agent_id":id, "workspace_id":workspace, "generation":generation,
+            "has_description":change.target.as_ref().is_some_and(|t|t.description.is_some()),
+            "show_skills":change.target.as_ref().is_some_and(|t|t.show_skills),
+            "show_model":change.target.as_ref().is_some_and(|t|t.show_model),
             "shared":change.target.is_some(), "tools":tools, "policy_version":1,
             "child_without_card":tools == Tools::ReadAndCreate, "same_owner_only":true,
             "held_parent_only":true, "creation_class":"change", "ask_every_time_wins":true,
@@ -510,7 +588,8 @@ pub(crate) async fn revoke_in_session(
         .update_many(
             filter,
             doc! {
-                "$set":{"desired":false,"tools":"off","status":"archiving"},
+                "$set":{"desired":false,"tools":"off","status":"archiving",
+                    "description":null,"show_model":false,"show_skills":false},
                 "$inc":{"generation":1_i64}, "$currentDate":{"due_at":true,"updated_at":true}
             },
         )

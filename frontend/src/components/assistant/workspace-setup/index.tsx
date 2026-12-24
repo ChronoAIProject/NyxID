@@ -13,16 +13,20 @@ import { Changes, Diagram } from "./diagram";
 import { Editor } from "./edit";
 import { Progress } from "./progress";
 import { Review } from "./review";
+import { SharingDraft } from "./sharing";
 
 export default function WorkspaceProposals(scope: Scope) {
   useUiTranslation();
   const list = useProposals(scope);
   const [selected, select] = useState<string>();
   if (list.error) return <Problem error={list.error} retry={() => void list.refetch()} />;
-  const rows = list.data ?? [];
+  const rows = list.data?.proposals ?? [];
+  const draftShare = list.data?.sharing;
+  const sharing = draftShare && <SharingDraft key={draftShare.id} draft={draftShare} scope={scope} />;
   const current = rows.find(row => row.proposal_id === selected) ?? rows[0];
-  if (!current) return null;
+  if (!current) return sharing ?? null;
   return <div className="shrink-0 space-y-2 [overflow-wrap:anywhere]">
+    {sharing}
     {rows.length > 1 && <NativeSelect aria-label={t("Workspace proposals")} className="rounded-xl border-line bg-box"
       value={current.proposal_id} onChange={e => select(e.target.value)}>
       {rows.map((row, i) => <option key={row.proposal_id} value={row.proposal_id}>
