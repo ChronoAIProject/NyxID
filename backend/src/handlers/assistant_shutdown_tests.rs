@@ -328,7 +328,7 @@ async fn actual_server_process(scenario: ProcessDrain) {
                 .filter(|line| !line.starts_with("nyxid_allocator_"))
                 .filter(|line| !line.starts_with('#') && !line.starts_with("nyxid_http_"))
                 .count(),
-            58
+            58 + 20 * 20
         );
         for family in [
             "requests_in_flight",
