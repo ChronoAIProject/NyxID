@@ -16635,6 +16635,8 @@ pub(crate) mod proxy_resolution_integration_tests {
                     doc! {"$set": {
                         "identity_propagation_mode": "jwt",
                         "identity_jwt_audience": "urn:example:service",
+                        "identity_include_email": true,
+                        "identity_include_name": true,
                     }},
                 )
                 .await
@@ -16674,9 +16676,11 @@ pub(crate) mod proxy_resolution_integration_tests {
             if at_catalog {
                 assert_eq!(claims["nyx_service_id"], catalog.id);
                 assert_eq!(claims["principal_kind"], "person");
+                crate::client_contract::assert_matches("/identity/person", &claims);
             } else {
                 assert_eq!(claims["nyx_service_id"], service.id);
                 assert!(claims.get("principal_kind").is_none());
+                crate::client_contract::assert_matches("/identity/unstated", &claims);
             }
         }
         db.drop().await.unwrap();

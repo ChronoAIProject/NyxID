@@ -17,6 +17,22 @@ updates:
           - minor
           - patch
 
+  # Rust client library (own workspace and lock file)
+  - package-ecosystem: cargo
+    directory: /crates/nyxid-client
+    schedule:
+      interval: weekly
+      day: monday
+    open-pull-requests-limit: 5
+    labels:
+      - dependencies
+      - rust
+    groups:
+      rust-client-minor:
+        update-types:
+          - minor
+          - patch
+
   # Frontend
   - package-ecosystem: npm
     directory: /frontend
