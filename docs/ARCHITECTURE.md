@@ -421,6 +421,7 @@ sdk/oauth-react/  npm package @nyxids/oauth-react
 
 - `oauth-core`: protocol and PKCE logic, callback exchange, token/session helpers.
 - `oauth-react`: React provider/context/hooks built on top of `@nyxids/oauth-core`.
+- [`crates/nyxid-client`](RUST_CLIENT.md): sign-in and caller checks for Rust servers that connect to NyxID. It has its own Cargo workspace and lock file.
 
 ---
 

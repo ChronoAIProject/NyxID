@@ -321,14 +321,19 @@ async fn actual_server_process(scenario: ProcessDrain) {
         );
         assert_eq!(response.headers()["cache-control"], "no-store");
         let text = response.text().await.unwrap();
-        // HTTP request series grow with each route the process has served, and only some
-        // platforms report the allocator.
+        // Count the original job-health samples exactly. HTTP and MongoDB command
+        // series grow with use, allocator metrics vary by platform, and the
+        // product and analytics families are checked separately below.
         assert_eq!(
             text.lines()
-                .filter(|line| !line.starts_with("nyxid_allocator_"))
+                .filter(|line| !line.starts_with("nyxid_allocator_")
+                    && !line.starts_with("nyxid_mongodb_command"))
                 .filter(|line| !line.starts_with('#') && !line.starts_with("nyxid_http_"))
+                .filter(|line| {
+                    !line.starts_with("nyxid_product_") && !line.starts_with("nyxid_analytics_")
+                })
                 .count(),
-            58 + 20 * 20
+            58 + 20 * 20 + 2 * 16 + 2 + 8 * (14 + 16)
         );
         for family in [
             "requests_in_flight",
@@ -338,6 +343,32 @@ async fn actual_server_process(scenario: ProcessDrain) {
             "large_request_bodies_total",
         ] {
             assert!(text.contains(&format!("# TYPE nyxid_http_{family} ")));
+        }
+        for (family, kind, sample) in [
+            ("nyxid_analytics_enabled", "gauge", " 0"),
+            (
+                "nyxid_analytics_pipeline_total",
+                "counter",
+                r#"{stream="pageview",stage="accepted"} 0"#,
+            ),
+            (
+                "nyxid_product_http_operations_total",
+                "counter",
+                r#"{operation="registration",outcome="http_2xx"} 0"#,
+            ),
+            (
+                "nyxid_product_milestones_total",
+                "counter",
+                r#"{milestone="signup"} 0"#,
+            ),
+        ] {
+            let declaration = format!("# TYPE {family} {kind}");
+            assert!(
+                text.lines().any(|line| line == declaration),
+                "{declaration}"
+            );
+            let sample = format!("{family}{sample}");
+            assert!(text.lines().any(|line| line == sample), "{sample}");
         }
         assert!(
             text.lines()

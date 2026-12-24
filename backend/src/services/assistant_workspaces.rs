@@ -88,7 +88,7 @@ pub(crate) struct Claims {
     aud: String,
     pub sub: String,
     #[serde(skip_serializing_if = "Option::is_none")]
-    name: Option<String>,
+    pub name: Option<String>,
     sid: Uuid,
     pub client_id: String,
     pub iat: i64,
@@ -130,10 +130,7 @@ impl Person {
         Ok(())
     }
 
-    async fn live(self, state: &AppState) -> AppResult<Option<DisplayName>> {
-        if state.workspaces.is_none() {
-            return Ok(None);
-        }
+    async fn live_session(self, state: &AppState) -> AppResult<Option<DisplayName>> {
         let id = self.user.to_string();
         let mut reads = AuthorityReads::new(&state.db);
         let person = reads
@@ -160,18 +157,28 @@ impl Person {
         }) {
             return Ok(None);
         }
+        Ok(Some(DisplayName(
+            person.display_name.filter(|name| !name.trim().is_empty()),
+        )))
+    }
+
+    async fn live(self, state: &AppState) -> AppResult<Option<DisplayName>> {
+        if state.workspaces.is_none() {
+            return Ok(None);
+        }
+        let Some(name) = self.live_session(state).await? else {
+            return Ok(None);
+        };
         if !feature_flag_service::personal_flag_enabled(
             &state.db,
-            &id,
+            &self.user.to_string(),
             feature_flag_service::WORKSPACES_FLAG_KEY,
         )
         .await?
         {
             return Ok(None);
         }
-        Ok(Some(DisplayName(
-            person.display_name.filter(|name| !name.trim().is_empty()),
-        )))
+        Ok(Some(name))
     }
 
     async fn check(self, state: &AppState) -> AppResult<DisplayName> {
@@ -209,6 +216,69 @@ impl Person {
     async fn bearer(self, state: &AppState) -> AppResult<HeaderValue> {
         secret_header(self.mint(state).await?)
     }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ShareReturn {
+    client_id: String,
+    return_to: String,
+}
+
+#[derive(Serialize)]
+pub(crate) struct ReturnLink {
+    client_name: String,
+    return_to: String,
+}
+
+// This local read works even when the person cannot use Workspaces. It
+// grants no workspace authority and never follows the supplied address.
+pub(crate) async fn share_return(
+    state: &AppState,
+    person: Person,
+    request: Option<ShareReturn>,
+) -> Result<Option<ReturnLink>, operations::Error> {
+    use super::oauth_service;
+    use operations::Error;
+    if state.shutdown.is_draining() {
+        return Err(Error::Unavailable);
+    }
+    let limit = crate::mw::rate_limit::PerKeyRateLimiter::with_db(
+        state.db.clone(),
+        "workspace_share_return",
+        30,
+        60,
+    );
+    if !limit.check_shared(&person.user.to_string()).await? {
+        return Err(Error::Busy);
+    }
+    if person.live_session(state).await?.is_none() {
+        return Err(Error::Refused);
+    }
+    let Some(ShareReturn {
+        client_id,
+        return_to,
+    }) = request
+    else {
+        return Ok(None);
+    };
+    // Reject unsafe input before the OAuth rejection logger sees a caller-supplied ID.
+    if client_id.is_empty() || oauth_service::validate_redirect_uri_scheme(&return_to).is_err() {
+        return Ok(None);
+    }
+    let Ok(client) = oauth_service::validate_client(&state.db, &client_id, &return_to).await else {
+        return Ok(None);
+    };
+    // OAuth permits some public clients to vary loopback ports. Sharing
+    // only offers an address copied verbatim from the active registration.
+    Ok(client
+        .redirect_uris
+        .into_iter()
+        .find(|uri| uri == &return_to)
+        .map(|return_to| ReturnLink {
+            client_name: client.client_name,
+            return_to,
+        }))
 }
 
 fn secret_header(token: Zeroizing<String>) -> AppResult<HeaderValue> {

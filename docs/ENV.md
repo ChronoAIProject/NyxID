@@ -61,7 +61,7 @@ See [KMS_MIGRATION_GUIDE.md](KMS_MIGRATION_GUIDE.md) and [KMS_OPERATIONS_GUIDE.m
 | `CHRONO_PROBE_URL` | *(unset)* | Optional trusted internal chrono-probe HTTP(S) origin; connected-service monitoring also requires the default-off `services:monitoring` flag for the acting person. Unset or invalid configuration returns `monitoring_not_configured` (404). No path, credentials, query or fragment. See [Service monitoring](SERVICE_MONITORING.md). |
 | `INVOCATION_DIAGNOSTICS_ENABLED` | `false` | Startup-only opt-in for automatic failure diagnostic handles; requires `CHRONO_PROBE_URL`. Only ordinary unconstrained access-token callers and downstream 5xx/eligible transport failures qualify. Off performs no diagnostic database write or response decoration. Redemption still checks the live `services:monitoring` flag. |
 | `BASE_URL_ALIASES` | *(empty)* | Comma-separated HTTPS API origins accepted during migration; no paths, credentials, query or fragment. Adds JWT issuer/audience verification overlap and equivalent resource, DPoP, webhook and hosted-asset origins. Minted URLs use `BASE_URL`. |
-| `FRONTEND_URL` | `http://localhost:3000` | Frontend origin for CORS |
+| `FRONTEND_URL` | `http://localhost:3000` | Canonical frontend origin for CORS and consented web pageview URL construction. A non-origin value suppresses pageview export. |
 | `FRONTEND_URL_ALIASES` | *(empty)* | Comma-separated HTTPS frontend origins additionally trusted by CORS and non-isolated browser flows. Isolated browser sessions, CSRF, approvals and voice trust only `FRONTEND_URL`; isolated social `return_to` accepts that origin and accepted API origins. Does not add JWT issuers/audiences. |
 | `COOKIE_DOMAIN` | *(unset)* | Domain for first-party auth cookies; unset means host-only cookies. |
 | `COOKIE_DOMAIN_ALIASES` | *(empty)* | Comma-separated DNS cookie domains (optional leading dot). On first-party auth responses, the longest matching configured alias replaces `COOKIE_DOMAIN`. Uses Host, or a single `X-Forwarded-Host` only from a peer in `TRUSTED_PROXY_IPS`. Never derives a cookie domain from an arbitrary host. |
@@ -96,6 +96,7 @@ See [Browser SSO operations](BROWSER_SSO_OPERATIONS.md) for client setup, enroll
 | `BACKEND_URL` | `http://backend:3001` | Internal HTTP(S) upstream origin, without path/credentials/query/fragment. |
 | `NYXID_PUBLIC_ORIGIN` | `http://localhost:8080` | Trusted public frontend origin. HTTPS enables HSTS; production Compose passes `FRONTEND_URL`. |
 | `NYXID_BROWSER_CONNECT_ORIGINS` | *(empty)* | At most 16 space-separated HTTP(S) origins for custom runtime API destinations (analytics uses the authenticated same-origin relay); matching WS(S) origins are derived. Origin values are validated, never substituted as CSP/nginx fragments. |
+| `NYXID_PUBLIC_PAGE_HITS` | `false` | Set to exactly `true` on the frontend to use the [anonymous hit format](TELEMETRY.md#anonymous-public-page-hits) for qualifying published HTML requests in the existing access log. All values besides `true` retain ordinary access logging for every request. |
 
 See [Production browser policy](BROWSER_SECURITY_POLICY.md) for response-specific
 CSP, supported resources, split credential routing and the production harness.
@@ -146,7 +147,7 @@ existing liveness response, including 200 throughout the drain.
 | --- | --- | --- |
 | `METRICS_BIND_ADDR` | *(unset, disabled)* | Optional, independent Prometheus listener serving only `/metrics`; an unset value reserves no port. Numeric IP:port required (IPv6 in brackets); empty/malformed config and bind failures abort startup. Use `0.0.0.0:9091` in Kubernetes with monitoring-namespace-only NetworkPolicy. No HTTP authentication. Never publish this port through a public Service, ingress, HTTPRoute or NyxID proxy. Port 0 is supported for isolated tests; production discovery must use a fixed port matching Pod annotations. |
 
-Scrapes read process-local worker, NyxAgent capacity, NyxAgent phase and HTTP request metrics.
+Scrapes read process-local worker, NyxAgent capacity, NyxAgent phase, MongoDB client and HTTP request metrics.
 The [listener and metric contract](SERVICE_MONITORING.md#listener-and-metric-contract)
 defines the families, labels, cardinality limits and restart behavior.
 
@@ -570,11 +571,22 @@ Legacy derivation couples pairing and other domains to encryption/JWT sources. A
 
 ## Product analytics and vendor erasure
 
+The [operational analytics counters](TELEMETRY.md#operational-analytics-monitoring)
+use the existing private `METRICS_BIND_ADDR` listener. No vendor key is needed
+for HTTP product metrics. The analytics-enabled gauge describes the optional
+relay separately. Keep the listener private and use a distinct Prometheus
+scrape job for each deployment.
+
+The production frontend's [anonymous public page-hit report](TELEMETRY.md#anonymous-public-page-hits)
+uses the frontend nginx log and generated label inventory. It requires
+`NYXID_PUBLIC_PAGE_HITS=true` on the frontend and is independent of the
+PostHog destination.
+
 | Variable | Default | Semantics |
 |---|---|---|
 | `NYXID_TELEMETRY_DSN` | unset | Backend PostHog ingestion key/project configuration. A configured destination never grants account/device permission; absent/false consent and pre-login events fail closed. |
 | `NYXID_TELEMETRY_HOST` | `https://us.i.posthog.com` | Backend ingestion base URL for an explicit `NYXID_TELEMETRY_DSN`; self-hosters can override it. The built-in share-back destination uses its compiled host. The default does not establish a hosted deployment's location or contracts. |
-| `NYXID_SHARE_ANALYTICS` | off | Enables the compiled analytics destination when no nonblank `NYXID_TELEMETRY_DSN` is supplied; an explicit DSN takes precedence. Still subject to the same account/device dispatch gate. |
+| `NYXID_SHARE_ANALYTICS` | off | Enables the compiled analytics destination when no nonblank `NYXID_TELEMETRY_DSN` is supplied. An explicit DSN takes precedence. Consented web pageviews sent to the shared project include the hostname from the deployment's configured `FRONTEND_URL`. All dispatch permission gates still apply. |
 | `NYXID_TELEMETRY_ERASURE_DESTINATIONS` | unset; empty inventory | JSON array of up to sixteen current/historical project APIs. Each object has only `id`, `api_host`, `project_id`, `personal_api_key`. `id` is 1–64 ASCII letters/digits/`-`/`_`, unique and not `unresolved`; `api_host` is an HTTPS origin without userinfo, path, query or fragment; `project_id` is 1–20 digits; the nonempty personal API key is at most 1024 bytes. Invalid configuration fails startup. Keys stay in runtime configuration; durable destination identities cannot be rebound to another project. Missing credentials leave erasure awaiting operator action; an empty list does not prove there is no historical vendor data. |
 
 The erasure credential is a project API credential, not the ingestion DSN. Preserve historical destination coverage and verify vendor processing; queue/HTTP acceptance is not deletion completion. See [TELEMETRY.md](TELEMETRY.md) for account/device controls, withdrawal, dispatch reconciliation and manual erasure evidence. `DO_NOT_TRACK` and `NYXID_TELEMETRY=off` further deny CLI events; `NYXID_TELEMETRY=on` does not grant consent.

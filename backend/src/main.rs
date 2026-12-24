@@ -36,6 +36,8 @@ mod turn_trace;
 mod unique_json;
 
 #[cfg(test)]
+mod client_contract;
+#[cfg(test)]
 mod differential_replay;
 #[cfg(test)]
 mod test_utils;
@@ -869,7 +871,10 @@ async fn server_run(cli: Cli) {
         .await
         .expect("Failed to initialize browser SSO relying party");
 
-    let jobs = Arc::new(services::job_health::Jobs::new(&config));
+    let jobs = Arc::new(services::job_health::Jobs::with_mongodb(
+        &config,
+        pools.metrics.clone(),
+    ));
     services::billing::exact_migration::spawn(db.clone(), config.billing_exact_cutover_drained);
     services::billing::account_reconciliation::spawn(
         db.clone(),
@@ -1335,7 +1340,7 @@ async fn server_run(cli: Cli) {
     let guild = services::guild::Config::from_env().map(Arc::new);
     let state = AppState(Arc::new(AppStateInner {
         pools,
-        jobs,
+        jobs: jobs.clone(),
         app_management_observations: Arc::default(),
         staging_qr,
         refusal_throttle: Arc::new(mw::refusal_throttle::RefusalThrottle::default()),
@@ -1521,7 +1526,11 @@ async fn server_run(cli: Cli) {
             ),
         ),
         billing,
-        telemetry: telemetry::TelemetryClient::from_config(&config, Some(db.clone())),
+        telemetry: telemetry::TelemetryClient::from_config(
+            &config,
+            Some(db.clone()),
+            jobs.analytics.clone(),
+        ),
         audit_event_types: Arc::default(),
         assistant_live: Arc::default(),
         execution_enrollment,
@@ -1551,6 +1560,7 @@ async fn server_run(cli: Cli) {
     let _orphan_sweep_worker =
         services::personal_erasure_orphan_sweep::jobs::spawn_worker(state.clone());
     let _personal_erasure_worker = services::personal_erasure_service::spawn_worker(state.clone());
+    services::assistant_workspaces::setup::spawn(state.clone());
     services::guild::spawn(state.clone(), std::sync::Arc::new(handlers::guild::Engine));
     services::telemetry_erasure_service::spawn_worker(state.db.clone(), erasure_clients);
     services::skill_template_catalog_service::spawn_worker(

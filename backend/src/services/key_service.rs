@@ -1071,6 +1071,7 @@ pub async fn rotate_api_key_with_scope_authorization_and_id(
         scope_actor_user_id,
         predecessor_id,
         successor_id,
+        None,
         #[cfg(test)]
         None,
     )
@@ -1094,11 +1095,36 @@ pub(crate) async fn rotate_api_key_with_scope_authorization_and_id_with_collisio
         scope_actor_user_id,
         predecessor_id,
         successor_id,
+        None,
         Some(collision_hook),
     )
     .await
 }
 
+/// Recheck the exact version the owner reviewed inside each transaction attempt.
+pub(crate) async fn rotate_reserved_personal_key(
+    db: &mongodb::Database,
+    encryption_keys: &Arc<crate::crypto::aes::EncryptionKeys>,
+    owner: &str,
+    predecessor_id: &str,
+    successor_id: &str,
+    version: i64,
+) -> AppResult<ApiKeyRotationOutcome> {
+    rotate_api_key_with_scope_authorization_and_id_inner(
+        db,
+        encryption_keys,
+        owner,
+        Some(owner),
+        predecessor_id,
+        successor_id,
+        Some(version),
+        #[cfg(test)]
+        None,
+    )
+    .await
+}
+
+#[cfg_attr(test, allow(clippy::too_many_arguments))]
 async fn rotate_api_key_with_scope_authorization_and_id_inner(
     db: &mongodb::Database,
     encryption_keys: &Arc<crate::crypto::aes::EncryptionKeys>,
@@ -1106,6 +1132,7 @@ async fn rotate_api_key_with_scope_authorization_and_id_inner(
     scope_actor_user_id: Option<&str>,
     predecessor_id: &str,
     successor_id: &str,
+    reviewed_version: Option<i64>,
     #[cfg(test)] collision_hook: Option<key_mutations::TransactionCollisionHook>,
 ) -> AppResult<ApiKeyRotationOutcome> {
     let successor_id = Uuid::parse_str(successor_id)
@@ -1233,6 +1260,13 @@ async fn rotate_api_key_with_scope_authorization_and_id_inner(
                         "API key was already rotated to successor {}",
                         existing_successor.id
                     )));
+                }
+                if reviewed_version.is_some_and(|expected| old_key.state_version != expected
+                    || old_key.purpose != ApiKeyPurpose::General
+                    || old_key.expires_at.is_some_and(|t| t <= Utc::now())
+                    || old_key.platform.as_deref() == Some(super::assistant_agent_credential_service::ASSISTANT_PLATFORM))
+                {
+                    return Err(AppError::Conflict("Key changed since review".into()));
                 }
                 if !old_key.is_active {
                     return Err(AppError::NotFound("API key not found".to_string()));

@@ -5316,6 +5316,15 @@
         "analytics": {
           "enabled": true
         },
+        "web_pageviews": {
+          "enabled": true,
+          "revision": "fixture-value",
+          "changed_at": {
+            "$date": {
+              "$numberLong": "1700000000000"
+            }
+          }
+        },
         "onboarding": {
           "ai_services_completed_at": {
             "$date": {

@@ -120,6 +120,9 @@ pub struct AdminFeatureFlagItem {
     pub metadata_updated_at: Option<String>,
     pub metadata_updated_by: Option<String>,
     pub default_enabled: bool,
+    /// The flag that decides the default of this one, person by person.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub follows: Option<String>,
     pub created_by: Option<String>,
     pub can_edit: bool,
     pub global_override: Option<bool>,
@@ -328,6 +331,89 @@ pub async fn list_feature_flag_targets(
     ))
 }
 
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AccessQuery {
+    #[serde(default)]
+    mine: bool,
+    search: Option<String>,
+    after: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct PersonAccess {
+    id: String,
+    email: String,
+    display_name: Option<String>,
+    enabled_features: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct AccessPage {
+    flag_keys: Vec<String>,
+    people: Vec<PersonAccess>,
+    next_cursor: Option<String>,
+}
+
+/// GET /api/v1/admin/feature-flag-access
+pub async fn list_feature_flag_access(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Query(query): Query<AccessQuery>,
+) -> AppResult<Json<AccessPage>> {
+    super::admin_helpers::require_admin_or_operator(&state, &auth, "admin.feature_flags.access")
+        .await?;
+    if query
+        .after
+        .as_ref()
+        .is_some_and(|cursor| cursor.len() > 128)
+        || (query.mine && (query.after.is_some() || query.search.is_some()))
+    {
+        return Err(AppError::BadRequest("Invalid access filters".into()));
+    }
+    const PAGE_SIZE: usize = 20;
+    let actor = auth.user_id.to_string();
+    let mut accounts = feature_flag_service::search_accounts(
+        &state.db,
+        "person",
+        query.search.as_deref(),
+        PAGE_SIZE as u32 + 1,
+        query.after.as_deref(),
+        query.mine.then_some(actor.as_str()),
+    )
+    .await?;
+    let next_cursor = (accounts.len() > PAGE_SIZE).then(|| accounts[PAGE_SIZE - 1].id.clone());
+    accounts.truncate(PAGE_SIZE);
+    let definitions = feature_flag_service::list_definitions(&state.db).await?;
+    let mut resolved = feature_flag_service::personal_page(
+        &state.db,
+        &accounts.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(),
+        &definitions
+            .iter()
+            .map(|d| (d.key.as_str(), d.default_enabled, d.id.as_deref()))
+            .collect::<Vec<_>>(),
+    )
+    .await?;
+    let mut people = Vec::with_capacity(accounts.len());
+    for account in accounts {
+        let mut enabled_features = resolved
+            .remove(&account.id)
+            .ok_or_else(|| AppError::Internal("Missing personal flag evaluation".into()))?;
+        super::users::retain_available_features(&state, &mut enabled_features);
+        people.push(PersonAccess {
+            id: account.id,
+            email: account.email,
+            display_name: account.display_name,
+            enabled_features,
+        });
+    }
+    Ok(Json(AccessPage {
+        flag_keys: definitions.into_iter().map(|d| d.key).collect(),
+        people,
+        next_cursor,
+    }))
+}
+
 /// GET /api/v1/admin/feature-flags
 pub async fn list_feature_flags(
     State(state): State<AppState>,
@@ -424,6 +510,12 @@ pub async fn list_feature_flags(
             metadata_updated_at: meta.map(|row| row.updated_at.to_rfc3339()),
             metadata_updated_by: meta.map(|row| row.updated_by.clone()),
             default_enabled: def.default_enabled,
+            follows: def
+                .id
+                .is_none()
+                .then(|| feature_flag_service::followed_flag(&def.key))
+                .flatten()
+                .map(str::to_owned),
             created_by: def.created_by.clone(),
             can_edit: access.manage_all
                 || (access.manage_own && def.created_by.as_deref() == Some(actor.as_str())),
@@ -884,6 +976,147 @@ mod tests {
             )
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn access_lookup_uses_saved_personal_rollouts_and_platform_read_scope() {
+        use crate::models::org_membership::{COLLECTION_NAME as MEMBERSHIPS, OrgRole};
+        let (state, admin, operator, target) = setup("flag_access").await.unwrap();
+        let lookup = |actor: &str, query| {
+            list_feature_flag_access(State(state.clone()), test_auth_user(actor), Query(query))
+        };
+        assign_flag_role(
+            &state,
+            &target,
+            crate::models::role::FEATURE_FLAG_ADMIN_ROLE_SLUG,
+        )
+        .await;
+        assert!(matches!(
+            lookup(&target, AccessQuery::default()).await,
+            Err(AppError::Forbidden(_))
+        ));
+        let org = Uuid::new_v4().to_string();
+        state
+            .db
+            .collection(USERS)
+            .insert_one(test_user(&org, UserType::Org))
+            .await
+            .unwrap();
+        state
+            .db
+            .collection(MEMBERSHIPS)
+            .insert_one(crate::test_utils::test_membership(
+                &org,
+                &target,
+                OrgRole::Member,
+                None,
+            ))
+            .await
+            .unwrap();
+        let key = "preview:reports";
+        create_feature_flag(
+            State(state.clone()),
+            test_auth_user(&admin),
+            Json(CreateFeatureFlagRequest {
+                key: key.into(),
+                description: "Reports".into(),
+                default_enabled: false,
+            }),
+        )
+        .await
+        .unwrap();
+        for (kind, id, enabled) in [
+            (AdminFlagTargetKind::Org, &org, true),
+            (AdminFlagTargetKind::User, &target, false),
+        ] {
+            let Json(saved) = set_feature_flag(
+                State(state.clone()),
+                test_auth_user(&admin),
+                Path(key.into()),
+                Json(SetAdminFeatureFlagRequest {
+                    target_kind: kind,
+                    target_key: Some(id.clone()),
+                    enabled,
+                }),
+            )
+            .await
+            .unwrap();
+            assert_eq!(saved.enabled, enabled);
+            let Json(page) = lookup(
+                &operator,
+                AccessQuery {
+                    search: Some(format!("{target}@EXAMPLE.COM")),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(page.people.len(), 1);
+            assert_eq!(page.people[0].id, target);
+            assert!(page.flag_keys.iter().any(|k| k == key));
+            assert_eq!(
+                page.people[0].enabled_features.iter().any(|k| k == key),
+                enabled
+            );
+            assert_eq!(
+                page.people[0].enabled_features,
+                feature_flag_service::resolve_personal_features(&state.db, &target)
+                    .await
+                    .unwrap()
+            );
+        }
+        let Json(page) = lookup(
+            &admin,
+            AccessQuery {
+                mine: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(page.people.len(), 1);
+        assert_eq!(page.people[0].id, admin);
+        assert!(page.next_cursor.is_none());
+    }
+
+    #[tokio::test]
+    async fn access_lookup_pages_active_people_and_treats_search_as_literal() {
+        let (state, admin, _, _) = setup("flag_access_pages").await.unwrap();
+        let mut users: Vec<_> = (0..19)
+            .map(|_| test_user(&Uuid::new_v4().to_string(), UserType::Person))
+            .collect();
+        users[0].is_active = false;
+        users.push(test_user(&Uuid::new_v4().to_string(), UserType::Org));
+        state.db.collection(USERS).insert_many(users).await.unwrap();
+        let lookup = |search, after| {
+            list_feature_flag_access(
+                State(state.clone()),
+                test_auth_user(&admin),
+                Query(AccessQuery {
+                    search,
+                    after,
+                    mine: false,
+                }),
+            )
+        };
+        let Json(first) = lookup(None, None).await.unwrap();
+        assert_eq!(first.people.len(), 20);
+        let Json(last) = lookup(None, first.next_cursor).await.unwrap();
+        assert_eq!(last.people.len(), 1);
+        assert!(last.people[0].id > first.people.last().unwrap().id);
+        assert!(last.next_cursor.is_none());
+        assert!(
+            lookup(Some(".*".into()), None)
+                .await
+                .unwrap()
+                .0
+                .people
+                .is_empty()
+        );
+        assert!(matches!(
+            lookup(Some("x".repeat(129)), None).await,
+            Err(AppError::BadRequest(_))
+        ));
     }
 
     #[tokio::test]

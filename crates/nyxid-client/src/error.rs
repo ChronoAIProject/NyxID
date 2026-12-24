@@ -1,0 +1,89 @@
+/// Why there is no answer about a caller. The three kinds need three different reactions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum Error {
+    /// What the caller sent does not count. Answer 401.
+    #[error("NyxID does not vouch for this caller: {0}")]
+    Refused(Refusal),
+    /// NyxID did not say. It is neither a yes nor a no. Answer 503, and sign nobody out.
+    #[error("NyxID does not answer")]
+    Unavailable,
+    /// NyxID refuses your own client. Its id, its secret or an approval is wrong. No caller can change
+    /// that, so answer 503 and tell whoever runs the server.
+    #[error("NyxID refuses this server's own client")]
+    Misconfigured,
+}
+
+/// Why something does not count. For your logs. Tell the caller no more than that it does not count.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum Refusal {
+    /// It is not a token, or a claim that NyxID always sends is missing.
+    #[error("malformed")]
+    Malformed,
+    /// A header that must come once came twice.
+    #[error("sent twice")]
+    Twice,
+    /// NyxID publishes no key with this name.
+    #[error("unknown signing key")]
+    UnknownKey,
+    /// Somebody changed it, or NyxID did not sign it.
+    #[error("wrong signature")]
+    Signature,
+    /// Another issuer signed it.
+    #[error("wrong issuer")]
+    Issuer,
+    /// It is meant for somebody else.
+    #[error("wrong audience")]
+    Audience,
+    /// Its time is over.
+    #[error("expired")]
+    Expired,
+    /// Its time has not begun.
+    #[error("not valid yet")]
+    NotYet,
+    /// It is a different kind of token, such as a refresh token or one that is bound to a key.
+    #[error("wrong kind of token")]
+    Kind,
+    /// NyxID issued it to an app or a service account that is not in [`Accepted`](crate::Accepted).
+    #[error("issued to another client")]
+    Client,
+    /// Its claims about who is calling do not fit together.
+    #[error("contradictory caller")]
+    Contradiction,
+    /// This identity token was used before.
+    #[error("used before")]
+    Again,
+    /// NyxID says that it no longer counts.
+    #[error("no longer active")]
+    Inactive,
+    /// NyxID answered for someone else.
+    #[error("another subject")]
+    Subject,
+    /// The browser came back from a sign-in that did not start there.
+    #[error("another sign-in")]
+    State,
+    /// The person or NyxID ended the sign-in.
+    #[error("sign-in ended")]
+    Declined,
+}
+
+impl From<Refusal> for Error {
+    fn from(refusal: Refusal) -> Self {
+        Self::Refused(refusal)
+    }
+}
+
+/// What is wrong with the settings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum SettingsError {
+    /// It must be `https`, or `http` on this computer, with no query, fragment or user name.
+    #[error("the address of NyxID must be https, or http on this computer")]
+    Address,
+    /// A value that must be there is empty.
+    #[error("the issuer and the audience must not be empty")]
+    Empty,
+    /// The HTTP client cannot start.
+    #[error("the HTTP client cannot start")]
+    Http,
+}

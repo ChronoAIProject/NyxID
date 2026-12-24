@@ -89,6 +89,7 @@ jobs:
       frontend: ${{ steps.filter.outputs.frontend }}
       mobile: ${{ steps.filter.outputs.mobile }}
       sdk: ${{ steps.filter.outputs.sdk }}
+      rust_client: ${{ steps.filter.outputs.rust_client }}
       wizard: ${{ steps.filter.outputs.wizard }}
       cursor_plugin: ${{ steps.filter.outputs.cursor_plugin }}
       codex_plugin: ${{ steps.filter.outputs.codex_plugin }}
@@ -193,6 +194,7 @@ jobs:
               - 'backend/**'
               - 'nyxid-core/**'
               - 'permissions/**'
+              - 'crates/nyxid-client/contract/**'
               - 'machine/**'
               - 'machine-updater/**'
               - 'integrations/oracle/cdp-worker/worker.mjs'
@@ -248,6 +250,7 @@ jobs:
               - 'nyxid-crypto/**'
               - 'mcp-demo/**'
               - 'permissions/**'
+              - 'crates/nyxid-client/contract/**'
               - 'docs/AI_AGENT_PLAYBOOK.md'
               - '.dockerignore'
               - 'scripts/check-backend-docker-embeds.py'
@@ -272,6 +275,8 @@ jobs:
             sdk:
               - 'sdk/**'
               - '.node-version'
+            rust_client:
+              - 'crates/nyxid-client/**'
             # Inputs hashed by `cli/tests/wizard_bundle_freshness.rs`:
             #   - every file listed in `cli/src/wizard/bundle-meta/index.manifest`
             #     (always under `frontend/`).
@@ -375,6 +380,37 @@ jobs:
       - name: Run permissions tests
         run: cargo test -p nyxid-permissions --locked
       - run: python3 scripts/test-drive-permissions-poc.py
+
+  # ---------------------------------------------------------------------------
+  # Rust client library: its own workspace, no database. NyxID's side of the
+  # shared examples (crates/nyxid-client/contract) runs in backend-test.
+  # ---------------------------------------------------------------------------
+  rust-client-test:
+    name: Rust Client
+    needs: changes
+    if: >-
+      !(inputs.force-all && contains(fromJSON(inputs.reuse-jobs || '[]'), 'rust-client-test')) &&
+      (inputs.force-all || needs.changes.outputs.ci == 'true' || needs.changes.outputs.rust_client == 'true')
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: crates/nyxid-client
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: '1.100.1'
+          components: rustfmt, clippy
+      - run: cargo +1.100.1 fmt --check
+      - run: cargo +1.100.1 clippy --all-targets --locked -- -D warnings
+      - run: cargo +1.100.1 test --locked
+      - name: Test with the other signature library
+        run: cargo +1.100.1 test --locked --no-default-features --features rust-crypto
+      - name: Build with the oldest supported Rust
+        run: |
+          rustup toolchain install 1.93.0 --profile minimal
+          cargo +1.93.0 check --locked
 
   # Cursor plugin: manifest, component, MCP variable, and marketplace checks.
   cursor-plugin-validate:
@@ -924,6 +960,7 @@ jobs:
         run: |
           python3 scripts/test-frontend-readiness.py
           python3 scripts/test-nginx-policy.py
+          python3 scripts/test-public-page-hits.py
           python3 scripts/test-nginx-readiness.py
       - if: matrix.lane == 'lint-and-build'
         run: npm run lint && npm run build
@@ -976,6 +1013,7 @@ jobs:
         run: |
           python3 scripts/test-frontend-readiness.py
           python3 scripts/test-nginx-policy.py
+          python3 scripts/test-public-page-hits.py
           python3 scripts/test-nginx-readiness.py
       - run: npm run build
       - name: Install Chromium for the production avatar worker check
@@ -1696,6 +1734,7 @@ jobs:
       - rust-clippy-dev
       - backend-test
       - permissions-test
+      - rust-client-test
       - backend-image-inputs
       - backend-image-smoke
       - cli-test
@@ -1753,6 +1792,7 @@ jobs:
             rust-clippy-dev=${{ needs.rust-clippy-dev.result }}
             backend-test=${{ needs.backend-test.result }}
             permissions-test=${{ needs.permissions-test.result }}
+            rust-client-test=${{ needs.rust-client-test.result }}
             backend-image-inputs=${{ needs.backend-image-inputs.result }}
             backend-image-smoke=${{ needs.backend-image-smoke.result }}
             cli-test=${{ needs.cli-test.result }}

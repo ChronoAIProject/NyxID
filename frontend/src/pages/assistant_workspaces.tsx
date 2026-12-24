@@ -1,7 +1,8 @@
+import { PendingSetups } from "@/components/assistant/workspace-setup/progress";
 import { lazy, Suspense, useState, type ReactNode } from "react";
 import { InvitationLanding, InvitationManager } from "@/components/assistant/workspace-invitations";
 import { DepartmentRouting, Departments, DirectoryStatus } from "@/components/assistant/workspace-departments";
-import { PersonalWorkspaceAgents, WorkspaceAgentPicker } from "@/components/assistant/workspace-agents";
+import { PersonalWorkspaceAgents, WorkspaceShareActions, WorkspaceAgentPicker } from "@/components/assistant/workspace-agents";
 import { toast } from "sonner";
 import { Link, useNavigate, useSearch } from "@tanstack/react-router";
 import { History, List, Network, ArrowLeft, Bot, Building2, CheckCircle2, ChevronRight, Circle, CircleDashed, CircleDot, Clock3, Layers3, Plus, UserRound } from "lucide-react";
@@ -14,7 +15,7 @@ import { Textarea } from "@/components/ui/textarea";
 import { useAppForm } from "@/components/ui/form";
 import { useFeature } from "@/hooks/use-feature-flag";
 import {
-  useWorkspaceChange, useWorkspacePages, useWorkspaceRead, useWorkspaceStream,
+  useShareReturn, useWorkspaceChange, useWorkspacePages, useWorkspaceRead, useWorkspaceStream,
   type Board, type Session, type WorkspacePages as Pages,
 } from "@/hooks/use-assistant-workspaces";
 import { translateUi, useUiTranslation } from "@/i18n/use-ui-translation";
@@ -139,6 +140,7 @@ export function WorkspacesPage() {
   useUiTranslation();
   const user = useAuthStore((s) => s.user?.id);
   const enabled = useFeature(FEATURE_FLAG.ASSISTANT_WORKSPACES);
+  const setup = useFeature(FEATURE_FLAG.ASSISTANT_WORKSPACE_SETUP);
   const { workspace, item } = useSearch({ from: "/assistantLayout/assistant/workspaces" });
   if (!user || !enabled) return <p role="status" className={secondary}>{translateUi("Workspaces are not enabled for this account.")}</p>;
   const session = { user, revision: getAssistantIdentityRevision() };
@@ -147,8 +149,74 @@ export function WorkspacesPage() {
     return <><Back>{translateUi("Workspaces")}</Back><p role="alert">{translateUi("This workspace or work item could not be found.")}</p></>;
   }
   return <div className="mx-auto w-full max-w-5xl space-y-6 [overflow-wrap:anywhere]">
+    {setup && <PendingSetups key={JSON.stringify([user,session.revision,workspace])} owner={user} revision={session.revision} workspace={workspace} />}
+    {setup && workspace && <details className={secondary}>
+      <summary className="cursor-pointer type-action-link">{translateUi("Connect a personal runner")}</summary>
+      <p className="mt-2">{translateUi("On the device running your agent, sign in with the personal agent key you chose. Select this workspace and start listening for assignments. Keep the key on the device.")}</p>
+    </details>}
     {workspace ? <Workspace key={JSON.stringify([user,session.revision,workspace])} board={{ ...session, workspace }} item={item} /> : <Directory key={JSON.stringify(session)} session={session} />}
   </div>;
+}
+
+export function WorkspaceSharePage() {
+  useUiTranslation();
+  const { workspace, client_id, return_to } = useSearch({ from: "/assistantLayout/assistant/workspaces/share" });
+  const user = useAuthStore((s) => s.user?.id);
+  const enabled = useFeature(FEATURE_FLAG.ASSISTANT_WORKSPACES);
+  const sharing = useFeature(FEATURE_FLAG.ASSISTANT_GUILD);
+  const engine = useFeature(FEATURE_FLAG.NYXAGENT_ENGINE);
+  const revision = getAssistantIdentityRevision();
+  const link = useShareReturn({ user: user ?? "", revision }, client_id, return_to);
+  if (!user) return null;
+  const returnLink = link.isSuccess && link.isFetchedAfterMount && link.data && <div className="border-t border-hairline py-3">
+    <a href={link.data.href} rel="noreferrer" referrerPolicy="no-referrer"
+      className="inline-flex max-w-full flex-wrap items-center gap-x-3 gap-y-1 rounded-sm focus-visible:outline-2 focus-visible:outline-violet-deep">
+      <span className="flex min-w-0 items-center gap-1.5 type-action-link text-violet-deep">
+        <ArrowLeft className="size-4 shrink-0" aria-hidden />
+        <bdi className="line-clamp-2">{translateUi("Back to {{name}}", { name: link.data.name })}</bdi>
+      </span>
+      <bdi dir="ltr" className="min-w-0 type-secondary text-text-secondary">{link.data.host}</bdi>
+    </a>
+  </div>;
+  const message = !workspace || !schema.workspaceId.safeParse(workspace).success
+    ? translateUi("This link needs a valid workspace ID.")
+    : !enabled || !sharing || !engine
+      ? translateUi("Agent sharing isn’t enabled for your account. Ask a NyxID administrator to enable it.")
+      : null;
+  return <div className="mx-auto w-full max-w-xl space-y-5 [overflow-wrap:anywhere]">
+    {enabled && <Back>{translateUi("Workspaces")}</Back>}
+    <h1 className={heading}>{translateUi("Workspace sharing")}</h1>
+    {message || !workspace ? <><p role="alert">{message}</p>{returnLink}</>
+      : <ShareWorkspace key={JSON.stringify([user, revision, workspace])}
+          board={{ user, revision, workspace }} returnLink={returnLink} />}
+  </div>;
+}
+
+function ShareWorkspace({ board, returnLink }: { board: Board; returnLink: ReactNode }) {
+  // Recheck each step on entry, even if the board is still cached.
+  const directory = useWorkspaceRead({ user: board.user, revision: board.revision, view: "mine" }, schema.directory, { staleTime: 0 });
+  const place = directory.data?.workspaces.find((p) => p.id === board.workspace);
+  const manage = place?.role === "admin" || place?.role === "owner";
+  const allowed = directory.isSuccess && directory.isFetchedAfterMount && place?.state === "active" && (manage || place.role === "member");
+  // Enter an open organization workspace as the person before checking its connections.
+  const info = useWorkspaceRead({ ...board, view: "workspace" }, schema.workspace, { enabled: allowed, staleTime: 0 });
+  const entered = allowed && info.isSuccess && info.isFetchedAfterMount && info.data.id === board.workspace && info.data.state === "active";
+  const connections = useWorkspacePages({ ...board, view: "connections" }, schema.connection, { enabled: entered, staleTime: 0 });
+  const connect = useWorkspaceChange(board);
+  const current = !allowed ? directory : !entered ? info : connections;
+  if (!current.isFetchedAfterMount) return <><p role="status">{translateUi("Loading…")}</p>{returnLink}</>;
+  if (current.isError && !(current.error instanceof ApiError && [403, 404].includes(current.error.status))) {
+    return <><Feedback query={current} />{returnLink}</>;
+  }
+  if (!allowed || !entered || !connections.isSuccess) {
+    return <><p role="alert">{translateUi("You don’t have access to this workspace or action.")}</p>{returnLink}</>;
+  }
+  return <>
+    <h2 className="type-section-heading">{info.data.name}</h2>
+    <WorkspaceShareActions board={board} workspace={info.data} places={directory.data.workspaces}
+      connections={connections.rows} complete={!connections.hasNextPage} manage={manage} connect={connect}
+      more={<More query={connections} />} returnLink={returnLink} />
+  </>;
 }
 
 function Directory({ session }: { session: Session }) {

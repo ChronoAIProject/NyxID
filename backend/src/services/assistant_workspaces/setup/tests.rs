@@ -8,7 +8,7 @@ use crate::{
     test_utils::{init_test_audit_chain_hmac_key, test_auth_user},
 };
 
-fn plan(id: &str) -> Value {
+pub(super) fn plan(id: &str) -> Value {
     json!({"name":"Studio","key_prefix":"ST","goal":"Private launch goal","coordinator":"chief",
         "agents":[{"ref":"chief","kind":"nyxbot","id":id,"job":"Coordinate launch"},
             {"ref":"writer","kind":"new_specialist","name":"Writer","job":"Write copy"}],
@@ -27,7 +27,7 @@ async fn flag(f: &fixtures::Fixture, key: &str, on: bool) {
     .unwrap();
 }
 
-async fn fixture() -> (fixtures::Fixture, Person) {
+pub(super) async fn fixture() -> (fixtures::Fixture, Person) {
     init_test_audit_chain_hmac_key();
     let mut f = fixtures::orchestrator_fixture("workspace_setup").await;
     f.state.workspaces = super::super::Config::new(
@@ -54,10 +54,10 @@ async fn fixture() -> (fixtures::Fixture, Person) {
     (f, Person::authenticated(&auth).unwrap())
 }
 
-fn proposal_id(reference: &Value) -> &str {
+pub(super) fn proposal_id(reference: &Value) -> &str {
     reference["proposal_id"].as_str().unwrap()
 }
-async fn draft(f: &fixtures::Fixture) -> Value {
+pub(super) async fn draft(f: &fixtures::Fixture) -> Value {
     let (result, error) = Box::pin(crate::handlers::assistant_team::execute_tool(
         &f.state,
         &f.chat,
@@ -69,22 +69,23 @@ async fn draft(f: &fixtures::Fixture) -> Value {
     assert!(result.get("plan").is_none());
     result
 }
-fn confirm(card: &Value, agent: &str) -> Request {
+pub(super) fn confirm(card: &Value, agent: &str) -> Request {
     Request::Confirm(Confirm {
         version: card["version"].as_i64().unwrap(),
         digest: card["digest"].as_str().unwrap().into(),
         agent_ref: agent.into(),
     })
 }
-fn approve(card: &Value, coordinator: bool) -> Request {
+pub(super) fn approve(card: &Value, coordinator: bool) -> Request {
     Request::Approve(Approve {
         version: card["version"].as_i64().unwrap(),
         digest: card["digest"].as_str().unwrap().into(),
         confirm_coordinator: coordinator,
     })
 }
-fn edit(card: &Value, plan: Value) -> Request {
+pub(super) fn edit(card: &Value, plan: Value) -> Request {
     Request::Edit(Edit {
+        daily_starts: None,
         version: card["version"].as_i64().unwrap(),
         digest: card["digest"].as_str().unwrap().into(),
         plan: serde_json::from_value(plan).unwrap(),
@@ -133,6 +134,76 @@ fn workspace_setup_closed_shape_tree_modes_and_bounds() {
         )
         .is_err()
     );
+}
+
+#[tokio::test]
+async fn workspace_setup_instructions_keep_the_owners_goal_separate_from_the_plan() {
+    for rule in [
+        "Keep the goal in the owner's words and language",
+        "Put supplied timelines and first tasks in the coordinator's job",
+        "Never invent dates, budgets or rules",
+        "Leave proposal details to the card",
+        "After drafting or revising, reply in one or two short sentences",
+    ] {
+        assert!(GUIDANCE.contains(rule), "{rule}");
+    }
+    let (f, _) = fixture().await;
+    let service = assistant_account_tools::virtual_service_for(&f.state.db, &f.chat).await;
+    let tools = crate::services::mcp_service::generate_tool_definitions(&[service], None);
+    for (name, rule) in [
+        ("nyxid__draft_workspace", "Briefly say what the draft does"),
+        ("nyxid__revise_workspace", "Briefly say what changed"),
+    ] {
+        let tool = tools.iter().find(|t| t.name == name).unwrap();
+        assert!(tool.description.contains(rule), "{name}");
+        let plan = &tool.input_schema["properties"]["plan"]["properties"];
+        assert_eq!(
+            plan["goal"]["description"],
+            "Only the owner's stated goal, lightly tidied at most."
+        );
+        assert_eq!(
+            plan["agents"]["items"]["properties"]["job"]["description"],
+            "Agent's role. Put any timeline or first tasks the owner supplied in the coordinator's job."
+        );
+    }
+}
+
+#[tokio::test]
+async fn workspace_setup_draft_and_revision_prompt_a_short_reply_only_on_success() {
+    let (f, _) = fixture().await;
+    let first = draft(&f).await;
+    let mut p = plan(&f.chat.agent_id);
+    p["goal"] = json!("把每月运费降到 500 元以内");
+    p["agents"][0]["job"] = json!("周五前先比较三家快递公司的报价");
+    let args = json!({"proposal_id":proposal_id(&first),"version":first["version"],
+        "digest":first["digest"],"plan":p});
+    let (second, error) = Box::pin(crate::handlers::assistant_team::execute_tool(
+        &f.state,
+        &f.chat,
+        "nyxid__revise_workspace",
+        &args,
+    ))
+    .await;
+    assert!(!error);
+    for result in [&first, &second] {
+        assert!(result.get("plan").is_none());
+        assert_eq!(
+            result["reply_guidance"],
+            "In one or two short sentences, say what the draft does or what changed and what you still need from the owner, if anything (no tables, agent lists or repeated goal)."
+        );
+    }
+    let inspect = json!({"proposal_id":proposal_id(&second)});
+    let current = propose(&f.state, &f.chat, "inspect_workspace_setup", &inspect)
+        .await
+        .unwrap();
+    assert!(current.get("reply_guidance").is_none());
+    assert_eq!(current["plan"]["goal"], p["goal"]);
+    assert_eq!(current["plan"]["agents"][0]["job"], p["agents"][0]["job"]);
+    let (stale, error) = tool(&f.state, &f.chat, "revise_workspace", &args)
+        .await
+        .unwrap();
+    assert!(error);
+    assert_eq!(stale, json!({"error":"changed"}));
 }
 
 #[tokio::test]
@@ -407,6 +478,68 @@ async fn workspace_setup_is_private_live_owner_only_and_gated_at_dispatch() {
     );
 }
 
+/// Execution permissions give every message its own task, so the chat must be started as a real one.
+#[tokio::test]
+async fn workspace_setup_works_with_execution_permissions_on() {
+    let (mut f, _) = fixture().await;
+    f.finish_turn(&f.row).await;
+    flag(&f, flags::EXECUTION_PERMISSIONS_FLAG_KEY, true).await;
+    let request: assistant_nyxagent::TurnRequest = serde_json::from_value(json!({
+        "conversation_id": &f.row.id, "text": "Please set up a workspace"
+    }))
+    .unwrap();
+    let mut start = assistant_nyxagent::TurnStart::from(&request);
+    start.execution_enrollment = true;
+    f.row = assistant_nyxagent::begin_turn(&f.state.db, &f.owner, start, &f.state.encryption_keys)
+        .await
+        .unwrap();
+    f.chat = fixtures::chat_for_row(&f.state, &f.owner, &f.row).await;
+    assert!(f.chat.execution_task.is_some());
+    let db = &f.state.db;
+    let tools = assistant_account_tools::virtual_service_for(db, &f.chat).await;
+    assert!(
+        TOOLS
+            .iter()
+            .all(|name| tools.endpoints.iter().any(|e| e.name == *name))
+    );
+    let (inventory, error) = tool(&f.state, &f.chat, "inspect_workspace_setup", &json!({}))
+        .await
+        .unwrap();
+    assert!(!error, "inspect failed: {}", inventory["error"]);
+    draft(&f).await;
+
+    let own = f.chat.execution_task.clone().unwrap();
+    let mut invocation = own.clone();
+    invocation.task.root_kind = TaskRootKind::Invocation;
+    let mut other_person = own.clone();
+    other_person.actor_user_id = "someone-else".into();
+    let mut group = own.clone();
+    group.audience = Audience::Group {
+        group_id: "group".into(),
+        revision: 1,
+    };
+    let mut cancelled = own.clone();
+    cancelled.cancelled = true;
+    let rows = db.collection::<Document>(assistant_conversation::COLLECTION_NAME);
+    for task in [invocation, other_person, group, cancelled] {
+        // The call's own copy and the stored turn are each enough to refuse.
+        f.chat.execution_task = Some(task.clone());
+        assert!(!visible(db, &f.chat).await.unwrap(), "{task:?}");
+        f.chat.execution_task = Some(own.clone());
+        rows.update_one(
+            doc! {"_id":&f.row.id},
+            doc! {"$set":{"active_turn.execution_task":bson::to_bson(&task).unwrap()}},
+        )
+        .await
+        .unwrap();
+        assert!(!visible(db, &f.chat).await.unwrap(), "stored {task:?}");
+        rows.replace_one(doc! {"_id":&f.row.id}, bson::to_document(&f.row).unwrap())
+            .await
+            .unwrap();
+    }
+    assert!(visible(db, &f.chat).await.unwrap());
+}
+
 #[tokio::test]
 async fn workspace_setup_resolves_resources_and_rejects_drift_or_revocation() {
     let (f, person) = fixture().await;
@@ -492,7 +625,7 @@ async fn workspace_setup_resolves_resources_and_rejects_drift_or_revocation() {
 }
 
 #[tokio::test]
-async fn workspace_setup_key_alone_and_cma_never_supply_workers() {
+async fn workspace_setup_personal_key_ready_cma_and_missing_keys_block() {
     let (f, person) = fixture().await;
     let state = &f.state;
     let id = fixtures::ordinary_key(&f).await;
@@ -508,26 +641,49 @@ async fn workspace_setup_key_alone_and_cma_never_supply_workers() {
     let view = human(state, person, proposal_id(&record), Request::Read(None))
         .await
         .unwrap();
-    for index in [1, 2] {
-        assert_eq!(view["agents"][index]["ready"], false);
-        assert!(view["agents"][index]["reason"].is_string());
-    }
+    assert_eq!(view["agents"][1]["ready"], true);
     assert_eq!(
-        human(
-            state,
-            person,
-            proposal_id(&record),
-            confirm(&record, "writer")
-        )
+        view["agents"][1]["note"],
+        "Starts when its runner is connected"
+    );
+    assert_eq!(view["agents"][2]["ready"], false);
+    human(
+        state,
+        person,
+        proposal_id(&record),
+        confirm(&record, "writer"),
+    )
+    .await
+    .unwrap();
+    p["agents"][1].as_object_mut().unwrap().remove("id");
+    let missing = propose(state, &f.chat, "draft_workspace", &json!({"plan":p}))
         .await
-        .unwrap_err(),
-        Error::Conflict
+        .unwrap();
+    let card = human(state, person, proposal_id(&missing), Request::Read(None))
+        .await
+        .unwrap();
+    assert_eq!(card["agents"][1]["ready"], false);
+    assert_eq!(
+        card["agents"][1]["key_request"],
+        "nyxid__create_key_request"
+    );
+    state
+        .db
+        .collection::<Document>(crate::models::api_key::COLLECTION_NAME)
+        .update_one(doc! {"_id":id}, doc! {"$set":{"is_active":false}})
+        .await
+        .unwrap();
+    assert_eq!(
+        human(state, person, proposal_id(&record), Request::Read(None))
+            .await
+            .unwrap()["changed_agents"],
+        json!(["writer"])
     );
     assert_eq!(
         human(state, person, proposal_id(&record), approve(&record, true))
             .await
             .unwrap_err(),
-        Error::Conflict
+        Error::Changed
     );
 }
 
@@ -759,7 +915,7 @@ async fn workspace_setup_only_selected_live_operations_enter_a_grant() {
     );
 }
 
-async fn directory_fixture(f: &mut fixtures::Fixture) -> wiremock::MockServer {
+pub(super) async fn directory_fixture(f: &mut fixtures::Fixture) -> wiremock::MockServer {
     use crate::{models::service_account, services::service_account_service};
     let server = wiremock::MockServer::start().await;
     f.state.workspaces = super::super::Config::new(
@@ -779,6 +935,7 @@ async fn directory_fixture(f: &mut fixtures::Fixture) -> wiremock::MockServer {
     .await
     .unwrap();
     let mut config = guild::configured();
+    config.url = server.uri().parse().unwrap();
     config.service_account_id = account.client_id;
     let hash = crate::crypto::token::hash_token(config.service_account_secret.expose());
     f.state
@@ -1040,4 +1197,40 @@ async fn workspace_setup_bounds_open_versions_and_history() {
             ..
         })
     ));
+}
+
+#[tokio::test]
+async fn workspace_setup_human_edit_returns_the_tool_issue_at_the_selected_field() {
+    use axum::{
+        Json,
+        body::to_bytes,
+        extract::{Path, State},
+        http::StatusCode,
+    };
+    let (f, person) = fixture().await;
+    let card = draft(&f).await;
+    let mut auth = test_auth_user(&f.owner);
+    auth.session_id = Some(person.sid);
+    let mut p = plan(&f.chat.agent_id);
+    p["agents"][1]["services"] = json!([{"id":"private-name"}]);
+    let body = json!({"plan":p,"version":1,"digest":card["digest"]});
+    let response = crate::handlers::assistant_workspaces::edit_proposal(
+        State(f.state.clone()),
+        auth,
+        Path(proposal_id(&card).to_owned()),
+        Ok(Json(serde_json::value::to_raw_value(&body).unwrap())),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(response.headers()["cache-control"], "no-store");
+    let bytes = to_bytes(response.into_body(), 256).await.unwrap();
+    let expected =
+        json!({"error":"invalid","path":"agents[1].services[0]","reason":"unknown_service"});
+    assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap(), expected);
+    assert_eq!(
+        tool(&f.state, &f.chat, "draft_workspace", &json!({"plan":p}))
+            .await
+            .unwrap(),
+        (expected, true)
+    );
 }

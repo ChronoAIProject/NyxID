@@ -1619,9 +1619,37 @@ pub(crate) async fn create_approved_specialist(
         &authority.owner_user_id,
         request,
         None,
-        Some(job),
+        Some(Setup::Installation(job)),
     )
     .await
+}
+
+use super::assistant_workspaces::setup::apply::Specialist as WorkspaceSpecialist;
+
+enum Setup<'a> {
+    Installation(&'a crate::models::platform_installation::SetupStepJob),
+    Workspace(&'a WorkspaceSpecialist),
+}
+
+pub(crate) async fn create_workspace_specialist(
+    state: &crate::AppState,
+    owner: &str,
+    request: CreateRequest,
+    model: &str,
+    approved: &WorkspaceSpecialist,
+) -> AppResult<()> {
+    Box::pin(create_specialist_inner(
+        &state.db,
+        &state.encryption_keys,
+        owner,
+        owner,
+        request,
+        Some(model),
+        Some(Setup::Workspace(approved)),
+    ))
+    .await?
+    .map_err(|_| AppError::Conflict("Specialist unavailable".into()))?;
+    Ok(())
 }
 
 async fn create_specialist_inner(
@@ -1631,8 +1659,13 @@ async fn create_specialist_inner(
     owner: &str,
     request: CreateRequest,
     selected_model: Option<&str>,
-    claimed_step: Option<&crate::models::platform_installation::SetupStepJob>,
+    setup: Option<Setup<'_>>,
 ) -> AppResult<Result<(AssistantAgent, AssistantConversation), TeamRefusal>> {
+    let (claimed_step, workspace) = match setup {
+        Some(Setup::Installation(step)) => (Some(step), None),
+        Some(Setup::Workspace(step)) => (None, Some(step.clone())),
+        None => (None, None),
+    };
     let authority = claimed_step.map(|job| &job.authority);
     if actor != owner {
         super::org_agent_service::require_creation_enabled(db, actor).await?;
@@ -1686,7 +1719,7 @@ async fn create_specialist_inner(
         } => (machines.unwrap_or_default(), logins.unwrap_or_default()),
         _ => (Vec::new(), Vec::new()),
     };
-    let nyxbot = if authority.is_some() {
+    let nyxbot = if authority.is_some() || workspace.is_some() {
         db.collection::<AssistantAgent>(AGENTS)
             .find_one(doc! {"user_id": actor, "kind": "nyxbot", "destroyed_at": bson::Bson::Null})
             .await?
@@ -1739,6 +1772,7 @@ async fn create_specialist_inner(
         id: planned
             .as_ref()
             .and_then(|row| row.resources.agent_id.clone())
+            .or_else(|| workspace.as_ref().map(|s| s.id.clone()))
             .unwrap_or_else(|| Uuid::new_v4().to_string()),
         user_id: owner.into(),
         kind: AgentKind::Specialist,
@@ -1866,6 +1900,10 @@ async fn create_specialist_inner(
                 {
                     return Ok(Err(TeamRefusal::NameTaken));
                 }
+                let mut agent=agent;
+                if let Some(step)=&workspace{
+                    Box::pin(step.configure(db,&mut agent,session)).await?;
+                }
                 collection.insert_one(&agent).session(&mut *session).await?;
                 if let Some(a) = &authority {
                     db.collection::<bson::Document>(AGENTS).update_one(doc! {"_id": &agent.id}, doc! {"$set": {"platform_setup_id": &a.setup_id}}).session(&mut *session).await?;
@@ -1888,6 +1926,7 @@ async fn create_specialist_inner(
                 if actor_owned == agent.user_id {
                     agent.home_conversation_id = Some(home.id.clone());
                 }
+                if let Some(step)=&workspace{step.commit(db,session).await?;}
                 if let Some(job) = &claimed_step {super::platform_provisioning_service::fence_step(db, job, session).await?;}
                 Ok(Ok((agent, home)))
             }

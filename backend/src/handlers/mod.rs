@@ -38,6 +38,7 @@ pub mod assistant_agent_learning;
 pub mod assistant_direct;
 #[cfg(test)]
 mod assistant_handoff_test_upstream;
+pub mod assistant_key_request;
 pub mod assistant_readiness;
 pub mod assistant_sharing;
 pub mod auth;

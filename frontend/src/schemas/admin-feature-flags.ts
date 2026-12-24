@@ -68,6 +68,8 @@ export const adminFeatureFlagSchema = z.object({
   metadata_updated_at: z.string().nullable(),
   metadata_updated_by: z.string().nullable(),
   default_enabled: z.boolean(),
+  /** The flag that decides the default of this one, person by person. */
+  follows: z.string().optional(),
   created_by: z.string().nullable().optional(),
   can_edit: z.boolean().optional(),
   global_override: z.boolean().nullable(),
@@ -140,6 +142,19 @@ export interface FeatureFlagTarget {
   display_name: string | null;
   slug: string | null;
 }
+
+export const featureAccessPageSchema = z.object({
+  flag_keys: z.array(z.string()),
+  people: z.array(
+    z.object({
+      id: z.string(),
+      display_name: z.string().nullable(),
+      email: z.string(),
+      enabled_features: z.array(z.string()),
+    }),
+  ),
+  next_cursor: z.string().nullable(),
+});
 
 export const featureFlagHistoryEntrySchema = z.object({
   id: z.string(),

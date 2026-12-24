@@ -99,6 +99,12 @@ def render(env: dict[str, str], template: str, output: Path, root: Path,
         'add_header Referrer-Policy "no-referrer" always;',
         'add_header Content-Security-Policy "default-src \'none\'; script-src \'self\' \'wasm-unsafe-eval\'; connect-src \'self\'; worker-src \'none\'; object-src \'none\'; base-uri \'none\'; frame-ancestors \'none\'" always;',
     ]
+    access_logs = "access_log /var/log/nginx/access.log nyxid_frontend;"
+    if env.get("NYXID_PUBLIC_PAGE_HITS") == "true":
+        access_logs = (
+            "access_log /var/log/nginx/access.log nyxid_frontend if=$nyxid_operational_log;\n"
+            "    access_log /var/log/nginx/access.log nyxid_public_page_hit if=$nyxid_public_page_hit;"
+        )
     values = {
         "@@BACKEND_URL@@": backend,
         "@@STATIC_HEADERS@@": path_literal(output / "spa-headers.conf"),
@@ -108,6 +114,7 @@ def render(env: dict[str, str], template: str, output: Path, root: Path,
         "@@PORT@@": str(port),
         "@@PUBLIC_MAPS@@": path_literal(root / "public-routing-maps.conf"),
         "@@PUBLIC_ROUTING@@": path_literal(output / "public-routing.conf"),
+        "@@ACCESS_LOGS@@": access_logs,
     }
     for marker, value in values.items():
         template = template.replace(marker, value)

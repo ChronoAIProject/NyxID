@@ -5,6 +5,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { ApiError } from "@/lib/api-client";
 import {
   useAdminFeatureFlags,
+  useFeatureAccess,
   useCreateFeatureFlag,
   useFeatureFlagTargets,
   useClearAdminFeatureFlag,
@@ -47,6 +48,36 @@ function createWrapper() {
 beforeEach(() => vi.clearAllMocks());
 
 describe("admin feature-flag hooks", () => {
+  it("requests personal access or a paged directory search and rejects incomplete evaluations", async () => {
+    mockGet
+      .mockResolvedValueOnce({
+        flag_keys: ["demo"],
+        people: [],
+        next_cursor: null,
+      })
+      .mockResolvedValueOnce({ people: [] });
+    const { result, rerender } = renderHook(
+      (mine: boolean) =>
+        useFeatureAccess(
+          "actor",
+          mine,
+          mine ? "" : "a+b",
+          mine ? undefined : "id",
+          true,
+        ),
+      { initialProps: true, wrapper: createWrapper() },
+    );
+    await waitFor(() => expect(result.current.isSuccess).toBe(true));
+    expect(mockGet).toHaveBeenCalledWith(
+      "/admin/feature-flag-access?mine=true",
+    );
+    rerender(false);
+    await waitFor(() => expect(result.current.isError).toBe(true));
+    expect(mockGet).toHaveBeenCalledWith(
+      "/admin/feature-flag-access?search=a%2Bb&after=id",
+    );
+    expect(result.current.data).toBeUndefined();
+  });
   it("refreshes saved values after a tag conflict so drafts can recover in place", async () => {
     mockGet
       .mockResolvedValueOnce({ flags: [{ key: "team:voice", tags: ["old"] }] })

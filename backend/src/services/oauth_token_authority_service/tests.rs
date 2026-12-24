@@ -147,9 +147,17 @@ impl Fixture {
         let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024)
             .await
             .unwrap();
-        serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()["active"]
-            .as_bool()
-            .unwrap()
+        let answer: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let active = answer["active"].as_bool().unwrap();
+        crate::client_contract::assert_matches(
+            if active {
+                "/introspection/access_token"
+            } else {
+                "/introspection/inactive"
+            },
+            &answer,
+        );
+        active
     }
 
     async fn mcp_initialize(&self, token: &str) -> StatusCode {
@@ -1144,3 +1152,128 @@ async fn delegation_fingerprint_mismatch_is_definitive_and_positive_reads_are_op
 }
 
 pub(super) mod catalog_issuance;
+
+/// Products sign a person out when a token is inactive, so a failed read must not say so.
+#[tokio::test]
+async fn introspection_does_not_call_a_token_inactive_when_a_read_failed() {
+    let f = Fixture::new().await;
+    let db = &f.state.db;
+    let ask = async |token: &str| {
+        let request = serde_json::from_value(serde_json::json!({
+            "client_id": f.client, "client_secret": "fixture-client-secret", "token": token,
+        }))
+        .unwrap();
+        let state = axum::extract::State(f.state.clone());
+        let response =
+            crate::handlers::oauth::introspect(state, axum_extra::extract::Form(request)).await;
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let answer: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        (status, answer["active"].as_bool(), answer["error"].clone())
+    };
+    let no = (StatusCode::OK, Some(false), serde_json::Value::Null);
+    let unanswered = (
+        StatusCode::SERVICE_UNAVAILABLE,
+        None,
+        serde_json::json!("oauth_authority_unavailable"),
+    );
+    // A row without its fields cannot be read, which looks like any other failed read.
+    let break_row = async |collection: &str, id: &str| {
+        let rows = db.collection::<bson::Document>(collection);
+        rows.insert_one(doc! {"_id": id}).await.unwrap();
+    };
+
+    let person = f.oauth_token(&f.client, &f.grant().await);
+    assert_eq!(ask(&person).await.1, Some(true));
+    break_row(crate::models::role::COLLECTION_NAME, "broken").await;
+    db.collection::<User>(crate::models::user::COLLECTION_NAME)
+        .update_one(
+            doc! {"_id": f.user.to_string()},
+            doc! {"$set": {"role_ids": ["broken"]}},
+        )
+        .await
+        .unwrap();
+    assert_eq!(ask(&person).await, unanswered);
+
+    let id = Uuid::new_v4().to_string();
+    let (account, _) = jwt::generate_service_account_token(
+        &f.state.jwt_keys,
+        &f.state.config,
+        &id,
+        "proxy",
+        300,
+        0,
+    )
+    .unwrap();
+    assert_eq!(ask(&account).await, no);
+    break_row(crate::models::service_account::COLLECTION_NAME, &id).await;
+    assert_eq!(ask(&account).await, unanswered);
+
+    let binding = format!("bnd_{}", "a".repeat(43));
+    assert_eq!(ask(&binding).await, no);
+    let hash = crate::models::oauth_broker_binding::hash_binding_id(&binding);
+    break_row(crate::models::oauth_broker_binding::COLLECTION_NAME, &hash).await;
+    assert_eq!(ask(&binding).await, unanswered);
+    db.drop().await.unwrap();
+}
+
+/// Products show it to colleagues, so it needs the scope that the person allowed.
+#[tokio::test]
+async fn introspection_names_a_person_who_allowed_their_profile() {
+    let f = Fixture::new().await;
+    let reference = f.grant().await;
+    let name = async |scope: &str| {
+        let token = jwt::generate_oauth_access_token_with_consent(
+            &f.state.jwt_keys,
+            &f.state.config,
+            &f.user,
+            scope,
+            None,
+            None,
+            None,
+            None,
+            None,
+            &f.client,
+            Some(&reference),
+        )
+        .unwrap();
+        assert_eq!(crate::client_contract::claims_in(&token).get("name"), None);
+        let request = serde_json::from_value(serde_json::json!({
+            "client_id": f.client, "client_secret": "fixture-client-secret", "token": token,
+        }))
+        .unwrap();
+        let state = axum::extract::State(f.state.clone());
+        let response =
+            crate::handlers::oauth::introspect(state, axum_extra::extract::Form(request)).await;
+        let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let answer: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(answer["active"], true);
+        answer.get("name").cloned()
+    };
+    let call_them = async |display_name: bson::Bson| {
+        f.state
+            .db
+            .collection::<User>(crate::models::user::COLLECTION_NAME)
+            .update_one(
+                doc! {"_id": f.user.to_string()},
+                doc! {"$set": {"display_name": display_name}},
+            )
+            .await
+            .unwrap();
+    };
+
+    call_them("Ada".into()).await;
+    assert_eq!(name("openid profile proxy").await, Some("Ada".into()));
+    assert_eq!(name("openid proxy").await, None);
+    call_them("Ada Lovelace".into()).await;
+    assert_eq!(name("openid profile").await, Some("Ada Lovelace".into()));
+    for nothing in [bson::Bson::Null, "  ".into()] {
+        call_them(nothing).await;
+        assert_eq!(name("openid profile").await, None);
+    }
+    f.state.db.drop().await.unwrap();
+}

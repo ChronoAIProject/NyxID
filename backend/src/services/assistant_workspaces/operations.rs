@@ -29,6 +29,7 @@ mod activity;
 mod connection;
 mod invitations;
 mod map;
+pub(super) mod provision;
 
 const PAGE_SIZE: usize = 30;
 const MAX_REPLY: usize = 2 * 1024 * 1024;
@@ -324,6 +325,8 @@ impl From<Access> for OrganizationAccess {
 #[derive(Deserialize)]
 struct Me {
     subject: String,
+    #[serde(default)]
+    person_present: bool,
     memberships: Vec<Membership>,
 }
 
@@ -331,6 +334,8 @@ struct Me {
 struct Membership {
     workspace_id: WorkspaceId,
     member_id: MemberId,
+    #[serde(default)]
+    role: Option<Role>,
 }
 
 #[derive(Deserialize)]
@@ -360,6 +365,8 @@ struct Workspace {
     revision: Revision,
     organization_access: Option<Access>,
     spend_unit: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    created_at: Option<Timestamp>,
     #[serde(skip_deserializing)]
     nyxid_runtime: Option<String>,
 }
@@ -537,6 +544,8 @@ pub(super) enum Resource<'a> {
     Ask(&'a AskId),
     Department(&'a DepartmentId),
     Runtime(&'a RuntimeId),
+    Registration(&'a RuntimeId, &'a Uuid),
+    Key(&'a AgentId, &'a Uuid),
 }
 
 // Only the configured base supplies the origin. The contract supplies the
@@ -557,15 +566,24 @@ pub(super) fn call(
         let mut segments = url.path_segments_mut().map_err(|_| Error::Unavailable)?;
         segments.pop_if_empty();
         for part in op.path.trim_start_matches('/').split('/') {
-            segments.push(match (part, &resource) {
+            let segment = match (part, &resource) {
                 ("{workspace_id}", _) => ws.ok_or(Error::Invalid)?.as_str(),
                 ("{work_item_id}", Some(Resource::Item(id))) => id.as_str(),
                 ("{ask_id}", Some(Resource::Ask(id))) => id.as_str(),
                 ("{department_id}", Some(Resource::Department(id))) => id.as_str(),
-                ("{runtime_id}", Some(Resource::Runtime(id))) => id.as_str(),
+                ("{runtime_id}", Some(Resource::Runtime(id) | Resource::Registration(id, _))) => {
+                    id.as_str()
+                }
+                ("{agent_id}", Some(Resource::Key(id, _))) => id.as_str(),
+                ("{external_id}", Some(Resource::Registration(_, id)))
+                | ("{key_id}", Some(Resource::Key(_, id))) => {
+                    segments.push(&id.to_string());
+                    continue;
+                }
                 _ if part.contains('{') => return Err(Error::Invalid),
                 _ => part,
-            });
+            };
+            segments.push(segment);
         }
     }
     // Fail closed on any change to the shared contract’s repeat requirements.
@@ -573,7 +591,11 @@ pub(super) fn call(
         (Method::Get, Repeat::Safe) => config.http.get(url),
         (Method::Post, Repeat::Key) => config.http.post(url),
         (Method::Post, Repeat::Natural) if name == "findWorkspaces" => config.http.post(url),
-        (Method::Put, Repeat::Natural) if name == "putConnection" => config.http.put(url),
+        (Method::Put, Repeat::Natural)
+            if matches!(name, "putConnection" | "putAgent" | "putAgentKey") =>
+        {
+            config.http.put(url)
+        }
         (Method::Patch, Repeat::KeyAndRevision)
             if matches!(name, "updateWorkspace" | "updateDepartment") =>
         {
@@ -600,6 +622,17 @@ impl Call {
 
     async fn send(self, state: &AppState, person: Person) -> Result<Vec<u8>> {
         self.send_with(person.bearer(state).await?).await
+    }
+
+    async fn send_for_setup(
+        self,
+        state: &AppState,
+        person: Person,
+        ticket: &super::setup::apply::Ticket,
+    ) -> Result<Vec<u8>> {
+        let bearer = person.bearer(state).await?;
+        ticket.check_dispatch(state).await?;
+        self.send_with(bearer).await
     }
 
     async fn send_with(self, bearer: header::HeaderValue) -> Result<Vec<u8>> {

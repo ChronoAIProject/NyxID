@@ -290,6 +290,44 @@ it.each(["/dashboard", "/dashboard?explicit=1"])(
   },
 );
 
+it("keeps the local sharing address through sign-in and never follows the nested return URL", async () => {
+  const workspace = "wsp_00000000000000000000000000";
+  const return_to = "https://studio.example:8443/back?next=%2Fjobs&tab=a+b";
+  const params = { workspace, client_id: "studio", return_to };
+  const path = "/assistant/workspaces/share?" + new URLSearchParams(params);
+  const assign = vi.spyOn(window.location, "assign").mockImplementation(() => undefined);
+  useAuthStore.setState({ user: null, isAuthenticated: false, isLoading: false });
+  const signedOut = await open(path);
+  expect(signedOut.state.location.pathname).toBe("/login");
+  const login = signedOut.state.location.href;
+  expect(signedOut.state.location.search).toEqual({ return_to: window.location.origin + path });
+  expect(assign).not.toHaveBeenCalled();
+  cleanup();
+
+  useAuthStore.setState({ user: person, isAuthenticated: true });
+  await open(login);
+  expect(new Set(assign.mock.calls.map(([target]) => target))).toEqual(new Set([window.location.origin + path]));
+  cleanup();
+  assign.mockClear();
+
+  const verify = vi.fn(() => Response.json({ client_name: "Studio", return_to }));
+  vi.stubGlobal("__nyxidAssistantHttpMock", verify);
+  const signedIn = await open(path);
+  expect(signedIn.state.location.search).toEqual(params);
+  expect(await screen.findByRole("link", { name: /Back to Studio/ })).toHaveAttribute("href", return_to);
+  expect(verify).toHaveBeenCalledWith(expect.objectContaining({
+    endpoint: "/assistant/nyxagent/workspaces/share-return",
+    init: expect.objectContaining({ method: "POST", body: JSON.stringify({ client_id: "studio", return_to }) }),
+  }));
+  expect(assign).not.toHaveBeenCalled();
+  const validate = appRouter.routesByPath["/assistant/workspaces/share"].options.validateSearch;
+  expect(validate).toBeTypeOf("function");
+  if (typeof validate === "function") {
+    expect(validate({ ...params, agent: "own", consent: true, tools: "read_and_create" })).toEqual(params);
+    expect(validate({ workspace, return_to: [return_to, "https://other.example"] })).toEqual({ workspace });
+  }
+});
+
 it.each(["artifacts", "activity"])("keeps the unimplemented %s direct URL unavailable", async (view) => {
   await open(`/assistant/${view}`);
   expect(await screen.findByRole("heading", { name: "Page not found" })).toBeInTheDocument();

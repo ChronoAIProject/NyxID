@@ -33,6 +33,33 @@ retain their own nonexpiring constructors. Public platform keys retain their
 explicit finite policy. Permission-bound and scheduled invocation keys retain
 exact finite expiries and the existing scope-plan digest contract.
 
+## NyxBot key requests
+
+The [account tools](chat/08-nyxagent-engine.md#nyxid-account-tools) reserve
+one key UUID in a secret-free assistant action receipt. A new key uses
+`proxy`, a 90-day lifetime and up to eight exact active personal service
+IDs. Omitted services grant none. There is no node, automatic connection
+or allow-all grant. Rotation names one personal general key and its exact
+state version. It preserves the old policy and expiry and retires the
+predecessor when the owner issues its replacement. Managed chat keys and
+special-purpose keys are ineligible. The separate browser action
+`key.create` still requires its existing service selection.
+
+The link contains a random request ID. It confers no authority. For ten
+minutes the signed-in owner can inspect the immutable plan and explicitly
+issue and view the key once. Neither chat, navigation nor a preview
+generates key material. Recheck the owner, conversation credential, active
+agent, approval or current Full access and resource scope at issue time.
+The reserved UUID and transactional rotation guard prevent duplicate
+effects. A replay never returns a secret. If delivery is lost, inspect the
+key list and rotate the key to get a new value. No cleartext key is stored
+in a request, URL, log, audit or chat. Pending request data expires and
+completion discards the draft. Completed receipts retain safe identities.
+
+Older replicas do not know the tools or owner routes and cannot execute
+a request. Roll out the owner page and routes before relying on the links.
+Existing creation, rotation and key authentication remain unchanged.
+
 ## Client behavior
 
 The dashboard, Agent Key login form, CLI wizard and ordinary mobile creation form

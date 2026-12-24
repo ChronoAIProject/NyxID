@@ -8,15 +8,18 @@ const conversationId = "nyxa-11111111111141118111111111111111";
 const messageId = "22222222-2222-4222-8222-222222222222";
 const date = "2026-10-19T00:00:00Z";
 const consentKey = `nyxid.telemetry_consent.v3.${accountId}`;
+const session = `019481ff-3c00-7000-8000-000000000001.${"a".repeat(64)}`;
+const pageviewRevision = "44444444-4444-4444-8444-444444444444";
+const pageview = { name: "web.page_view", props: { route: "assistant", session, pageview_revision: pageviewRevision } };
 const event = { name: "ui.assistant_feedback_submitted", props: { message_id: messageId, vote: "up" } };
 
 /** Backend transport only. The real built chat, auth and analytics code executes. */
 async function feedbackFixture(page: Page) {
   await mockDashboard(page);
   await page.route("**/api/v1/users/me", (route) => route.fulfill({ json: {
-    profile_config: { analytics: { prompt_seen: true } },
     id: accountId, email: "policy@example.test", display_name: "Policy fixture",
     is_admin: false, is_active: true, email_verified: true, created_at: date,
+    profile_config: { analytics: { prompt_seen: true } },
     capabilities: { enabled_features: ["experimental:ai-assistant", "assistant:nyxagent-engine"] },
   } }));
   const agent = { id: "policy-agent", kind: "nyxbot", name: "NyxBot", status: "idle",
@@ -57,6 +60,9 @@ const cases = [
   { name: "consented custom destination", device: true, account: true, host: "https://analytics.example" },
   { name: "device declined", device: false, account: true },
   { name: "account declined", device: true, account: false },
+  { name: "old usage grant with pageviews declined", device: true, account: true, oldGrant: true },
+  { name: "older config without the pageview capability", device: true, account: true, offer: undefined },
+  { name: "config with pageviews disabled", device: true, account: true, offer: false },
   { name: "Do Not Track", device: true, account: true, dnt: true },
   { name: "another account's device choice", device: true, account: true, otherAccount: true },
   { name: "legacy unbound opt-in", device: true, account: true, legacy: true },
@@ -65,6 +71,8 @@ const cases = [
 for (const scenario of cases) {
   test(`production same-origin analytics relay: ${scenario.name}`, async ({ page, baseURL, context }) => {
     const host = "host" in scenario ? scenario.host : "https://us.i.posthog.com";
+    const oldGrant = "oldGrant" in scenario;
+    const pageviewsOffered = "offer" in scenario ? scenario.offer : true;
     const shouldSend = scenario.device && scenario.account && !("dnt" in scenario || "otherAccount" in scenario || "legacy" in scenario);
     await page.addInitScript(({ key, scenario }) => {
       const choice = { enabled: scenario.device, asked: true };
@@ -79,14 +87,28 @@ for (const scenario of cases) {
     const feedback = await feedbackFixture(page);
     await page.route("**/api/v1/public/config", (route) => route.fulfill({ json: {
       telemetry_dsn: "policy-fixture-configured", telemetry_host: host, telemetry_share_analytics: false,
+      web_pageviews_offered: pageviewsOffered,
     } }));
     let accountEnabled: boolean = scenario.account;
+    let pageviewChoice = oldGrant ? { account_id: accountId, enabled: false, revision: null as string | null }
+      : { account_id: accountId, enabled: true, revision: pageviewRevision as string | null };
+    await page.route("**/api/v1/users/me/preferences/analytics/web-pageviews", (route) => {
+      expect(route.request().postDataJSON()).toEqual({ account_id: accountId, enabled: false, expected_revision: null });
+      pageviewChoice = { account_id: accountId, enabled: false, revision: pageviewRevision };
+      return route.fulfill({ json: pageviewChoice });
+    });
     const admissions: string[] = [];
+    const markedAdmissions: string[] = [];
     const deliveries: unknown[] = [];
     await page.route("**/api/v1/users/me/preferences/analytics", (route) => {
       const revision = `policy-revision-${admissions.length + 1}`;
       admissions.push(revision);
-      return route.fulfill({ json: { account_id: accountId, enabled: accountEnabled, revision, changed_at: date } });
+      if (route.request().headers()["x-nyxid-web-pageview"] === "1") markedAdmissions.push(revision);
+      return route.fulfill({ json: {
+        account_id: accountId, enabled: accountEnabled, revision, changed_at: date,
+        web_pageviews: pageviewChoice,
+        ...(accountEnabled && pageviewChoice.enabled && { web_pageview_session: { token: session, epoch: "b".repeat(64) } }),
+      } });
     });
     await page.route("**/api/v1/users/me/analytics/events", (route) => {
       expect(route.request().method()).toBe("POST");
@@ -100,27 +122,56 @@ for (const scenario of cases) {
     page.on("request", (request) => observeTelemetryEgress(requests, request.url(), request.resourceType(), appOrigin));
     await page.goto(`/assistant?c=${conversationId}`);
     await expect(page.getByText("Policy feedback reply", { exact: true })).toBeVisible();
-    // No pageview/autocapture or anonymous startup delivery.
-    expect(deliveries).toEqual([]);
+    if (oldGrant) {
+      const viewport = page.viewportSize()!;
+      await page.setViewportSize({ width: 390, height: 560 });
+      const renewal = page.getByRole("region", { name: "Web pageview analytics" });
+      await expect(renewal).toBeVisible();
+      await expect(renewal.getByRole("button", { name: "Dismiss", exact: true })).toBeInViewport();
+      const composer = page.locator("[data-composer-editor]").getByRole("textbox");
+      await composer.click();
+      await expect(composer).toBeFocused();
+      await composer.pressSequentially("Mobile draft");
+      await expect(composer).toHaveText("Mobile draft");
+      await expect(renewal).toBeVisible();
+      await composer.fill("");
+      expect(deliveries).toEqual([]);
+      await renewal.getByRole("button", { name: "No Thanks", exact: true }).click();
+      await expect(renewal).toBeHidden();
+      await page.setViewportSize(viewport);
+    } else if (shouldSend && pageviewsOffered) {
+      await expect.poll(() => deliveries).toEqual([{ account_id: accountId, revision: markedAdmissions[0], event: pageview }]);
+    } else {
+      expect(deliveries).toEqual([]);
+    }
     await page.getByRole("button", { name: "Helpful", exact: true }).click();
     await expect.poll(() => feedback.length).toBe(1);
-    if (shouldSend) {
-      await expect.poll(() => deliveries.length).toBe(1);
-      expect(deliveries).toEqual([{ account_id: accountId, revision: admissions[0], event }]);
-      expect(admissions).toHaveLength(1);
+    if (oldGrant || (shouldSend && !pageviewsOffered)) {
+      await expect.poll(() => deliveries).toEqual([
+        { account_id: accountId, revision: expect.any(String), event },
+      ]);
+    } else if (shouldSend) {
+      await expect.poll(() => deliveries.length).toBe(2);
+      expect(deliveries).toEqual([
+        { account_id: accountId, revision: markedAdmissions[0], event: pageview },
+        { account_id: accountId, revision: admissions.at(-1), event },
+      ]);
+      expect(admissions.at(-1)).not.toBe(markedAdmissions[0]);
+      // A fresh read must observe withdrawal rather than reusing the positive.
       const details = page.getByRole("dialog", { name: "Give positive feedback" });
       await details.getByRole("button", { name: "Cancel", exact: true }).click();
       await expect(details).toBeHidden();
-      // The second vote must check consent again after withdrawal.
+      const readsBeforeWithdrawal = admissions.length;
       accountEnabled = false;
       await page.getByRole("button", { name: "Not helpful", exact: true }).click();
       await expect.poll(() => feedback.length).toBe(2);
-      await expect.poll(() => admissions.length).toBe(2);
+      await expect.poll(() => admissions.length).toBeGreaterThan(readsBeforeWithdrawal);
     } else if (scenario.device && !scenario.account) {
-      await expect.poll(() => admissions.length).toBe(1);
+      await expect.poll(() => admissions.length).toBeGreaterThanOrEqual(2);
     }
     await page.waitForTimeout(700);
-    expect(deliveries).toHaveLength(shouldSend ? 1 : 0);
+    expect(deliveries).toHaveLength(shouldSend ? (oldGrant || !pageviewsOffered ? 1 : 2) : 0);
+    if (!pageviewsOffered) expect(markedAdmissions).toEqual([]);
     if (!shouldSend && scenario.account) expect(admissions).toEqual([]);
     expect(hasOnlyRelayEgress(requests, appOrigin), JSON.stringify(requests)).toBe(true);
     expect(await page.locator('script[src*="posthog"], script[src*="analytics.example"]').count()).toBe(0);

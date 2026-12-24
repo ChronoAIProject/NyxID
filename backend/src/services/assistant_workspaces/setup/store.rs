@@ -23,6 +23,7 @@ pub(crate) async fn ensure_indexes(db: &Database) -> mongodb::error::Result<()> 
     db.collection::<Proposal>(COLLECTION_NAME)
         .create_indexes([
             index(doc! {"user_id":1,"_id":1}),
+            index(doc! {"creation.paused":1,"creation.complete":1,"creation.due_at":1}),
             index(doc! {"user_id":1,"conversation_id":1,"phase":1,"created_at":-1}),
             IndexModel::builder()
                 .keys(doc! {"user_id":1,"proposal_id":1,"phase":1,"generation":1})
@@ -49,7 +50,8 @@ impl From<mongodb::error::Error> for Error {
 
 pub(super) fn reference(head: &Proposal) -> Value {
     json!({"proposal_id":head.proposal_id,"version":head.generation,"conversation_id":head.conversation_id,
-        "turn_id":head.turn_id,"digest":head.digest,"expires_at":head.expires_at,
+        "turn_id":head.turn_id,"digest":head.digest,"creating":head.creation.is_some(),"expires_at":head.expires_at,
+        "setup_status":head.creation.as_ref().map(apply::status),
         "status":if head.approved_at.is_some(){"approved"}else{"draft"}})
 }
 
@@ -79,7 +81,9 @@ fn digest(row: &Proposal, payload: &Value) -> String {
         row.conversation_id,
         row.turn_id,
         row.generation,
-        row.expires_at.timestamp_millis(),
+        row.draft_expires_at
+            .unwrap_or(row.expires_at)
+            .timestamp_millis(),
         payload
     ]))
 }
@@ -111,7 +115,8 @@ pub(super) async fn open(
     let payload = serde_json::from_slice(&plain).map_err(|_| Error::Unavailable)?;
     if row.conversation_id != head.conversation_id
         || row.turn_id != head.turn_id
-        || row.expires_at != head.expires_at
+        || row.draft_expires_at.unwrap_or(row.expires_at)
+            != head.draft_expires_at.unwrap_or(head.expires_at)
         || digest(&row, &payload) != row.digest
         || (version == head.generation && head.digest != row.digest)
     {
@@ -134,6 +139,8 @@ pub(super) fn initial(chat: &ChatAuthority) -> Result<Proposal> {
         digest: String::new(),
         sealed: None,
         confirmed: vec![],
+        draft_expires_at: None,
+        creation: None,
         approved_at: None,
         created_at: now,
         expires_at: now + chrono::Duration::days(7),
@@ -144,6 +151,7 @@ pub(super) enum Write<'a> {
     Revision(&'a Value),
     Confirm(i32),
     Approve,
+    Create(crate::models::workspace_proposal::Creation),
 }
 
 pub(super) async fn save(
@@ -198,6 +206,15 @@ pub(super) async fn save(
             }
             "workspace_access_confirmed"
         }
+        Write::Create(run) => {
+            security_readiness_service::require_serving(&state.db, CREATE_READY).await?;
+            next.approved_at = Some(bson::DateTime::now().to_chrono());
+            next.draft_expires_at = Some(next.expires_at);
+            next.expires_at =
+                chrono::DateTime::from_timestamp(253402300799, 0).ok_or(Error::Unavailable)?;
+            next.creation = Some(run);
+            "workspace_creation_approved"
+        }
         Write::Approve => {
             next.approved_at = Some(bson::DateTime::now().to_chrono());
             "workspace_proposal_approved"
@@ -225,7 +242,7 @@ pub(super) async fn save(
 
 // Check the live credential again inside each transaction attempt. Updating
 // the conversation serializes a tool write with stop and turn replacement.
-async fn recheck(
+pub(super) async fn recheck(
     tx: &mut ClientSession,
     db: &Database,
     owner: &str,
@@ -324,9 +341,29 @@ async fn persist(
             return Err(AppError::Conflict("Workspace proposal changed".into()));
         }
     }
+    if next.creation.is_some() {
+        let kept=rows.update_one(doc!{"proposal_id":&old.id,"phase":"proposal","user_id":owner,
+            "generation":old.generation,"digest":&old.digest,"expires_at":bson::DateTime::from_chrono(old.expires_at)},
+            doc!{"$set":{"draft_expires_at":bson::DateTime::from_chrono(old.expires_at),
+                "expires_at":bson::DateTime::from_chrono(next.expires_at)}}).session(&mut *tx).await?;
+        if kept.matched_count != 1 {
+            return Err(AppError::Conflict("Review expired".into()));
+        }
+    }
     if let Some(row) = version {
         rows.insert_one(row).session(&mut *tx).await?;
     }
+    audit(tx, db, actor, next, event).await
+}
+
+pub(super) async fn audit(
+    tx: &mut ClientSession,
+    db: &Database,
+    actor: Actor<'_>,
+    next: &Proposal,
+    event: &str,
+) -> AppResult<()> {
+    let owner = &next.user_id;
     let audit = audit_service::AuditActor {
         user_id: owner.clone(),
         ip_address: None,
@@ -339,6 +376,6 @@ async fn persist(
     };
     let key = audit_service::audit_chain_hmac_key().ok_or_else(super::super::refused)?;
     let details = json!({"proposal_id":next.id,"version":next.generation,"conversation_id":next.conversation_id,
-        "turn_id":next.turn_id,"confirmed_indices":next.confirmed});
+        "turn_id":next.turn_id,"confirmed_indices":next.confirmed,"start_goal":next.creation.as_ref().map(|c|c.start_goal)});
     audit_service::log_actor_event_in_session(db, tx, key, &audit, event, details).await
 }

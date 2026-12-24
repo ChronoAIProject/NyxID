@@ -728,6 +728,10 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
             "/me/preferences/analytics",
             get(handlers::users::get_analytics_consent).put(handlers::users::set_analytics_consent),
         )
+        .route(
+            "/me/preferences/analytics/web-pageviews",
+            put(handlers::users::set_web_pageview_consent),
+        )
         .route("/me/export", post(handlers::users::export_me))
         .route(
             "/me/security",
@@ -1269,6 +1273,10 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
             get(handlers::health::automation_continuations),
         )
         .route(
+            "/feature-flag-access",
+            get(handlers::admin_feature_flags::list_feature_flag_access),
+        )
+        .route(
             "/feature-flag-targets",
             get(handlers::admin_feature_flags::list_feature_flag_targets),
         )
@@ -1571,6 +1579,7 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
             "/assistant/learning/publications/release-stale",
             post(handlers::assistant_agent_learning::admin_release_stale),
         )
+        .route("/usage/cohorts", get(handlers::admin_usage::get_cohorts))
         .route(
             "/usage/free-grants",
             get(handlers::admin_usage::get_free_grants),
@@ -3427,10 +3436,21 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
                 .put(handlers::assistant_team::update_settings),
         )
         .route(
+            "/nyxagent/key-requests/{id}",
+            get(handlers::assistant_key_request::review)
+                .post(handlers::assistant_key_request::issue)
+                .layer(axum::extract::DefaultBodyLimit::max(1024)),
+        )
+        .route(
             "/nyxagent/workspaces",
             get(handlers::assistant_workspaces::read)
                 .post(handlers::assistant_workspaces::change)
                 .layer(axum::extract::DefaultBodyLimit::max(96 * 1024)),
+        )
+        .route(
+            "/nyxagent/workspaces/share-return",
+            post(handlers::assistant_workspaces::share_return)
+                .layer(DefaultBodyLimit::max(16 * 1024)),
         )
         .route(
             "/nyxagent/workspaces/proposals",
@@ -3458,6 +3478,25 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
             "/nyxagent/workspaces/proposals/{id}/approve",
             post(handlers::assistant_workspaces::approve_proposal)
                 .layer(axum::extract::DefaultBodyLimit::max(68 * 1024)),
+        )
+        .route(
+            "/nyxagent/workspaces/proposals/pending",
+            get(handlers::assistant_workspaces::pending),
+        )
+        .route(
+            "/nyxagent/workspaces/proposals/{id}/create",
+            post(handlers::assistant_workspaces::create_proposal)
+                .layer(axum::extract::DefaultBodyLimit::max(4096)),
+        )
+        .route(
+            "/nyxagent/workspaces/proposals/{id}/resume",
+            post(handlers::assistant_workspaces::resume_proposal)
+                .layer(axum::extract::DefaultBodyLimit::max(4096)),
+        )
+        .route(
+            "/nyxagent/workspaces/proposals/{id}/stop",
+            post(handlers::assistant_workspaces::stop_proposal)
+                .layer(axum::extract::DefaultBodyLimit::max(4096)),
         )
         .route(
             "/nyxagent/workspaces/events",

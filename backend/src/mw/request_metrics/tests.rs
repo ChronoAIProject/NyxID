@@ -219,7 +219,7 @@ fn header_histogram_has_inclusive_cumulative_buckets_and_seconds_sum() {
     let metrics = Requests::default();
     for micros in [5_000, 5_001, 300_000, 60_000_000, 60_000_001] {
         metrics
-            .admit(ROUTE, "demo")
+            .admit(ROUTE, "demo", &axum::http::Method::GET)
             .response(Duration::from_micros(micros), StatusCode::OK);
     }
     let mut text = String::new();
@@ -268,7 +268,7 @@ fn header_histogram_has_inclusive_cumulative_buckets_and_seconds_sum() {
 #[test]
 fn renders_escaped_labels_and_describes_all_http_families() {
     let metrics = Requests::default();
-    drop(metrics.admit("route\\\"\n", "service\n\"\\"));
+    drop(metrics.admit("route\\\"\n", "service\n\"\\", &axum::http::Method::GET));
     let mut text = String::new();
     metrics.render(&mut text);
     for (name, kind, value) in [
@@ -301,13 +301,13 @@ fn renders_escaped_labels_and_describes_all_http_families() {
 fn cap_preserves_known_pairs_and_bounds_both_levels_of_overflow() {
     let metrics = Requests::default();
     for i in 0..2_000 {
-        drop(metrics.admit("/proxy", &i.to_string()));
+        drop(metrics.admit("/proxy", &i.to_string(), &axum::http::Method::GET));
     }
     for i in 0..2_000 {
-        drop(metrics.admit(&format!("/route{i}"), "service"));
+        drop(metrics.admit(&format!("/route{i}"), "service", &axum::http::Method::GET));
     }
-    drop(metrics.admit("/proxy", "0"));
-    drop(metrics.admit("/proxy", "late"));
+    drop(metrics.admit("/proxy", "0", &axum::http::Method::GET));
+    drop(metrics.admit("/proxy", "late", &axum::http::Method::GET));
     let mut text = String::new();
     metrics.render(&mut text);
     let totals: Vec<_> = text

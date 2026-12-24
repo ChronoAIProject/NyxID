@@ -197,6 +197,28 @@ describe("AdminFeatureFlagsPage", () => {
     expect(screen.queryByText("No feature flags")).not.toBeInTheDocument();
   });
 
+  it("names the flag that decides the default until a global value is set", () => {
+    const key = "assistant:workspaces";
+    const follows = "assistant:guild";
+    const show = (global_override: boolean | null) =>
+      mockUseFlags.mockReturnValue({
+        data: { flags: [{ ...flagFixture({ global_override }), key, follows }] },
+        isLoading: false,
+        error: null,
+      });
+    show(null);
+    const { rerender } = render(<AdminFeatureFlagsPage />);
+    const row = screen.getByTestId(`flag-${key}`);
+    expect(within(row).getByText(`Follows ${follows}`)).toBeInTheDocument();
+    expect(within(row).getByRole("cell", { name: "Inherited" })).toBeInTheDocument();
+    fireEvent.click(within(row).getByRole("button", { expanded: false }));
+    expect(within(row).getByText(/^Whoever has assistant:guild also has this flag\./)).toBeVisible();
+    show(false);
+    rerender(<AdminFeatureFlagsPage />);
+    expect(within(row).getByText("Off globally")).toBeInTheDocument();
+    expect(within(row).queryByText(`Follows ${follows}`)).not.toBeInTheDocument();
+  });
+
   it("shows the empty state only for an empty registry response", () => {
     mockUseFlags.mockReturnValue({
       data: { flags: [] },
@@ -959,6 +981,7 @@ it("lets a regular feature flag operator create flags and edit owned flags", asy
   });
   mockCreateFlag.mockResolvedValue({ key: "team:new" });
   render(<AdminFeatureFlagsPage />);
+  expect(screen.queryByRole("button", { name: "Feature access" })).toBeNull();
   fireEvent.click(screen.getByText("Create feature flag"));
   fireEvent.change(screen.getByLabelText("Flag key"), {
     target: { value: "team:new" },

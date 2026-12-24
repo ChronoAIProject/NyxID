@@ -1,0 +1,109 @@
+import { useState } from "react";
+import { CheckCircle2, Circle, AlertCircle, LoaderCircle } from "lucide-react";
+import { translateUi as t } from "@/i18n/use-ui-translation";
+import type { Proposal, Reference } from "@/schemas/workspace-setup";
+import { usePendingSetups, useProposal, useProposalChange, type Scope } from "@/hooks/use-workspace-setup";
+import { AssistantButton as Button } from "../ui/button";
+import { Problem } from "./common";
+
+function StepList({ card, show = "all" }: { card: Proposal; show?: "all" | "done" | "left" }) {
+  const names = {
+    workspace: t("Create workspace"), connection: t("Connect NyxID"), agent: t("Set up agent"),
+    consent: t("Share agent"), share: t("Check availability"), runtime: t("Set up private runner"),
+    connect_runtime: t("Connect private runner"), register: t("Register agent"), bind: t("Link agent key"),
+    department: t("Create department"), coordinator: t("Appoint coordinator"), limits: t("Check daily limit"), goal: t("Start goal"),
+  };
+  const reasons = {
+    unknown: t("Check the workspace before repeating this step. Its result is unknown."),
+    changed: t("The reviewed settings or access changed. Check them before finishing this step."), access: t("Check your sign-in and permissions."),
+    limit: t("A workspace limit was reached."), conflict: t("This step conflicts with an existing setting."),
+    publishing: t("Waiting for the agent to appear."), unavailable: t("The service is temporarily unavailable."),
+  };
+  return <ol className="space-y-1.5">
+    {card.progress?.steps.map(({ kind, index, status, reason }, i) => {
+      if ((show === "done" && status !== "done") || (show === "left" && status === "done")) return null;
+      const subject = index === null ? null : kind === "department" ? card.plan.departments[index]?.name : card.agents[index]?.name;
+      const Icon = { done: CheckCircle2, blocked: AlertCircle, running: LoaderCircle, pending: Circle }[status];
+      return <li key={i} className="flex items-start gap-2">
+        <Icon className={`mt-0.5 size-4 shrink-0 ${status === "done" ? "text-done" : status === "blocked" ? "text-ask" : ""}`} />
+        <span><span className="sr-only">{{ done:t("Done"), blocked:t("Blocked"), running:t("In progress"), pending:t("Pending") }[status]} </span>
+          {names[kind]}{subject && <> · {subject}</>}
+          {reason && <span className="block text-ask">{reasons[reason]}</span>}
+        </span>
+      </li>;
+    })}
+  </ol>;
+}
+
+type OnStopped = (card: Proposal) => void;
+
+export function Progress({ card, scope, onStopped }: { card: Proposal; scope: Scope; onStopped?: OnStopped }) {
+  const change = useProposalChange(scope, card);
+  if (!card.progress) return null;
+  const { status, workspace_id: workspace, steps } = card.progress;
+  const stopped = status === "stopped";
+  const canStop = status === "running" || status === "paused";
+  const permanent = (step: typeof steps[number]) => step.reason === "changed" || step.reason === "unknown";
+  const needsReview = steps.some(permanent);
+  const canRetry = status === "paused" && (!needsReview || steps.some(step => step.status === "blocked" && !permanent(step)));
+  const title = {
+    running: t("Creating workspace…"), paused: t("Setup needs your attention"),
+    complete: t("Workspace created"), stopped: t("Setup stopped"),
+  }[status];
+  return <section className="space-y-3 type-secondary">
+    <p role="status" className="type-body-strong text-foreground">{title}</p>
+    {stopped ? <>
+      {steps.some(step => step.status === "done") && <details>
+        <summary className="mb-2 cursor-pointer type-secondary-emphasis">{t("Completed steps")}</summary>
+        <StepList card={card} show="done" />
+      </details>}
+      {steps.some(step => step.status !== "done") && <>
+        <p className="type-secondary-emphasis">{t("Still to do")}</p>
+        <StepList card={card} show="left" />
+        <p>{workspace ? t("Finish these steps on the workspace page or ask NyxBot for help.")
+          : t("Check your workspaces first, then ask NyxBot to help with the remaining steps.")}</p>
+      </>}
+    </> : <StepList card={card} />}
+    {!stopped && card.agents.some(a => a.kind === "connected") && <p>{t("Connect your runner with the personal agent key selected for this workspace. Keep the key on your device.")}</p>}
+    {!card.progress.start_goal && <p>{t("The goal will not start automatically.")}</p>}
+    {status === "paused" && needsReview && <p>{t("Stop setup to finish the remaining steps yourself or with NyxBot.")}</p>}
+    {change.error && <Problem error={change.error} />}
+    <div className="flex flex-wrap items-center gap-3">
+      {canRetry && <Button variant={needsReview ? "quiet" : undefined} disabled={change.isPending}
+        onClick={() => change.mutate({ resume:true })}>{needsReview ? t("Retry other steps") : t("Try again")}</Button>}
+      {workspace && <a className="type-action-link text-violet-deep" href={"/assistant/workspaces?workspace=" + workspace + "&map=team"}>{t("Open workspace")}</a>}
+    </div>
+    {canStop && <div className="flex flex-wrap items-center gap-2 border-t border-line pt-2">
+      <Button variant="quiet" disabled={change.isPending} onClick={() => change.mutate({ stop:true }, {
+        onSuccess: next => { if (next.progress?.status === "stopped") onStopped?.(next); },
+      })}>{t("Stop setup")}</Button>
+      <p className="min-w-40 flex-1 text-muted-foreground">{t("What was created stays. The remaining steps won’t run.")}</p>
+    </div>}
+  </section>;
+}
+
+function Summary({ scope, card, onStopped }: { scope: Scope; card: Proposal; onStopped?: OnStopped }) {
+  return <article className="space-y-3 rounded-2xl border border-line bg-box p-4">
+    <h2 className="type-section-heading">{card.plan.name}</h2>
+    <Progress card={card} scope={scope} onStopped={onStopped} />
+  </article>;
+}
+
+function PendingCard({ scope, row, onStopped }: { scope: Scope; row: Reference; onStopped: OnStopped }) {
+  const query = useProposal(scope, row);
+  if (query.error) return <Problem error={query.error} retry={() => void query.refetch()} />;
+  if (!query.data) return null;
+  return <Summary scope={scope} card={query.data} onStopped={onStopped} />;
+}
+
+export function PendingSetups({ owner, revision, workspace }: { owner: string; revision: number; workspace?: string }) {
+  const scope = { owner, revision, conversation: "" };
+  const list = usePendingSetups(scope);
+  // Keep the immediate result visible on this page after it leaves /pending.
+  const [stopped, showResult] = useState<Proposal>();
+  return <>
+    {stopped && <Summary card={stopped} scope={{ ...scope, conversation: stopped.conversation_id }} />}
+    {list.data?.filter(row => row.proposal_id !== stopped?.proposal_id && (!workspace || row.progress?.workspace_id === workspace)).map(row =>
+      <PendingCard key={row.proposal_id} scope={{ ...scope, conversation: row.conversation_id }} row={row} onStopped={showResult} />)}
+  </>;
+}

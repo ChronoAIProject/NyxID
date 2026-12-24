@@ -391,6 +391,7 @@ pub mod assistant_group_service;
 pub mod assistant_group_task;
 pub mod assistant_instruction_context;
 pub mod assistant_job_service_use;
+pub mod assistant_key_request;
 pub mod assistant_live;
 pub mod assistant_model_policy;
 pub mod assistant_native_execution;

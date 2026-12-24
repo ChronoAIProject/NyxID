@@ -557,8 +557,8 @@ pub async fn delete_user_service(
 
     // Telemetry: service.disconnected. `provider_slug` is the UserService
     // slug, captured pre-deactivation above.
-    emit_event(
-        state.telemetry.as_deref(),
+    crate::telemetry::observe_and_emit(
+        &state,
         &actor,
         auth_user.api_key_id.as_deref(),
         &tele,

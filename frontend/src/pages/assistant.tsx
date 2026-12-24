@@ -38,6 +38,7 @@ import {
   MachineSetupPage,
   MachinesPage,
   WorkspacesPage,
+  WorkspaceSharePage,
   PluginsView,
   scheduleWorkspacePrefetch,
 } from "@/lib/assistant/workspace-views";
@@ -114,6 +115,7 @@ type WorkspaceView =
   | "automations"
   | "machines"
   | "workspaces"
+  | "workspace-share"
   | "sandboxes"
   | "sandbox-detail"
   | "cma-agent"
@@ -127,6 +129,7 @@ const workspaceTitles: Record<WorkspaceView, string> = {
   automations: "Automations",
   machines: "Machines",
   get workspaces() { return translateUi("Workspaces"); },
+  get "workspace-share"() { return translateUi("Workspaces"); },
   sandboxes: "Sandboxes",
   "sandbox-detail": "Sandbox",
   "cma-agent": "Cloud assistant",
@@ -135,6 +138,7 @@ const workspaceTitles: Record<WorkspaceView, string> = {
 };
 
 function workspaceActiveView(view: WorkspaceView) {
+  if (view === "workspace-share") return "workspaces";
   if (view === "sandbox-detail" || view === "cma-agent") return "sandboxes";
   return view === "machine-setup" || view === "machine-pair"
     ? "machines"
@@ -166,6 +170,8 @@ function WorkspaceContent({ view }: { readonly view: WorkspaceView }) {
           <MachinesPage />
         ) : view === "workspaces" ? (
           <WorkspacesPage />
+        ) : view === "workspace-share" ? (
+          <WorkspaceSharePage />
         ) : view === "sandboxes" ? (
           <AssistantCmaSandboxesPage />
         ) : view === "sandbox-detail" ? (

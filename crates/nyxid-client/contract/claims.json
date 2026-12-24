@@ -1,0 +1,208 @@
+{
+  "identity": {
+    "person": {
+      "sub": "11111111-1111-4111-8111-111111111111",
+      "iss": "https://nyxid.test",
+      "aud": "https://app.test",
+      "exp": 0,
+      "iat": 0,
+      "jti": "id",
+      "email": "person@example.com",
+      "name": "A Person",
+      "nyx_service_id": "service",
+      "roles": [],
+      "groups": [],
+      "permissions": [],
+      "principal_kind": "person"
+    },
+    "service_account": {
+      "sub": "22222222-2222-4222-8222-222222222222",
+      "iss": "https://nyxid.test",
+      "aud": "https://app.test",
+      "exp": 0,
+      "iat": 0,
+      "jti": "id",
+      "nyx_service_id": "service",
+      "roles": [],
+      "groups": [],
+      "permissions": [],
+      "principal_kind": "service_account"
+    },
+    "agent": {
+      "sub": "11111111-1111-4111-8111-111111111111",
+      "iss": "https://nyxid.test",
+      "aud": "https://app.test",
+      "exp": 0,
+      "iat": 0,
+      "jti": "id",
+      "nyx_service_id": "service",
+      "roles": [],
+      "groups": [],
+      "permissions": [],
+      "principal_kind": "agent",
+      "api_key_id": "key",
+      "owner_sub": "33333333-3333-4333-8333-333333333333",
+      "org_id": "33333333-3333-4333-8333-333333333333",
+      "agent_id": "agent"
+    },
+    "agent_without_key": {
+      "sub": "11111111-1111-4111-8111-111111111111",
+      "iss": "https://nyxid.test",
+      "aud": "https://app.test",
+      "exp": 0,
+      "iat": 0,
+      "jti": "id",
+      "nyx_service_id": "service",
+      "roles": [],
+      "groups": [],
+      "permissions": [],
+      "principal_kind": "agent"
+    },
+    "unstated": {
+      "sub": "11111111-1111-4111-8111-111111111111",
+      "iss": "https://nyxid.test",
+      "aud": "https://app.test",
+      "exp": 0,
+      "iat": 0,
+      "jti": "id",
+      "nyx_service_id": "service",
+      "roles": [],
+      "groups": [],
+      "permissions": []
+    }
+  },
+  "access": {
+    "person": {
+      "sub": "11111111-1111-4111-8111-111111111111",
+      "iss": "https://nyxid.test",
+      "aud": "https://nyxid.test",
+      "exp": 0,
+      "iat": 0,
+      "jti": "id",
+      "scope": "openid profile",
+      "token_type": "access",
+      "client_id": "app"
+    },
+    "service_account": {
+      "sub": "22222222-2222-4222-8222-222222222222",
+      "iss": "https://nyxid.test",
+      "aud": "https://nyxid.test",
+      "exp": 0,
+      "iat": 0,
+      "jti": "id",
+      "scope": "proxy",
+      "token_type": "access",
+      "sa": true
+    },
+    "delegated": {
+      "sub": "11111111-1111-4111-8111-111111111111",
+      "iss": "https://nyxid.test",
+      "aud": "https://nyxid.test",
+      "exp": 0,
+      "iat": 0,
+      "jti": "id",
+      "scope": "proxy",
+      "token_type": "access",
+      "act": { "sub": "app" },
+      "delegated": true
+    },
+    "relay": {
+      "sub": "11111111-1111-4111-8111-111111111111",
+      "iss": "https://nyxid.test",
+      "aud": "https://nyxid.test",
+      "exp": 0,
+      "iat": 0,
+      "jti": "id",
+      "scope": "proxy",
+      "token_type": "access",
+      "relay": true
+    },
+    "refresh": {
+      "sub": "11111111-1111-4111-8111-111111111111",
+      "iss": "https://nyxid.test",
+      "aud": "https://nyxid.test",
+      "exp": 0,
+      "iat": 0,
+      "jti": "id",
+      "scope": "openid profile",
+      "token_type": "refresh"
+    }
+  },
+  "id_token": {
+    "sub": "11111111-1111-4111-8111-111111111111",
+    "iss": "https://nyxid.test",
+    "aud": "app",
+    "exp": 0,
+    "iat": 0,
+    "email": "person@example.com",
+    "email_verified": true,
+    "name": "A Person",
+    "picture": null,
+    "nonce": "nonce",
+    "at_hash": "hash"
+  },
+  "grant": {
+    "sign_in": {
+      "access_token": "token",
+      "refresh_token": "token",
+      "id_token": "token",
+      "token_type": "Bearer",
+      "expires_in": 900,
+      "scope": "openid profile"
+    },
+    "refresh": {
+      "access_token": "token",
+      "refresh_token": "token",
+      "token_type": "Bearer",
+      "expires_in": 900
+    }
+  },
+  "introspection": {
+    "access_token": {
+      "active": true,
+      "scope": "openid profile",
+      "token_type": "access",
+      "exp": 0,
+      "iat": 0,
+      "sub": "11111111-1111-4111-8111-111111111111",
+      "name": "A Person",
+      "iss": "https://nyxid.test",
+      "jti": "id"
+    },
+    "agent_key": {
+      "active": true,
+      "aud": "service",
+      "scope": "proxy",
+      "token_type": "api_key",
+      "iat": 0,
+      "sub": "33333333-3333-4333-8333-333333333333",
+      "iss": "https://nyxid.test",
+      "jti": "key",
+      "permissions": []
+    },
+    "inactive": { "active": false }
+  },
+  "memberships": {
+    "memberships": [
+      {
+        "organization_id": "33333333-3333-4333-8333-333333333333",
+        "subject": "11111111-1111-4111-8111-111111111111",
+        "role": "admin"
+      },
+      {
+        "organization_id": "33333333-3333-4333-8333-333333333333",
+        "subject": "44444444-4444-4444-8444-444444444444",
+        "role": null
+      }
+    ]
+  },
+  "userinfo": {
+    "sub": "11111111-1111-4111-8111-111111111111",
+    "name": "A Person",
+    "email": "person@example.com",
+    "email_verified": true,
+    "org_memberships": [
+      { "org_id": "33333333-3333-4333-8333-333333333333", "role": "admin", "name": "An Organization" }
+    ]
+  }
+}

@@ -79,6 +79,15 @@ class PolicyInputs(unittest.TestCase):
         self.assertNotIn("$nyxid_referrer_policy", "".join(files.values()))
         self.assertNotIn("location = /privacy", files["default.conf"])
 
+    def test_public_hit_format_requires_explicit_opt_in(self):
+        for env in ({}, {"NYXID_PUBLIC_PAGE_HITS": "false"}, {"NYXID_PUBLIC_PAGE_HITS": "true; injected"}):
+            config = self.render(env)["default.conf"]
+            self.assertIn("access_log /var/log/nginx/access.log nyxid_frontend;", config)
+            self.assertNotIn("access_log /var/log/nginx/access.log nyxid_public_page_hit", config)
+        config = self.render({"NYXID_PUBLIC_PAGE_HITS": "true"})["default.conf"]
+        self.assertIn("access_log /var/log/nginx/access.log nyxid_frontend if=$nyxid_operational_log;", config)
+        self.assertIn("access_log /var/log/nginx/access.log nyxid_public_page_hit if=$nyxid_public_page_hit;", config)
+
     def test_export_preserves_length_and_propagates_abort(self):
         config = self.render({})["default.conf"]
         location = config.split("location = /api/v1/users/me/export {", 1)[1].split("}", 1)[0]

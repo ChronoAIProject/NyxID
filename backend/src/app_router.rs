@@ -205,6 +205,7 @@ pub(super) fn private_cors(
             "X-NyxID-Chat-Capabilities".parse().unwrap(),
             "X-NyxID-Analytics".parse().unwrap(),
             "X-NyxID-Analytics-Account".parse().unwrap(),
+            "X-NyxID-Web-Pageview".parse().unwrap(),
             "DNT".parse().unwrap(),
             "X-NyxID-Account-Deletion-Policy".parse().unwrap(),
         ]))

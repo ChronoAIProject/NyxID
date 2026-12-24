@@ -1207,7 +1207,7 @@ mod tests {
         // `begin` is a majority-write transaction bounded by its production
         // 250 ms deadline; require a responsive server before measuring it.
         crate::test_utils::await_responsive_majority_io(&db).await;
-        let held = dispatch::begin(&db, &user, &permission.revision)
+        let held = dispatch::begin(&db, &user, &permission.revision, None)
             .await
             .unwrap();
         let child = ensure_job(&db, &user, Some("historical-project"))
@@ -1367,7 +1367,8 @@ mod tests {
         let mut config = test_app_config();
         config.telemetry_dsn = Some("test-ingest".into());
         config.telemetry_host = Some(clients.0.values().next().unwrap().api_host.clone());
-        let telemetry = TelemetryClient::from_config(&config, Some(db.clone())).unwrap();
+        let telemetry =
+            TelemetryClient::from_config(&config, Some(db.clone()), Default::default()).unwrap();
         let root = crate::test_utils::with_manual_clock(async {
             telemetry
                 .track(
@@ -1526,9 +1527,10 @@ mod durability_tests {
         }
         commands.lock().unwrap().clear();
         register_destinations(&weak, &clients).await.unwrap();
-        let dispatch = super::super::analytics_dispatch_service::begin(&weak, &user, "revision")
-            .await
-            .unwrap();
+        let dispatch =
+            super::super::analytics_dispatch_service::begin(&weak, &user, "revision", None)
+                .await
+                .unwrap();
         assert!(
             super::super::analytics_dispatch_service::has_unsettled(&weak, &user)
                 .await
