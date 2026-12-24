@@ -53,6 +53,9 @@ pub enum AssistantPage<'a> {
     Group {
         group: &'a str,
     },
+    KeyRequest {
+        id: &'a str,
+    },
     Approvals,
     ApprovalSettings,
     Conversation {
@@ -121,6 +124,12 @@ impl AssistantPage<'_> {
             Self::Group { group } => {
                 query.append_pair("c", group);
                 "/assistant".into()
+            }
+            Self::KeyRequest { id } => {
+                query
+                    .append_pair("tab", "nyxid")
+                    .append_pair("keyRequest", id);
+                "/keys".into()
             }
             Self::Approvals => "/assistant/approvals".into(),
             Self::ApprovalSettings => "/approvals/settings".into(),

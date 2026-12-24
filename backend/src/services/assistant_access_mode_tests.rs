@@ -641,8 +641,20 @@ async fn every_changing_account_tool_has_a_card_summary() {
     .await;
     assert!(!route.is_error, "channel route creation returned an error");
     let route = route.value["id"].as_str().unwrap().to_owned();
+    // Creating the service binding advances the key version.
+    let current = account(&f, "get_agent_key", &json!({"api_key_id":key})).await;
     let tools = f.tools();
     let cases = [
+        (
+            "create_key_request",
+            json!({"name":"Reports","allowed_service_ids":[service]}),
+            "Prepare agent key 'Reports' for 90 days. Service access: summary-service.",
+        ),
+        (
+            "request_key_rotation",
+            json!({"api_key_id":key,"state_version":current.value["state_version"]}),
+            "Prepare to rotate agent key 'ci-bot'",
+        ),
         (
             "update_agent_key",
             json!({"api_key_id": key, "name": "n"}),
@@ -721,7 +733,20 @@ async fn every_changing_account_tool_has_a_card_summary() {
         }
     }
     for (name, args, expected) in cases {
-        let summary = tools.action_summary(&f.owner, name, &args).await.unwrap();
+        let summary = if matches!(name, "create_key_request" | "request_key_rotation") {
+            // These summaries are built from the immutable issue plan.
+            set_mode(&f, AccessMode::AskEveryTime).await;
+            let result = account(&f, name, &args).await;
+            assert_eq!(result.value["error"], "acknowledgement_required", "{name}");
+            cards(&f)
+                .await
+                .into_iter()
+                .find(|c| c.id == result.value["acknowledgement_id"])
+                .unwrap()
+                .summary
+        } else {
+            tools.action_summary(&f.owner, name, &args).await.unwrap()
+        };
         assert!(
             summary.starts_with(expected),
             "{name}: action summary has the wrong prefix"

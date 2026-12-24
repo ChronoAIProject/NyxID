@@ -31,6 +31,7 @@ import {
 import { AddKeyDialog } from "@/components/dashboard/add-key-dialog";
 import { ApiKeyTable } from "@/components/dashboard/api-key-table";
 import { ApiKeyCreateDialog } from "@/components/dashboard/api-key-create-dialog";
+import { ApiKeyRequestDialog } from "@/components/dashboard/api-key-request-dialog";
 import { ApiKeyUsageDashboard } from "@/components/dashboard/api-key-usage-dashboard";
 import { ServicePoolsTab } from "@/components/dashboard/service-pools-tab";
 import type { KeyInfo } from "@/types/keys";
@@ -317,6 +318,7 @@ export function KeysPage() {
     view?: string;
     pool?: string;
     org?: string;
+    keyRequest?: string;
   } = useSearch({ strict: false });
   const navigate = useNavigate();
   const tab = parseTab(search.tab, KEYS_TABS, KEYS_TAB_DEFAULT);
@@ -350,6 +352,7 @@ export function KeysPage() {
   const appliedActionRef = useRef<string | null>(null);
 
   useEffect(() => {
+    if (search.keyRequest) return;
     const slug = search.slug ?? null;
     if (slug) {
       if (appliedSlugRef.current === slug) return;
@@ -388,7 +391,7 @@ export function KeysPage() {
       replace: true,
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [search.slug, search.action, search.service]);
+  }, [search.keyRequest, search.slug, search.action, search.service]);
 
   // Clear the stashed slug AND reset the once-per-slug guard when
   // the dialog closes. Resetting `appliedSlugRef` lets a subsequent
@@ -543,6 +546,14 @@ export function KeysPage() {
         </TabsContent>
       </Tabs>
 
+      {search.keyRequest && (
+        <ApiKeyRequestDialog
+          requestId={search.keyRequest}
+          dismiss={() => void navigate({
+            to: "/keys", search: { tab: "nyxid" }, replace: true,
+          })}
+        />
+      )}
       <AddKeyDialog
         open={addServiceOpen}
         onOpenChange={handleAddServiceOpenChange}
