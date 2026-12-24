@@ -147,9 +147,17 @@ impl Fixture {
         let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024)
             .await
             .unwrap();
-        serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()["active"]
-            .as_bool()
-            .unwrap()
+        let answer: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let active = answer["active"].as_bool().unwrap();
+        crate::client_contract::assert_matches(
+            if active {
+                "/introspection/access_token"
+            } else {
+                "/introspection/inactive"
+            },
+            &answer,
+        );
+        active
     }
 
     async fn mcp_initialize(&self, token: &str) -> StatusCode {

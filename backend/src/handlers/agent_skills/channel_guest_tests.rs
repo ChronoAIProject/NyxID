@@ -46,7 +46,12 @@ async fn assert_guest_assertion(
         for field in ["api_key_id", "agent_id", "owner_sub", "org_id"] {
             assert!(claims.get(field).is_none());
         }
+        crate::client_contract::assert_matches("/identity/agent_without_key", &claims);
     }
+    let claims =
+        identity_service::signed_test_claims(state, &row.user_id, &PrincipalClaims::ServiceAccount)
+            .await;
+    crate::client_contract::assert_matches("/identity/service_account", &claims);
     for caller in [
         PrincipalClaims::for_turn(row, access),
         PrincipalClaims::authenticated(

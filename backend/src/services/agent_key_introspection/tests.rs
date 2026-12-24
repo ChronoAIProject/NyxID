@@ -186,6 +186,9 @@ async fn oauth_endpoint_authenticates_client_and_returns_service_bound_evidence(
             assert_eq!(body["sub"], f.owner);
             assert_eq!(body["token_type"], "api_key");
             assert_eq!(body["jti"], f.key.id);
+            if !enabled {
+                crate::client_contract::assert_matches("/introspection/agent_key", &body);
+            }
             if enabled {
                 assert_eq!(body["principal_kind"], "agent");
                 assert_eq!(body["api_key_id"], body["jti"]);

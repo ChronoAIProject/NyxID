@@ -1,6 +1,6 @@
 # NyxID Agent Guide
 
-NyxID brokers credentials and provides authentication, OAuth/OIDC, MFA, proxying, and agent and channel services. The main workspaces are `backend/` (Rust, Axum, MongoDB), `frontend/` (React, TypeScript, Vite), `mobile/` (React Native, Expo), `cli/` (Rust, including `nyxid node`), and `sdk/` (TypeScript OAuth clients).
+NyxID brokers credentials and provides authentication, OAuth/OIDC, MFA, proxying, and agent and channel services. The main workspaces are `backend/` (Rust, Axum, MongoDB), `frontend/` (React, TypeScript, Vite), `mobile/` (React Native, Expo), `cli/` (Rust, including `nyxid node`), `sdk/` (TypeScript OAuth clients), and `crates/nyxid-client/` ([Rust client](docs/RUST_CLIENT.md) for products that connect to NyxID).
 
 ## Start here
 
