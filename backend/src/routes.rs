@@ -728,6 +728,10 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
             "/me/preferences/analytics",
             get(handlers::users::get_analytics_consent).put(handlers::users::set_analytics_consent),
         )
+        .route(
+            "/me/preferences/analytics/web-pageviews",
+            put(handlers::users::set_web_pageview_consent),
+        )
         .route("/me/export", post(handlers::users::export_me))
         .route(
             "/me/security",
@@ -1575,6 +1579,7 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
             "/assistant/learning/publications/release-stale",
             post(handlers::assistant_agent_learning::admin_release_stale),
         )
+        .route("/usage/cohorts", get(handlers::admin_usage::get_cohorts))
         .route(
             "/usage/free-grants",
             get(handlers::admin_usage::get_free_grants),

@@ -1,5 +1,5 @@
-import { useQuery } from "@tanstack/react-query";
-import { api } from "@/lib/api-client";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { api, apiClient } from "@/lib/api-client";
 import type { PublicConfig } from "@/types/api";
 
 /**
@@ -8,13 +8,26 @@ import type { PublicConfig } from "@/types/api";
  * /public/config). Default `true` preserves behavior for existing
  * consumers (settings, auth-flow, MCP tabs).
  */
+export const publicConfigKey = ["public-config"] as const;
+export const analyticsConfigKey = ["public-config", "analytics"] as const;
+
 export function usePublicConfig(options?: {
   enabled?: boolean;
   refetchInterval?: number;
+  analyticsOnly?: boolean;
 }) {
+  const client = useQueryClient();
+  const optional = options?.analyticsOnly === true;
   return useQuery({
-    queryKey: ["public-config"],
-    queryFn: () => api.get<PublicConfig>("/public/config"),
+    // Keep the optional request's error handling independent of product consumers.
+    queryKey: optional ? analyticsConfigKey : publicConfigKey,
+    queryFn: () => optional
+      ? apiClient<PublicConfig>("/public/config", { analyticsOnly: true })
+      : api.get<PublicConfig>("/public/config"),
+    ...(optional && {
+      initialData: () => client.getQueryData<PublicConfig>(publicConfigKey),
+      initialDataUpdatedAt: () => client.getQueryState(publicConfigKey)?.dataUpdatedAt,
+    }),
     staleTime: 30_000,
     enabled: options?.enabled ?? true,
     refetchInterval: options?.refetchInterval,

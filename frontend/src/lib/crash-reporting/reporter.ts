@@ -179,6 +179,7 @@ function capture(error: unknown, kind: CrashKind): Promise<void> {
     }
     await apiClient("/users/me/crash-reports", {
       method: "POST",
+      analyticsOnly: true,
       authorityGuard: guard,
       headers: {
         "X-NyxID-Analytics": "enabled",

@@ -1240,6 +1240,62 @@ Possible error keys in the redirect:
 
 ### Users
 
+#### GET /api/v1/users/me/preferences/analytics
+
+Returns the first-party person's analytics permission with `Cache-Control: no-store`.
+A browser cookie session also receives `web_pageviews: { "account_id": "...",
+"enabled": false, "revision": null }` until the person makes the separate account
+choice. Both account permissions, browser usage opt-in and the configured
+analytics destination are required for `web_pageview_session: { "token": "...",
+"epoch": "..." }`. DNT and GPC suppress the offer. The proof binds both
+revisions to the browser login. The pageview producer marks its permission
+read with `X-NyxID-Web-Pageview: 1` for operational observation. The marker
+does not grant permission.
+
+#### PUT /api/v1/users/me/preferences/analytics/web-pageviews
+
+A first-party browser cookie session can save `{ "account_id": "...",
+"enabled": true, "expected_revision": null }`. Use the revision displayed to
+the person or `null` for an unset choice. A conflict returns 409. Enabling
+requires enabled account usage analytics. The response contains `account_id`,
+`enabled` and the new independent `revision`, with `Cache-Control: no-store`.
+The public configuration's optional `web_pageviews_offered` flag describes
+availability.
+
+#### POST /api/v1/users/me/analytics/events
+
+Submits an event with the authenticated person's `account_id` and the expected
+consent `revision`. The web pageview event uses the existing bounded relay
+envelope:
+
+```json
+{
+  "account_id": "550e8400-e29b-41d4-a716-446655440000",
+  "revision": "account-consent-revision",
+  "event": {
+    "name": "web.page_view",
+    "props": {
+      "route": "assistant",
+      "session": "<server-issued token>",
+      "pageview_revision": "053ead3a-e4cb-48d2-9f7b-1a302e8d23ce"
+    }
+  }
+}
+```
+
+`route` is checked against the server's finite web route taxonomy. Public routes
+include a supported `locale` such as `"en"`; app routes omit it. The
+`session` is a proof from a preference response for that browser login,
+account and both consent revisions. `pageview_revision` is the exact revision
+of the separate web pageview choice. NyxID determines the vendor event, URL and timestamp.
+The signed UUIDv7 timestamp may be up to 30 seconds ahead of the receiving
+replica and must be less than 24 hours old. The exported pageview timestamp is
+at least the signed session start.
+Unknown routes, extra properties and malformed or invalid proofs are rejected.
+A 204 means the relay processed the request. Consent denial, saturation and
+vendor failure can all result in no delivery. Existing custom events use the
+same relay. See [Product analytics](TELEMETRY.md#event-data-and-limits).
+
 #### GET /api/v1/users/me/quick-access
 
 Returns the ordered account preference used by the Duo quick-access rail.
@@ -8070,6 +8126,19 @@ platform records without provable attribution. See the full
 **Errors:** `400` invalid window or model filter; `403` without Admin, Operator,
 or `nyxid:admin:usage:read` access; `503` (`12200`) when the bounded report
 times out.
+
+#### GET /api/v1/admin/usage/cohorts
+
+Returns the latest fully observed UTC registration-week cohort as disjoint,
+privacy-suppressed aggregate cells. Authorization uses existing admin usage
+read access and privileged-session enforcement. The response has
+`cohort_start`, `cohort_end`, `minimum_cell_size` and `cells`. Each cell has
+`account_kind`, `activity`, `funding`, `purchase`, `conversion` and `owners`.
+Owners are rounded down to a multiple of ten after suppressing small groups.
+The response is `no-store`. Unknown parameters return 400, exceeding the
+owner limit returns 409, a busy report returns 429 with `Retry-After`, and
+deadline exhaustion returns 503. See
+[observed usage cohorts](BILLING_ANALYTICS.md#observed-usage-cohorts).
 
 #### GET /api/v1/admin/usage/identities
 

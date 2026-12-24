@@ -36,6 +36,20 @@ log_format nyxid_frontend '$remote_addr - $remote_user [$time_local] '
     '"-" "$http_user_agent" upstream_status=$upstream_status '
     'upstream_response_time=$upstream_response_time upstream_connect_time=$upstream_connect_time';
 
+# The generated canonical HTML locations supply the only page labels.
+# An empty fetch destination covers ordinary navigations from clients that
+# omit Fetch Metadata. Redirects, errors and non-document fetches use the
+# separate operational format.
+map "$nyxid_public_page:$request_method:$status:$http_sec_fetch_dest" $nyxid_public_page_hit {
+    default 0;
+    ~^(en|zh):[a-z0-9][a-z0-9/-]*:GET:(200|304):(document)?$ 1;
+}
+map $nyxid_public_page_hit $nyxid_operational_log {
+    0 1;
+    1 0;
+}
+log_format nyxid_public_page_hit escape=json '{"event":"nyxid.public_page_hit","page":"$nyxid_public_page"}';
+
 # Proxy responses keep their own API/OAuth/credential policy. A proxy failure
 # receives a restrictive fallback, never the SPA's policy.
 map $upstream_http_content_security_policy $nyxid_proxy_csp {
@@ -81,7 +95,8 @@ server {
     include @@STATIC_HEADERS@@;
     # Evaluate the cached map on the normalized path before an index redirect.
     set $nyxid_access_path $nyxid_route_label;
-    access_log /var/log/nginx/access.log nyxid_frontend;
+    set $nyxid_public_page "";
+    @@ACCESS_LOGS@@
     # Request diagnostics come from the formatted access log, which records route labels.
     error_log /dev/null;
 

@@ -68,6 +68,7 @@ services:
       BACKEND_URL: http://backend:3001
       NYXID_PUBLIC_ORIGIN: ${FRONTEND_URL:-http://localhost:3000}
       NYXID_BROWSER_CONNECT_ORIGINS: ${NYXID_BROWSER_CONNECT_ORIGINS:-}
+      NYXID_PUBLIC_PAGE_HITS: ${NYXID_PUBLIC_PAGE_HITS:-false}
     depends_on:
       - backend
     healthcheck:

@@ -290,6 +290,7 @@ test("claim initial documents, resource referrers and access logs hide normalize
   const page = await context.newPage();
   const referrers: (string | undefined)[] = [];
   const resourceReferrers: (string | undefined)[] = [];
+  await context.route("https://fonts.googleapis.com/**", (route) => route.fulfill({ contentType: "text/css", body: "" }));
   await context.route("**/build-version.json?initial-resource-probe", async (route) => {
     resourceReferrers.push(route.request().headers().referer);
     await route.fulfill({ contentType: "image/svg+xml", body: '<svg xmlns="http://www.w3.org/2000/svg"/>' });
@@ -319,7 +320,8 @@ test("claim initial documents, resource referrers and access logs hide normalize
         document.body.append(link);
       });
       await expect.poll(() => resourceReferrers.length).toBe(referrers.length + 1);
-      await page.locator("#referrer-probe").click();
+      // The static boot shell remains visible with application JavaScript off.
+      await page.locator("#referrer-probe").press("Enter");
       await expect(page).toHaveURL("https://api.nyxid.example/referrer-probe");
     }
     expect(referrers).toEqual(cases.map(() => undefined));

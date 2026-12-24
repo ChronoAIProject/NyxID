@@ -1,5 +1,8 @@
 # Connected-service monitoring
 
+For API product-operation and analytics delivery monitoring, see the
+[private metrics contract](TELEMETRY.md#operational-analytics-monitoring).
+
 The Monitoring card on `/keys/{id}` reads and manages one exact UserService
 through fixed NyxID routes. chrono-probe owns configuration, check resolution,
 latest check results, and discovered paths. NyxID stores no monitoring

@@ -41,7 +41,7 @@ fn service(
         let path = route_label(request.extensions());
         let mut decoded = [0; MAX_SERVICE_BYTES];
         let service = service_label(&request, path, &mut decoded);
-        let guard = metrics.admit(path, service.unwrap_or_default());
+        let guard = metrics.admit(path, service.unwrap_or_default(), request.method());
         let started = Instant::now();
         // Axum Route is always ready. Scope the same guard around the handler future,
         // then move it into the body without boxing a future or allocating a per-request slot.

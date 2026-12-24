@@ -18,7 +18,9 @@ pub mod erasure;
 pub mod sampling;
 pub mod schema;
 pub mod scrub;
+pub mod web_pageview;
 
+pub(crate) use context::observe_and_emit;
 pub use context::{TelemetryContext, emit_event};
 // Re-exported for downstream emit-site chunks.
 #[allow(unused_imports)]
@@ -35,7 +37,10 @@ use tokio::sync::{
     mpsc::{self, Sender},
 };
 
-use crate::config::AppConfig;
+use crate::{
+    config::AppConfig,
+    services::job_health::analytics::{Analytics, Stage, Stream},
+};
 
 /// Compiled-in public DSN used when `NYXID_SHARE_ANALYTICS=true` is set
 /// (self-hoster community contribution). Points at a separate PostHog
@@ -61,6 +66,7 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
 #[derive(Clone)]
 pub struct TelemetryClient {
     admission_slots: Arc<Semaphore>,
+    metrics: Arc<Analytics>,
     db: Option<mongodb::Database>,
     #[cfg(test)]
     dsn: String,
@@ -74,6 +80,7 @@ pub struct TelemetryClient {
 #[derive(Debug)]
 struct CaptureJob {
     consent_revision: String,
+    pageview_revision: Option<String>,
     distinct_id: String,
     event_name: &'static str,
     properties: serde_json::Value,
@@ -91,7 +98,11 @@ impl TelemetryClient {
     /// 2. `NYXID_SHARE_ANALYTICS=true` → compiled-in public DSN
     ///    pointing at the share-back project
     /// 3. Neither → `None`
-    pub fn from_config(cfg: &AppConfig, db: Option<mongodb::Database>) -> Option<Arc<Self>> {
+    pub(crate) fn from_config(
+        cfg: &AppConfig,
+        db: Option<mongodb::Database>,
+        metrics: Arc<Analytics>,
+    ) -> Option<Arc<Self>> {
         let (dsn, host) = if let Some(dsn) = cfg
             .telemetry_dsn
             .as_ref()
@@ -143,10 +154,13 @@ impl TelemetryClient {
             dsn_for_loop,
             host_for_loop,
             db.clone(),
+            metrics.clone(),
         ));
+        metrics.enable();
 
         Some(Arc::new(Self {
             admission_slots: Arc::new(Semaphore::new(CHANNEL_CAPACITY)),
+            metrics,
             db,
             #[cfg(test)]
             dsn,
@@ -168,31 +182,66 @@ impl TelemetryClient {
         ctx: &TelemetryContext,
         api_key_id: Option<&str>,
     ) {
+        let stream = if matches!(&event, TelemetryEvent::WebPageview { .. }) {
+            Stream::Pageview
+        } else {
+            Stream::Custom
+        };
+        let denied = || self.metrics.record(stream, Stage::AdmissionDenied);
+        let dropped = || self.metrics.record(stream, Stage::AdmissionDropped);
+        if !ctx.analytics_allowed || ctx.analytics_account.as_deref() != Some(distinct_id) {
+            denied();
+            return;
+        }
         let Ok(_admission_slot) = self.admission_slots.try_acquire() else {
+            dropped();
             return;
         };
-        if !ctx.analytics_allowed
-            || ctx.analytics_account.as_deref() != Some(distinct_id)
-            || self.tx.is_closed()
-            || self.tx.capacity() == 0
-        {
+        if self.tx.is_closed() || self.tx.capacity() == 0 {
+            dropped();
             return;
         }
         let Some(db) = self.db.as_ref() else {
+            dropped();
             return;
         };
-        let Some(consent_revision) =
-            crate::services::analytics_consent_service::permitted_revision(db, distinct_id).await
-        else {
-            return;
+        let pageview_revision = match &event {
+            TelemetryEvent::WebPageview {
+                pageview_revision, ..
+            } => Some(pageview_revision.as_str()),
+            _ => None,
         };
-        if let TelemetryEvent::ClientOriginated { revision, .. } = &event
+        use crate::services::analytics_consent_service::{ConsentPermission, relay_permission};
+        let consent_revision = match relay_permission(db, distinct_id, pageview_revision).await {
+            ConsentPermission::Permitted(revision) => revision,
+            ConsentPermission::Denied => {
+                denied();
+                return;
+            }
+            ConsentPermission::Unknown => {
+                dropped();
+                return;
+            }
+        };
+        if let TelemetryEvent::ClientOriginated { revision, .. }
+        | TelemetryEvent::WebPageview { revision, .. } = &event
             && revision != &consent_revision
         {
+            denied();
             return;
         }
         let event_name = event.name();
-        let mut props = event.properties();
+        let admitted_at = chrono::Utc::now();
+        let (mut props, timestamp) = match &event {
+            TelemetryEvent::WebPageview { pageview, .. } => {
+                let Some(capture) = pageview.properties(admitted_at) else {
+                    dropped();
+                    return;
+                };
+                capture
+            }
+            _ => (event.properties(), admitted_at),
+        };
 
         // Merge common props (surface, app_version, environment, optional
         // client_version, optional api_key_id) into the scrubbed props.
@@ -209,7 +258,9 @@ impl TelemetryClient {
             obj.insert("surface".into(), json!(ctx.surface));
             obj.insert("app_version".into(), json!(self.app_version));
             obj.insert("environment".into(), json!(self.environment));
-            if let Some(v) = &ctx.client_version {
+            if !matches!(event, TelemetryEvent::WebPageview { .. })
+                && let Some(v) = &ctx.client_version
+            {
                 let scrubbed = scrub::scrub_string(v).into_owned();
                 obj.insert("client_version".into(), json!(scrubbed));
             }
@@ -223,16 +274,23 @@ impl TelemetryClient {
 
         let job = CaptureJob {
             consent_revision,
+            pageview_revision: pageview_revision.map(str::to_owned),
             distinct_id: distinct_id.to_string(),
             event_name,
             properties: props,
-            timestamp: chrono::Utc::now(),
+            timestamp,
         };
 
         // `try_send` is the "drop on full" path we want. Failure to send
         // is intentionally silent — telemetry is never allowed to surface
         // errors to users or block the request path.
-        let _ = self.tx.try_send(job);
+        match self.tx.try_reserve() {
+            Ok(permit) => {
+                self.metrics.record(stream, Stage::Queued);
+                permit.send(job);
+            }
+            Err(_) => dropped(),
+        }
     }
 }
 
@@ -245,28 +303,39 @@ async fn drain_loop(
     dsn: String,
     host: String,
     db: Option<mongodb::Database>,
+    metrics: Arc<Analytics>,
 ) {
     let url = format!("{host}/capture/");
     while let Some(job) = rx.recv().await {
+        let stream = if job.pageview_revision.is_some() {
+            Stream::Pageview
+        } else {
+            Stream::Custom
+        };
+        let dropped = || metrics.record(stream, Stage::DispatchDropped);
         let Some(db) = db.as_ref() else {
+            dropped();
             continue;
         };
-        if !crate::services::analytics_consent_service::permits_dispatch(
+        let live_revision = crate::services::analytics_consent_service::permitted_relay_revision(
             db,
             &job.distinct_id,
-            &job.consent_revision,
+            job.pageview_revision.as_deref(),
         )
-        .await
-        {
+        .await;
+        if live_revision.as_deref() != Some(&job.consent_revision) {
+            dropped();
             continue;
         }
         let Some(dispatch_id) = crate::services::analytics_dispatch_service::begin(
             db,
             &job.distinct_id,
             &job.consent_revision,
+            job.pageview_revision.as_deref(),
         )
         .await
         else {
+            dropped();
             continue;
         };
         let body = json!({
@@ -280,14 +349,24 @@ async fn drain_loop(
         // Best-effort. 4xx = shape bug, don't retry. 5xx = transient,
         // don't block other events either; next event will retry the
         // underlying connection implicitly.
+        metrics.record(stream, Stage::Dispatch);
         let result = http.post(&url).json(&body).send().await;
         let accepted = result
             .as_ref()
             .is_ok_and(|response| response.status().is_success());
+        metrics.record(
+            stream,
+            match &result {
+                Ok(_) if accepted => Stage::Accepted,
+                Ok(_) => Stage::HttpFailed,
+                Err(_) => Stage::TransportUncertain,
+            },
+        );
         if crate::services::analytics_dispatch_service::settle(db, &dispatch_id, accepted)
             .await
             .is_err()
         {
+            metrics.record(stream, Stage::SettlementUncertain);
             tracing::warn!(
                 "Analytics dispatch settlement unconfirmed; erasure reconciliation required"
             );
@@ -335,6 +414,7 @@ mod tests {
         TelemetryClient {
             admission_slots: Arc::new(Semaphore::new(CHANNEL_CAPACITY)),
             db: Some(db),
+            metrics: Default::default(),
             dsn: "test-dsn".to_string(),
             host: "https://telemetry.example.com".to_string(),
             environment: "staging",
@@ -406,7 +486,7 @@ mod tests {
     fn from_config_returns_none_when_telemetry_is_hard_off() {
         let cfg = test_app_config();
 
-        assert!(TelemetryClient::from_config(&cfg, None).is_none());
+        assert!(TelemetryClient::from_config(&cfg, None, Default::default()).is_none());
     }
 
     #[tokio::test]
@@ -416,8 +496,8 @@ mod tests {
         cfg.telemetry_host = Some("https://telemetry.example.com/capture/".to_string());
         cfg.environment = "production".to_string();
 
-        let client =
-            TelemetryClient::from_config(&cfg, None).expect("configured DSN should enable");
+        let client = TelemetryClient::from_config(&cfg, None, Default::default())
+            .expect("configured DSN should enable");
 
         assert_eq!(client.dsn, "phc_self_hosted");
         assert_eq!(client.host, "https://telemetry.example.com");
@@ -433,8 +513,8 @@ mod tests {
         cfg.share_analytics = true;
         cfg.environment = "staging".to_string();
 
-        let client =
-            TelemetryClient::from_config(&cfg, None).expect("share analytics should enable");
+        let client = TelemetryClient::from_config(&cfg, None, Default::default())
+            .expect("share analytics should enable");
 
         assert_eq!(client.dsn, NYXID_PUBLIC_TELEMETRY_DSN);
         assert_eq!(client.host, NYXID_PUBLIC_TELEMETRY_HOST);
@@ -448,8 +528,8 @@ mod tests {
         cfg.telemetry_host = None;
         cfg.environment = "qa".to_string();
 
-        let client =
-            TelemetryClient::from_config(&cfg, None).expect("configured DSN should enable");
+        let client = TelemetryClient::from_config(&cfg, None, Default::default())
+            .expect("configured DSN should enable");
 
         assert_eq!(client.host, DEFAULT_HOST);
         assert_eq!(client.environment, "development");
@@ -467,6 +547,7 @@ mod tests {
         };
         let api_key_id = "4b9d8f21-9b9d-41f4-9963-3c822f4fbbed";
 
+        let before = chrono::Utc::now();
         client
             .track(
                 "11111111-2222-4333-8444-555555555555",
@@ -483,6 +564,7 @@ mod tests {
         let job = rx.try_recv().expect("capture job should be queued");
         assert_eq!(job.distinct_id, "11111111-2222-4333-8444-555555555555");
         assert_eq!(job.event_name, "key.created");
+        assert!((before..=chrono::Utc::now()).contains(&job.timestamp));
         assert_eq!(job.properties["source"], "catalog");
         assert_eq!(job.properties["catalog_slug"], "openai");
         assert_eq!(job.properties["has_node_binding"], true);
@@ -494,6 +576,73 @@ mod tests {
             job.properties["api_key_id"],
             sampling::hash_short_id(api_key_id)
         );
+    }
+
+    #[tokio::test]
+    async fn track_queues_a_pageview_at_the_analytics_session_start_when_the_replica_is_behind() {
+        use super::web_pageview::SessionAuthority;
+        use crate::services::analytics_consent_service;
+
+        let (tx, mut rx) = mpsc::channel(1);
+        let client = test_client_with_sender(tx).await;
+        let db = client.db.as_ref().unwrap();
+        let actor = "11111111-2222-4333-8444-555555555555";
+        let revision = analytics_consent_service::read(db, actor)
+            .await
+            .unwrap()
+            .revision;
+        let ctx = TelemetryContext {
+            surface: "ui",
+            analytics_allowed: true,
+            analytics_account: Some(actor.into()),
+            ..Default::default()
+        };
+        let mut auth = crate::test_utils::test_auth_user(actor);
+        auth.session_id = Some(uuid::Uuid::new_v4());
+        let pageview_revision = analytics_consent_service::set_web_pageviews(db, actor, true, None)
+            .await
+            .unwrap()
+            .revision;
+        let authority = || {
+            SessionAuthority::for_request(
+                &auth,
+                &ctx,
+                actor,
+                &revision,
+                &pageview_revision,
+                &[7; 32],
+            )
+            .unwrap()
+        };
+        let at = chrono::Utc::now();
+        let started_at =
+            chrono::DateTime::from_timestamp_millis(at.timestamp_millis() + 20_000).unwrap();
+        let offer = json!(authority().offer(started_at));
+        let input =
+            serde_json::from_value(json!({"route": "assistant", "session": offer["token"], "pageview_revision": pageview_revision}))
+                .unwrap();
+        let pageview = authority()
+            .verify(&input, "https://studio.example.test", at)
+            .unwrap()
+            .unwrap();
+        track_until_enqueued(
+            &client,
+            db,
+            actor,
+            || TelemetryEvent::WebPageview {
+                pageview: pageview.clone(),
+                revision: revision.clone(),
+                pageview_revision: pageview_revision.clone(),
+            },
+            &ctx,
+            "skewed pageview must export",
+        )
+        .await;
+
+        let job = rx.try_recv().unwrap();
+        assert_eq!(job.event_name, "$pageview");
+        assert_eq!(job.timestamp, started_at);
+        assert_eq!(job.properties["$pathname"], "/assistant");
     }
 
     #[tokio::test]
@@ -571,6 +720,7 @@ mod tests {
     async fn track_silently_drops_when_channel_is_full() {
         let (tx, mut rx) = mpsc::channel(1);
         tx.try_send(CaptureJob {
+            pageview_revision: None,
             consent_revision: "first-revision".into(),
             distinct_id: "first".to_string(),
             event_name: "auth.logged_in",
@@ -1002,6 +1152,7 @@ mod tests {
                 "test-dsn".into(),
                 host.clone(),
                 dispatch_db,
+                Default::default(),
             )
             .await;
         }
@@ -1032,9 +1183,18 @@ mod tests {
             "test-dsn".into(),
             host.clone(),
             Some(remote_db),
+            Default::default(),
         )
         .await;
-        drain_loop(rx, Client::new(), "test-dsn".into(), host, Some(db)).await;
+        drain_loop(
+            rx,
+            Client::new(),
+            "test-dsn".into(),
+            host,
+            Some(db),
+            Default::default(),
+        )
+        .await;
         let capture = received.try_recv().expect("exactly one permitted capture");
         assert_eq!(capture["event"], "key.created");
         assert_eq!(capture["distinct_id"], sentinel);

@@ -16,7 +16,7 @@ use crate::services::{
     api_key_credential_service as credentials, api_key_validation,
     auth_agent_key_login_service as service,
 };
-use crate::telemetry::{TelemetryContext, TelemetryEvent, emit_event};
+use crate::telemetry::{TelemetryContext, TelemetryEvent};
 use crate::{
     AppState,
     errors::{AppError, AppResult},
@@ -573,8 +573,8 @@ pub async fn poll(
         )
         .await?;
         record_key(&result.api_key.id, Some(&result.credential_id));
-        emit_event(
-            state.telemetry.as_deref(),
+        crate::telemetry::observe_and_emit(
+            &state,
             &result.api_key.owner_id,
             Some(&result.api_key.id),
             &tele,

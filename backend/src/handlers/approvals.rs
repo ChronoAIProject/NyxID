@@ -996,8 +996,8 @@ pub async fn decide_request(
             _ => "web".to_string(),
         }
     };
-    emit_event(
-        state.telemetry.as_deref(),
+    crate::telemetry::observe_and_emit(
+        &state,
         &auth_user.user_id.to_string(),
         auth_user.api_key_id.as_deref(),
         &tele,

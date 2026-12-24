@@ -4880,7 +4880,7 @@ mod tests {
             state.config.telemetry_dsn = Some("phc_test".into());
             state.config.telemetry_host = Some(format!("http://{}", listener.local_addr().unwrap()));
             let server = tokio::spawn(async move {axum::serve(listener, app).await.unwrap()});
-            state.telemetry = crate::telemetry::TelemetryClient::from_config(&state.config, Some(db.clone()));
+            state.telemetry = crate::telemetry::TelemetryClient::from_config(&state.config, Some(db.clone()), state.jobs.analytics.clone());
             state.jwks_cache.seed_google_test_key(state.jwt_keys.decoding.clone()).await;
             let client_id = Uuid::new_v4().to_string();
             insert_public_client(&db, &client_id, "openid email profile").await;

@@ -296,8 +296,8 @@ pub async fn verify(
     .await?;
 
     if factor.is_none() {
-        emit_event(
-            state.telemetry.as_deref(),
+        crate::telemetry::observe_and_emit(
+            &state,
             user_id,
             None,
             &tele_mfa,
@@ -312,8 +312,8 @@ pub async fn verify(
         ));
     }
 
-    emit_event(
-        state.telemetry.as_deref(),
+    crate::telemetry::observe_and_emit(
+        &state,
         user_id,
         None,
         &tele_mfa,
@@ -407,8 +407,8 @@ pub async fn verify(
             // Session is now materialized; record the login. `method`
             // matches Part 1's non-MFA password-login path so a single
             // password-login funnel covers MFA and non-MFA users.
-            emit_event(
-                state.telemetry.as_deref(),
+            crate::telemetry::observe_and_emit(
+                &state,
                 user_id,
                 None,
                 &tele_mfa,
@@ -486,8 +486,8 @@ pub async fn verify(
             // `method="password"` label as non-MFA logins so the
             // password-login funnel is consistent for both MFA and
             // non-MFA users.
-            emit_event(
-                state.telemetry.as_deref(),
+            crate::telemetry::observe_and_emit(
+                &state,
                 user_id,
                 None,
                 &tele_mfa,

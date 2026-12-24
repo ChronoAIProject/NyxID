@@ -2056,6 +2056,31 @@ pub struct AnalyticsConsentRequest {
     pub enabled: bool,
 }
 
+#[derive(Serialize)]
+pub struct WebPageviewPreferenceResponse {
+    account_id: String,
+    enabled: bool,
+    revision: Option<String>,
+}
+
+impl WebPageviewPreferenceResponse {
+    fn new(account_id: &str, choice: Option<crate::models::user::WebPageviewConsent>) -> Self {
+        Self {
+            account_id: account_id.to_owned(),
+            enabled: choice.as_ref().is_some_and(|choice| choice.enabled),
+            revision: choice.map(|choice| choice.revision),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WebPageviewPreferenceRequest {
+    account_id: String,
+    enabled: bool,
+    expected_revision: Option<String>,
+}
+
 #[derive(serde::Serialize)]
 pub struct AnalyticsConsentResponse {
     pub current_policy_version: String,
@@ -2068,6 +2093,10 @@ pub struct AnalyticsConsentResponse {
     pub revision: String,
     pub enabled: bool,
     pub changed_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub web_pageview_session: Option<crate::telemetry::web_pageview::SessionOffer>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub web_pageviews: Option<WebPageviewPreferenceResponse>,
 }
 
 async fn analytics_consent_response(
@@ -2095,6 +2124,8 @@ async fn analytics_consent_response(
             revision: value.revision,
             enabled: value.enabled,
             changed_at: value.changed_at.map(|time| time.to_rfc3339()),
+            web_pageview_session: None,
+            web_pageviews: None,
         }),
     )
 }
@@ -2102,15 +2133,92 @@ async fn analytics_consent_response(
 pub async fn get_analytics_consent(
     State(state): State<AppState>,
     auth_user: AuthUser,
+    tele: TelemetryContext,
+    request_headers: HeaderMap,
 ) -> AppResult<(HeaderMap, Json<AnalyticsConsentResponse>)> {
+    use crate::telemetry::web_pageview::SessionAuthority;
+
     super::login_client_context::require_first_party_human(&auth_user)?;
     let actor = auth_user.user_id.to_string();
-    Ok(analytics_consent_response(
+    let profile =
+        crate::services::analytics_consent_service::read_preferences(&state.db, &actor).await?;
+    let (headers, Json(mut response)) =
+        analytics_consent_response(&state.db, &actor, profile.analytics).await;
+    if auth_user.auth_method == crate::mw::auth::AuthMethod::Session {
+        let choice = WebPageviewPreferenceResponse::new(&actor, profile.web_pageviews);
+        if state.telemetry.is_some()
+            && response.enabled
+            && !response.revision.is_empty()
+            && choice.enabled
+            && let Some(pageview_revision) = choice.revision.as_deref()
+            && let Some(issuer) = SessionAuthority::for_request(
+                &auth_user,
+                &tele,
+                &actor,
+                &response.revision,
+                pageview_revision,
+                state.auth_device_hmac_key.as_slice(),
+            )
+        {
+            response.web_pageview_session = Some(issuer.offer(chrono::Utc::now()));
+            use crate::services::job_health::analytics::{Stage, Stream};
+            if request_headers
+                .get("x-nyxid-web-pageview")
+                .is_some_and(|value| value == "1")
+            {
+                state.jobs.analytics.record(Stream::Pageview, Stage::Offer);
+            } else {
+                state
+                    .jobs
+                    .analytics
+                    .record(Stream::Pageview, Stage::EligiblePreference);
+            }
+        }
+        response.web_pageviews = Some(choice);
+    }
+    Ok((headers, Json(response)))
+}
+
+pub async fn set_web_pageview_consent(
+    State(state): State<AppState>,
+    auth_user: AuthUser,
+    Json(body): Json<WebPageviewPreferenceRequest>,
+) -> AppResult<(HeaderMap, Json<WebPageviewPreferenceResponse>)> {
+    super::login_client_context::require_first_party_human(&auth_user)?;
+    if auth_user.auth_method != crate::mw::auth::AuthMethod::Session
+        || auth_user.session_id.is_none()
+    {
+        return Err(AppError::Forbidden("A browser login is required".into()));
+    }
+    let actor = auth_user.user_id.to_string();
+    if body.account_id != actor {
+        return Err(AppError::Forbidden("Analytics account changed".into()));
+    }
+    if body
+        .expected_revision
+        .as_deref()
+        .is_some_and(|value| uuid::Uuid::try_parse(value).is_err())
+    {
+        return Err(AppError::ValidationError(
+            "Invalid web pageview choice revision".into(),
+        ));
+    }
+    let saved = crate::services::analytics_consent_service::set_web_pageviews(
         &state.db,
         &actor,
-        crate::services::analytics_consent_service::read(&state.db, &actor).await?,
+        body.enabled,
+        body.expected_revision.as_deref(),
     )
-    .await)
+    .await?;
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        header::CACHE_CONTROL,
+        axum::http::HeaderValue::from_static("no-store"),
+    );
+    Ok((
+        headers,
+        Json(WebPageviewPreferenceResponse::new(&actor, Some(saved))),
+    ))
 }
 
 pub async fn set_analytics_consent(
@@ -2390,7 +2498,23 @@ mod analytics_tests {
 pub struct ClientAnalyticsRequest {
     pub account_id: String,
     pub revision: String,
-    pub event: crate::telemetry::client_event::ClientEvent,
+    pub event: ClientAnalyticsEvent,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(untagged)]
+pub enum ClientAnalyticsEvent {
+    WebPageview(crate::telemetry::web_pageview::WebPageviewEvent),
+    Custom(crate::telemetry::client_event::ClientEvent),
+}
+
+impl ClientAnalyticsEvent {
+    fn validate(&self) -> AppResult<()> {
+        match self {
+            Self::WebPageview(event) => event.props.validate(),
+            Self::Custom(event) => event.properties().map(|_| ()),
+        }
+    }
 }
 
 /// Limits the raw relay body before Json buffers/deserializes it. The event
@@ -2407,8 +2531,42 @@ pub async fn capture_analytics(
     tele: TelemetryContext,
     Json(body): Json<ClientAnalyticsRequest>,
 ) -> AppResult<axum::http::StatusCode> {
-    super::login_client_context::require_first_party_human(&auth_user)?;
+    use crate::services::job_health::analytics::{Stage, Stream};
+    let stream = match &body.event {
+        ClientAnalyticsEvent::WebPageview(_) => Stream::Pageview,
+        ClientAnalyticsEvent::Custom(_) => Stream::Custom,
+    };
+    let metrics = &state.jobs.analytics;
+    metrics.record(stream, Stage::Received);
     let actor = auth_user.user_id.to_string();
+    let event = prepare_analytics_event(&state, &auth_user, &tele, &actor, body);
+    match event {
+        Ok(Some(event)) => {
+            if state.telemetry.is_none() {
+                metrics.record(stream, Stage::AdmissionDropped);
+            }
+            emit_event(state.telemetry.as_deref(), &actor, None, &tele, event).await;
+            Ok(axum::http::StatusCode::NO_CONTENT)
+        }
+        Ok(None) => {
+            metrics.record(stream, Stage::Rejected);
+            Ok(axum::http::StatusCode::NO_CONTENT)
+        }
+        Err(error) => {
+            metrics.record(stream, Stage::Rejected);
+            Err(error)
+        }
+    }
+}
+
+fn prepare_analytics_event(
+    state: &AppState,
+    auth_user: &AuthUser,
+    tele: &TelemetryContext,
+    actor: &str,
+    body: ClientAnalyticsRequest,
+) -> AppResult<Option<TelemetryEvent>> {
+    super::login_client_context::require_first_party_human(auth_user)?;
     if body.account_id != actor {
         return Err(AppError::Forbidden("Analytics account changed".into()));
     }
@@ -2417,19 +2575,36 @@ pub async fn capture_analytics(
             "Analytics revision missing or invalid".into(),
         ));
     }
-    body.event.properties()?;
-    emit_event(
-        state.telemetry.as_deref(),
-        &actor,
-        None,
-        &tele,
-        TelemetryEvent::ClientOriginated {
-            event: body.event,
-            revision: body.revision,
-        },
-    )
-    .await;
-    Ok(axum::http::StatusCode::NO_CONTENT)
+    body.event.validate()?;
+    let revision = body.revision;
+    let event = match body.event {
+        ClientAnalyticsEvent::Custom(event) => TelemetryEvent::ClientOriginated { event, revision },
+        ClientAnalyticsEvent::WebPageview(event) => {
+            use crate::telemetry::web_pageview::SessionAuthority;
+
+            let Some(authority) = SessionAuthority::for_request(
+                auth_user,
+                tele,
+                actor,
+                &revision,
+                &event.props.pageview_revision,
+                state.auth_device_hmac_key.as_slice(),
+            ) else {
+                return Ok(None);
+            };
+            let Some(pageview) =
+                authority.verify(&event.props, &state.config.frontend_url, chrono::Utc::now())?
+            else {
+                return Ok(None);
+            };
+            TelemetryEvent::WebPageview {
+                pageview,
+                revision,
+                pageview_revision: event.props.pageview_revision,
+            }
+        }
+    };
+    Ok(Some(event))
 }
 
 #[cfg(test)]
@@ -2450,7 +2625,7 @@ mod analytics_ingress_tests {
         let app = Router::new().route(
             "/",
             post(|Json(body): Json<ClientAnalyticsRequest>| async move {
-                body.event.properties().map(|_| StatusCode::NO_CONTENT)
+                body.event.validate().map(|_| StatusCode::NO_CONTENT)
             })
             .layer(analytics_body_limit()),
         );
@@ -2485,7 +2660,16 @@ mod analytics_ingress_tests {
                 StatusCode::UNPROCESSABLE_ENTITY
             );
         }
-        for key in ["$set", "$set_once", "$groups", "$process_person_profile"] {
+        for key in [
+            "$set",
+            "$set_once",
+            "$groups",
+            "$process_person_profile",
+            "$current_url",
+            "$host",
+            "$pathname",
+            "$session_id",
+        ] {
             let mut props = serde_json::Map::new();
             props.insert(
                 key.into(),
@@ -2494,6 +2678,47 @@ mod analytics_ingress_tests {
             assert_eq!(
                 send(envelope(
                     serde_json::json!({"name":"ui.docs_opened", "props": props})
+                ))
+                .await
+                .unwrap()
+                .status(),
+                StatusCode::BAD_REQUEST
+            );
+        }
+        let valid_session_shape = format!("{}.{}", uuid::Uuid::now_v7(), "0".repeat(64));
+        let pageview_revision = uuid::Uuid::new_v4().to_string();
+        assert_eq!(
+            send(envelope(serde_json::json!({
+                "name":"web.page_view", "props":{"route":"assistant", "session":valid_session_shape, "pageview_revision":pageview_revision}
+            })))
+            .await
+            .unwrap()
+            .status(),
+            StatusCode::NO_CONTENT
+        );
+        for props in [
+            serde_json::json!({"route":"assistant", "session":valid_session_shape, "pageview_revision":pageview_revision, "$host":"forged"}),
+            serde_json::json!({"route":"assistant", "session":valid_session_shape, "pageview_revision":pageview_revision, "pathname":"/secret"}),
+            serde_json::json!({"route":"/settings/private", "session":valid_session_shape, "pageview_revision":pageview_revision}),
+        ] {
+            assert_eq!(
+                send(envelope(
+                    serde_json::json!({"name":"web.page_view", "props":props})
+                ))
+                .await
+                .unwrap()
+                .status(),
+                StatusCode::UNPROCESSABLE_ENTITY
+            );
+        }
+        for props in [
+            serde_json::json!({"route":"assistant", "session":"bad", "pageview_revision":pageview_revision}),
+            serde_json::json!({"route":"assistant", "locale":"zh", "session":valid_session_shape, "pageview_revision":pageview_revision}),
+            serde_json::json!({"route":"public_home", "session":valid_session_shape, "pageview_revision":pageview_revision}),
+        ] {
+            assert_eq!(
+                send(envelope(
+                    serde_json::json!({"name":"web.page_view", "props":props})
                 ))
                 .await
                 .unwrap()
@@ -2524,6 +2749,10 @@ mod analytics_ingress_tests {
         assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
     }
 }
+
+#[cfg(test)]
+#[path = "analytics_route_tests.rs"]
+mod analytics_route_tests;
 
 #[cfg(test)]
 mod export_http_tests {

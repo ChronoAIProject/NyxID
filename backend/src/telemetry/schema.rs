@@ -25,6 +25,11 @@ pub enum TelemetryEvent {
         event: super::client_event::ClientEvent,
         revision: String,
     },
+    WebPageview {
+        pageview: super::web_pageview::VerifiedPageview,
+        revision: String,
+        pageview_revision: String,
+    },
     // --- handlers/auth.rs -----------------------------------------------
     UserSignedUp {
         /// `email` | `google` | `github` | `apple` — the auth method.
@@ -382,6 +387,7 @@ impl TelemetryEvent {
     pub fn name(&self) -> &'static str {
         match self {
             Self::ClientOriginated { event, .. } => event.name.name(),
+            Self::WebPageview { .. } => "$pageview",
             Self::UserSignedUp { .. } => "user.signed_up",
             Self::UserEmailVerified => "user.email_verified",
             Self::AuthLoggedIn { .. } => "auth.logged_in",
@@ -478,6 +484,7 @@ impl TelemetryEvent {
     /// `properties()` can centralize the scrubber call.
     fn raw_properties(&self) -> Value {
         match self {
+            Self::WebPageview { .. } => json!({}),
             Self::ClientOriginated { event, .. } => {
                 event.properties().unwrap_or_else(|_| json!({}))
             }

@@ -489,8 +489,8 @@ pub async fn register(
         } else {
             "direct".to_string()
         };
-        emit_event(
-            state.telemetry.as_deref(),
+        crate::telemetry::observe_and_emit(
+            &state,
             &result.user_id,
             None,
             &tele,
@@ -604,8 +604,8 @@ pub(crate) async fn finish_password_login(
 
                 // Share the bounded TOTP/legacy/new recovery-code contract.
                 if !crate::services::mfa_service::valid_login_code(code) {
-                    emit_event(
-                        state.telemetry.as_deref(),
+                    crate::telemetry::observe_and_emit(
+                        &state,
                         &user.id.to_string(),
                         None,
                         &tele_mfa,
@@ -630,8 +630,8 @@ pub(crate) async fn finish_password_login(
                 .await?;
 
                 if factor.is_none() {
-                    emit_event(
-                        state.telemetry.as_deref(),
+                    crate::telemetry::observe_and_emit(
+                        &state,
                         &user.id.to_string(),
                         None,
                         &tele_mfa,
@@ -663,8 +663,8 @@ pub(crate) async fn finish_password_login(
                 // the MFA funnel sees both outcomes from the
                 // single-request `/auth/login` path. The standalone
                 // `/auth/mfa/verify` path emits its own success event.
-                emit_event(
-                    state.telemetry.as_deref(),
+                crate::telemetry::observe_and_emit(
+                    &state,
                     &user.id.to_string(),
                     None,
                     &tele_mfa,
@@ -795,8 +795,8 @@ pub(crate) async fn finish_password_login(
                 None,
             );
 
-            emit_event(
-                state.telemetry.as_deref(),
+            crate::telemetry::observe_and_emit(
+                &state,
                 &user.id.to_string(),
                 None,
                 &tele_login,
@@ -890,8 +890,8 @@ pub(crate) async fn finish_password_login(
                 None,
             );
 
-            emit_event(
-                state.telemetry.as_deref(),
+            crate::telemetry::observe_and_emit(
+                &state,
                 &user.id.to_string(),
                 None,
                 &tele_login,
@@ -1099,8 +1099,8 @@ pub async fn verify_email(
     // Telemetry: user.email_verified. Pre-auth path (token-gated), so
     // surface comes from the `X-NyxID-Client` header.
     let tele = TelemetryContext::pre_auth(&headers);
-    emit_event(
-        state.telemetry.as_deref(),
+    crate::telemetry::observe_and_emit(
+        &state,
         &user_id,
         None,
         &tele,

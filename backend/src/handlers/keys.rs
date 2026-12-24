@@ -24,7 +24,7 @@ use crate::services::{
     node_service, org_service, proxy_discovery_service, unified_key_service, user_api_key_service,
     user_endpoint_service, user_service_service,
 };
-use crate::telemetry::{TelemetryContext, TelemetryEvent, emit_event};
+use crate::telemetry::{TelemetryContext, TelemetryEvent};
 
 /// At-creation probe for AWS cloud-billing auth methods. Resolves the
 /// effective `(auth_method, base_url)` for the create request — from
@@ -1244,8 +1244,8 @@ pub(crate) async fn create_key_with_service_id(
     } else {
         "custom"
     };
-    emit_event(
-        state.telemetry.as_deref(),
+    crate::telemetry::observe_and_emit(
+        &state,
         &auth_user.user_id.to_string(),
         auth_user.api_key_id.as_deref(),
         &tele,
@@ -2822,8 +2822,8 @@ pub async fn delete_key(
     .await?;
 
     for event in &result.deleted_services {
-        emit_event(
-            state.telemetry.as_deref(),
+        crate::telemetry::observe_and_emit(
+            &state,
             &actor,
             auth_user.api_key_id.as_deref(),
             &tele,
