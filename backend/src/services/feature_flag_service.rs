@@ -1885,13 +1885,13 @@ pub async fn flag_enabled_people(
     if definition.default_enabled || followed.is_some_and(|flag| flag.default_enabled) {
         return Ok(None);
     }
-    let keys = match followed {
-        Some(followed) => vec![flag_key, followed.key],
-        None => vec![flag_key],
+    let key = match followed {
+        Some(followed) => bson::bson!({"$in": [flag_key, followed.key]}),
+        None => flag_key.into(),
     };
     let rows: Vec<FeatureFlagOverride> = db
         .collection::<FeatureFlagOverride>(COLLECTION_NAME)
-        .find(doc! { "flag_key": {"$in": keys}, "definition_id": definition.id, "enabled": true })
+        .find(doc! { "flag_key": key, "definition_id": definition.id, "enabled": true })
         .await?
         .try_collect()
         .await?;
