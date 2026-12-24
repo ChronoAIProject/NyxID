@@ -335,6 +335,13 @@ async fn org_bound_skill_first_read_after_allow_without_card_id() {
 async fn first_read_after_allow(echo_id: bool) {
     let (f, upstream, conversation, pin) = member_fixture(true).await;
     let db = &f.state.db;
+    db.collection::<bson::Document>(crate::models::downstream_service::COLLECTION_NAME)
+        .update_one(
+            doc! {"slug":"ornn-api"},
+            doc! {"$set":{"identity_include_principal":true}},
+        )
+        .await
+        .unwrap();
     let row = member_turn(&f, &conversation, None).await;
     let args = json!({"skill":pin.skill_id});
     let pending = member_read(&f, &conversation, args.clone(), true).await;
@@ -361,6 +368,17 @@ async fn first_read_after_allow(echo_id: bool) {
             .headers
             .contains_key(crate::services::assistant_service_execution::ACK_HEADER)
     );
+    let claims = crate::services::identity_service::verified_assertion(
+        &f.state,
+        &requests[0].headers,
+        &upstream.uri(),
+    );
+    assert_eq!(claims["principal_kind"], "agent");
+    assert_eq!(claims["sub"], f.member);
+    assert_eq!(claims["owner_sub"], f.org);
+    assert_eq!(claims["org_id"], f.org);
+    assert_eq!(claims["api_key_id"], resumed.credential_api_key_id);
+    assert_eq!(claims["agent_id"], resumed.agent_id.as_deref().unwrap());
     let replay = member_read(&f, &conversation, retry, true).await;
     assert_eq!(replay["code"], "acknowledgement_used", "{replay}");
     finish_member_turn(&f, &resumed).await;

@@ -35,7 +35,30 @@ async fn migration_shared_once_survives_global_enrollment_and_is_still_one_use()
         .mount(&server)
         .await;
     let f = TransportFixture::new("migration_shared_once", &server.uri()).await;
-    assert!(f.auth().await.execution_permission.is_none());
+    f.f.state
+        .db
+        .collection::<bson::Document>("downstream_services")
+        .update_one(
+            doc! {"_id":&f.catalog},
+            doc! {"$set":{"identity_include_principal":true}},
+        )
+        .await
+        .unwrap();
+    let auth = f.auth().await;
+    assert!(auth.execution_permission.is_none());
+    use crate::services::identity_service::{self, PrincipalClaims};
+    for caller in [
+        PrincipalClaims::from_auth(&auth),
+        PrincipalClaims::for_turn(&f.row, None),
+    ] {
+        let claims = identity_service::signed_test_claims(&f.f.state, &f.f.outsider, &caller).await;
+        assert_eq!(claims["principal_kind"], "agent");
+        assert_eq!(claims["sub"], f.f.outsider);
+        assert_eq!(claims["owner_sub"], f.f.admin);
+        assert_eq!(claims["api_key_id"], f.row.credential_api_key_id);
+        assert_eq!(claims["agent_id"], f.agent.id);
+        assert!(claims.get("org_id").is_none());
+    }
     assert!(
         f.decision(true, "GET", "status", false)
             .await
@@ -122,6 +145,9 @@ async fn migration_shared_once_survives_global_enrollment_and_is_still_one_use()
                 "{}",
                 String::from_utf8_lossy(&body)
             );
+            let sent = server.received_requests().await.unwrap();
+            // Shared connections still require identity propagation to be disabled.
+            assert!(!sent[0].headers.contains_key("x-nyxid-identity-token"));
             let after =
                 f.f.state
                     .db

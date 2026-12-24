@@ -230,6 +230,8 @@ pub struct IntrospectRequest {
 
 #[derive(Debug, Serialize)]
 pub struct IntrospectResponse {
+    #[serde(flatten)]
+    pub principal: Option<Box<crate::services::identity_service::PrincipalClaims>>,
     pub active: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub aud: Option<String>,
@@ -3670,6 +3672,7 @@ pub async fn introspect(
     Form(body): Form<IntrospectRequest>,
 ) -> Response {
     let inactive = IntrospectResponse {
+        principal: None,
         active: false,
         aud: None,
         scope: None,
@@ -3772,6 +3775,7 @@ pub async fn introspect(
         };
         return Json(IntrospectResponse {
             active: true,
+            principal: evidence.principal,
             aud: Some(evidence.service_id),
             sub: Some(evidence.subject),
             token_type: Some("api_key".into()),
@@ -3812,6 +3816,7 @@ pub async fn introspect(
 
         return Json(IntrospectResponse {
             active: true,
+            principal: None,
             aud: None,
             scope: Some(binding.scopes.join(" ")),
             resource: None,
@@ -3943,6 +3948,7 @@ pub async fn introspect(
 
     Json(IntrospectResponse {
         active: true,
+        principal: None,
         aud: None,
         scope: Some(claims.scope),
         resource: response_resources(claims.resources.unwrap_or_default()),

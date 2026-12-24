@@ -204,6 +204,28 @@ impl Fixture {
 }
 
 #[tokio::test]
+async fn owner_only_gateway_assertion_does_not_claim_a_person_or_key() {
+    let f = Fixture::new().await;
+    f.db.collection::<DownstreamService>(crate::models::downstream_service::COLLECTION_NAME)
+        .update_one(doc! {"_id":&f.catalog.id}, doc! {"$set":{"identity_include_principal":true}})
+        .await.unwrap();
+    Mock::given(method("GET")).and(path("/api/v1/agents"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"items":[]})))
+        .mount(&f.server).await;
+    f.gateway().list_agents(&f.owner, None).await.unwrap();
+    let received = f.server.received_requests().await.unwrap();
+    let claims = crate::services::identity_service::verified_assertion(
+        &crate::test_utils::test_app_state(f.db.clone()), &received[0].headers, f.catalog.identity_jwt_audience.as_deref().unwrap(),
+    );
+    assert_eq!(claims["sub"], f.owner);
+    assert_eq!(claims["principal_kind"], "agent");
+    for field in ["api_key_id","agent_id","org_id","owner_sub"] {
+        assert!(claims.get(field).is_none());
+    }
+    f.db.drop().await.unwrap();
+}
+
+#[tokio::test]
 async fn rest_and_mcp_common_get_dispatch_accepts_connection_identity_differences() {
     use base64::Engine;
     let f = Fixture::new().await;
@@ -212,6 +234,7 @@ async fn rest_and_mcp_common_get_dispatch_accepts_connection_identity_difference
         &f.jwt,
         &f.config,
         &crate::services::identity_service::Principal::from(&owner),
+        &crate::services::identity_service::PrincipalClaims::delegated(),
         &f.target.service,
         &f.db,
     )

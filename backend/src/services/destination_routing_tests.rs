@@ -611,6 +611,7 @@ pub(crate) async fn mcp_call(
         &state.token_exchange_cache,
         &state.cloud_response_cache,
         &mcp_service::McpExecContext {
+            principal: Box::new(crate::services::identity_service::PrincipalClaims::Person),
             strict_response_utf8: false,
             execution_permission: None,
 

@@ -3949,6 +3949,13 @@ async fn finish_resolution(
     })
 
     }).await?;
+    // Use the already resolved catalog snapshot. A private endpoint override
+    // may keep its own audience, but cannot opt itself into caller identifiers.
+    resolution.target.service.identity_include_principal =
+        catalog.as_ref().is_some_and(|service| {
+            service.identity_include_principal
+                && same_header_destination(&service.base_url, &resolution.target.base_url)
+        });
     super::credential_verification::require_resolution(&resolution)?;
     if !resolve_header_values {
         return Ok(resolution);
@@ -4684,6 +4691,7 @@ fn build_minimal_downstream_service(
         identity_include_user_id: user_service.identity_include_user_id,
         identity_include_email: user_service.identity_include_email,
         identity_include_name: user_service.identity_include_name,
+        identity_include_principal: false,
         identity_jwt_audience: user_service.identity_jwt_audience.clone(),
         forward_access_token: user_service.forward_access_token,
         inject_delegation_token: user_service.inject_delegation_token,
@@ -8566,6 +8574,7 @@ mod tests {
                 identity_include_user_id: false,
                 identity_include_email: false,
                 identity_include_name: false,
+                identity_include_principal: false,
                 identity_jwt_audience: None,
                 forward_access_token: false,
                 inject_delegation_token: false,
@@ -10335,6 +10344,7 @@ mod tests {
                 identity_include_user_id: false,
                 identity_include_email: false,
                 identity_include_name: false,
+                identity_include_principal: false,
                 identity_jwt_audience: None,
                 forward_access_token: false,
                 inject_delegation_token: false,
@@ -10812,6 +10822,7 @@ mod tests {
                 identity_include_user_id: false,
                 identity_include_email: false,
                 identity_include_name: false,
+                identity_include_principal: false,
                 identity_jwt_audience: None,
                 forward_access_token: false,
                 inject_delegation_token: false,
@@ -11066,6 +11077,7 @@ mod tests {
                 identity_include_user_id: false,
                 identity_include_email: false,
                 identity_include_name: false,
+                identity_include_principal: false,
                 identity_jwt_audience: None,
                 forward_access_token: false,
                 inject_delegation_token: false,
@@ -11331,6 +11343,7 @@ mod tests {
             identity_include_user_id: false,
             identity_include_email: false,
             identity_include_name: false,
+            identity_include_principal: false,
             identity_jwt_audience: None,
             forward_access_token: false,
             inject_delegation_token: false,

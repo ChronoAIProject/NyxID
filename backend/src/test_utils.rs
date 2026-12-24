@@ -3201,6 +3201,7 @@ pub(crate) fn test_auto_connected_catalog_service()
         identity_include_user_id: true,
         identity_include_email: true,
         identity_include_name: false,
+        identity_include_principal: false,
         identity_jwt_audience: Some("https://aud.example.com".to_string()),
         forward_access_token: false,
         inject_delegation_token: false,
