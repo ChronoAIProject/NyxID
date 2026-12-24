@@ -120,7 +120,7 @@
     "unified": "^11.0.5",
     "vite": "^8.4.4",
     "vite-plugin-singlefile": "^2.3.4",
-    "vitest": "^4.1.4"
+    "vitest": "^5.1.2"
   },
   "overrides": {
     "cross-spawn": "^7.1.0"
