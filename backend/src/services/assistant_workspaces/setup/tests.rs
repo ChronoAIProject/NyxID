@@ -413,9 +413,15 @@ async fn workspace_setup_works_with_execution_permissions_on() {
     let (mut f, _) = fixture().await;
     f.finish_turn(&f.row).await;
     flag(&f, flags::EXECUTION_PERMISSIONS_FLAG_KEY, true).await;
-    f.row = f
-        .begin_turn(TurnOrigin::User, "Please set up a workspace")
-        .await;
+    let request: assistant_nyxagent::TurnRequest = serde_json::from_value(json!({
+        "conversation_id": &f.row.id, "text": "Please set up a workspace"
+    }))
+    .unwrap();
+    let mut start = assistant_nyxagent::TurnStart::from(&request);
+    start.execution_enrollment = true;
+    f.row = assistant_nyxagent::begin_turn(&f.state.db, &f.owner, start, &f.state.encryption_keys)
+        .await
+        .unwrap();
     f.chat = fixtures::chat_for_row(&f.state, &f.owner, &f.row).await;
     assert!(f.chat.execution_task.is_some());
     let db = &f.state.db;
