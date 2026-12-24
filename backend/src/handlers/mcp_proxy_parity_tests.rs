@@ -107,13 +107,7 @@ pub(super) async fn node_responder(f: &Fixture, calls: usize) -> tokio::task::Jo
                 panic!("expected proxy frame")
             };
             let value: Value = serde_json::from_str(&text).unwrap();
-            let mut headers = HeaderMap::new();
-            for (name, value) in value["headers"].as_object().unwrap() {
-                headers.insert(
-                    axum::http::HeaderName::from_bytes(name.as_bytes()).unwrap(),
-                    value.as_str().unwrap().parse().unwrap(),
-                );
-            }
+            let headers = crate::services::identity_service::node_headers(&value);
             captured.lock().unwrap().push(headers);
             let mut path = value["path"].as_str().unwrap().to_string();
             if let Some(query) = value["query"].as_str().filter(|value| !value.is_empty()) {
@@ -145,6 +139,98 @@ async fn bind_node(f: &Fixture, actor: &str) {
         })
         .await
         .unwrap();
+}
+
+#[tokio::test]
+async fn login_child_assertions_keep_parent_and_legacy_claim_bytes() {
+    use crate::models::api_key_credential::{
+        ApiKeyCredential, ApiKeyCredentialKind, COLLECTION_NAME,
+    };
+    use crate::services::identity_service::verified_assertion;
+    use base64::Engine;
+    let f = Box::pin(Fixture::new()).await;
+    let secret = crate::services::api_key_credential_service::generate_secret();
+    let child = ApiKeyCredential {
+        id: uuid::Uuid::new_v4().to_string(),
+        api_key_id: f.key_id.clone(),
+        user_id: f.owner.clone(),
+        secret_hash: crate::crypto::token::hash_token(&secret),
+        secret_prefix: secret[..16].into(),
+        kind: ApiKeyCredentialKind::AgentKeyLogin,
+        label: "login".into(),
+        login_request_id: uuid::Uuid::new_v4().to_string(),
+        is_active: true,
+        revoked_at: None,
+        revoked_reason: None,
+        expires_at: Some(chrono::Utc::now() + chrono::Duration::minutes(5)),
+        last_used_at: None,
+        created_at: chrono::Utc::now(),
+    };
+    let db = &f.state.db;
+    db.collection::<ApiKeyCredential>(COLLECTION_NAME)
+        .insert_one(&child)
+        .await
+        .unwrap();
+    let mut headers = HeaderMap::new();
+    headers.insert("x-api-key", secret.as_str().parse().unwrap());
+    headers.insert("x-nyxid-identity-token", "spoof".parse().unwrap());
+    let audience = "urn:example:login";
+    db.collection::<UserService>("user_services")
+        .update_one(
+            doc! {"_id":&f.service},
+            doc! {"$set":{"identity_propagation_mode":"jwt", "identity_jwt_audience":audience,
+            "identity_include_principal":true}},
+        )
+        .await
+        .unwrap();
+    for enabled in [false, true, false] {
+        db.collection::<DownstreamService>("downstream_services")
+            .update_one(
+                doc! {"_id":&f.catalog},
+                doc! {"$set":{"identity_include_principal":enabled}},
+            )
+            .await
+            .unwrap();
+        for mcp in [false, true] {
+            Box::pin(f.call(mcp, false, &headers)).await;
+            let sent = f.headers.lock().unwrap().pop().unwrap();
+            let claims = verified_assertion(&f.state, &sent, audience);
+            assert_eq!(claims["sub"], f.owner);
+            if enabled {
+                assert_eq!(claims["principal_kind"], "agent");
+                assert_eq!(claims["api_key_id"], f.key_id);
+                assert_eq!(claims["owner_sub"], f.owner);
+                assert!(!claims.to_string().contains(&child.id));
+            } else {
+                // Freeze field order and omission as well as values. Only the two
+                // timestamps and per-assertion nonce come from the current token.
+                let expected = format!(
+                    r#"{{"sub":"{}","iss":"{}","aud":"{}","exp":{},"iat":{},"jti":{},"nyx_service_id":"{}","roles":[],"groups":[],"permissions":[]}}"#,
+                    f.owner,
+                    f.state.config.jwt_issuer,
+                    audience,
+                    claims["exp"],
+                    claims["iat"],
+                    claims["jti"],
+                    f.catalog
+                );
+                let payload = sent["x-nyxid-identity-token"]
+                    .to_str()
+                    .unwrap()
+                    .split('.')
+                    .nth(1)
+                    .unwrap();
+                let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+                    .decode(payload)
+                    .unwrap();
+                assert!(
+                    bytes == expected.as_bytes(),
+                    "disabled assertion payload changed"
+                );
+            }
+        }
+    }
+    db.drop().await.unwrap();
 }
 
 #[tokio::test]
@@ -248,6 +334,17 @@ async fn mcp_proxy_caller_bearer_matches_rest_for_each_auth_type_direct_and_node
         callers.push((name, session_headers(&f, &f.owner, true, headers).await));
     }
     callers.push(("service-account", sa_headers));
+    for (_, headers) in &mut callers {
+        headers.append("x-nyxid-identity-token", "spoof".parse().unwrap());
+        headers.append(
+            "X-NyxID-Identity-Token"
+                .parse::<axum::http::HeaderName>()
+                .unwrap(),
+            "second".parse().unwrap(),
+        );
+        headers.insert("x-nyxid-agent-id", "spoof".parse().unwrap());
+    }
+    let mut assertions = std::collections::HashSet::new();
     for node in [false, true] {
         let responder = if node {
             bind_node(&f, &f.owner).await;
@@ -263,7 +360,10 @@ async fn mcp_proxy_caller_bearer_matches_rest_for_each_auth_type_direct_and_node
                 .collection::<bson::Document>("downstream_services")
                 .update_one(
                     doc! {"_id": &f.catalog},
-                    doc! {"$set": {"forward_access_token": enabled}},
+                    doc! {"$set": {"forward_access_token": enabled,
+                    "identity_propagation_mode": "jwt",
+                    "identity_jwt_audience": "urn:example:parity",
+                    "identity_include_principal": enabled}},
                 )
                 .await
                 .unwrap();
@@ -309,6 +409,45 @@ async fn mcp_proxy_caller_bearer_matches_rest_for_each_auth_type_direct_and_node
                     ))
                     .await;
                     let sent = f.headers.lock().unwrap().pop().unwrap();
+                    assert!(!sent.contains_key("x-nyxid-agent-id"));
+                    if node && *name == "service-account" {
+                        // A different subject's node is outside the assertion binding.
+                        assert!(!sent.contains_key("x-nyxid-identity-token"));
+                    } else {
+                        let claims = crate::services::identity_service::verified_assertion(
+                            &f.state,
+                            &sent,
+                            "urn:example:parity",
+                        );
+                        assert!(assertions.insert(claims["jti"].as_str().unwrap().to_owned()));
+                        assert_eq!(claims["nyx_service_id"], f.catalog);
+                        let sa = *name == "service-account";
+                        assert_eq!(
+                            claims["sub"],
+                            if sa { sa_id.as_str() } else { f.owner.as_str() }
+                        );
+                        let key = matches!(*name, "api-key" | "api-key-bearer" | "relay");
+                        let kind = match *name {
+                            "session" | "access" => "person",
+                            "service-account" => "service_account",
+                            _ => "agent",
+                        };
+                        assert_eq!(
+                            claims.get("principal_kind"),
+                            enabled.then(|| json!(kind)).as_ref(),
+                            "{name}, node={node}, mcp={mcp}"
+                        );
+                        assert_eq!(
+                            claims.get("api_key_id"),
+                            (enabled && key).then(|| json!(f.key_id)).as_ref()
+                        );
+                        assert_eq!(
+                            claims.get("owner_sub"),
+                            (enabled && key).then(|| json!(f.owner)).as_ref()
+                        );
+                        assert!(claims.get("agent_id").is_none());
+                        assert!(claims.get("org_id").is_none());
+                    }
                     // Never print credential values, even on assertion failure.
                     assert!(
                         sent.get("authorization") == expected,
@@ -376,7 +515,7 @@ async fn catalog_headers_follow_the_resolved_connection_destination_for_rest_and
     db.collection::<DownstreamService>(crate::models::downstream_service::COLLECTION_NAME)
         .update_one(
             doc! {"_id": &f.catalog},
-            doc! {"$set": {"default_request_headers": [
+            doc! {"$set": {"identity_include_principal":true, "default_request_headers": [
                 {"name": "X-Catalog", "value": "version"}
             ]}},
         )
@@ -385,7 +524,8 @@ async fn catalog_headers_follow_the_resolved_connection_destination_for_rest_and
     services
         .update_one(
             doc! {"_id": &f.service},
-            doc! {"$set": {"default_request_headers": [
+            doc! {"$set": {"identity_propagation_mode":"jwt", "identity_jwt_audience":"urn:example:override",
+                "default_request_headers": [
                 {"name": "X-Connection", "value": "instance"}
             ]}},
         )
@@ -416,6 +556,15 @@ async fn catalog_headers_follow_the_resolved_connection_destination_for_rest_and
             for (mcp, universal) in [(false, false), (true, false), (true, true)] {
                 Box::pin(f.call(mcp, universal, &f.key_headers())).await;
                 let headers = f.headers.lock().unwrap().pop().unwrap();
+                let claims = crate::services::identity_service::verified_assertion(
+                    &f.state,
+                    &headers,
+                    "urn:example:override",
+                );
+                assert_eq!(
+                    claims.get("api_key_id"),
+                    catalog_destination.then(|| json!(f.key_id)).as_ref()
+                );
                 assert_eq!(headers.contains_key("x-catalog"), catalog_destination);
                 assert_eq!(headers.get("x-connection").unwrap(), "instance");
             }

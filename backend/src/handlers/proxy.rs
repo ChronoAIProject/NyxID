@@ -6330,6 +6330,7 @@ async fn execute_resolved_proxy_inner<'a>(
                     &state.jwt_keys,
                     &state.config,
                     principal,
+                    &identity_service::PrincipalClaims::from_auth(auth_user),
                     &target,
                     resolved_user_service_id.as_deref(),
                     node_route.as_ref(),
@@ -14448,7 +14449,15 @@ pub(crate) mod proxy_resolution_integration_tests {
         });
 
         let url = format!("ws://{addr}{path}");
-        let (_socket, response) = tokio_tungstenite::connect_async(&url)
+        use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+        let mut request = url.into_client_request().unwrap();
+        request
+            .headers_mut()
+            .insert("x-nyxid-identity-token", "spoof".parse().unwrap());
+        request
+            .headers_mut()
+            .insert("x-nyxid-agent-id", "spoof".parse().unwrap());
+        let (_socket, response) = tokio_tungstenite::connect_async(request)
             .await
             .expect("websocket proxy should upgrade");
         assert_eq!(response.status(), StatusCode::SWITCHING_PROTOCOLS);
@@ -16596,7 +16605,7 @@ pub(crate) mod proxy_resolution_integration_tests {
         db.collection::<bson::Document>(crate::models::downstream_service::COLLECTION_NAME)
             .update_one(
                 doc! {"_id": &catalog.id},
-                doc! {"$set": {"identity_jwt_audience": "urn:example:service"}},
+                doc! {"$set": {"identity_jwt_audience": "urn:example:service", "identity_include_principal":true}},
             )
             .await
             .unwrap();
@@ -16636,20 +16645,109 @@ pub(crate) mod proxy_resolution_integration_tests {
                 .iter()
                 .collect();
             assert_eq!(tokens.len(), 1);
-            let claims = jsonwebtoken::dangerous::insecure_decode::<
-                crate::services::identity_service::IdentityAssertionClaims,
-            >(tokens[0].as_bytes())
-            .unwrap()
-            .claims;
-            assert_eq!(claims.sub, member_id);
+            let claims = crate::services::identity_service::verified_assertion(
+                &state,
+                &received[0].headers,
+                if at_catalog {
+                    "urn:example:service"
+                } else {
+                    &service.id
+                },
+            );
+            assert_eq!(claims["sub"], member_id);
             if at_catalog {
-                assert_eq!(claims.nyx_service_id, catalog.id);
-                assert_eq!(claims.aud, "urn:example:service");
+                assert_eq!(claims["nyx_service_id"], catalog.id);
+                assert_eq!(claims["principal_kind"], "person");
             } else {
-                assert_eq!(claims.nyx_service_id, service.id);
-                assert_eq!(claims.aud, service.id);
+                assert_eq!(claims["nyx_service_id"], service.id);
+                assert!(claims.get("principal_kind").is_none());
             }
         }
+        db.drop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn agent_assertion_survives_direct_and_node_websocket_upgrade() {
+        use crate::services::identity_service::verified_assertion;
+        use axum::http::HeaderMap;
+        let db = crate::test_utils::connect_transaction_test_database("agent_assertion_ws").await;
+        let owner = Uuid::new_v4().to_string();
+        db.collection(USERS)
+            .insert_one(test_user(&owner, UserType::Person))
+            .await
+            .unwrap();
+        crate::test_utils::set_test_approval_preference(&db, &owner, false).await;
+        let state = test_app_state(db.clone());
+        let (tx, mut direct) = mpsc::channel(1);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let app = Router::new().route(
+            "/socket",
+            get(
+                move |headers: HeaderMap, ws: axum::extract::WebSocketUpgrade| async move {
+                    tx.send(headers).await.unwrap();
+                    ws.on_upgrade(|_| async {})
+                },
+            ),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let mut catalog = crate::models::downstream_service::test_helpers::dummy_service();
+        catalog.id = Uuid::new_v4().to_string();
+        catalog.base_url = base.clone();
+        catalog.auth_method = "none".into();
+        catalog.requires_user_credential = false;
+        catalog.identity_include_principal = true;
+        db.collection("downstream_services")
+            .insert_one(catalog.clone())
+            .await
+            .unwrap();
+        let row = insert_user_service(&db, &owner, "ws-agent", &base, Some(&catalog.id)).await;
+        db.collection::<UserService>(USER_SERVICES)
+            .update_one(
+                doc! {"_id":&row.id},
+                doc! {"$set":{"identity_propagation_mode":"both"}},
+            )
+            .await
+            .unwrap();
+        let mut auth = access_token_auth(&owner);
+        auth.auth_method = AuthMethod::ApiKey;
+        let key = Uuid::new_v4().to_string();
+        auth.api_key_id = Some(key.clone());
+        auth.api_key_credential_id = Some(Uuid::new_v4().to_string());
+        let route = "/proxy/s/ws-agent/socket";
+        let check = |headers: HeaderMap| {
+            assert!(!headers.contains_key("x-nyxid-agent-id"));
+            let claims = verified_assertion(&state, &headers, &base);
+            assert_eq!(claims["principal_kind"], "agent");
+            assert_eq!(claims["api_key_id"], key);
+            assert_eq!(claims["owner_sub"], owner);
+            assert_eq!(claims["nyx_service_id"], catalog.id);
+        };
+        assert_ws_proxy_upgrade(state.clone(), auth.clone(), route).await;
+        check(direct.recv().await.unwrap());
+        server.abort();
+
+        let node = insert_online_node(&state, &owner, "agent-ws-node").await;
+        db.collection::<UserService>(USER_SERVICES)
+            .update_one(doc! {"_id":&row.id}, doc! {"$set":{"node_id":&node.id}})
+            .await
+            .unwrap();
+        let (tx, mut rx) = mpsc::channel(4);
+        crate::test_utils::register_test_node_connection(&state, &node.id, tx).await;
+        let receive = async {
+            let Some(NodeOutboundMessage::Text(msg)) = rx.recv().await else {
+                panic!("expected WS open");
+            };
+            let frame: serde_json::Value = serde_json::from_str(&msg).unwrap();
+            assert_eq!(frame["type"], "ws_proxy_open");
+            check(crate::services::identity_service::node_headers(&frame));
+            assert!(state.node_ws_manager.deliver_ws_proxy_opened(
+                &node.id,
+                frame["session_id"].as_str().unwrap(),
+                None
+            ));
+        };
+        tokio::join!(assert_ws_proxy_upgrade(state.clone(), auth, route), receive);
         db.drop().await.unwrap();
     }
 

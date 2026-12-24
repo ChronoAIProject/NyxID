@@ -17,7 +17,10 @@ use crate::models::oauth_client::COLLECTION_NAME as OAUTH_CLIENTS;
 use crate::models::service_account::ServiceAccount;
 use crate::models::user::User;
 use crate::models::user_service::{COLLECTION_NAME as USER_SERVICES, UserService};
+use crate::mw::auth::{AuthMethod, AuthUser};
+use crate::services::assistant_acknowledgement_service::ChatAuthority;
 use crate::services::node_routing_service::NodeRoute;
+use crate::services::org_agent_service::RequestAccess;
 use crate::services::proxy_service::{self, ProxyTarget};
 
 /// Sign the delegation token with the downstream's canonical catalog identity.
@@ -53,6 +56,7 @@ pub fn generate_proxy_delegation_token(
 /// group ids used for RBAC). Lets identity headers and the identity assertion be
 /// built for either principal type without assuming a `users` document exists.
 pub struct Principal {
+    is_org: bool,
     pub id: String,
     pub email: Option<String>,
     pub display_name: Option<String>,
@@ -63,6 +67,7 @@ pub struct Principal {
 impl From<&User> for Principal {
     fn from(u: &User) -> Self {
         Self {
+            is_org: u.user_type.is_org(),
             id: u.id.clone(),
             email: Some(u.email.clone()),
             display_name: u.display_name.clone(),
@@ -75,12 +80,138 @@ impl From<&User> for Principal {
 impl From<&ServiceAccount> for Principal {
     fn from(sa: &ServiceAccount) -> Self {
         Self {
+            is_org: false,
             id: sa.id.clone(),
             email: None, // service accounts have no email
             display_name: Some(sa.name.clone()),
             role_ids: sa.role_ids.clone(),
             group_ids: Vec::new(), // no group membership for service accounts
         }
+    }
+}
+
+/// The caller is distinct from the existing subject whose profile and RBAC
+/// are propagated. A delegation without a verified key carries no key facts.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "principal_kind", rename_all = "snake_case")]
+pub enum PrincipalClaims {
+    Person,
+    ServiceAccount,
+    Agent {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        api_key_id: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        owner_sub: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        org_id: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        agent_id: Option<String>,
+    },
+}
+
+impl PrincipalClaims {
+    pub fn from_auth(auth: &AuthUser) -> Self {
+        Self::authenticated(
+            &auth.auth_method,
+            &auth.user_id.to_string(),
+            auth.api_key_id.as_deref(),
+            auth.assistant_chat.as_deref(),
+            auth.org_agent_access.as_deref(),
+        )
+    }
+
+    pub fn authenticated(
+        method: &AuthMethod,
+        subject: &str,
+        key_id: Option<&str>,
+        chat: Option<&ChatAuthority>,
+        access: Option<&RequestAccess>,
+    ) -> Self {
+        match method {
+            AuthMethod::ServiceAccount => Self::ServiceAccount,
+            AuthMethod::Delegated => Self::delegated(),
+            AuthMethod::Session | AuthMethod::AccessToken
+                if chat.is_none() && key_id.is_none() && access.is_none() =>
+            {
+                Self::Person
+            }
+            _ => {
+                let Some(key_id) = key_id.filter(|id| !id.is_empty()) else {
+                    return Self::delegated();
+                };
+                if chat.is_some_and(|c| c.user_id != subject || c.api_key_id != key_id) {
+                    return Self::delegated();
+                }
+                let binding = chat.and_then(|c| c.org_agent_access.as_deref()).or(access);
+                if binding.is_some_and(|a| !a.matches(subject, a.owner())) {
+                    return Self::delegated();
+                }
+                // A shared personal specialist also has an access snapshot.
+                // Its owner is a person even when membership grants the share.
+                Self::key(
+                    key_id,
+                    binding.map_or(subject, RequestAccess::owner),
+                    binding
+                        .filter(|a| a.shared().is_none())
+                        .map(RequestAccess::owner),
+                    chat.map(|c| c.agent_id.as_str()),
+                )
+            }
+        }
+    }
+
+    /// Internal model requests have already fenced this exact thread, key and turn.
+    pub fn for_turn(
+        row: &crate::models::assistant_conversation::AssistantConversation,
+        access: Option<&RequestAccess>,
+    ) -> Self {
+        let org = access
+            .filter(|a| a.shared().is_none())
+            .map(RequestAccess::owner)
+            .or_else(|| super::org_agent_service::ordinary_member_org(row));
+        Self::key(
+            &row.credential_api_key_id,
+            org.or(row.agent_owner_id.as_deref())
+                .unwrap_or(&row.user_id),
+            org,
+            row.agent_id.as_deref(),
+        )
+    }
+
+    pub fn delegated() -> Self {
+        Self::Agent {
+            api_key_id: None,
+            owner_sub: None,
+            org_id: None,
+            agent_id: None,
+        }
+    }
+
+    pub fn key(key: &str, owner: &str, org: Option<&str>, agent: Option<&str>) -> Self {
+        if key.is_empty() || owner.is_empty() {
+            return Self::delegated();
+        }
+        Self::Agent {
+            api_key_id: Some(key.into()),
+            owner_sub: Some(owner.into()),
+            org_id: org.map(Into::into),
+            agent_id: agent.filter(|id| !id.is_empty()).map(Into::into),
+        }
+    }
+
+    fn for_subject(&self, subject: &Principal) -> Box<Self> {
+        let mut claims = self.clone();
+        if subject.is_org
+            && let Self::Agent {
+                owner_sub: Some(owner),
+                org_id,
+                ..
+            } = &mut claims
+            && owner == &subject.id
+        {
+            *org_id = Some(subject.id.clone());
+        }
+        Box::new(claims)
     }
 }
 
@@ -104,6 +235,8 @@ pub struct IdentityAssertionClaims {
     pub groups: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub permissions: Option<Vec<String>>,
+    #[serde(flatten)]
+    pub principal: Option<Box<PrincipalClaims>>,
 }
 
 /// SEC-M1: Sanitize a string for use as an HTTP header value.
@@ -202,6 +335,7 @@ pub async fn generate_identity_assertion(
     jwt_keys: &JwtKeys,
     config: &AppConfig,
     principal: &Principal,
+    caller: &PrincipalClaims,
     service: &DownstreamService,
     db: &mongodb::Database,
 ) -> AppResult<Zeroizing<String>> {
@@ -209,6 +343,7 @@ pub async fn generate_identity_assertion(
         jwt_keys,
         config,
         principal,
+        caller,
         service,
         &service.id,
         effective_audience(service),
@@ -233,6 +368,7 @@ pub async fn generate_destination_identity_assertion(
     jwt_keys: &JwtKeys,
     config: &AppConfig,
     principal: &Principal,
+    caller: &PrincipalClaims,
     target: &ProxyTarget,
     connection_id: Option<&str>,
     route: Option<&NodeRoute>,
@@ -244,6 +380,7 @@ pub async fn generate_destination_identity_assertion(
         jwt_keys,
         config,
         principal,
+        caller,
         &target.service,
         &service_id,
         &audience,
@@ -364,10 +501,12 @@ async fn audience_is_reserved(
         .is_some())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn sign_identity_assertion(
     jwt_keys: &JwtKeys,
     config: &AppConfig,
     principal: &Principal,
+    caller: &PrincipalClaims,
     service: &DownstreamService,
     service_id: &str,
     audience: &str,
@@ -402,6 +541,8 @@ async fn sign_identity_assertion(
         roles: Some(rbac.role_slugs),
         groups: Some(rbac.group_slugs),
         permissions: Some(rbac.permissions),
+        principal: (service.identity_include_principal && service_id == service.id)
+            .then(|| caller.for_subject(principal)),
     };
 
     let mut header = Header::new(Algorithm::RS256);
@@ -410,6 +551,73 @@ async fn sign_identity_assertion(
     encode(&header, &claims, &jwt_keys.encoding)
         .map(Zeroizing::new)
         .map_err(|e| AppError::Internal(format!("Failed to encode identity assertion: {e}")))
+}
+
+#[cfg(test)]
+pub(crate) async fn signed_test_claims(
+    state: &crate::AppState,
+    subject: &str,
+    caller: &PrincipalClaims,
+) -> serde_json::Value {
+    let mut service = crate::test_utils::test_auto_connected_catalog_service();
+    service.identity_propagation_mode = "jwt".into();
+    service.identity_include_principal = true;
+    let user = state
+        .db
+        .collection::<User>(crate::models::user::COLLECTION_NAME)
+        .find_one(doc! {"_id": subject})
+        .await
+        .unwrap()
+        .unwrap();
+    let token = generate_identity_assertion(
+        &state.jwt_keys,
+        &state.config,
+        &Principal::from(&user),
+        caller,
+        &service,
+        &state.db,
+    )
+    .await
+    .unwrap();
+    let mut headers = axum::http::HeaderMap::new();
+    headers.insert("x-nyxid-identity-token", token.as_str().parse().unwrap());
+    verified_assertion(state, &headers, effective_audience(&service))
+}
+
+#[cfg(test)]
+pub(crate) fn node_headers(frame: &serde_json::Value) -> axum::http::HeaderMap {
+    let mut headers = axum::http::HeaderMap::new();
+    for (name, value) in frame["headers"].as_object().unwrap() {
+        headers.append(
+            name.parse::<axum::http::HeaderName>().unwrap(),
+            value.as_str().unwrap().parse().unwrap(),
+        );
+    }
+    headers
+}
+
+#[cfg(test)]
+pub(crate) fn verified_assertion(
+    state: &crate::AppState,
+    headers: &axum::http::HeaderMap,
+    audience: &str,
+) -> serde_json::Value {
+    let mut values = headers.get_all("x-nyxid-identity-token").iter();
+    let token = values.next().expect("signed assertion").to_str().unwrap();
+    assert!(values.next().is_none());
+    let mut validation = jsonwebtoken::Validation::new(Algorithm::RS256);
+    validation.set_audience(&[audience]);
+    validation.set_issuer(&[&state.config.jwt_issuer]);
+    let claims =
+        jsonwebtoken::decode::<serde_json::Value>(token, &state.jwt_keys.decoding, &validation)
+            .unwrap()
+            .claims;
+    assert_eq!(
+        claims["exp"].as_i64().unwrap() - claims["iat"].as_i64().unwrap(),
+        60
+    );
+    assert!(Uuid::parse_str(claims["jti"].as_str().unwrap()).is_ok());
+    claims
 }
 
 #[cfg(test)]

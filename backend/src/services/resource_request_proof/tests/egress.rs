@@ -34,6 +34,19 @@ pub(super) async fn call(
         crate::services::assistant_acknowledgement_service::for_key(&state.db, &f.subject, key_id)
             .await?;
     let context = mcp_service::McpExecContext {
+        principal: Box::new(
+            crate::services::identity_service::PrincipalClaims::authenticated(
+                if conversation_key {
+                    &crate::mw::auth::AuthMethod::ApiKey
+                } else {
+                    &crate::mw::auth::AuthMethod::AccessToken
+                },
+                &f.subject,
+                key_id,
+                chat.as_ref(),
+                None,
+            ),
+        ),
         strict_response_utf8: false,
         execution_permission: None,
 
@@ -101,6 +114,7 @@ pub(super) async fn rest_path(
             f.catalog, path, query, separator, f.connection
         ))
         .header(HEADER, "caller-spoof")
+        .header("X-NyxID-Identity-Token", "caller-spoof")
         .body(axum::body::Body::empty())
         .unwrap();
     request.extensions_mut().insert(
@@ -156,7 +170,7 @@ async fn actual_nyxbot_mcp_and_rest_egress_mint_exact_proofs_without_redirects()
         .collection::<Document>(SERVICES)
         .update_one(
             doc! {"_id":&f.catalog},
-            doc! {"$set":{"base_url":&base_url}},
+            doc! {"$set":{"base_url":&base_url, "identity_include_principal":true}},
         )
         .await
         .unwrap();
@@ -167,12 +181,28 @@ async fn actual_nyxbot_mcp_and_rest_egress_mint_exact_proofs_without_redirects()
         .await
         .unwrap();
 
+    let agent = crate::services::assistant_team_service::ensure_nyxbot(&f.state.db, &f.subject)
+        .await
+        .unwrap();
+    let check_identity = |headers: &HeaderMap| {
+        let claims =
+            crate::services::identity_service::verified_assertion(&f.state, headers, &base_url);
+        assert_eq!(claims["principal_kind"], "agent");
+        assert_eq!(claims["api_key_id"], f.key.id);
+        assert_eq!(claims["owner_sub"], f.subject);
+        assert_eq!(claims["agent_id"], agent.id);
+        assert!(claims.get("org_id").is_none());
+        assert_ne!(claims["jti"], f.key.id);
+    };
     let response = call(&f, &f.state, true).await.unwrap();
     assert_eq!(response.status, 302, "{}", response.text);
     assert_eq!(redirects.load(Ordering::SeqCst), 0);
     let headers = captured.lock().unwrap().take().unwrap();
     assert_eq!(headers.get_all(HEADER).iter().count(), 1);
+    check_identity(&headers);
     let token = headers[HEADER].to_str().unwrap().to_owned();
+    let proof = jsonwebtoken::dangerous::insecure_decode::<serde_json::Value>(&token).unwrap();
+    assert!(proof.claims.get("principal_kind").is_none());
     let descriptor =
         ReadDescriptor::from_request(&request("GET", "/api/v1/agents?limit=1")).unwrap();
     assert!(
@@ -184,6 +214,7 @@ async fn actual_nyxbot_mcp_and_rest_egress_mint_exact_proofs_without_redirects()
     assert_eq!(response.status(), StatusCode::FOUND);
     assert_eq!(redirects.load(Ordering::SeqCst), 0);
     let headers = captured.lock().unwrap().take().unwrap();
+    check_identity(&headers);
     assert_eq!(headers.get_all(HEADER).iter().count(), 1);
     assert!(
         introspect(

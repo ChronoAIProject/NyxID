@@ -402,7 +402,7 @@ pub(crate) fn catalog_execution_fingerprint(service: &DownstreamService) -> Stri
     // Bind every catalog input used by this boundary. Publication metadata and
     // timestamps do not participate; changing destination or signed identity
     // policy during one operation must stop before the next outbound request.
-    let projection = json!({
+    let mut projection = json!({
         "service_id":service.id,"base_url":service.base_url,
         "service_type":service.service_type,"service_category":service.service_category,
         "auth_method":service.auth_method,"requires_user_credential":service.requires_user_credential,
@@ -416,6 +416,9 @@ pub(crate) fn catalog_execution_fingerprint(service: &DownstreamService) -> Stri
         "delegation_token_scope":service.delegation_token_scope,
         "proxy_operation_policy":service.proxy_operation_policy,
     });
+    if service.identity_include_principal {
+        projection["identity_include_principal"] = json!(true);
+    }
     let mut digest = Sha256::new();
     digest.update(b"nyxid:cma-management-execution:v1\0");
     digest.update(projection.to_string());
@@ -769,6 +772,7 @@ impl CatalogCmaGateway {
                 &self.jwt_keys,
                 &self.config,
                 &principal,
+                &super::identity_service::PrincipalClaims::delegated(),
                 service,
                 &self.db,
             )
@@ -1090,11 +1094,28 @@ impl CatalogCmaGateway {
         let (service, owner, base) = self.resolve(owner_id).await?;
         let url = endpoint_url_with_query(&base, segments, cursor, extra_query)?;
         let principal = super::identity_service::Principal::from(&owner);
+        // Only this request path revalidates native chat and leased watch
+        // authority before sending. Management-only requests have no key.
+        use super::identity_service::PrincipalClaims;
+        let caller = if let Some((chat, _)) = &self.native_authority {
+            PrincipalClaims::authenticated(
+                &crate::mw::auth::AuthMethod::ApiKey,
+                owner_id,
+                Some(&chat.api_key_id),
+                Some(chat),
+                None,
+            )
+        } else if let Some((watch, _)) = &self.watch_authority {
+            PrincipalClaims::key(&watch.api_key_id, owner_id, None, Some(&watch.agent_id))
+        } else {
+            PrincipalClaims::delegated()
+        };
         let assertion = zeroize::Zeroizing::new(
             super::identity_service::generate_identity_assertion(
                 &self.jwt_keys,
                 &self.config,
                 &principal,
+                &caller,
                 &service,
                 &self.db,
             )
@@ -1437,9 +1458,11 @@ mod native_policy_tests {
         let f = orchestrator_fixture("cma_watch_enrichment_authority").await;
         let reads = Arc::new(AtomicUsize::new(0));
         let observed = reads.clone();
+        let (tx, mut received) = tokio::sync::mpsc::unbounded_channel();
         let app = Router::new().route(
             "/api/v1/agents/agt_observed",
-            get(move || {
+            get(move |headers: axum::http::HeaderMap| {
+                tx.send(headers).unwrap();
                 observed.fetch_add(1, Ordering::SeqCst);
                 async {
                     Json(json!({
@@ -1456,6 +1479,7 @@ mod native_policy_tests {
         catalog.slug = "cma".into();
         catalog.base_url = base.clone();
         catalog.identity_propagation_mode = "jwt".into();
+        catalog.identity_include_principal = true;
         db.collection::<DownstreamService>("downstream_services")
             .insert_one(&catalog)
             .await
@@ -1581,6 +1605,16 @@ mod native_policy_tests {
             .await
             .unwrap();
         assert_eq!(reads.load(Ordering::SeqCst), 1);
+
+        let claims = crate::services::identity_service::verified_assertion(
+            &f.state,
+            &received.try_recv().unwrap(),
+            catalog.identity_jwt_audience.as_deref().unwrap(),
+        );
+        assert_eq!(claims["principal_kind"], "agent");
+        assert_eq!(claims["owner_sub"], watch.user_id);
+        assert_eq!(claims["api_key_id"], watch.api_key_id);
+        assert_eq!(claims["agent_id"], watch.agent_id);
 
         // A same-ID lease expiry must stop the next supplemental provider read.
         watches
@@ -3772,6 +3806,9 @@ mod tests {
         let digest = catalog_execution_fingerprint(&original);
         let mut changed = original.clone();
         changed.base_url = "https://another-deployment.example".into();
+        assert_ne!(digest, catalog_execution_fingerprint(&changed));
+        changed = original.clone();
+        changed.identity_include_principal = true;
         assert_ne!(digest, catalog_execution_fingerprint(&changed));
         changed = original.clone();
         changed.identity_jwt_audience = Some("other-audience".into());

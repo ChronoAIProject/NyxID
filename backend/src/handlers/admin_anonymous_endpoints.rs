@@ -313,6 +313,7 @@ mod tests {
             identity_include_user_id: identity_propagating,
             identity_include_email: false,
             identity_include_name: false,
+            identity_include_principal: false,
             identity_jwt_audience: None,
             forward_access_token: identity_propagating,
             inject_delegation_token: false,

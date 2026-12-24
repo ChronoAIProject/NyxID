@@ -9,6 +9,7 @@ async fn setup_approval(
     operation_name: &str,
 ) -> (ExactServiceApprovalCaller, ExactServiceApprovalResult) {
     let caller = ExactServiceApprovalCaller {
+        principal: Box::new(crate::services::identity_service::PrincipalClaims::delegated()),
         key_version: 0,
         delegation_restrictions: Default::default(),
         org_agent_access: None,
@@ -222,6 +223,19 @@ async fn workspace_old_shape_drive_approval_and_new_docs_approval_redeem() {
     for slug in ["api-google-workspace", "api-google-drive"] {
         let owner = uuid::Uuid::new_v4().to_string();
         let service = connect(&db, &owner, slug).await;
+        db.collection("users")
+            .insert_one(test_user(&owner, crate::models::user::UserType::Person))
+            .await
+            .unwrap();
+        db.collection::<mongodb::bson::Document>("downstream_services")
+            .update_one(
+                doc! {"slug":slug},
+                doc! {"$set":{"identity_include_principal":true}},
+            )
+            .await
+            .unwrap();
+        db.collection::<mongodb::bson::Document>("user_services")
+            .update_one(doc! {"_id":&service.id},doc! {"$set":{"identity_propagation_mode":"jwt","identity_jwt_audience":"urn:example:exact"}}).await.unwrap();
         let echo = Echo::start().await;
         let mut state = test_app_state(db.clone());
         state.http_client = echo.client.clone();
@@ -250,6 +264,27 @@ async fn workspace_old_shape_drive_approval_and_new_docs_approval_redeem() {
         assert_eq!(calls.len(), 2);
         assert_eq!(calls[0]["host"], "www.googleapis.com");
         assert_eq!(calls[1]["host"], "docs.googleapis.com");
+        for call in calls.iter() {
+            let mut headers = axum::http::HeaderMap::new();
+            for (name, value) in call["headers"]
+                .as_str()
+                .unwrap()
+                .lines()
+                .filter_map(|line| line.split_once(':'))
+            {
+                if name.eq_ignore_ascii_case("x-nyxid-identity-token") {
+                    headers.append("x-nyxid-identity-token", value.trim().parse().unwrap());
+                }
+            }
+            let claims = crate::services::identity_service::verified_assertion(
+                &state,
+                &headers,
+                "urn:example:exact",
+            );
+            assert_eq!(claims["sub"], owner);
+            assert_eq!(claims["principal_kind"], "agent");
+            assert!(claims.get("api_key_id").is_none());
+        }
     }
 }
 

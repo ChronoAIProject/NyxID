@@ -52,6 +52,22 @@ async fn public_service_introspection_registration_requires_admin_and_confidenti
         assert!(matches!(result, Err(AppError::Forbidden(_))), "{result:?}");
     }
     assert!(f.evidence().await.is_err());
+    let set_principal = |value| {
+        update_service(
+            State(state.clone()),
+            test_auth_user(&f.owner),
+            Default::default(),
+            Path(f.service.clone()),
+            Json(
+                serde_json::from_value(serde_json::json!({"identity_include_principal":value}))
+                    .unwrap(),
+            ),
+        )
+    };
+    assert!(matches!(
+        set_principal(true).await,
+        Err(AppError::Forbidden(_))
+    ));
     let admin = role_service::get_platform_role_ids(&f.db)
         .await
         .unwrap()
@@ -63,6 +79,11 @@ async fn public_service_introspection_registration_requires_admin_and_confidenti
         )
         .await
         .unwrap();
+    for value in [true, false] {
+        let response = set_principal(value).await.unwrap().0;
+        let json = serde_json::to_value(response).unwrap();
+        assert_eq!(json["identity_include_principal"], value);
+    }
     for kind in ["public", "confidential"] {
         f.db.collection::<OauthClient>(crate::models::oauth_client::COLLECTION_NAME)
             .update_one(
@@ -120,12 +141,30 @@ async fn oauth_endpoint_authenticates_client_and_returns_service_bound_evidence(
         .await
         .unwrap();
     let state = crate::test_utils::test_app_state(f.db.clone());
-    for (credential, service, expected) in [
-        (secret.clone(), Some(f.service.clone()), true),
-        (Uuid::new_v4().to_string(), Some(f.service.clone()), false),
-        (secret.clone(), None, false),
-        (secret.clone(), Some(Uuid::new_v4().to_string()), false),
+    for (credential, service, expected, enabled) in [
+        (secret.clone(), Some(f.service.clone()), true, false),
+        (secret.clone(), Some(f.service.clone()), true, true),
+        (
+            Uuid::new_v4().to_string(),
+            Some(f.service.clone()),
+            false,
+            true,
+        ),
+        (secret.clone(), None, false, true),
+        (
+            secret.clone(),
+            Some(Uuid::new_v4().to_string()),
+            false,
+            true,
+        ),
     ] {
+        f.db.collection::<DownstreamService>(SERVICES)
+            .update_one(
+                doc! {"_id": &f.service},
+                doc! {"$set": {"identity_include_principal": enabled}},
+            )
+            .await
+            .unwrap();
         let response = oauth::introspect(
             State(state.clone()),
             Form(IntrospectRequest {
@@ -146,6 +185,18 @@ async fn oauth_endpoint_authenticates_client_and_returns_service_bound_evidence(
             assert_eq!(body["aud"], f.service);
             assert_eq!(body["sub"], f.owner);
             assert_eq!(body["token_type"], "api_key");
+            assert_eq!(body["jti"], f.key.id);
+            if enabled {
+                assert_eq!(body["principal_kind"], "agent");
+                assert_eq!(body["api_key_id"], body["jti"]);
+                assert_eq!(body["owner_sub"], body["sub"]);
+                assert!(body.get("org_id").is_none());
+                assert!(body.get("agent_id").is_none());
+            } else {
+                assert!(body.get("principal_kind").is_none());
+                assert!(body.get("api_key_id").is_none());
+                assert!(body.get("owner_sub").is_none());
+            }
             assert_eq!(body["exp"], f.key.expires_at.unwrap().timestamp());
         } else {
             assert_eq!(body, serde_json::json!({"active":false}));
@@ -280,6 +331,31 @@ impl Fixture {
             .await
             .unwrap();
     }
+}
+
+#[tokio::test]
+async fn org_key_introspection_reports_the_authenticated_organization() {
+    let f = Fixture::new().await.unwrap();
+    f.db.collection::<User>(USERS)
+        .update_one(
+            doc! {"_id": &f.owner},
+            doc! {"$set":{"user_type":mongodb::bson::to_bson(&UserType::Org).unwrap()}},
+        )
+        .await
+        .unwrap();
+    f.db.collection::<DownstreamService>(SERVICES)
+        .update_one(
+            doc! {"_id":&f.service},
+            doc! {"$set":{"identity_include_principal":true}},
+        )
+        .await
+        .unwrap();
+    let claims = serde_json::to_value(f.evidence().await.unwrap().principal).unwrap();
+    assert_eq!(claims["org_id"], f.owner);
+    assert_eq!(claims["owner_sub"], f.owner);
+    assert_eq!(claims["api_key_id"], f.key.id);
+    assert!(claims.get("agent_id").is_none());
+    f.db.drop().await.unwrap();
 }
 
 #[tokio::test]

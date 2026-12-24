@@ -180,6 +180,7 @@ fn authority_projection(service: &DownstreamService) -> AppResult<Document> {
         "tools_credential_frozen",
         "destination_targets",
         "identity_propagation_mode",
+        "identity_include_principal",
         "forward_access_token",
         super::caller_token_approval::FIELD,
         "inject_delegation_token",
@@ -410,6 +411,13 @@ pub(crate) async fn validate_update_fields(
     admin: bool,
     audit_key: Option<&[u8]>,
 ) -> AppResult<()> {
+    if fields.get_bool("identity_include_principal") == Ok(true)
+        && (!admin || !authority.first_party_human)
+    {
+        return Err(AppError::Forbidden(
+            "Principal disclosure requires platform Admin authority".into(),
+        ));
+    }
     if fields.get_bool("is_active") == Ok(true) && live.deactivation_cleanup_pending_at.is_some() {
         return Err(AppError::Conflict(
             "Service deactivation cleanup is still in progress; retry shortly".into(),
