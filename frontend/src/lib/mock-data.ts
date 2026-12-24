@@ -22,7 +22,8 @@ if (import.meta.env.DEV && typeof window !== "undefined") {
 }
 const nyxbotPreview = import.meta.env.DEV && typeof window !== "undefined" &&
   sessionStorage.getItem(MOCK_NYXBOT_STORAGE) === "1";
-const mockNyxbotEnabled = globalThis.__nyxidAssistantHttpFaults?.nyxagentEnabled ?? nyxbotPreview;
+const mockNyxbotEnabled = globalThis.__nyxidAssistantHttpFaults?.nyxagentEnabled ??
+  (import.meta.env.DEV && typeof window !== "undefined" && sessionStorage.getItem(MOCK_NYXBOT_STORAGE) !== "0");
 const mockNotificationsEnabled = globalThis.__nyxidAssistantHttpFaults?.notificationsEnabled ?? nyxbotPreview;
 
 const mockAvatarsEnabled =

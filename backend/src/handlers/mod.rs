@@ -26,7 +26,6 @@ pub mod agent_bindings;
 pub mod agent_skill_drafts;
 pub mod api_keys;
 pub mod approvals;
-pub mod assistant;
 pub mod assistant_action_effects;
 pub mod assistant_action_effects_endpoints;
 pub mod assistant_action_effects_keys;

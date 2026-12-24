@@ -1,5 +1,5 @@
 import { expect, test } from "@playwright/test";
-import { composerInput, conversationRow, openAssistant, SEEDED } from "./helpers";
+import { composerInput, conversationRow, openAssistant, sendMessage, stopButton } from "./helpers";
 
 async function attach(page: import("@playwright/test").Page) {
   await page
@@ -114,15 +114,21 @@ test("plain paste preserves line breaks and ignores HTML formatting", async ({
 
 test("draft restoration keeps undo history isolated between chats", async ({ page }) => {
   await openAssistant(page);
-  await conversationRow(page, SEEDED.stripe.title).click();
+  await sendMessage(page, "GitHub");
+  await expect(page).toHaveURL(/c=nyxa-/);
+  await expect(stopButton(page)).not.toBeVisible();
+  await page.getByRole("button", { name: "New chat with NyxBot", exact: true }).click();
+  await sendMessage(page, "Stripe");
+  await expect(conversationRow(page, "Stripe")).toBeVisible();
+  await expect(stopButton(page)).not.toBeVisible();
   const input = composerInput(page);
   await input.fill("Draft for Stripe");
-  await conversationRow(page, SEEDED.github.title).click();
+  await conversationRow(page, "GitHub").click();
   await expect(input).toHaveText("");
   await input.fill("Draft for GitHub");
   await input.press("ControlOrMeta+z");
   await expect(input).toHaveText("");
-  await conversationRow(page, SEEDED.stripe.title).click();
+  await conversationRow(page, "Stripe").click();
   await expect(input).toHaveText("Draft for Stripe");
   await input.press("ControlOrMeta+z");
   await expect(input).toHaveText("Draft for Stripe");

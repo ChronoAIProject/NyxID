@@ -206,14 +206,6 @@ function ConnectedOnboarding({
       onSelect={(channel) => updateProgress({ channel })}
       onBack={() => onNavigate("source")}
       onSpendingCap={() => setShowSpendingCap(true)}
-      onConnected={(registration) => {
-        updateProgress({
-          botId: registration.nyx_channel_bot_id,
-          registrationId: registration.registration_id,
-          channelUrl: registration.telegram_url ?? null,
-        });
-        onNavigate("success");
-      }}
     />
   );
 }

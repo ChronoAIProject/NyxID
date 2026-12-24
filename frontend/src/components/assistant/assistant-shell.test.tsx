@@ -5,13 +5,11 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { appI18n } from "@/i18n";
 import { assistantGroupSchema } from "@/schemas/assistant-nyxagent";
-import { useAssistantWireLogStore } from "@/stores/assistant-wire-log-store";
 import { useAssistantLayoutStore } from "@/stores/assistant-layout-store";
 import { useThemeStore } from "@/stores/theme-store";
 import { AssistantShell } from "./assistant-shell";
 import { AssistantSidebar } from "./assistant-sidebar";
 import { ThreadHeader } from "./nyxbot-agent-panels";
-import { AssistantWireLogAction } from "./assistant-wire-log-panel";
 import { MockScenariosAction } from "./mock-scenarios-action";
 import { useAuthStore } from "@/stores/auth-store";
 import { CmaSessionContext } from "./cma-session-context";
@@ -60,7 +58,6 @@ vi.mock("@tanstack/react-router", () => ({
 
 beforeEach(() => {
   useAssistantLayoutStore.setState({ sidebarHidden: false });
-  useAssistantWireLogStore.getState().setFeatureEnabled(false);
 });
 
 afterEach(() => useAuthStore.setState(initialAuth, true));
@@ -445,12 +442,10 @@ it.each([true, false])("has one title and Rename for legacy, workspace, loading 
   expect(screen.getAllByRole("button", { name: "Rename chat" })).toHaveLength(1);
 });
 
-it.each([true, false])("mounts wire capture and mock scenarios once at every width (desktop: %s)", (desktop) => {
+it.each([true, false])("mounts mock scenarios once at every width (desktop: %s)", (desktop) => {
   viewport.desktop = desktop;
   render(<QueryClientProvider client={new QueryClient()}><TooltipProvider>
-    <AssistantShell title="Chat" sidebar={null} headerActions={<><AssistantWireLogAction activeConversationId={null} /><MockScenariosAction /></>}><p>Transcript</p></AssistantShell>
+    <AssistantShell title="Chat" sidebar={null} headerActions={<MockScenariosAction />}><p>Transcript</p></AssistantShell>
   </TooltipProvider></QueryClientProvider>);
-  expect(useAssistantWireLogStore.getState().featureEnabled).toBe(true);
   expect(screen.getAllByRole("button", { name: "Mock scenarios" })).toHaveLength(1);
-  expect(screen.getAllByRole("button", { name: /Wire log/i })).toHaveLength(1);
 });

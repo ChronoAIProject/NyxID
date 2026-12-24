@@ -4,7 +4,6 @@ import { useConnectionDown } from "@/hooks/use-connection-down";
 import { useRosterActivity } from "@/hooks/use-agent-activity";
 import { lazy, Suspense, useContext, useEffect, useMemo, useState, useSyncExternalStore, type ComponentProps } from "react";
 import { AssistantMobileThreadsContext } from "./assistant-threads-context";
-import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useNavigate, useRouterState } from "@tanstack/react-router";
 import {
   AssistantSidebar,
@@ -23,7 +22,6 @@ import { useOrgGuestConversations } from "@/hooks/use-org-guest-conversations";
 import { selectedAgentOf, useNyxBotAgents } from "@/hooks/use-nyxbot-agents";
 import { useNyxBotGroups } from "@/hooks/use-nyxbot-groups";
 import { FEATURE_FLAG } from "@/lib/feature-flags";
-import { chatHistoryApi } from "@/lib/assistant/chat-history-api";
 import { directAssistantTransport } from "@/lib/assistant/direct-transport";
 import { isDirectConversationId, isNyxAgentConversationId } from "@/lib/assistant/conversation-ids";
 import { nyxAgentTransport } from "@/lib/assistant/nyxagent-transport";
@@ -40,11 +38,10 @@ const AgentDetailsSheet = lazy(() => import("./nyxbot-agent-details").then((m) =
 const NewGroupDialog = lazy(() => import("./nyxbot-group-forms").then((m) => ({ default: m.NewGroupDialog })));
 
 export function AssistantEngineSidebar({
-  engine,
   guestAgentId,
   ...props
 }: ComponentProps<typeof AssistantSidebar> & {
-  readonly engine: "actor" | "direct" | "nyxagent";
+  readonly engine: "direct" | "nyxagent";
   readonly guestAgentId?: string;
 }) {
   const { t } = useUiTranslation();
@@ -52,7 +49,6 @@ export function AssistantEngineSidebar({
   const mobileDrawer = useContext(AssistantMobileThreadsContext);
   const [mobileBrowse, setMobileBrowse] = useState<{ owner?: string; agent?: string; workspace: boolean }>();
   const browse = mobileBrowse?.owner === userId ? mobileBrowse : undefined;
-  const queryClient = useQueryClient();
   const navigate = useNavigate();
   const search = useRouterState({
     select: (state) => parseAssistantSearch(state.location.search as Record<string, unknown>),
@@ -113,15 +109,6 @@ export function AssistantEngineSidebar({
         channel_agent_id: conversation.channel.nyxbot_channel_id,
       },
     })));
-  const actorKey = ["assistant", "actor", userId, "sidebar"];
-  // The earlier engines' chats are not listed in NyxAgent mode, so they are
-  // not fetched either.
-  const actors = useQuery({
-    queryKey: actorKey,
-    queryFn: ({ signal }) => chatHistoryApi.listConversationMetas(signal),
-    enabled: engine !== "actor" && !nyxagentEnabled,
-    retry: false,
-  });
   useSyncExternalStore(
     directAssistantTransport.subscribeState,
     directAssistantTransport.getRevision,
@@ -130,15 +117,6 @@ export function AssistantEngineSidebar({
   // Chats from the earlier engines (NyxAgent mode lists threads under their
   // agent instead).
   const rows = new Map<string, Conversation>();
-  for (const row of nyxagentEnabled ? [] : (actors.data ?? [])) {
-    rows.set(row.id, {
-      id: row.id,
-      title: row.title,
-      created_at: row.createdAt,
-      last_message_at: row.updatedAt,
-      message_count: row.messageCount,
-    });
-  }
   if (directEnabled && !nyxagentEnabled) {
     for (const row of directAssistantTransport.getConversationsSnapshot()) {
       const turn = directAssistantTransport.getHistorySnapshot(row.id)?.activeTurn;
@@ -239,9 +217,6 @@ export function AssistantEngineSidebar({
           } else if (isDirectConversationId(id)) {
             if (rows.get(id)?.active_turn) return;
             await directAssistantTransport.deleteConversation(id);
-          } else if (engine !== "actor") {
-            await chatHistoryApi.deleteConversation(id);
-            await queryClient.invalidateQueries({ queryKey: actorKey });
           } else {
             await props.onDelete(id);
             return;

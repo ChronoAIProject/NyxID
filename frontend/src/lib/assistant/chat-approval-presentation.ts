@@ -53,7 +53,7 @@ export function approvalRequestToBlock(
     body: redactAssistantDisplayText(body),
     ...(bodyTemplate && { body_template: bodyTemplate }),
     service_slug: stringField(request, "serviceSlug", "service_slug"),
-    agent_key_prefix: stringField(request, "agentKeyPrefix") || "aevatar",
+    agent_key_prefix: stringField(request, "agentKeyPrefix") || "assistant",
     approval_mode: request.approvalMode === "grant" ? "grant" : "per_request",
     grant_duration_sec:
       typeof grantDuration === "number" ? grantDuration : null,

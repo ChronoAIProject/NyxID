@@ -76,6 +76,23 @@ test("password login, custom service connection, persistent readback, deletion a
     expect(profile.id).toBe(user.id);
   });
 
+  await test.step("retired chat routes are absent and assistant readiness still works", async () => {
+    const readiness = await checkedJson(await page.request.get("/api/v1/assistant/readiness"));
+    expect(typeof readiness.nyxagent.enabled).toBe("boolean");
+    for (const [method, path] of [
+      ["GET", "conversations"],
+      ["GET", "conversations/nyxid-chat-old"],
+      ["DELETE", "conversations/nyxid-chat-old"],
+      ["GET", "conversations/nyxid-chat-old/state"],
+      ["GET", "wire-logs/old"],
+      ["POST", "chat"],
+      ["POST", "completions"],
+    ] as const) {
+      const response = await page.request.fetch(`/api/v1/assistant/${path}`, { method, maxRedirects: 0 });
+      expect(response.status(), `${method} ${path}`).toBe(404);
+    }
+  });
+
   const label = `E2E service ${randomUUID().slice(0, 8)}`;
   // The runner owns this local endpoint. No external provider credentials
   // or account are required.

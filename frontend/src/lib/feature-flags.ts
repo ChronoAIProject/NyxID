@@ -35,7 +35,6 @@ export const FEATURE_FLAG = {
   OWN_MODEL_KEYS: "assistant:own-model-keys",
   INFERENCE_PLATFORM_MODELS: "inference:platform-models",
   SERVICE_MONITORING: "services:monitoring",
-  AEVATAR_CHAT_WIRE_LOG: "experimental:aevatar-chat-wire-log",
   DIRECT_CHAT_ENGINE: "experimental:direct-chat-engine",
   ASSISTANT_VOICE: "assistant:voice",
   VOICE_AGENT_KEY: "assistant:voice-agent-key",

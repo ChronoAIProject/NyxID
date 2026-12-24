@@ -234,16 +234,17 @@ async fn other_real_service_mints_and_ineligible_clients_do_not_read_catalog() {
     let state = crate::test_utils::test_app_state_no_db().await;
     let (_, creator) = mint(&state);
     let owner = Uuid::parse_str(OWNER).unwrap();
-    let mut aevatar = crate::models::downstream_service::test_helpers::dummy_service();
-    aevatar.slug = "aevatar".into();
-    aevatar.delegation_token_scope = "proxy".into();
-    let header = crate::handlers::assistant::build_forward_authorization(
-        &state,
-        &crate::test_utils::test_auth_user(OWNER),
-        &aevatar,
+    let auth = crate::test_utils::test_auth_user(OWNER);
+    let assistant = jwt::generate_delegated_access_token(
+        &state.jwt_keys,
+        &state.config,
+        &owner,
+        "proxy",
+        "platform-chat",
+        jwt::MCP_DELEGATION_TOKEN_TTL_SECS,
+        Some(&jwt::TokenRestrictionClaims::from_auth_user(&auth)),
     )
     .unwrap();
-    let assistant = header.to_str().unwrap().strip_prefix("Bearer ").unwrap();
     let proxy = super::super::identity_service::generate_proxy_delegation_token(
         &state.jwt_keys,
         &state.config,
@@ -275,7 +276,7 @@ async fn other_real_service_mints_and_ineligible_clients_do_not_read_catalog() {
     )
     .unwrap();
     // This state has no reachable MongoDB. Any accidental catalog read fails.
-    for token in [assistant, proxy.as_str(), delegated.as_str()] {
+    for token in [assistant.as_str(), proxy.as_str(), delegated.as_str()] {
         let claims = jwt::verify_token(&state.jwt_keys, &state.config, token).unwrap();
         assert!(!is_creator_claims(&claims));
         assert!(

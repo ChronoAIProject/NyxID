@@ -18,8 +18,6 @@ import { useNavigate, useRouterState } from "@tanstack/react-router";
 import { toast } from "sonner";
 import { AssistantShell } from "@/components/assistant/assistant-shell";
 import { AssistantEngineSidebar } from "@/components/assistant/assistant-engine-sidebar";
-import { AssistantWireLogAction } from "@/components/assistant/assistant-wire-log-panel";
-import { useAssistantChat } from "@/hooks/use-assistant-chat";
 import { useDirectAssistantChat } from "@/hooks/use-assistant-direct";
 import { useFeature } from "@/hooks/use-feature-flag";
 import {
@@ -31,7 +29,6 @@ import { nyxAgentTransport } from "@/lib/assistant/nyxagent-transport";
 import { parseAssistantSearch } from "@/lib/assistant/search";
 import { FEATURE_FLAG } from "@/lib/feature-flags";
 import { useAuthStore } from "@/stores/auth-store";
-import type { Conversation } from "@/types/assistant";
 
 import {
   ApprovalsView,
@@ -45,8 +42,9 @@ import {
   scheduleWorkspacePrefetch,
 } from "@/lib/assistant/workspace-views";
 
+import { UnavailableChat } from "@/components/assistant/unavailable-chat";
+
 const loadChat = () => import("@/components/assistant/assistant-chat-page");
-const AssistantChatPage = lazy(async () => ({ default: (await loadChat()).AssistantChatPage }));
 const DirectAssistantChatPage = lazy(async () => ({ default: (await loadChat()).DirectAssistantChatPage }));
 const NyxAgentAssistantChatPage = lazy(async () => ({ default: (await loadChat()).NyxAgentAssistantChatPage }));
 const SkillTemplateChat = lazy(() => import("@/components/assistant/skill-template-chat").then((module) => ({ default: module.SkillTemplateChat })));
@@ -84,10 +82,8 @@ type ScenarioActionComponent =
 
 export function AssistantHeaderActions({
   scenarioAction = MockScenariosAction,
-  activeConversationId = null,
 }: {
   readonly scenarioAction?: ScenarioActionComponent | null;
-  readonly activeConversationId?: string | null;
 } = {}) {
   useUiTranslation();
   const ScenarioAction = scenarioAction;
@@ -98,7 +94,6 @@ export function AssistantHeaderActions({
           <ScenarioAction />
         </Suspense>
       ) : null}
-      <AssistantWireLogAction activeConversationId={activeConversationId} />
     </>
   );
 }
@@ -110,22 +105,6 @@ function fixtureMode(): boolean {
       typeof window !== "undefined" &&
       new URLSearchParams(window.location.search).get("mock") === "1",
   );
-}
-
-function sidebarConversation(
-  conversation: ReturnType<
-    typeof useAssistantChat
-  >["visibleConversations"][number],
-): Conversation {
-  return {
-    id: conversation.id,
-    title: conversation.title,
-    created_at: conversation.createdAt,
-    last_message_at: conversation.updatedAt,
-    message_count: conversation.messageCount,
-    llm_route: conversation.llmRoute,
-    llm_model: conversation.llmModel,
-  };
 }
 
 type WorkspaceView =
@@ -213,19 +192,10 @@ function AssistantWorkspacePage({
   useUiTranslation();
   const navigate = useNavigate();
   const noopAdoption = useCallback(() => undefined, []);
-  const actorChat = useAssistantChat({
-    onConversationAdopted: noopAdoption,
-    onConversationMissing: noopAdoption,
-  });
   const directChat = useDirectAssistantChat({
     onConversationAdopted: noopAdoption,
   });
-  const conversations: Conversation[] = [
-    ...actorChat.visibleConversations.map(sidebarConversation),
-    ...(directEnabled ? directChat.conversations : []),
-  ].sort((left, right) =>
-    right.last_message_at.localeCompare(left.last_message_at),
-  );
+  const conversations = directEnabled ? directChat.conversations : [];
 
   function createNewChat() {
     void navigateWithBuildUpdate(() => navigate({
@@ -242,19 +212,11 @@ function AssistantWorkspacePage({
   }
 
   async function deleteConversation(conversationId: string) {
-    if (isDirectConversationId(conversationId)) {
-      const turn = directAssistantTransport.getHistorySnapshot(conversationId)
-        ?.activeTurn;
-      if (turn?.status === "running" || turn?.status === "waiting") return;
-    } else if (actorChat.isConversationStreaming(conversationId)) {
-      return;
-    }
+    if (!isDirectConversationId(conversationId)) return;
+    const turn = directAssistantTransport.getHistorySnapshot(conversationId)?.activeTurn;
+    if (turn?.status === "running" || turn?.status === "waiting") return;
     try {
-      if (isDirectConversationId(conversationId)) {
-        await directChat.deleteConversation(conversationId);
-      } else {
-        await actorChat.deleteConversation(conversationId);
-      }
+      await directChat.deleteConversation(conversationId);
     } catch (error) {
       toast.error(translateErrorMessage("Could not delete the chat"), {
         description:
@@ -268,15 +230,10 @@ function AssistantWorkspacePage({
 
   const title = workspaceTitles[view];
   const sidebar = (
-    <AssistantEngineSidebar engine="actor"
+    <AssistantEngineSidebar engine="direct"
       conversations={conversations}
       activeConversationId={undefined}
       activeView={workspaceActiveView(view)}
-      notice={
-        actorChat.listError
-          ? translateUi("Could not load chats. {{message}}", { message: translateErrorMessage(actorChat.listError) })
-          : undefined
-      }
       onNewChat={createNewChat}
       onSelect={selectConversation}
       onDelete={deleteConversation}
@@ -288,7 +245,7 @@ function AssistantWorkspacePage({
       title={title}
       contentTitle
       sidebar={sidebar}
-      headerActions={<AssistantHeaderActions activeConversationId={null} />}
+      headerActions={<AssistantHeaderActions />}
     >
       <WorkspaceContent view={view} />
     </AssistantShell>
@@ -388,5 +345,5 @@ function AssistantContent({
   if (surface === "direct") {
     return <DirectAssistantChatPage />;
   }
-  return <AssistantChatPage />;
+  return <UnavailableChat />;
 }

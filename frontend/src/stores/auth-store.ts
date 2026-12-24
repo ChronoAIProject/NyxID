@@ -10,7 +10,6 @@ import {
 import { useAssistantContextStore } from "@/stores/assistant-context-store";
 import { useAssistantDraftStore } from "@/stores/assistant-draft-store";
 import { useAssistantPinsStore } from "@/stores/assistant-pins-store";
-import { useAssistantWireLogStore } from "@/stores/assistant-wire-log-store";
 import { transitionAssistantIdentity } from "@/lib/assistant/identity";
 import { forgetAppEntry, rememberAppEntry } from "@/lib/app-entry-hint";
 import { advanceAuthRevision, getAuthRevision } from "@/lib/auth-revision";
@@ -27,7 +26,6 @@ function clearAccountLocalState(): void {
   });
   useAssistantContextStore.getState().clear();
   useAssistantDraftStore.getState().clear();
-  useAssistantWireLogStore.getState().reset();
 }
 
 function clearAccountIdentity(): void {

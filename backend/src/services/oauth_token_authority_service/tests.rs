@@ -217,28 +217,23 @@ impl Fixture {
             &self.user,
             "proxy:*",
             "alias",
-            Some("aevatar"),
+            Some("platform-chat"),
             Some(&restrictions),
         )
         .unwrap();
         let mut auth = test_utils::test_auth_user(&self.user.to_string());
         auth.oauth_lineage = jwt::authority_lineage(source);
-        let mut service = crate::models::downstream_service::test_helpers::dummy_service();
-        service.slug = "aevatar".into();
-        service.delegation_token_scope = "proxy:*".into();
-        let header =
-            crate::handlers::assistant::build_forward_authorization(&self.state, &auth, &service)
-                .unwrap();
-        vec![
-            proxy,
-            header
-                .to_str()
-                .unwrap()
-                .strip_prefix("Bearer ")
-                .unwrap()
-                .to_owned()
-                .into(),
-        ]
+        let delegated = jwt::generate_delegated_access_token(
+            &self.state.jwt_keys,
+            &self.state.config,
+            &auth.user_id,
+            "proxy:*",
+            "platform-chat",
+            jwt::MCP_DELEGATION_TOKEN_TTL_SECS,
+            Some(&TokenRestrictionClaims::from_auth_user(&auth)),
+        )
+        .unwrap();
+        vec![proxy, delegated.into()]
     }
 }
 
