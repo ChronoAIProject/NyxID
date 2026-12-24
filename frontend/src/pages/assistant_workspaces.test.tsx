@@ -1501,6 +1501,24 @@ it("renders private, incomplete, unknown and exact spend independently of rollin
   expect(calls("period_use")).toHaveLength(2);
 });
 
+it.each([
+  ["since the workspace was created", 0, false],
+  ["later than its creation", 60_000, true],
+])("reports costs as incomplete only when counting began %s", async (_, delay, incomplete) => {
+  const created = Date.now() - 1000 * 60 * 60;
+  activityPage(view => {
+    if (view === "workspace") return Response.json({ ...place, created_at: new Date(created).toISOString() });
+    if (view === "usage") return Response.json({
+      counted_since: new Date(created + delay).toISOString(),
+      items: [],
+    });
+  });
+  const u = userEvent.setup();
+  await u.selectOptions(await screen.findByLabelText("Cost period"), "7");
+  await screen.findByText("No use reported for these dates.");
+  expect(!!screen.queryByText(/counting began/)).toBe(incomplete);
+});
+
 it("keeps List and Map available with an older reader and never displays raw errors", async () => {
   activityPage(v => ["usage", "activity", "period_use"].includes(v)
     ? Response.json({ error: "private detail" }, { status: 400 }) : undefined);
