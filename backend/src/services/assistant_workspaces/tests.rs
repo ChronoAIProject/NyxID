@@ -918,6 +918,28 @@ fn request_change(action: Value, key: Uuid) -> operations::Change {
 }
 
 #[tokio::test]
+async fn reads_a_routing_answer_naming_a_department() {
+    let server = MockServer::start().await;
+    let (state, auth) = fixture(&server.uri()).await;
+    let person = Person::authenticated(&auth).unwrap();
+    let agent = json!({"type":"agent","id":AGENT});
+    let assignee = json!({"type":"department","id":DEP});
+    Mock::given(method("GET"))
+        .and(path(format!("/v1/workspaces/{WS}/asks")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"items":[{
+            "id":ASK, "from":agent, "to":agent, "state":"answered",
+            "body":{"kind":"routing"}, "answer":{"kind":"routing","assignee":assignee}
+        }]})))
+        .mount(&server)
+        .await;
+    let read =
+        serde_json::from_value(json!({"view":"questions","workspace":WS,"item":ITEM})).unwrap();
+    let result = operations::read(&state, person, read).await.unwrap();
+    assert_eq!(result["items"][0]["answer"]["assignee"], assignee);
+    state.db.drop().await.unwrap();
+}
+
+#[tokio::test]
 async fn planning_and_ask_answers_use_the_person_and_exact_wire_shape() {
     let server = MockServer::start().await;
     let (state, auth) = fixture(&server.uri()).await;

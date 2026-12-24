@@ -192,9 +192,10 @@ fn matches_subject(body: &EventBody, subject: &str) -> bool {
         WorkItemMoved(e) => e.work_item.id.as_str(),
         WorkItemBlockersChanged(e) => e.work_item.id.as_str(),
         RunProgressedEvent(e) => e.work_item_id.as_str(),
-        AskCreated(e) | AskAnswered(e) | AskCanceled(e) | AskEscalated(e) => {
-            e.work_item_id.as_str()
-        }
+        AskCreated(e) | AskAnswered(e) | AskCanceled(e) | AskEscalated(e) => e
+            .work_item_id
+            .as_ref()
+            .map_or(e.id.as_str(), WorkItemId::as_str),
         GuidanceSent(e) | GuidanceTaken(e) => e.work_item_id.as_str(),
         CommentCreated(e) => e.work_item_id.as_str(),
         ArtifactCreated(e) => e.work_item_id.as_str(),

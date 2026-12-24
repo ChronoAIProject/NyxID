@@ -515,6 +515,15 @@ async fn creating_agent_is_a_requester_without_a_held_parent() {
 
 #[tokio::test]
 async fn a_lost_run_carries_only_unreported_usage_into_the_next_claim() {
+    check_carry(true).await;
+}
+
+#[tokio::test]
+async fn hidden_prior_spend_is_never_treated_as_a_zero_balance() {
+    check_carry(false).await;
+}
+
+async fn check_carry(visible: bool) {
     use crate::models::{credits::Credits, usage_meter};
     let check = async {
         let (state, owner, stub, server) = guild::sync::tests::fixture().await;
@@ -537,13 +546,20 @@ async fn a_lost_run_carries_only_unreported_usage_into_the_next_claim() {
         let mut old = run(&row.runtime_id);
         old["state"] = json!("expired");
         old["usage"] = json!({"input_tokens":2,"output_tokens":1,"spend_micros":1});
+        if !visible {
+            old["usage"].as_object_mut().unwrap().remove("spend_micros");
+        }
         stub.earlier.lock().unwrap().push(old);
         reoffer(&state, &stub, 2, 2).await;
         complete_offer(&state, &Driver::default(), false).await;
         let usage = stub.finishes.lock().unwrap()[0].1["usage"].clone();
-        assert_eq!(usage["input_tokens"], 1);
-        assert_eq!(usage["output_tokens"], 0);
-        assert_eq!(usage["spend_micros"], 1);
+        if visible {
+            assert_eq!(usage["input_tokens"], 1);
+            assert_eq!(usage["output_tokens"], 0);
+            assert_eq!(usage["spend_micros"], 1);
+        } else {
+            assert!(usage.is_null());
+        }
         assert_eq!(rows.count_documents(doc! {}).await.unwrap(), 1);
         server.abort();
         db.drop().await.unwrap();

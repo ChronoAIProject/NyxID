@@ -97,8 +97,8 @@ impl Effect {
             AskCreated(e) | AskAnswered(e) | AskEscalated(e) | AskCanceled(e) => {
                 effect.escalate = matches!(body, AskCreated(_) | AskEscalated(_))
                     && matches!(e.to, Party::Agent(_));
-                Some(Route {
-                    item: e.work_item_id.to_string(),
+                e.work_item_id.as_ref().map(|item| Route {
+                    item: item.to_string(),
                     ask: Some(e.id.to_string()),
                     revision: i64::try_from(e.revision.0).ok(),
                     ..Default::default()

@@ -31,6 +31,7 @@ pub(in crate::services::guild) struct Remote {
     claims: Mutex<Vec<String>>,
     fence: AtomicUsize,
     earlier: Mutex<Vec<Value>>,
+    reporter: std::sync::atomic::AtomicBool,
     briefing: Mutex<Vec<Value>>,
     live: Mutex<Vec<Value>>,
     creator: Mutex<Option<Value>>,
@@ -87,6 +88,9 @@ impl Remote {
         let fence = self.fence.load(SeqCst).max(1);
         let run_id = format!("run_{fence:026}");
         let mut active = run(runtime);
+        if self.reporter.load(SeqCst) {
+            active["spend_reporter"] = json!("external");
+        }
         active["id"] = json!(run_id);
         active["fence"] = json!(fence);
         let headers = req.headers();
@@ -977,11 +981,22 @@ async fn transient_heartbeat_keeps_the_live_worker_epoch() {
 
 #[tokio::test]
 async fn usage_sums_only_this_owner_and_turn_before_rounding() {
+    check_meter(false).await;
+}
+
+#[tokio::test]
+async fn claimed_spend_reporter_keeps_token_counts_but_delegates_cost() {
+    check_meter(true).await;
+}
+
+async fn check_meter(external: bool) {
     use crate::models::{credits::Credits, usage_meter};
     registration::TEST_READY.scope((), async {
-        let (state,owner,_,server)=guild::sync::tests::fixture().await;
+        let (state,owner,stub,server)=guild::sync::tests::fixture().await;
+        stub.reporter.store(external, SeqCst);
         let db=&state.db;
         let (held,session)=ready(&state).await;
+        assert_eq!(held.external_spend_reporter, external);
         let (row,thread)=start(&state,&Driver::default(),&held,&session).await;
         let turn=row.turn_id.as_deref().unwrap();
         let now=DateTime::now();
@@ -1002,7 +1017,7 @@ async fn usage_sums_only_this_owner_and_turn_before_rounding() {
             meter("other",turn,2_000_000),meter(&owner,"other",4_000_000)]).await.unwrap();
         for _ in 0..2 {
             let usage=usage::snapshot(db,&row).await.unwrap().unwrap();
-            assert_eq!((usage.input_tokens,usage.output_tokens,usage.spend_micros),(6,2,1));
+            assert_eq!((usage.input_tokens,usage.output_tokens,usage.spend_micros),(6,2,u64::from(!external)));
         }
         assert_eq!(rows.count_documents(doc!{}).await.unwrap(),4);
         server.abort();
