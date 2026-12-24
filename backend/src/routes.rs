@@ -728,6 +728,10 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
             "/me/preferences/analytics",
             get(handlers::users::get_analytics_consent).put(handlers::users::set_analytics_consent),
         )
+        .route(
+            "/me/preferences/analytics/web-pageviews",
+            put(handlers::users::set_web_pageview_consent),
+        )
         .route("/me/export", post(handlers::users::export_me))
         .route(
             "/me/security",
@@ -1269,6 +1273,10 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
             get(handlers::health::automation_continuations),
         )
         .route(
+            "/feature-flag-access",
+            get(handlers::admin_feature_flags::list_feature_flag_access),
+        )
+        .route(
             "/feature-flag-targets",
             get(handlers::admin_feature_flags::list_feature_flag_targets),
         )
@@ -1571,6 +1579,7 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
             "/assistant/learning/publications/release-stale",
             post(handlers::assistant_agent_learning::admin_release_stale),
         )
+        .route("/usage/cohorts", get(handlers::admin_usage::get_cohorts))
         .route(
             "/usage/free-grants",
             get(handlers::admin_usage::get_free_grants),
@@ -3051,36 +3060,15 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
         .layer(middleware::from_fn(reject_delegated_tokens))
         .layer(middleware::from_fn(reject_relay_tokens));
 
-    // Assistant chat pass-through (PRD decision 4): the browser calls these
-    // NyxID routes with its session cookie and NyxID forwards to the
-    // admin-managed Aevatar service with a server-derived scope. Mounted in
-    // the human-only router below: the chat surface -- approvals above all --
-    // is a human session surface, so API-key, service-account, delegated, and
-    // relay callers are rejected by that router's layers.
-    let assistant_proxy_routes = assistant_direct_billing_routes!(
-        register_billing_routes,
-        Router::new()
-            .route(
-                "/conversations",
-                get(handlers::assistant::list_conversations),
-            )
-            .route(
-                "/conversations/{conversation_id}",
-                get(handlers::assistant::get_history)
-                    .delete(handlers::assistant::delete_conversation),
-            )
-            .route(
-                "/conversations/{conversation_id}/state",
-                get(handlers::assistant::get_state),
-            )
-            .route("/completions", post(handlers::assistant::completions))
-            .route("/chat", post(handlers::assistant::typed_chat))
-    )
-    .route_layer(axum::Extension(
-        crate::services::billing::route_inventory::BillingRoutePolicy::Metered(
-            crate::services::billing::BillingIngress::Proxy,
-        ),
-    ));
+    // Keep the metered NyxAgent and Direct routes under the human session boundary.
+    let assistant_proxy_routes =
+        assistant_direct_billing_routes!(register_billing_routes, Router::new()).route_layer(
+            axum::Extension(
+                crate::services::billing::route_inventory::BillingRoutePolicy::Metered(
+                    crate::services::billing::BillingIngress::Proxy,
+                ),
+            ),
+        );
     let assistant_routes = Router::new()
         .route(
             "/nyxagent/sandboxes",
@@ -3492,6 +3480,25 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
                 .layer(axum::extract::DefaultBodyLimit::max(68 * 1024)),
         )
         .route(
+            "/nyxagent/workspaces/proposals/pending",
+            get(handlers::assistant_workspaces::pending),
+        )
+        .route(
+            "/nyxagent/workspaces/proposals/{id}/create",
+            post(handlers::assistant_workspaces::create_proposal)
+                .layer(axum::extract::DefaultBodyLimit::max(4096)),
+        )
+        .route(
+            "/nyxagent/workspaces/proposals/{id}/resume",
+            post(handlers::assistant_workspaces::resume_proposal)
+                .layer(axum::extract::DefaultBodyLimit::max(4096)),
+        )
+        .route(
+            "/nyxagent/workspaces/proposals/{id}/stop",
+            post(handlers::assistant_workspaces::stop_proposal)
+                .layer(axum::extract::DefaultBodyLimit::max(4096)),
+        )
+        .route(
             "/nyxagent/workspaces/events",
             get(handlers::assistant_workspaces::events),
         )
@@ -3692,7 +3699,6 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
             get(handlers::assistant_nyxagent::attachment)
                 .delete(handlers::assistant_uploads::remove),
         )
-        .route("/wire-logs/{id}", get(handlers::assistant::get_wire_log))
         .route(
             "/readiness",
             get(handlers::assistant_readiness::get_readiness),

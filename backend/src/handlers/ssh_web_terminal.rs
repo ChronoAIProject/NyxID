@@ -594,8 +594,8 @@ async fn handle_node_web_terminal(
 
     // Telemetry: ssh.tunnel_opened with mode="terminal" for the web
     // terminal path (`/ssh/{id}/terminal`).
-    emit_event(
-        state.telemetry.as_deref(),
+    crate::telemetry::observe_and_emit(
+        &state,
         &user_id,
         api_key_id.as_deref(),
         &tele,

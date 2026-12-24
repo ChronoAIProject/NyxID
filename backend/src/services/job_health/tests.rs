@@ -161,7 +161,12 @@ async fn metrics_export_all_fixed_series_and_retain_failures_across_scrapes() {
     let jobs = Arc::new(Jobs::new(&config));
     let runtime = Runtime::default();
     let initial = scrape_samples(&jobs, &runtime).await;
-    assert_eq!(initial.len(), 58 + 20 * 20 + 2 * 16 + 2 + 8 * (14 + 16));
+    // Job/drain series, assistant histograms, analytics gauge and stages,
+    // product HTTP outcomes, and server milestones.
+    assert_eq!(
+        initial.len(),
+        58 + 20 * 20 + 1 + 24 + 17 * 7 + 17 + 2 * 16 + 2 + 8 * (14 + 16)
+    );
     assert_eq!(initial["nyxid_draining"], 0.0);
     for job in [
         "turn_sweep",
@@ -308,16 +313,16 @@ async fn metrics_initialize_all_jobs_and_states_and_reset_on_restart() {
             .lines()
             .filter(|line| line.starts_with("# HELP "))
             .count(),
-        28
+        32
     );
     let types: Vec<_> = initial
         .lines()
         .filter(|line| line.starts_with("# TYPE "))
         .collect();
-    assert_eq!(types.len(), 28);
+    assert_eq!(types.len(), 32);
     assert_eq!(
         types.iter().filter(|line| line.ends_with(" gauge")).count(),
-        9
+        10
     );
     for family in ["refusals_total", "exhausted_total", "wait_seconds_total"] {
         let name = format!("nyxid_assistant_capacity_{family}");
@@ -340,6 +345,12 @@ async fn metrics_initialize_all_jobs_and_states_and_reset_on_restart() {
                 assert!(
                     if identity.starts_with("nyxid_assistant_phase_") {
                         matches!(name, "phase" | "le")
+                    } else if identity.starts_with("nyxid_analytics_pipeline_total") {
+                        matches!(name, "stream" | "stage")
+                    } else if identity.starts_with("nyxid_product_http_operations_total") {
+                        matches!(name, "operation" | "outcome")
+                    } else if identity.starts_with("nyxid_product_milestones_total") {
+                        name == "milestone"
                     } else if identity
                         .starts_with("nyxid_mongodb_connection_checkout_duration_seconds_")
                     {
@@ -354,6 +365,7 @@ async fn metrics_initialize_all_jobs_and_states_and_reset_on_restart() {
             assert!(matches!(
                 identity,
                 "nyxid_draining"
+                    | "nyxid_analytics_enabled"
                     | "nyxid_mongodb_connections_in_use"
                     | "nyxid_mongodb_connection_checkout_failures_total"
             ));
@@ -364,7 +376,7 @@ async fn metrics_initialize_all_jobs_and_states_and_reset_on_restart() {
             .lines()
             .filter(|line| !line.starts_with('#'))
             .count(),
-        58 + 20 * 20 + 2 * 16 + 2 + 8 * (14 + 16)
+        58 + 20 * 20 + 1 + 24 + 17 * 7 + 17 + 2 * 16 + 2 + 8 * (14 + 16)
     );
     assert_eq!(sample(&initial, "nyxid_draining"), 0.0);
     for (job, status) in jobs.snapshot() {

@@ -115,24 +115,13 @@ const SERVICE_MONITORING_FLAG: FeatureFlagDef = FeatureFlagDef {
     default_enabled: false,
 };
 
-/// Operator gate for the Aevatar chat wire-log diagnostic. Off by default and
-/// toggled at runtime (platform-global, org cohort, or per user) so enabling a
-/// browser-side capture of raw assistant payloads never needs a redeploy.
-pub const AEVATAR_CHAT_WIRE_LOG_FLAG_KEY: &str = "experimental:aevatar-chat-wire-log";
-
-const AEVATAR_CHAT_WIRE_LOG_FLAG: FeatureFlagDef = FeatureFlagDef {
-    key: AEVATAR_CHAT_WIRE_LOG_FLAG_KEY,
-    description: "Exposes the Aevatar chat wire-log diagnostic (per-browser capture).",
-    default_enabled: false,
-};
-
 /// Operator-selected engine for the human assistant surface. The backend
 /// direct routes enforce this independently of the frontend selection.
 pub const DIRECT_CHAT_ENGINE_FLAG_KEY: &str = "experimental:direct-chat-engine";
 
 const DIRECT_CHAT_ENGINE_FLAG: FeatureFlagDef = FeatureFlagDef {
     key: DIRECT_CHAT_ENGINE_FLAG_KEY,
-    description: "Selects direct Chrono-LLM instead of Aevatar for assistant chat.",
+    description: "Enables Direct Chat through Chrono-LLM.",
     default_enabled: false,
 };
 
@@ -261,7 +250,7 @@ const ASSISTANT_CMA_SANDBOXES_FLAG: FeatureFlagDef = FeatureFlagDef {
 pub const NYXAGENT_ENGINE_FLAG_KEY: &str = "assistant:nyxagent-engine";
 const NYXAGENT_ENGINE_FLAG: FeatureFlagDef = FeatureFlagDef {
     key: NYXAGENT_ENGINE_FLAG_KEY,
-    description: "Routes assistant chat through NyxAgent (catalog slug llm-nyx) instead of Aevatar.",
+    description: "Routes assistant chat through NyxAgent (catalog slug llm-nyx).",
     default_enabled: true,
 };
 
@@ -714,7 +703,6 @@ pub const FEATURE_FLAGS: &[FeatureFlagDef] = &[
         description: "Platform model catalog; activation requires complete model execution and billing readiness.",
         default_enabled: false,
     },
-    AEVATAR_CHAT_WIRE_LOG_FLAG,
     DIRECT_CHAT_ENGINE_FLAG,
     NYXBOT_GATEWAY_FLAG_DEFS[0],
     NYXBOT_GATEWAY_FLAG_DEFS[1],
@@ -811,7 +799,6 @@ pub const FEATURE_FLAGS: &[FeatureFlagDef] = &[
         description: "Platform model catalog; activation requires complete model execution and billing readiness.",
         default_enabled: false,
     },
-    AEVATAR_CHAT_WIRE_LOG_FLAG,
     DIRECT_CHAT_ENGINE_FLAG,
     NYXBOT_GATEWAY_FLAG_DEFS[0],
     NYXBOT_GATEWAY_FLAG_DEFS[1],
@@ -1524,7 +1511,6 @@ pub(crate) async fn personal_batch(
     owners: &[&str],
     keys: &[&str],
 ) -> AppResult<HashSet<String>> {
-    use crate::models::org_membership::{self, OrgMembership};
     let definitions = keys
         .iter()
         .map(|k| {
@@ -1533,6 +1519,24 @@ pub(crate) async fn personal_batch(
                 .ok_or_else(|| AppError::Internal("Unknown built-in flag".into()))
         })
         .collect::<AppResult<Vec<_>>>()?;
+    Ok(personal_page(db, owners, &definitions)
+        .await?
+        .into_iter()
+        .filter_map(|(id, enabled)| (enabled.len() == keys.len()).then_some(id))
+        .collect())
+}
+
+/// Read memberships and relevant overrides once for a bounded page of people.
+pub(crate) async fn personal_page(
+    db: &mongodb::Database,
+    owners: &[&str],
+    definitions: &[(&str, bool, Option<&str>)],
+) -> AppResult<HashMap<String, Vec<String>>> {
+    use crate::models::org_membership::{self, OrgMembership};
+    if owners.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let keys: Vec<_> = definitions.iter().map(|d| d.0).collect();
     let memberships: Vec<OrgMembership> = db
         .collection(org_membership::COLLECTION_NAME)
         .find(doc! {"member_user_id":{"$in":owners},"revoked_at":null})
@@ -1548,30 +1552,32 @@ pub(crate) async fn personal_batch(
             .or_default()
             .push((m.org_user_id, m.role));
     }
+    let mut filter = doc! {
+        "org_user_id":{"$in":scopes},"flag_key":{"$in":with_followed(&keys)},
+        "$or":[{"target_kind":{"$ne":"user"}},{"target_key":{"$in":owners}}]
+    };
+    if definitions.iter().all(|d| d.2.is_none()) {
+        filter.insert("definition_id", bson::Bson::Null);
+    }
     let rows: Vec<FeatureFlagOverride> = db
         .collection(COLLECTION_NAME)
-        .find(doc! {
-            "org_user_id":{"$in":scopes},"definition_id":null,"flag_key":{"$in":with_followed(keys)},
-            "$or":[{"target_kind":{"$ne":"user"}},{"target_key":{"$in":owners}}]
-        })
+        .find(filter)
         .await?
         .try_collect()
         .await?;
     let (org, platform): (Vec<_>, Vec<_>) = rows.into_iter().partition(|r| r.org_user_id.is_some());
     Ok(owners
         .iter()
-        .filter(|&&id| {
-            resolve_personal_definitions(
+        .map(|&id| {
+            let enabled = resolve_personal_definitions(
                 definitions.iter().copied(),
                 &platform,
                 &org,
                 roles.get(id).map_or(&[], Vec::as_slice),
                 id,
-            )
-            .len()
-                == keys.len()
+            );
+            (id.to_owned(), enabled)
         })
-        .map(|&id| id.to_owned())
         .collect())
 }
 
@@ -1744,25 +1750,6 @@ pub async fn billing_recipient_rollout_enabled(
         resolve_personal_features(db, &recipient.id).await?
     };
     Ok(enabled.iter().any(|key| key == BILLING_FLAG_KEY))
-}
-
-/// Whether the Aevatar chat wire-log diagnostic is enabled for the acting user.
-///
-/// Assistant chat is a **personal** surface, so this resolves through the same
-/// specificity chain as `/users/me`: default, global, matching org scopes,
-/// and finally a personal per-user override.
-///
-/// Callers gate a diagnostic that exposes raw upstream payloads to the
-/// browser, so a resolution error must be treated as disabled — never as
-/// enabled.
-pub async fn aevatar_chat_wire_log_enabled(
-    db: &mongodb::Database,
-    user_id: &str,
-) -> AppResult<bool> {
-    Ok(resolve_personal_features(db, user_id)
-        .await?
-        .iter()
-        .any(|key| key == AEVATAR_CHAT_WIRE_LOG_FLAG_KEY))
 }
 
 /// Whether a personal-surface flag is on for a person: default, global,
@@ -2091,12 +2078,28 @@ pub async fn search_rollout_targets(
     search: Option<&str>,
     limit: u32,
 ) -> AppResult<Vec<RolloutTargetDisplay>> {
+    search_accounts(db, kind, search, limit.clamp(1, 20), None, None).await
+}
+
+pub(crate) async fn search_accounts(
+    db: &mongodb::Database,
+    kind: &str,
+    search: Option<&str>,
+    limit: u32,
+    after: Option<&str>,
+    only_id: Option<&str>,
+) -> AppResult<Vec<RolloutTargetDisplay>> {
     let mut filter = match kind {
         "person" => doc! { "user_type": { "$ne": "org" } },
         "org" => doc! { "user_type": "org" },
         _ => return Err(AppError::BadRequest("kind must be person or org".into())),
     };
     filter.insert("is_active", true);
+    if let Some(id) = only_id {
+        filter.insert("_id", id);
+    } else if let Some(cursor) = after {
+        filter.insert("_id", doc! {"$gt": cursor});
+    }
     if let Some(search) = search.map(str::trim).filter(|value| !value.is_empty()) {
         if search.len() > 128 {
             return Err(AppError::BadRequest("search is too long".into()));
@@ -2105,6 +2108,7 @@ pub async fn search_rollout_targets(
         filter.insert(
             "$or",
             vec![
+                doc! { "_id": search },
                 doc! { "email": { "$regex": &pattern, "$options": "i" } },
                 doc! { "display_name": { "$regex": &pattern, "$options": "i" } },
                 doc! { "slug": { "$regex": &pattern, "$options": "i" } },
@@ -2116,7 +2120,7 @@ pub async fn search_rollout_targets(
         .find(filter)
         .projection(doc! { "_id": 1, "email": 1, "display_name": 1, "slug": 1 })
         .sort(doc! { "_id": 1 })
-        .limit(i64::from(limit.clamp(1, 20)))
+        .limit(i64::from(limit))
         .await?
         .try_collect()
         .await?;
@@ -4353,7 +4357,6 @@ mod tests {
                 "services:monitoring",
                 "diagnostics:crash-reports",
                 "inference:platform-models",
-                "experimental:aevatar-chat-wire-log",
                 "experimental:direct-chat-engine",
                 "nyxbot:gateway-lark",
                 "nyxbot:gateway-feishu",
@@ -4389,21 +4392,11 @@ mod tests {
                 .default_enabled,
             "CMA Sandbox surfaces must default to off"
         );
-        assert_eq!(
-            AEVATAR_CHAT_WIRE_LOG_FLAG_KEY,
-            "experimental:aevatar-chat-wire-log"
-        );
         assert!(
             !find_flag(ASSISTANT_VOICE_FLAG_KEY)
                 .expect("voice flag is registered")
                 .default_enabled,
             "voice must default to off"
-        );
-        assert!(
-            !find_flag(AEVATAR_CHAT_WIRE_LOG_FLAG_KEY)
-                .expect("wire-log flag is registered")
-                .default_enabled,
-            "the wire-log diagnostic must default to off"
         );
     }
 

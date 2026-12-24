@@ -2,7 +2,7 @@
  * NyxID's own auth rejections carry a NUMERIC `error_code` from
  * `nyxid-core/src/errors/mod.rs`: 1001 `unauthorized`, 2000
  * `authentication_failed`, 2001 `token_expired`, 2002 `mfa_required`.
- * Aevatar's rejections never carry that field, so its presence is the
+ * Use the numeric code as the
  * discriminator between "your NyxID session is dead" and "the chat backend
  * rejected the identity NyxID sent".
  *
@@ -26,8 +26,7 @@ export const ASSISTANT_SESSION_EXPIRED_MESSAGE =
 
 /**
  * Copy for a 401 the chat backend raised. Deliberately does NOT tell the user
- * to reconnect anything: this is platform configuration on the `aevatar`
- * service row, which no end user can reach.
+ * to reconnect anything. Platform administrators manage the upstream credentials.
  */
 export const ASSISTANT_UPSTREAM_AUTH_MESSAGE =
   "The chat backend rejected NyxID's credentials. Your NyxID session is unaffected; this needs a platform admin.";
@@ -68,7 +67,7 @@ export class AssistantConversationNotFoundError extends Error {
 }
 
 /**
- * Aevatar answered with a body that does not match any contract shape we
+ * The service answered with a body that does not match any contract shape we
  * accept. Distinct from a transport failure on purpose: a transient blip may
  * fall back to a cached transcript, but a contract break must never be
  * laundered into "this chat has no messages" — that is exactly how the

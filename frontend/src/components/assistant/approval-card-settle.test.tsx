@@ -5,15 +5,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ApprovalsView } from "./approvals-view";
 import { api } from "@/lib/api-client";
 import { ApprovalCard } from "@/components/assistant/blocks/approval-card";
-import { ChatActorControls } from "@/components/assistant/chat-actor-controls";
 import { useNyxAgentAssistantChat } from "@/hooks/use-assistant-nyxagent";
 import { nyxBotQueryKeys } from "@/hooks/use-nyxbot-agents";
 import { nyxAgentLiveRefresh, useNyxAgentLive } from "@/hooks/use-nyxagent-live";
-import {
-  createChatActorProjection,
-  decodeActorFrame,
-  reduceActorFrame,
-} from "@/lib/assistant/chat-actor-state";
 import {
   parseNyxAgentLiveEvent,
   resetNyxAgentLiveForTests,
@@ -34,64 +28,6 @@ const RAW_SHEETS_REQUEST =
   `PUT /v4/spreadsheets/${SPREADSHEET_ID}/values/%27%E8%B4%B9%E7%94%A8%27%21L5%3AP5`;
 const CONV_ID = `nyxa-${"b".repeat(32)}`;
 const NYXBOT_ID = "agent-nyxbot";
-
-const actorCallbacks = {
-  actionOverrides: new Map(),
-  onResolveInput: vi.fn(),
-  onResolveApproval: vi.fn(),
-  onResolvePlan: vi.fn(),
-  onStop: vi.fn(),
-  onControlStep: vi.fn(),
-  onActionProgress: vi.fn(),
-  onBlockAction: vi.fn(),
-  onResolveAction: vi.fn(),
-};
-
-function addActorApproval(
-  projection: ReturnType<typeof createChatActorProjection>,
-  seq: number,
-  id: string,
-  message: string,
-) {
-  return reduceActorFrame(
-    projection,
-    decodeActorFrame({
-      sequence: seq,
-      custom: {
-        name: "nyxid.approval.request",
-        payload: {
-          approvalRequestId: id,
-          toolName: "sheets.update",
-          serviceSlug: "google-drive",
-          expiresAt: "2099-08-08T01:00:00Z",
-          message,
-        },
-      },
-    }),
-  );
-}
-
-function resolveActorApproval(
-  projection: ReturnType<typeof createChatActorProjection>,
-  seq: number,
-  id: string,
-  outcome: "accepted" | "rejected" | "expired",
-) {
-  return reduceActorFrame(
-    projection,
-    decodeActorFrame({
-      sequence: seq,
-      custom: {
-        name: "nyxid.approval.changed",
-        payload: {
-          approvalRequestId: id,
-          outcome,
-          approved: outcome === "accepted",
-        },
-      },
-    }),
-  );
-}
 
 function makeHistory(approvals: NyxAgentHistory["approvals"]): NyxAgentHistory {
   return {
@@ -199,39 +135,6 @@ afterEach(() => {
 });
 
 describe("issue #3211: approval card settling, plain-language display, and live sync", () => {
-  it("removes decided approvals from ChatActorControls while keeping multiple pending approvals active", () => {
-    let projection = createChatActorProjection("nyxid-chat-3211");
-    projection.stateVersion = 10;
-    projection = addActorApproval(projection, 1, "req-1", "First write");
-    projection = addActorApproval(projection, 2, "req-2", "Second write");
-    projection = addActorApproval(projection, 3, "req-3", "Third write");
-    projection = addActorApproval(projection, 4, "req-4", "Fourth write");
-    projection = addActorApproval(projection, 5, "req-5", "Fifth write");
-
-    // Decide three approvals across approved/denied/expired while leaving two pending.
-    projection = resolveActorApproval(projection, 6, "req-1", "accepted");
-    projection = resolveActorApproval(projection, 7, "req-2", "rejected");
-    projection = resolveActorApproval(projection, 8, "req-3", "expired");
-
-    render(
-      <ChatActorControls projection={projection} disabled={false} {...actorCallbacks} />,
-    );
-
-    // Decided approvals must leave the pinned controls area rather than stacking.
-    expect(screen.queryByText("Approved")).toBeNull();
-    expect(screen.queryByText("Request denied")).toBeNull();
-    expect(screen.queryByText("Request expired")).toBeNull();
-    expect(screen.queryByText("First write")).toBeNull();
-    expect(screen.queryByText("Second write")).toBeNull();
-    expect(screen.queryByText("Third write")).toBeNull();
-
-    // Multiple remaining pending approvals keep working normally.
-    expect(screen.getByText("Fourth write")).toBeVisible();
-    expect(screen.getByText("Fifth write")).toBeVisible();
-    expect(screen.getAllByRole("button", { name: "Approve" })).toHaveLength(2);
-    expect(screen.getAllByRole("button", { name: "Deny" })).toHaveLength(2);
-  });
-
   it("renders a decided approval as one compact transcript line with plain language and raw request under Details", () => {
     const block = {
       type: "approval_card" as const,

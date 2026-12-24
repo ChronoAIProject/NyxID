@@ -118,7 +118,7 @@ export function FlagBrowserControls({
 }
 
 /** A native select dressed as the outline "Filters" control. */
-function FilterSelect({
+export function FilterSelect({
   icon,
   label,
   value,

@@ -4,7 +4,7 @@ import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 
 const ASSISTANT_DIR = path.dirname(fileURLToPath(import.meta.url));
-const FORBIDDEN_MARKERS = ["}/stream", "}/approve", "}/stop"] as const;
+const FORBIDDEN_MARKERS = ["/assistant/chat", "/assistant/completions", "/assistant/conversations", "/assistant/wire-logs", "}/stream", "}/approve", "}/stop"] as const;
 
 function assistantRuntimeFiles(root: string): string[] {
   const entries = readdirSync(root).sort();
@@ -28,8 +28,9 @@ describe("assistant canonical command guard", () => {
     const offenders = assistantRuntimeFiles(ASSISTANT_DIR).flatMap((file) => {
       const source = readFileSync(file, "utf8");
       return FORBIDDEN_MARKERS.filter((marker) => {
-        // NyxAgent owns a distinct, durable Stop resource; Aevatar commands
-        // still use the canonical typed /chat endpoint.
+        if (marker.startsWith("/assistant/")) {
+          return new RegExp(marker + "(?![a-zA-Z0-9_-])").test(source);
+        }
         if (path.basename(file) === "nyxagent-transport.ts" && marker === "}/stop") {
           expect(source).toContain('const ROOT = "/assistant/nyxagent"');
           return false;

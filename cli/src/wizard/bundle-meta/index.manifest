@@ -26,7 +26,6 @@ frontend/src/components/platform-icon.tsx
 frontend/src/components/service-accounts/service-account-scope-picker.tsx
 frontend/src/components/service-icon.tsx
 frontend/src/components/service-icons/_shared.tsx
-frontend/src/components/service-icons/aevatar.tsx
 frontend/src/components/service-icons/api-airtable.tsx
 frontend/src/components/service-icons/api-asana.tsx
 frontend/src/components/service-icons/api-attio.tsx
@@ -192,11 +191,11 @@ frontend/src/lib/telemetry.ts
 frontend/src/lib/theme-colors.ts
 frontend/src/lib/typography.ts
 frontend/src/lib/utils.ts
+frontend/src/lib/web-pageview-session.ts
 frontend/src/lib/zod-csp.ts
 frontend/src/pages/cli-pair/reserve-action.ts
 frontend/src/schemas/api-keys.ts
 frontend/src/schemas/assistant-pins.ts
-frontend/src/schemas/assistant-wire-log.ts
 frontend/src/schemas/billing-metrics.ts
 frontend/src/schemas/cli-wizard.ts
 frontend/src/schemas/http-url.ts
@@ -207,7 +206,6 @@ frontend/src/schemas/service-accounts.ts
 frontend/src/stores/assistant-context-store.ts
 frontend/src/stores/assistant-draft-store.ts
 frontend/src/stores/assistant-pins-store.ts
-frontend/src/stores/assistant-wire-log-store.ts
 frontend/src/stores/auth-store.ts
 frontend/src/stores/consent-store.ts
 frontend/src/stores/credits-denial-store.ts

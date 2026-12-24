@@ -678,8 +678,8 @@ async fn handle_ssh_socket(
     .await;
 
     // Telemetry: ssh.tunnel_opened (direct path).
-    emit_event(
-        state.telemetry.as_deref(),
+    crate::telemetry::observe_and_emit(
+        &state,
         &user_id,
         auth_user.api_key_id.as_deref(),
         &tele,
@@ -1082,8 +1082,8 @@ async fn handle_node_ssh_socket(
     .await;
 
     // Telemetry: ssh.tunnel_opened (node path).
-    emit_event(
-        state.telemetry.as_deref(),
+    crate::telemetry::observe_and_emit(
+        &state,
         &user_id,
         api_key_id.as_deref(),
         &tele,

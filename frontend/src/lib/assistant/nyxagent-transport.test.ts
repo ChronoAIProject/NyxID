@@ -1095,7 +1095,7 @@ describe("NyxAgent server-backed transport", () => {
 });
 
 describe("engine routing", () => {
-  it("prefers NyxAgent, then Direct, then actor and preserves existing engines", () => {
+  it("uses enabled engines without falling back to retired chat", () => {
     expect(
       assistantChatSurface({
         nyxagentEnabled: true,
@@ -1116,7 +1116,7 @@ describe("engine routing", () => {
         directEnabled: false,
         drafting: true,
       }),
-    ).toBe("actor");
+    ).toBe("unavailable");
     for (const selectedConversationId of ["nyxid-chat-old", "chatc-old"]) {
       expect(
         assistantChatSurface({
@@ -1125,7 +1125,7 @@ describe("engine routing", () => {
           drafting: false,
           selectedConversationId,
         }),
-      ).toBe("actor");
+      ).toBe("unavailable");
     }
     expect(
       assistantChatSurface({

@@ -1,0 +1,886 @@
+//! One persisted job per explicit Create. A worker owns one bounded step at
+//! a time. Earlier approvals have neither a job nor a way to acquire one.
+use super::{schema::Kind, *};
+use crate::{
+    models::workspace_proposal::{COLLECTION_NAME, Creation, Proposal, Step},
+    services::{
+        assistant_continuation::canonical_digest, assistant_team_service, transaction_service,
+    },
+};
+use mongodb::{ClientSession, options::ReturnDocument};
+use std::time::Duration;
+
+mod local;
+use super::super::operations::provision;
+pub(crate) use local::Specialist;
+
+const LEASE: i64 = 120;
+const WAIT: &str = "publishing";
+
+fn step_key(head: &Proposal, nonce: &str, kind: &str, index: Option<i32>) -> String {
+    let digest = canonical_digest(&json!([
+        head.id,
+        head.generation,
+        head.digest,
+        nonce,
+        kind,
+        index
+    ]));
+    Uuid::parse_str(&digest[..32])
+        .expect("canonical hex digest")
+        .to_string()
+}
+
+pub(super) fn prepare(head: &Proposal, plan: &Plan, person: Person, start_goal: bool) -> Creation {
+    // An owner or observer with a copy of the review cannot pre-mark an
+    // existing resource as the result of a future, still unapproved job.
+    steps_for(head, plan, person, start_goal, Uuid::new_v4().to_string())
+}
+
+fn steps_for(
+    head: &Proposal,
+    plan: &Plan,
+    person: Person,
+    start_goal: bool,
+    nonce: String,
+) -> Creation {
+    let mut steps = Vec::new();
+    let mut add = |kind: &str, index: Option<i32>| {
+        steps.push(Step {
+            kind: kind.into(),
+            index,
+            key: step_key(head, &nonce, kind, index),
+            attempted_at: None,
+            revision: None,
+            result: None,
+            reason: None,
+        })
+    };
+    add("workspace", None);
+    if plan.agents.iter().any(|a| a.kind != Kind::Connected) {
+        add("connection", None);
+    }
+    for (i, a) in plan.agents.iter().enumerate() {
+        if a.kind != Kind::Connected {
+            add("agent", Some(i as i32));
+        }
+    }
+    for kind in ["consent", "share"] {
+        for (i, a) in plan.agents.iter().enumerate() {
+            if a.kind != Kind::Connected {
+                add(kind, Some(i as i32));
+            }
+        }
+    }
+    if plan.agents.iter().any(|a| a.kind == Kind::Connected) {
+        add("runtime", None);
+        add("connect_runtime", None);
+        for (i, a) in plan.agents.iter().enumerate() {
+            if a.kind == Kind::Connected {
+                add("register", Some(i as i32));
+                add("bind", Some(i as i32));
+            }
+        }
+    }
+    for i in 0..plan.departments.len() {
+        add("department", Some(i as i32));
+    }
+    add("coordinator", None);
+    add("limits", None);
+    if start_goal {
+        add("goal", None);
+    }
+    Creation {
+        nonce,
+        session_id: person.sid.to_string(),
+        start_goal,
+        steps,
+        epoch: 0,
+        due_at: bson::DateTime::now(),
+        paused: false,
+        complete: false,
+        stopped: false,
+        notified: false,
+    }
+}
+
+pub(in crate::services::assistant_workspaces) fn result<'a>(
+    run: &'a Creation,
+    kind: &str,
+    index: Option<i32>,
+) -> Option<&'a str> {
+    run.steps
+        .iter()
+        .find(|s| s.kind == kind && s.index == index)?
+        .result
+        .as_deref()
+}
+
+pub(in crate::services::assistant_workspaces) fn remote(
+    run: &Creation,
+    index: usize,
+) -> Option<&str> {
+    let i = Some(index as i32);
+    result(run, "share", i).or_else(|| result(run, "bind", i))
+}
+
+pub(in crate::services::assistant_workspaces) fn dependencies(plan: &Plan, s: &Step) -> Vec<usize> {
+    let refs = match s.kind.as_str() {
+        "department" => {
+            let d = &plan.departments[s.index.unwrap() as usize];
+            std::iter::once(&d.lead)
+                .chain(&d.agents)
+                .collect::<Vec<_>>()
+        }
+        "coordinator" => vec![&plan.coordinator],
+        "goal" => return (0..plan.agents.len()).collect(),
+        _ => return s.index.map(|i| i as usize).into_iter().collect(),
+    };
+    plan.agents
+        .iter()
+        .enumerate()
+        .filter_map(|(i, a)| refs.contains(&&a.reference).then_some(i))
+        .collect()
+}
+
+fn runnable(plan: &Plan, run: &Creation, s: &Step) -> bool {
+    if s.kind == "workspace" {
+        return true;
+    }
+    if result(run, "workspace", None).is_none() {
+        return false;
+    }
+    match s.kind.as_str() {
+        "agent" => result(run, "connection", None).is_some(),
+        "consent" => result(run, "agent", s.index).is_some(),
+        "share" => result(run, "consent", s.index).is_some(),
+        "connect_runtime" => result(run, "runtime", None).is_some(),
+        "register" => result(run, "connect_runtime", None).is_some(),
+        "bind" => result(run, "register", s.index).is_some(),
+        "department" | "coordinator" => dependencies(plan, s)
+            .iter()
+            .all(|i| remote(run, *i).is_some()),
+        "goal" => run
+            .steps
+            .iter()
+            .all(|other| other.kind == "goal" || other.result.is_some()),
+        _ => true,
+    }
+}
+
+pub(super) fn status(run: &Creation) -> &'static str {
+    if run.stopped {
+        "stopped"
+    } else if run.complete {
+        "complete"
+    } else if run.paused {
+        "paused"
+    } else {
+        "running"
+    }
+}
+
+pub(super) fn progress(row: &Proposal) -> Value {
+    let Some(run) = &row.creation else {
+        return Value::Null;
+    };
+    let steps: Vec<_> = run
+        .steps
+        .iter()
+        .map(|s| {
+            let status = if s.result.is_some() {
+                "done"
+            } else if s.reason.as_deref() == Some(WAIT) {
+                "running"
+            } else if s.reason.is_some() {
+                "blocked"
+            } else {
+                "pending"
+            };
+            json!({"kind":s.kind,"index":s.index,"status":status,"reason":s.reason})
+        })
+        .collect();
+    json!({"start_goal":run.start_goal,"workspace_id":result(run,"workspace",None),
+        "status":status(run),"steps":steps})
+}
+
+pub(super) async fn pending(db: &Database, owner: &str) -> Result<Value> {
+    let rows: Vec<_> = db
+        .collection::<Proposal>(COLLECTION_NAME)
+        .find(doc! {"user_id":owner,"phase":"head","creation.complete":false})
+        .sort(doc! {"created_at":-1,"_id":-1})
+        .limit(store::MAX_LIST)
+        .await?
+        .try_collect()
+        .await?;
+    let proposals: Vec<_> = rows
+        .iter()
+        .map(|r| {
+            let mut card = store::reference(r);
+            card["progress"] = progress(r);
+            card
+        })
+        .collect();
+    Ok(json!({"proposals":proposals}))
+}
+
+fn identity(head: &Proposal) -> Document {
+    doc! {"_id":&head.id,"phase":"head","user_id":&head.user_id,"generation":head.generation,"digest":&head.digest,
+    "approved_at":{"$type":"date"},"creation.complete":false}
+}
+
+async fn authorize(state: &AppState, person: Person) -> Result<()> {
+    Actor::Human(person).check(state, true).await?;
+    security_readiness_service::require_serving(&state.db, CREATE_READY).await?;
+    Ok(())
+}
+
+async fn job(state: &AppState, person: Person, id: &str, request: &JobRequest) -> Result<Proposal> {
+    authorize(state, person).await?;
+    let head = store::current(&state.db, &person.user.to_string(), id).await?;
+    if head.digest != request.digest || head.generation != request.version {
+        return Err(Error::Changed);
+    }
+    Ok(head)
+}
+
+pub(super) async fn stop(
+    state: &AppState,
+    person: Person,
+    id: &str,
+    request: JobRequest,
+) -> Result<()> {
+    let head = job(state, person, id, &request).await?;
+    let run = head.creation.as_ref().ok_or(Error::Conflict)?;
+    if run.stopped {
+        return Ok(());
+    }
+    if run.complete {
+        return Err(Error::Conflict);
+    }
+    let db = &state.db;
+    // Read the latest receipts inside every transaction attempt. Stopping
+    // races both a new claimant and the currently leased worker.
+    transaction_service::run_db_only(db, &(db, &head, person), |tx, &(db, head, person)| {
+        Box::pin(async move {
+            let actor = Actor::Human(person);
+            store::recheck(tx, db, &head.user_id, actor).await?;
+            let rows = db.collection::<Proposal>(COLLECTION_NAME);
+            let Some(current) = rows.find_one(identity(head)).session(&mut *tx).await? else {
+                return Err(invalid());
+            };
+            let mut run = current.creation.clone().ok_or_else(invalid)?;
+            run.epoch += 1;
+            run.session_id.clear();
+            run.stopped = true;
+            run.complete = true;
+            run.paused = false;
+            for s in &mut run.steps {
+                if s.result.is_some() {
+                    continue;
+                }
+                if s.reason.as_deref() == Some(WAIT) {
+                    s.reason = None;
+                } else if s.attempted_at.is_some()
+                    && !local_step(s)
+                    && matches!(s.reason.as_deref(), None | Some("unavailable"))
+                {
+                    // An already dispatched request may still reach the receiver.
+                    s.reason = Some("unknown".into());
+                }
+            }
+            let expiry = expire_version(db, tx, &current).await?;
+            if !run.notified {
+                notify(db, tx, &current, &run, false).await?;
+                run.notified = true;
+            }
+            let job = bson::to_bson(&run).map_err(|_| invalid())?;
+            let change = doc! {"$set":{"creation":job,"expires_at":expiry}};
+            if rows
+                .update_one(identity(&current), change)
+                .session(&mut *tx)
+                .await?
+                .matched_count
+                != 1
+            {
+                return Err(invalid());
+            }
+            store::audit(tx, db, actor, &current, "workspace_creation_stopped").await
+        })
+    })
+    .await
+    .map_err(|e| match e {
+        AppError::Conflict(_) => Error::Conflict,
+        other => other.into(),
+    })?;
+    Ok(())
+}
+
+pub(super) async fn resume(
+    state: &AppState,
+    person: Person,
+    id: &str,
+    r: JobRequest,
+) -> Result<()> {
+    let head = job(state, person, id, &r).await?;
+    let mut run = head.creation.clone().ok_or(Error::Conflict)?;
+    if !run.paused || run.complete {
+        return Err(Error::Conflict);
+    }
+    let (_, payload) = store::open(state, &head, head.generation).await?;
+    let plan: Plan = serde_json::from_value(payload["plan"].clone()).map_err(|_| Error::Changed)?;
+    if !run.steps.iter().any(|s| {
+        s.result.is_none()
+            && !matches!(s.reason.as_deref(), Some("changed" | "unknown"))
+            && runnable(&plan, &run, s)
+    }) {
+        return Err(Error::Conflict);
+    }
+    let mut filter = identity(&head);
+    filter.extend(doc! {"creation.paused":true,"creation.epoch":run.epoch});
+    run.paused = false;
+    run.session_id = person.sid.to_string();
+    run.due_at = bson::DateTime::now();
+    run.epoch += 1;
+    for s in &mut run.steps {
+        if !matches!(s.reason.as_deref(), Some("changed" | "unknown")) {
+            s.reason = None;
+        }
+    }
+    let saved = state
+        .db
+        .collection::<Proposal>(COLLECTION_NAME)
+        .update_one(filter, doc! {"$set":{"creation":encode(&run)?}})
+        .await?;
+    if saved.modified_count != 1 {
+        return Err(Error::Conflict);
+    }
+    kick(state, id);
+    Ok(())
+}
+
+fn encode(value: &impl serde::Serialize) -> Result<bson::Bson> {
+    bson::to_bson(value).map_err(|_| Error::Unavailable)
+}
+
+fn later(secs: i64) -> bson::DateTime {
+    bson::DateTime::from_chrono(Utc::now() + chrono::Duration::seconds(secs))
+}
+
+fn due() -> Document {
+    doc! {"phase":"head","approved_at":{"$type":"date"},"creation.complete":false,"creation.paused":false,
+    "creation.due_at":{"$lte":bson::DateTime::now()}}
+}
+
+async fn sweep(state: &AppState) -> Result<()> {
+    // Use the paused / complete / due_at index. No readiness or claim
+    // traffic on an idle replica.
+    let candidate = state
+        .db
+        .collection::<Document>(COLLECTION_NAME)
+        .find_one(due())
+        .sort(doc! {"creation.due_at":1})
+        .projection(doc! {"_id":1})
+        .await?;
+    if let Some(row) = candidate {
+        security_readiness_service::require_serving(&state.db, CREATE_READY).await?;
+        if !state.shutdown.is_draining() {
+            let id = row.get_str("_id").map_err(|_| Error::Changed)?;
+            kick(state, id);
+        }
+    }
+    Ok(())
+}
+
+async fn claim(db: &Database, id: Option<&str>) -> Result<Option<Proposal>> {
+    let mut filter = due();
+    if let Some(id) = id {
+        filter.insert("_id", id);
+    }
+    Ok(db
+        .collection::<Proposal>(COLLECTION_NAME)
+        .find_one_and_update(
+            filter,
+            doc! {"$inc":{"creation.epoch":1_i64},"$set":{"creation.due_at":later(LEASE)}},
+        )
+        .sort(doc! {"creation.due_at":1})
+        .return_document(ReturnDocument::After)
+        .await?)
+}
+
+// Local writes and their receipts always commit together. A late worker
+// cannot leave grants or consent behind after the next epoch takes over.
+#[derive(Clone)]
+pub(crate) struct Ticket {
+    filter: Document,
+    observed: Option<String>,
+    attempted_at: Option<bson::DateTime>,
+    slot: usize,
+    person: Person,
+}
+impl Ticket {
+    fn new(head: &Proposal, run: &Creation, slot: usize, person: Person) -> Self {
+        let mut filter = identity(head);
+        filter.extend(doc!{"creation.epoch":run.epoch,"creation.paused":false,"creation.session_id":&run.session_id,
+            format!("creation.steps.{slot}.result"):null, format!("creation.steps.{slot}.key"):&run.steps[slot].key});
+        Self {
+            filter,
+            observed: None,
+            attempted_at: run.steps[slot].attempted_at,
+            slot,
+            person,
+        }
+    }
+    fn live(&self) -> Document {
+        let mut filter = self.filter.clone();
+        filter.insert("creation.due_at", doc! {"$gt":bson::DateTime::now()});
+        filter
+    }
+    // Final dispatch fence after receiver lookups and credential minting.
+    // A stopped or superseded lease cannot start another receiver write.
+    pub(in crate::services::assistant_workspaces) async fn check_dispatch(
+        &self,
+        state: &AppState,
+    ) -> Result<()> {
+        // Commit intent against the same document as Stop. An interrupted
+        // read-only preflight must not start the seven-day replay window.
+        self.update(
+            state,
+            doc! {
+                format!("creation.steps.{}.attempted_at",self.slot):
+                    self.attempted_at.unwrap_or_else(bson::DateTime::now)
+            },
+        )
+        .await
+    }
+    pub(crate) async fn commit(
+        &self,
+        db: &Database,
+        tx: &mut ClientSession,
+        id: &str,
+    ) -> AppResult<()> {
+        store::recheck(
+            tx,
+            db,
+            &self.person.user.to_string(),
+            Actor::Human(self.person),
+        )
+        .await?;
+        let update = doc! {"$set":{format!("creation.steps.{}.result",self.slot):id,
+        format!("creation.steps.{}.reason",self.slot):null}};
+        let write = db
+            .collection::<Proposal>(COLLECTION_NAME)
+            .update_one(self.live(), update)
+            .session(&mut *tx)
+            .await?;
+        if write.matched_count != 1 {
+            return Err(AppError::Conflict("Workspace creation changed".into()));
+        }
+        Ok(())
+    }
+}
+
+pub(in crate::services::assistant_workspaces) struct Work<'a> {
+    pub state: &'a AppState,
+    pub person: Person,
+    pub head: &'a Proposal,
+    pub payload: &'a Value,
+    pub plan: &'a Plan,
+    pub run: &'a Creation,
+}
+
+fn invalid() -> AppError {
+    AppError::Conflict("Workspace setup needs review".into())
+}
+
+impl Ticket {
+    pub(crate) fn check_agent(
+        &self,
+        agent: &crate::models::assistant_agent::AssistantAgent,
+    ) -> AppResult<()> {
+        if self.observed.as_ref() != Some(&inventory::authority(agent)) {
+            return Err(invalid());
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn actor(
+        &self,
+        state: &AppState,
+    ) -> AppResult<crate::services::audit_service::AuditActor> {
+        self.person.check(state).await?;
+        Ok(crate::services::audit_service::AuditActor {
+            user_id: self.person.user.to_string(),
+            ip_address: None,
+            user_agent: None,
+            api_key_id: None,
+            api_key_name: None,
+        })
+    }
+    pub(in crate::services::assistant_workspaces) async fn revision(
+        &self,
+        state: &AppState,
+        s: &Step,
+        rev: i64,
+    ) -> Result<()> {
+        if s.revision.is_some_and(|r| r != rev) {
+            return Err(Error::Changed);
+        }
+        self.update(
+            state,
+            doc! {format!("creation.steps.{}.revision",self.slot):rev},
+        )
+        .await
+    }
+    async fn update(&self, state: &AppState, set: Document) -> Result<()> {
+        let db = transaction_service::durable_database(&state.db);
+        let saved = db
+            .collection::<Proposal>(COLLECTION_NAME)
+            .update_one(self.live(), doc! {"$set":set})
+            .await?;
+        if saved.matched_count != 1 {
+            return Err(Error::Changed);
+        }
+        Ok(())
+    }
+}
+
+fn local_step(s: &Step) -> bool {
+    matches!(s.kind.as_str(), "agent" | "share" | "consent" | "limits")
+}
+
+async fn execute(w: &Work<'_>, slot: usize) -> Result<()> {
+    let s = &w.run.steps[slot];
+    let mut ticket = Ticket::new(w.head, w.run, slot, w.person);
+    let prefix = format!("creation.steps.{slot}");
+    let attempt = async {
+        Box::pin(authorize(w.state, w.person)).await?;
+        let dependencies = dependencies(w.plan, s);
+        ticket.observed = Box::pin(inventory::check_step(
+            w.state,
+            w.person,
+            w.plan,
+            &w.payload["resolved"],
+            w.run,
+            &dependencies,
+        ))
+        .await?;
+        let mut set = doc! {format!("{prefix}.reason"):null};
+        if local_step(s) && s.attempted_at.is_none() {
+            set.insert(format!("{prefix}.attempted_at"), bson::DateTime::now());
+        }
+        ticket.update(w.state, set).await?;
+        if matches!(s.kind.as_str(), "agent" | "consent" | "share") {
+            provision::existing(w).await?;
+            Box::pin(local::execute(w, &ticket, s)).await
+        } else {
+            Box::pin(provision::execute(w, &ticket, s)).await.map(Some)
+        }
+    };
+    let outcome = tokio::time::timeout(Duration::from_secs(80), Box::pin(attempt))
+        .await
+        .unwrap_or(Err(Error::Unavailable));
+    let change = match outcome {
+        Ok(None) => return Ok(()),
+        Ok(Some(v)) => doc! {format!("{prefix}.result"):v,format!("{prefix}.reason"):null},
+        Err(e) => {
+            let reason = match e {
+                Error::Reason(_, "unknown") => "unknown",
+                _ if !provision::within_window(s) && !local_step(s) => "unknown",
+                Error::Reason(_, "limit_reached") => "limit",
+                Error::Changed | Error::Plan { .. } | Error::Invalid => "changed",
+                Error::Refused | Error::Missing => "access",
+                Error::Busy
+                    if s.kind == "share"
+                        && s.attempted_at.is_none_or(|t| {
+                            t.to_chrono() > Utc::now() - chrono::Duration::minutes(2)
+                        }) =>
+                {
+                    WAIT
+                }
+                Error::Conflict
+                | Error::Reason(_, "already_exists" | "invalid_state" | "idempotency_conflict") => {
+                    "conflict"
+                }
+                Error::Reason(_, "agents_disabled" | "person_required") => "access",
+                _ => "unavailable",
+            };
+            doc! {format!("{prefix}.reason"):reason}
+        }
+    };
+    ticket.update(w.state, change).await
+}
+
+fn held(row: &Proposal, run: &Creation) -> Document {
+    let mut filter = identity(row);
+    filter.extend(doc!{"creation.epoch":run.epoch,"creation.paused":false,"creation.due_at":{"$gt":bson::DateTime::now()}});
+    filter
+}
+
+/// Queue one status event in the private originating conversation. A
+/// deleted or repurposed thread is never replaced by another destination.
+async fn notify(
+    db: &Database,
+    tx: &mut ClientSession,
+    head: &Proposal,
+    run: &Creation,
+    complete: bool,
+) -> AppResult<()> {
+    let source = doc! {
+        "_id":&head.conversation_id,"user_id":&head.user_id,"role":"orchestrator",
+        "guest_turn":{"$ne":true},"shared_agent_thread":{"$ne":true},"group_id":null,
+        "collaboration":null,"channel":null,"reply_channel":null,"platform_thread":null,
+        "guild_run_id":null,"guild_continuation":null,"invocation_controlled":{"$ne":true},
+        "agent_owner_id":{"$in":[null,&head.user_id]},"automation_thread":{"$ne":true},
+        "deliver_also.0":{"$exists":false},"credential_invocation_id":null,"report_to":null,
+        "voice_parent_conversation_id":null,"guest_model_setup":{"$ne":true},
+    };
+    let Some(thread) = db
+        .collection::<AssistantConversation>(assistant_conversation::COLLECTION_NAME)
+        .find_one(source)
+        .session(&mut *tx)
+        .await?
+    else {
+        return Ok(());
+    };
+    let Some(id) = thread.agent_id.as_deref() else {
+        return Ok(());
+    };
+    if db
+        .collection::<Document>(crate::models::assistant_agent::COLLECTION_NAME)
+        .find_one(doc! {"_id":id,"user_id":&head.user_id,"kind":"nyxbot","destroyed_at":null})
+        .projection(doc! {"_id":1})
+        .session(&mut *tx)
+        .await?
+        .is_none()
+    {
+        return Ok(());
+    }
+    if thread.pending_events.len() >= assistant_nyxagent::MAX_PENDING_EVENTS {
+        // A full chat queue must never prevent the owner from stopping.
+        return if run.stopped { Ok(()) } else { Err(invalid()) };
+    }
+    let link = result(run, "workspace", None)
+        .map(|ws| format!("/assistant/workspaces?workspace={ws}&map=team"));
+    let blocked: Vec<_> = run
+        .steps
+        .iter()
+        .filter(|s| s.result.is_none())
+        .map(|s| json!({"step":s.kind,"index":s.index,"reason":s.reason}))
+        .collect();
+    let notice = json!({"proposal_id":head.id,"version":head.generation,"turn_id":head.turn_id,"complete":complete,"stopped":run.stopped,
+        "workspace":link,"goal_requested":run.start_goal,"goal_started":result(run,"goal",None).is_some(),"unfinished":blocked});
+    let mut event = assistant_team_service::event(
+        "notice",
+        format!(
+            "Workspace setup result. Report this status to the owner. Do not perform setup actions. {notice}"
+        ),
+        None,
+    );
+    event.id = format!("workspace-setup-{}", head.id);
+    if !assistant_nyxagent::append_events_in_session(
+        db,
+        &head.user_id,
+        &head.conversation_id,
+        &[event],
+        tx,
+    )
+    .await?
+    {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
+async fn expire_version(
+    db: &Database,
+    tx: &mut ClientSession,
+    head: &Proposal,
+) -> AppResult<bson::DateTime> {
+    let expiry = later(7 * 86400);
+    let version = doc! {"user_id":&head.user_id,"proposal_id":&head.id,"generation":head.generation,"phase":"proposal","digest":&head.digest};
+    if db
+        .collection::<Proposal>(COLLECTION_NAME)
+        .update_one(version, doc! {"$set":{"expires_at":expiry}})
+        .session(&mut *tx)
+        .await?
+        .matched_count
+        != 1
+    {
+        return Err(invalid());
+    }
+    Ok(expiry)
+}
+
+async fn finish(db: &Database, head: &Proposal, run: &Creation, person: Person) -> Result<()> {
+    let context = (db, head, run, person);
+    transaction_service::run_db_only(db, &context, |tx, &(db, head, run, person)| {
+        Box::pin(finish_in_session(db, tx, head, run, person))
+    })
+    .await?;
+    Ok(())
+}
+
+async fn finish_in_session(
+    db: &Database,
+    tx: &mut ClientSession,
+    head: &Proposal,
+    run: &Creation,
+    person: Person,
+) -> AppResult<()> {
+    store::recheck(tx, db, &head.user_id, Actor::Human(person)).await?;
+    let complete = run.steps.iter().all(|s| s.result.is_some());
+    let rows = db.collection::<Proposal>(COLLECTION_NAME);
+    let mut set = doc! {
+        "creation.complete":complete,"creation.paused":!complete,"creation.session_id":"",
+    };
+    if !run.notified {
+        notify(db, tx, head, run, complete).await?;
+        set.insert("creation.notified", true);
+    }
+    if complete {
+        set.insert("expires_at", expire_version(db, tx, head).await?);
+    }
+    if rows
+        .update_one(held(head, run), doc! {"$set":set})
+        .session(&mut *tx)
+        .await?
+        .matched_count
+        != 1
+    {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
+async fn drive(state: &AppState, head: &Proposal) -> Result<()> {
+    let db = transaction_service::durable_database(&state.db);
+    let mut run = head.creation.clone().ok_or(Error::Changed)?;
+    let person = Person {
+        user: head.user_id.parse().map_err(|_| Error::Changed)?,
+        sid: run.session_id.parse().map_err(|_| Error::Changed)?,
+    };
+    authorize(state, person).await?;
+    let (_, payload) = store::open(state, head, head.generation).await?;
+    let plan: Plan = serde_json::from_value(payload["plan"].clone()).map_err(|_| Error::Changed)?;
+    plan.validate(true)?;
+    if payload["create_ready"] != true
+        || !complete(
+            payload["resolved"]["agents"]
+                .as_array()
+                .ok_or(Error::Changed)?,
+            &head.confirmed,
+        )
+    {
+        return Err(Error::Changed);
+    }
+    let expected = steps_for(head, &plan, person, run.start_goal, run.nonce.clone());
+    if expected.steps.len() != run.steps.len()
+        || expected
+            .steps
+            .iter()
+            .zip(&run.steps)
+            .any(|(a, b)| a.key != b.key || a.index != b.index || a.kind != b.kind)
+    {
+        return Err(Error::Changed);
+    }
+    loop {
+        for slot in 0..run.steps.len() {
+            // Release a draining replica between steps. The sweep will claim
+            // the next epoch without requiring another human decision.
+            if state.shutdown.is_draining() {
+                db.collection::<Proposal>(COLLECTION_NAME)
+                    .update_one(
+                        held(head, &run),
+                        doc! {"$set":{"creation.due_at":bson::DateTime::now()}},
+                    )
+                    .await?;
+                return Ok(());
+            }
+            let s = &run.steps[slot];
+            if s.result.is_some()
+                || s.reason.as_deref().is_some_and(|r| r != WAIT)
+                || !runnable(&plan, &run, s)
+            {
+                continue;
+            }
+            let w = Work {
+                state,
+                person,
+                head,
+                payload: &payload,
+                plan: &plan,
+                run: &run,
+            };
+            Box::pin(execute(&w, slot)).await?;
+            let fresh = db
+                .collection::<Proposal>(COLLECTION_NAME)
+                .find_one_and_update(
+                    held(head, &run),
+                    doc! {"$set":{"creation.due_at":later(LEASE)}},
+                )
+                .return_document(ReturnDocument::After)
+                .await?
+                .ok_or(Error::Changed)?;
+            run = fresh.creation.ok_or(Error::Changed)?;
+        }
+        if !run.steps.iter().any(|s| s.reason.as_deref() == Some(WAIT)) {
+            break;
+        }
+        // Keep this lease during normal publication. A draining replica
+        // releases it for the recovery sweep instead of waiting another round.
+        tokio::select! {
+            () = state.shutdown.intake_stopped() => {},
+            () = tokio::time::sleep(Duration::from_secs(3)) => {},
+        }
+    }
+    Box::pin(finish(&db, head, &run, person)).await
+}
+
+async fn process(state: &AppState, id: Option<&str>) -> Result<()> {
+    let db = transaction_service::durable_database(&state.db);
+    let Some(head) = claim(&db, id).await? else {
+        return Ok(());
+    };
+    if let Err(error) = Box::pin(drive(state, &head)).await {
+        if state.shutdown.is_draining() {
+            return Err(error);
+        }
+        if let Some(run) = &head.creation {
+            db.collection::<Proposal>(COLLECTION_NAME)
+                .update_one(
+                    held(&head, run),
+                    doc! {"$set":{"creation.paused":true,"creation.session_id":""}},
+                )
+                .await?;
+        }
+        return Err(error);
+    }
+    Ok(())
+}
+
+pub(super) fn kick(state: &AppState, id: &str) {
+    let state = state.clone();
+    let id = id.to_owned();
+    state.shutdown.clone().spawn_worker(async move {
+        if let Some(_work) = state.shutdown.background() {
+            let _ = Box::pin(process(&state, Some(&id))).await;
+        }
+    });
+}
+
+pub(crate) fn spawn(state: AppState) {
+    if state.workspaces.is_none() {
+        return;
+    }
+    state.shutdown.clone().spawn_worker(async move {
+        let mut timer = tokio::time::interval(Duration::from_secs(15));
+        timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        while let Some(_work) = state.shutdown.tick(&mut timer).await {
+            let _ = Box::pin(sweep(&state)).await;
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests;

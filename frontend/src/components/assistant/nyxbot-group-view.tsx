@@ -957,7 +957,6 @@ export function NyxAgentGroupPage({
       contentTitle
       sidebar={
         <AssistantEngineSidebar
-          engine="nyxagent"
           conversations={[]}
           activeConversationId={undefined}
           onNewChat={() => goTo()}

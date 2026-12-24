@@ -431,7 +431,7 @@ async fn validate_claims_with_reads(
     let mut session_reads = AuthorityReads::for_route(reads.db, reads.route_class);
     let user = reads.required::<User>(
         crate::models::user::COLLECTION_NAME,
-        doc! {"_id":&claims.sub,"is_active":true,"platform_personal_deleting":{"$ne":true}},
+        super::auth_service::active_user_filter(claims.sub.as_str()),
     );
     if claims.act.is_none()
         && claims.client_id.is_none()

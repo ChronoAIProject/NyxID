@@ -1,14 +1,11 @@
 import { act, fireEvent, render, screen } from "@testing-library/react";
 import { lazy } from "react";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it } from "vitest";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { matchAssistantHttpScenario } from "@/lib/assistant/assistant-http-scenarios";
 import { useAssistantMockScenariosStore } from "@/stores/assistant-mock-scenarios-store";
 import { MockScenariosAction } from "./mock-scenarios-action";
 
-vi.mock("@/components/assistant/assistant-wire-log-panel", () => ({
-  AssistantWireLogAction: () => null,
-}));
 
 import { AssistantHeaderActions } from "@/pages/assistant";
 

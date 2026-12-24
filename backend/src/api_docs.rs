@@ -34,6 +34,7 @@
         crate::handlers::admin_usage::get_analytics,
         crate::handlers::admin_usage::get_analytics_batch,
         crate::handlers::admin_usage::get_free_grants,
+        crate::handlers::admin_usage::get_cohorts,
         crate::handlers::assistant_feedback::thread,
         crate::handlers::billing_benefits::get,
         crate::handlers::admin_usage::get_identities,

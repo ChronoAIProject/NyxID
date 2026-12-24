@@ -30,6 +30,8 @@ import { hasAppEntryHint } from "./lib/app-entry-hint";
 import { AppErrorBoundary } from "./components/shared/app-error-boundary";
 import { recoverFromAssetError } from "./lib/chunk-recovery";
 import { SessionRestore } from "./components/auth/session-restore";
+import { observeWebPageviews } from "./lib/web-pageview";
+import { appPageviewRoute } from "./lib/web-pageview-routes";
 
 installCrashReporting();
 installNyxbotErrorFallback();
@@ -37,6 +39,11 @@ installNyxbotErrorFallback();
 // Public content uses a separate hydration router and entry point.
 router.subscribe("onBeforeLoad", ({ toLocation }) => {
   if (isContentPath(toLocation.pathname)) window.location.assign(toLocation.href);
+});
+
+const refreshPageviews = observeWebPageviews(router, {
+  ready: () => useAuthStore.getState().isAuthenticated,
+  resolve: (pathname, fullPath) => isContentPath(pathname) ? undefined : appPageviewRoute(fullPath),
 });
 
 const queryClient = new QueryClient({
@@ -56,7 +63,6 @@ subscribeCrashPermission(queryClient);
 subscribeAssistantIdentity((userId, previousUserId) => {
   if (previousUserId) clearWorkspaceInvite();
   queryClient.removeQueries({ queryKey: ["assistant"] });
-  queryClient.removeQueries({ queryKey: ["assistant-wire-log"] });
   queryClient.removeQueries({ queryKey: ["cma-session"] });
   announceAssistantAccount(userId);
 });
@@ -95,22 +101,14 @@ function Root() {
   const telemetryAccountId = useAuthStore((s) => s.user?.id);
   const consentAsked = useConsentStore((s) => s.asked);
   const consentEnabled = useConsentStore((s) => s.enabled);
+  const consentRevision = useConsentStore((s) => s.revision);
+  const pageviewGeneration = useConsentStore((s) => s.webPageviewGeneration);
 
-  // Runtime telemetry config. Cached with `staleTime: Infinity`
-  // (see hooks/use-public-config.ts), so fetched at most once per
-  // session and shared with every other consumer of the hook.
-  //
-  // Skipped entirely when the user has explicitly DECLINED the
-  // consent banner (asked=true, enabled=false). In that case no
-  // telemetry will ever initialize, so fetching the config would
-  // be a wasted round-trip and — more importantly — would violate
-  // the default-off "byte-identical to pre-telemetry" contract
-  // on a deploy where the backend sends an empty config. Callers
-  // on pages that genuinely need public config (settings, login,
-  // MCP tabs) still fetch it via their own hook invocations.
+  // A declined local choice needs no telemetry config lookup until opt-in.
   const telemetryMightInit = !consentAsked || consentEnabled;
   const { data: publicConfig } = usePublicConfig({
     enabled: telemetryMightInit && !agentKeyLogin,
+    analyticsOnly: true,
   });
 
   useEffect(() => {
@@ -134,28 +132,24 @@ function Root() {
     return () => { active = false; };
   }, []);
 
-  // Initialize telemetry once:
-  //   1. auth has resolved (we know who the user is, if any)
-  //   2. public config has landed (we know the DSN / host / share-back)
-  //   3. consent is granted
-  // If the fetch was skipped because the user declined, `publicConfig`
-  // stays undefined forever and we simply never initialize — which is
-  // the correct outcome.
+  // Initialize once auth and configuration are available in either order,
+  // then react to later changes in the account or device choice.
   useEffect(() => {
     if (!ready || !publicConfig || agentKeyLogin) return;
     initTelemetry({
       dsn: publicConfig.telemetry_dsn,
       host: publicConfig.telemetry_host,
       shareBack: publicConfig.telemetry_share_analytics === true,
+      webPageviewsOffered: publicConfig.web_pageviews_offered === true,
       consent: consentEnabled,
     });
-    // If we restored an existing session, identify immediately so
-    // post-boot pageviews attribute to `user_id` rather than the anon id.
+    // Bind the relay to the confirmed account before considering this visit.
     const user = useAuthStore.getState().user;
     if (isAuthenticated && user?.id) {
       telemetryIdentify(user.id);
     }
-  }, [ready, publicConfig, consentEnabled, isAuthenticated, agentKeyLogin, telemetryAccountId]);
+    refreshPageviews();
+  }, [ready, publicConfig, consentEnabled, consentRevision, pageviewGeneration, isAuthenticated, agentKeyLogin, telemetryAccountId]);
 
   // When auth resolves, redirect as needed:
   // - Authenticated user on landing → assistant
@@ -219,7 +213,7 @@ function Root() {
     <>
       <RouterProvider router={router} />
       <BuildUpdateBanner ready={ready} queryClient={queryClient} />
-      {!agentKeyLogin && <ConsentBanner />}
+      {!agentKeyLogin && <ConsentBanner renewWebPageviews />}
     </>
   );
 }

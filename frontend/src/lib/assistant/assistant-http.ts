@@ -1,30 +1,19 @@
 import { apiErrorBody } from "@/lib/api-error";
 import { markConnectionLost, markConnectionOk } from "@/lib/assistant/connection-state";
 import { ApiError, apiUrl, buildFetchConfig } from "@/lib/api-client";
-import { WireBodyCapture } from "@/lib/assistant/wire-body-capture";
 import {
   currentCreditsActor,
   reportCreditsDenialHttp,
   type CreditsDenialRequest,
 } from "@/lib/credits-denial";
 import type { ApiErrorResponse } from "@/types/api";
-import {
-  captureAssistantWireLogHeader,
-  captureAssistantWireLogId,
-  useAssistantWireLogStore,
-} from "@/stores/assistant-wire-log-store";
 import { useAuthStore } from "@/stores/auth-store";
 import { assistantRequestErrorMessage } from "./request-error";
 import { billingError } from "./billing-error";
 import { captureNyxbotError, httpErrorCode, responseCorrelation, type ErrorCorrelation } from "./error-telemetry";
 import { getAssistantIdentityRevision } from "./identity";
 
-const DEBUG_REQUEST_HEADER = "X-NyxID-Debug-Upstream";
-const DEBUG_ID_HEADER = "X-NyxID-Debug-Upstream-Id";
-const DEBUG_LOG_HEADER = "X-NyxID-Debug-Upstream-Log";
-const MAX_CAPTURE_BYTES = 4 * 1024 * 1024;
 const DEAD_SESSION_CODES = new Set([1001, 2000, 2001, 2002]);
-const responseWireLogExchangeIds = new WeakMap<Response, string>();
 
 type AssistantMethod = "GET" | "POST" | "PUT" | "PATCH" | "DELETE";
 
@@ -78,104 +67,6 @@ function isMockMode(): boolean {
   );
 }
 
-function conversationIdFromEndpoint(endpoint: string): string | null {
-  const match = /^\/assistant\/conversations\/([^/?]+)/.exec(endpoint);
-  if (!match?.[1]) return null;
-  try {
-    return decodeURIComponent(match[1]);
-  } catch {
-    return match[1];
-  }
-}
-
-function suppressWireLog(endpoint: string): boolean {
-  return (
-    endpoint.startsWith("/assistant/nyxagent/") ||
-    endpoint === "/assistant/conversations" ||
-    endpoint.startsWith("/assistant/wire-logs/")
-  );
-}
-
-function wireHeaders(endpoint: string): Record<string, string> {
-  if (suppressWireLog(endpoint)) return {};
-  const { featureEnabled, captureEnabled } =
-    useAssistantWireLogStore.getState();
-  return featureEnabled && captureEnabled
-    ? { [DEBUG_REQUEST_HEADER]: "1" }
-    : {};
-}
-
-async function captureResponse(
-  endpoint: string,
-  method: AssistantMethod,
-  response: Response,
-): Promise<void> {
-  if (suppressWireLog(endpoint)) return;
-  const store = useAssistantWireLogStore.getState();
-  if (!store.featureEnabled || !store.captureEnabled) return;
-  const meta = {
-    kind: "header" as const,
-    conversationId: conversationIdFromEndpoint(endpoint),
-    label: `${method} ${endpoint}`,
-    status: response.status,
-  };
-  const wireLogId = response.headers.get(DEBUG_ID_HEADER);
-  const exchangeId = wireLogId
-    ? captureAssistantWireLogId(wireLogId, meta)
-    : captureAssistantWireLogHeader(
-        response.headers.get(DEBUG_LOG_HEADER),
-        meta,
-      );
-  if (!exchangeId) return;
-  responseWireLogExchangeIds.set(response, exchangeId);
-
-  const clone = response.clone();
-  if (!clone.body) {
-    store.attachResponseBody(exchangeId, "", 0, false);
-    store.finalizeCapture(exchangeId, "complete");
-    return;
-  }
-
-  const reader = clone.body.getReader();
-  const capture = new WireBodyCapture(MAX_CAPTURE_BYTES);
-  try {
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      capture.push(value);
-      if (capture.truncated) {
-        await reader.cancel().catch(() => undefined);
-        break;
-      }
-    }
-    const result = capture.finish();
-    const latest = useAssistantWireLogStore.getState();
-    latest.attachResponseBody(
-      exchangeId,
-      result.text,
-      result.bytes,
-      result.truncated,
-    );
-    latest.finalizeCapture(exchangeId, "complete");
-  } catch {
-    useAssistantWireLogStore
-      .getState()
-      .finalizeCapture(exchangeId, "network_error");
-  } finally {
-    reader.releaseLock();
-  }
-}
-
-export function assignAssistantResponseConversation(
-  response: Response,
-  conversationId: string,
-): void {
-  const exchangeId = responseWireLogExchangeIds.get(response);
-  if (!exchangeId) return;
-  useAssistantWireLogStore
-    .getState()
-    .assignConversation(exchangeId, conversationId);
-}
 
 async function parseError(response: Response, format?: "cma"): Promise<{ parsed: ApiErrorResponse; raw: unknown }> {
   const raw: unknown = await response.json().catch(() => null);
@@ -238,7 +129,7 @@ export async function assistantHttp(
   const identityRevision = getAssistantIdentityRevision();
   const method = options.method ?? "GET";
   const startedAt = Date.now();
-  const engine = endpoint.startsWith("/assistant/direct/") ? "direct" : endpoint.startsWith("/assistant/nyxagent/") ? "nyxagent" : "aevatar";
+  const engine = endpoint.startsWith("/assistant/direct/") ? "direct" : endpoint.startsWith("/assistant/nyxagent/") ? "nyxagent" : "unknown";
   const reportError = (error: unknown) => {
     if (options.signal?.aborted || getAssistantIdentityRevision() !== identityRevision) return;
     try { options.onError?.(error); } catch { /* Reporting cannot change the request. */ }
@@ -256,10 +147,6 @@ export async function assistantHttp(
   const init = buildFetchConfig({
     ...options,
     method,
-    headers: {
-      ...wireHeaders(endpoint),
-      ...options.headers,
-    },
   });
   const mocked = await withNetworkError(
     () => mockResponse(endpoint, init),
@@ -276,7 +163,6 @@ export async function assistantHttp(
   options.authorityGuard?.();
   markConnectionOk();
 
-  void captureResponse(endpoint, method, response).catch(() => undefined);
   if (response.ok) return response;
 
   const { parsed: errorBody, raw } = await parseError(response, options.errorFormat);
@@ -323,7 +209,7 @@ export async function assistantJson<T>(
       try { options.onError?.(error); } catch { /* Reporting cannot change the request. */ }
       if (options.reportErrors !== false) captureNyxbotError({
         code: "NYXBOT_PROTOCOL_ERROR",
-        engine: endpoint.startsWith("/assistant/nyxagent/") ? "nyxagent" : endpoint.startsWith("/assistant/direct/") ? "direct" : "aevatar",
+        engine: endpoint.startsWith("/assistant/nyxagent/") ? "nyxagent" : endpoint.startsWith("/assistant/direct/") ? "direct" : "unknown",
         stage: "request", endpoint, status: response.status,
         ...responseCorrelation(response),
       }, error);

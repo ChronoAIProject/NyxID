@@ -679,28 +679,9 @@ fn generate_access_token_for_client(
         .map_err(|e| AppError::Internal(format!("Failed to encode access token: {e}")))
 }
 
-/// LEGACY / TOMBSTONE (cut 4, superseded by cut 5): the assistant bridge no
-/// longer calls this — it forwards a standard delegated access token via
-/// `generate_delegated_access_token` (see `handlers::assistant::forward`).
-/// Retained for one deploy alongside the `verify_token` rejection so a cut-4
-/// token still live at Aevatar keeps being refused; delete both together once
-/// no pre-migration token can be live.
-///
-// Tombstone: no production caller remains (the assistant bridge forwards a
-// delegated token now); kept one deploy for the paired `verify_token`
-// rejection. Deleted together with the marker machinery in the follow-up.
-#[allow(dead_code)]
-/// Generate the retired outbound-only token previously used by the assistant
-/// pass-through for cookie-session callers. The live authentication chain is
-/// documented in `docs/chat/01-architecture.md`.
-///
-/// The downstream validates it like any NyxID access token (RS256 via JWKS,
-/// issuer, the fixed NyxID audience, `sub` = the caller). NyxID itself
-/// refuses it: `assistant_forward: true` is rejected in `verify_token`, and
-/// the restriction claims are belt-and-braces fail-closed (`resources`
-/// names only the Aevatar proxy URI; the empty service allowlist matches
-/// nothing). TTL comes from `jwt_assistant_forward_ttl_secs` (default 300s)
-/// to bound the replay window at the downstream.
+/// Test fixture for the retired outbound token. Keep verifying that the
+/// authentication boundary rejects its marker.
+#[cfg(test)]
 pub fn generate_assistant_forward_access_token(
     keys: &JwtKeys,
     config: &AppConfig,
@@ -1439,14 +1420,8 @@ pub fn verify_token(keys: &JwtKeys, config: &AppConfig, token: &str) -> Result<C
             }
         })?;
 
-    // TOMBSTONE (retire after the delegation-token migration drains): the
-    // assistant bridge no longer mints `assistant_forward` tokens — it now
-    // forwards a standard delegated access token (see
-    // `handlers::assistant::forward`). This rejection stays for one deploy so
-    // any cut-4 token still held by Aevatar (<=300s + skew) keeps being
-    // refused; without it, serde would ignore the unknown claim and the old
-    // token would decode as an ordinary access token, reopening the replay
-    // hole. Safe to delete once no pre-migration token can still be live.
+    // Continue rejecting the retired outbound-only marker so an old token
+    // cannot be interpreted as an ordinary user access token.
     if token_data.header.typ.as_deref() == Some(crate::services::assistant_workspaces::TOKEN_TYPE)
         || token_data.claims.assistant_forward == Some(true)
     {
@@ -1536,7 +1511,7 @@ fn decode_relay_reply_token(
 
 /// Verify and decode a relay callback token.
 ///
-/// Downstream consumers (e.g. Aevatar, the Agent Event Gateway) verify these
+/// Downstream consumers (e.g. the Agent Event Gateway) verify these
 /// via the public JWKS. NyxID verifies them itself only where it is the
 /// callback receiver: NyxBot's direct channel relay endpoint.
 pub fn validate_relay_callback_token(

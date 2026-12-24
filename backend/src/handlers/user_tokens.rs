@@ -24,7 +24,7 @@ use crate::services::{
     org_service, provider_service, unified_key_service, user_api_key_service, user_service_service,
     user_token_service,
 };
-use crate::telemetry::{TelemetryContext, TelemetryEvent, emit_event};
+use crate::telemetry::{TelemetryContext, TelemetryEvent};
 
 // TODO(SEC-9): Apply stricter per-endpoint rate limiting to OAuth callback and
 // initiate endpoints (e.g. 10 requests/minute per user) instead of relying
@@ -1793,8 +1793,8 @@ pub async fn disconnect_provider(
     )
     .await?;
     for event in &result.deleted_services {
-        emit_event(
-            state.telemetry.as_deref(),
+        crate::telemetry::observe_and_emit(
+            &state,
             &user_id_str,
             auth_user.api_key_id.as_deref(),
             &tele,

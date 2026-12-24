@@ -1240,6 +1240,62 @@ Possible error keys in the redirect:
 
 ### Users
 
+#### GET /api/v1/users/me/preferences/analytics
+
+Returns the first-party person's analytics permission with `Cache-Control: no-store`.
+A browser cookie session also receives `web_pageviews: { "account_id": "...",
+"enabled": false, "revision": null }` until the person makes the separate account
+choice. Both account permissions, browser usage opt-in and the configured
+analytics destination are required for `web_pageview_session: { "token": "...",
+"epoch": "..." }`. DNT and GPC suppress the offer. The proof binds both
+revisions to the browser login. The pageview producer marks its permission
+read with `X-NyxID-Web-Pageview: 1` for operational observation. The marker
+does not grant permission.
+
+#### PUT /api/v1/users/me/preferences/analytics/web-pageviews
+
+A first-party browser cookie session can save `{ "account_id": "...",
+"enabled": true, "expected_revision": null }`. Use the revision displayed to
+the person or `null` for an unset choice. A conflict returns 409. Enabling
+requires enabled account usage analytics. The response contains `account_id`,
+`enabled` and the new independent `revision`, with `Cache-Control: no-store`.
+The public configuration's optional `web_pageviews_offered` flag describes
+availability.
+
+#### POST /api/v1/users/me/analytics/events
+
+Submits an event with the authenticated person's `account_id` and the expected
+consent `revision`. The web pageview event uses the existing bounded relay
+envelope:
+
+```json
+{
+  "account_id": "550e8400-e29b-41d4-a716-446655440000",
+  "revision": "account-consent-revision",
+  "event": {
+    "name": "web.page_view",
+    "props": {
+      "route": "assistant",
+      "session": "<server-issued token>",
+      "pageview_revision": "053ead3a-e4cb-48d2-9f7b-1a302e8d23ce"
+    }
+  }
+}
+```
+
+`route` is checked against the server's finite web route taxonomy. Public routes
+include a supported `locale` such as `"en"`; app routes omit it. The
+`session` is a proof from a preference response for that browser login,
+account and both consent revisions. `pageview_revision` is the exact revision
+of the separate web pageview choice. NyxID determines the vendor event, URL and timestamp.
+The signed UUIDv7 timestamp may be up to 30 seconds ahead of the receiving
+replica and must be less than 24 hours old. The exported pageview timestamp is
+at least the signed session start.
+Unknown routes, extra properties and malformed or invalid proofs are rejected.
+A 204 means the relay processed the request. Consent denial, saturation and
+vendor failure can all result in no delivery. Existing custom events use the
+same relay. See [Product analytics](TELEMETRY.md#event-data-and-limits).
+
 #### GET /api/v1/users/me/quick-access
 
 Returns the ordered account preference used by the Duo quick-access rail.
@@ -4663,8 +4719,6 @@ For ordinary HTTP requests by UUID, slug or selected pool, NyxID matches `Idempo
 
 **Delegation Token Injection:** If the service has `inject_delegation_token: true`, NyxID generates a short-lived delegated access token (5-minute TTL) and injects it as the `X-NyxID-Delegation-Token` header. This allows the downstream service to call NyxID APIs on behalf of the user according to the admin-configured service scope. Proxy and LLM scopes retain their existing behavior; the service-only `account:read` scope adds GET-only management parity with explicit route-class and WebSocket exclusions. Other eligible scopes can be refreshed via `POST /api/v1/delegation/refresh` for long-running workflows, but refresh cannot re-add `account:read`; the service must receive a newly minted token from an eligible invocation. See [Token Exchange (Delegated Access)](#token-exchange-delegated-access) for details.
 
-**Assistant Forward Token (transitional, assistant mount only):** Not a new identity mode. On the `/api/v1/assistant/*` pass-through, a browser session authenticates with a cookie and therefore carries no bearer for `forward_access_token` to forward. While the `aevatar` service row has `forward_access_token: true`, NyxID mints a **delegated access token** for the session user (the same `delegated: true` capability token described under Delegation Token Injection, scoped `proxy`, 5-minute TTL, `act.sub = "aevatar"`) and sends it as `Authorization: Bearer` alongside the standard identity headers above (which flow unchanged). Aevatar reuses that bearer to call NyxID's LLM/proxy routes on the user's behalf; because it is a delegated token, `reject_delegated_tokens` keeps a leaked copy off every account-management, admin, and key surface while the proxy/LLM routes accept it. It is delivered in `Authorization` rather than `X-NyxID-Delegation-Token` only because Aevatar's currently deployed validator reads `Authorization`. Unlike identity/delegation *injection* (which log and continue on generation failure), a mint failure fails the assistant request: the token is required authentication for the downstream today. Flipping the row to `forward_access_token: false` (the identity-token rollout, with `inject_delegation_token: true`) retires this Authorization mint and hands over to the standard `X-NyxID-Delegation-Token` header with no code change.
-
 **Response:** The downstream service's response status code, allowed headers, and body are returned directly. Only a safe allowlist of response headers is forwarded.
 
 **Streaming:** If the client sends `Accept: text/event-stream` or the upstream responds with `Content-Type: text/event-stream`, NyxID forwards the SSE stream without buffering and strips `content-length`.
@@ -5135,7 +5189,7 @@ Authorization endpoint. A first-party account session approves the grant for eve
 
 Incremental authorization requires a live consent for the current user and client. NyxID signs the existing grant and requested IDs, then asks the user to confirm additions. Existing A/B plus newly approved C/D produces A/B/C/D in the authorization code, refresh token, and broker binding. Existing unrestricted access stays unrestricted; a restricted grant cannot become unrestricted in this mode. Unknown, disabled, or inaccessible new service IDs are rejected. Concurrent grant changes or revocation invalidate stale decisions/codes and require restarting authorization; routine broker refresh-token rotation does not change the grant.
 
-`POST /oauth/par` accepts the same `include_granted_scopes`, `service_access_mode`, and repeated `requested_service_ids` form fields. Callers must start at the authorization/PAR endpoint, not construct a consent page URL or provide a grant snapshot themselves. See [incremental service access and the Aevatar integration contract](site/shared/concepts/oauth-oidc.md#adding-service-access-incrementally).
+`POST /oauth/par` accepts the same `include_granted_scopes`, `service_access_mode`, and repeated `requested_service_ids` form fields. Callers must start at the authorization/PAR endpoint, not construct a consent page URL or provide a grant snapshot themselves. See [incremental service access](site/shared/concepts/oauth-oidc.md#adding-service-access-incrementally).
 
 **Response (200):**
 
@@ -5285,7 +5339,9 @@ curl http://localhost:3001/oauth/userinfo \
 
 An active confidential client with platform approval authenticates with HTTP
 Basic and sends JSON. This server-to-server check requires no user token.
-Send 1–100 pairs of nonblank identifiers (up to 128 bytes each).
+Send a required `checks` array of organization and subject pairs and an
+optional `people` array of subject IDs. The two arrays together must contain
+1–100 entries. Each identifier must be nonblank and at most 128 bytes.
 
 ```json
 {"checks":[{"organization_id":"org-id","subject":"user-id"}]}
@@ -5298,6 +5354,20 @@ reads the primary in one batch and returns `Cache-Control: no-store`.
 
 ```json
 {"memberships":[{"organization_id":"org-id","subject":"user-id","role":"member"}]}
+```
+
+When the request includes `people`, the response includes one answer per
+subject in request order, including duplicates. An active person who can
+sign in has `active: true` regardless of organization membership. Unknown,
+deleted, disabled and deleting accounts, organizations and service accounts
+all return `false`. Omitting `people` omits it from the response.
+
+```json
+{"checks":[],"people":["user-id"]}
+```
+
+```json
+{"memberships":[],"people":[{"subject":"user-id","active":true}]}
 ```
 
 Invalid requests return 400, invalid credentials or inactive or public
@@ -5328,6 +5398,7 @@ Token introspection endpoint per [RFC 7662](https://tools.ietf.org/html/rfc7662)
   "active": true,
   "scope": "openid profile email roles",
   "username": "user@example.com",
+  "name": "Alice Example",
   "token_type": "access",
   "exp": 1717200000,
   "iat": 1717199100,
@@ -5339,6 +5410,8 @@ Token introspection endpoint per [RFC 7662](https://tools.ietf.org/html/rfc7662)
   "permissions": ["users:read", "users:write"]
 }
 ```
+
+`name` is the person's display name now. It is there only if the token has the scope `profile` and the person has set a name. Access tokens carry no name, so a server that gets the token of a person reads it here.
 
 **Response (200) -- Inactive/invalid token:**
 
@@ -6522,6 +6595,23 @@ contain only active accounts with `id`, `email`, nullable `display_name`, and
 nullable `slug`. A caller who cannot edit the referenced flag receives 403.
 Successful searches emit metadata-only audit events containing the flag key and
 target kind. Creation and existing writes retain audit events.
+
+`GET /api/v1/admin/feature-flag-access` is a read-only personal flag lookup
+for platform admins and operators with a privileged session. Flag-only roles
+do not gain directory access. Operator reads use the usual admin audit marker.
+Optional `mine=true` restricts results to the signed-in person. Otherwise
+`search` matches active people's name or email literally, ignoring case, or
+their exact ID (128 bytes maximum). Pass `next_cursor` as `after` to advance
+through pages of 20 people in ascending ID order.
+
+The response contains `flag_keys` (including runtime and sunset flags),
+`people` (each with `id`, `email`, `display_name` and `enabled_features`) and
+nullable `next_cursor`. Enabled keys use the saved personal flag rules from
+`/users/me`, including active memberships, individual overrides and the
+profile's availability check for workspaces. This
+describes flag state only. Organization-specific contexts, other permission
+checks and unsaved rollout edits are outside this view. The web page filters
+these results by flag and state within each page of people.
 
 `GET /users/me` includes `capabilities.read_feature_flags`,
 `create_feature_flags`, and `manage_all_feature_flags`. The admin navigation and
@@ -8050,6 +8140,19 @@ platform records without provable attribution. See the full
 **Errors:** `400` invalid window or model filter; `403` without Admin, Operator,
 or `nyxid:admin:usage:read` access; `503` (`12200`) when the bounded report
 times out.
+
+#### GET /api/v1/admin/usage/cohorts
+
+Returns the latest fully observed UTC registration-week cohort as disjoint,
+privacy-suppressed aggregate cells. Authorization uses existing admin usage
+read access and privileged-session enforcement. The response has
+`cohort_start`, `cohort_end`, `minimum_cell_size` and `cells`. Each cell has
+`account_kind`, `activity`, `funding`, `purchase`, `conversion` and `owners`.
+Owners are rounded down to a multiple of ten after suppressing small groups.
+The response is `no-store`. Unknown parameters return 400, exceeding the
+owner limit returns 409, a busy report returns 429 with `Retry-After`, and
+deadline exhaustion returns 503. See
+[observed usage cohorts](BILLING_ANALYTICS.md#observed-usage-cohorts).
 
 #### GET /api/v1/admin/usage/identities
 
@@ -10354,9 +10457,27 @@ Responses are private and uncached.
 | GET `/inventory` | The same agents, services with operations, skills, machines, models and organizations as the inspect tool. |
 | GET `?conversation_id=…` | `proposals` lists up to 50 newest unexpired references with proposal_id, conversation_id, turn_id, version, digest, status and expires_at. |
 | GET `/{id}` | Current card. Optional `?version=…` selects an immutable earlier version. |
-| POST `/{id}/edit` | Supply version, digest and complete plan. Returns the revised card. |
+| POST `/{id}/edit` | Supply version, digest, complete plan and optional daily_starts (1–100000, initially 30). Returns the revised card. |
 | POST `/{id}/confirm` | Supply version, digest and agent_ref. Confirms access for that row. |
-| POST `/{id}/approve` | Supply version, digest and confirm_coordinator set to true. Returns the approved card. |
+| POST `/{id}/approve` | Supply version, digest and confirm_coordinator set to true. Records approval only, permanently inert. |
+| POST `/{id}/create` | Supply version, digest, confirm_coordinator true and required boolean start_goal. Requires create_ready and all agent confirmations. |
+| POST `/{id}/resume` | Supply version and digest. The same owner retries eligible paused steps with the original choice. |
+| POST `/{id}/stop` | Supply version and digest. The same owner permanently stops a running or paused setup. Returns the stopped card. |
+| GET `/pending` | Up to 50 pending creations for this owner. Returns references with progress only. |
+
+An open draft prepared before creation became available has
+`refresh_required` while the capability is active. Save a new version and
+review it before creating. A reference with `creating` has a creation job.
+The card exposes `daily_starts`, `create_ready` and optional `progress` with
+status (running, paused, complete or stopped), start_goal, workspace_id
+and ordered steps (kind, index, status and safe reason). References include
+this status as `setup_status`, null before creation. Changed or unknown
+steps need human review and are excluded from retries. Stop preserves
+completed work and reports any uncertain dispatch. It removes the job from
+pending, revokes its lease and retains the result for seven days. Repeating
+Stop with the same decision is safe. A stopped job cannot resume.
+Connected rows can omit id
+when waiting for a key request. A live selected key has a runner note.
 
 The plan is at most 64 KiB and contains name, key_prefix, optional
 organization_id, goal, coordinator, agents and departments. An agent has
@@ -10380,7 +10501,10 @@ return 412. Each chat admits eight open drafts and each draft has up to
 32 versions. Blocked decisions return
 409. Expired records return 410 until removal. Missing or other owners'
 records return 404. Invalid input returns 400, refusal 403 and unavailability
-503. Errors carry only an `error` code.
+503. Errors carry an `error` code. Plan validation returns 400 with
+`error: invalid`, a `path` made only of schema names and array indexes, and
+the same closed `reason` as the draft tools. This includes `draft_limit` at
+`plan` and `version_limit` at `version`. No submitted text is echoed.
 
 ## Personal workspace sharing
 

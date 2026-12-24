@@ -1,6 +1,9 @@
 //! Per-process HTTP series. Only first admission of a label pair can grow the registry.
-use super::histogram::Histogram;
-use axum::http::StatusCode;
+use super::{
+    histogram::Histogram,
+    product::{Milestone, Operation, Operations},
+};
+use axum::http::{Method, StatusCode};
 use std::{
     cell::Cell,
     collections::BTreeMap,
@@ -24,7 +27,10 @@ const OTHER: &str = "_other";
 pub(crate) const LARGE_BODY_BYTES: u64 = 1 << 20;
 
 #[derive(Default)]
-pub(crate) struct Requests(RwLock<Series>);
+pub(crate) struct Requests {
+    series: RwLock<Series>,
+    operations: Arc<Operations>,
+}
 
 #[derive(Default)]
 struct Series {
@@ -51,14 +57,14 @@ impl Series {
 impl Requests {
     fn counters(&self, route: &str, service: &str) -> Arc<Counters> {
         {
-            let series = self.0.read().unwrap();
+            let series = self.series.read().unwrap();
             let (route, service) = series.labels(route, service);
             if let Some(counters) = series.get(route, service) {
                 return counters.clone();
             }
         }
 
-        let mut series = self.0.write().unwrap();
+        let mut series = self.series.write().unwrap();
         let (route, service) = series.labels(route, service);
         if let Some(counters) = series.get(route, service) {
             return counters.clone();
@@ -81,19 +87,31 @@ impl Requests {
         counters
     }
 
-    pub(crate) fn admit(&self, route: &str, service: &str) -> InFlight {
+    pub(crate) fn admit(&self, route: &str, service: &str, method: &Method) -> InFlight {
         let counters = self.counters(route, service);
         counters.requests_total.fetch_add(1, Relaxed);
         counters.requests_in_flight.fetch_add(1, Relaxed);
         InFlight {
             counters,
+            operation: Operation::for_route(route, method),
+            operations: self.operations.clone(),
             bytes: Cell::new(0),
         }
     }
 
+    pub(crate) fn record_milestone(&self, milestone: Milestone) {
+        self.operations.milestone(milestone);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn milestone_count(&self, milestone: Milestone) -> u64 {
+        self.operations.milestone_count(milestone)
+    }
+
     pub(crate) fn render(&self, text: &mut String) {
+        self.operations.render(text);
         let series: Vec<_> = self
-            .0
+            .series
             .read()
             .unwrap()
             .routes
@@ -208,6 +226,8 @@ const FAMILIES: [Family; 10] = [
 
 pub(crate) struct InFlight {
     counters: Arc<Counters>,
+    operation: Option<Operation>,
+    operations: Arc<Operations>,
     bytes: Cell<u64>,
 }
 
@@ -219,6 +239,9 @@ tokio::task_local! {
 impl InFlight {
     pub(crate) fn response(&self, elapsed: Duration, status: StatusCode) {
         self.counters.responses_total.fetch_add(1, Relaxed);
+        if let Some(operation) = self.operation {
+            self.operations.response(operation, status);
+        }
         if status.is_client_error() {
             self.counters.client_errors_total.fetch_add(1, Relaxed);
             if status == StatusCode::TOO_MANY_REQUESTS {

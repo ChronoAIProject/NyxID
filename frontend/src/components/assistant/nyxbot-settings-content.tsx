@@ -34,7 +34,7 @@ import { useNyxAgentLive } from "@/hooks/use-nyxagent-live";
 import { useAccountPanel } from "@/hooks/use-account-panel";
 import { useChannelBots } from "@/hooks/use-channel-bots";
 import { useTriggers } from "@/hooks/use-triggers";
-import { Link } from "@tanstack/react-router";
+import { Link, useRouterState } from "@tanstack/react-router";
 import { GroupedDisclosure } from "@/components/ui/grouped-list";
 import {
   availableNyxBotSettingsSection,
@@ -634,7 +634,16 @@ function SettingsForm({
   );
 }
 
+declare module "@tanstack/react-router" {
+  interface HistoryState {
+    showAvailableBots?: boolean;
+  }
+}
+
 function ChannelBotsSection() {
+  const showAvailable = useRouterState({
+    select: (state) => state.location.state.showAvailableBots === true,
+  });
   useUiTranslation();
   const agents = useNyxBotAgents();
   return (
@@ -645,7 +654,7 @@ function ChannelBotsSection() {
       >
         <GroupedRow title={translateUi("Choose who answers each bot")} />
       </GroupedList>
-      <ChannelBotsManager agents={agents.data?.agents ?? []} />
+      <ChannelBotsManager agents={agents.data?.agents ?? []} initiallyShowAvailable={showAvailable} />
     </div>
   );
 }

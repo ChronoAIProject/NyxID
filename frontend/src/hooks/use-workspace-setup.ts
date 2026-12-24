@@ -10,7 +10,24 @@ import type { User } from "@/types/api";
 import { nyxBotQueryKeys } from "./use-nyxbot-agents";
 
 export type Scope = { owner: string; conversation: string; revision: number };
-export type Change = { plan: Plan } | { agent_ref: string } | { confirm_coordinator: true };
+export type Change = { plan: Plan; daily_starts?: number } | { agent_ref: string } | { confirm_coordinator: true; start_goal?: boolean } | { resume: true } | { stop: true };
+
+export class PlanIssue extends Error {
+  readonly path: string;
+  readonly reason: string;
+  constructor(path: string, reason: string) {
+    super("400");
+    this.path = path;
+    this.reason = reason;
+  }
+}
+function planIssue(body: unknown) {
+  if (!body || typeof body !== "object") return;
+  const { path, reason, error } = body as Record<string, unknown>;
+  if (error !== "invalid" || typeof path !== "string" || typeof reason !== "string") return;
+  if (!/^(plan|version|name|goal|coordinator|key_prefix|organization_id|daily_starts|agents|departments)(\[\d{1,5}\](\.(ref|kind|name|job|id|mode|model|services|skill_ids|machine_ids|lead|agents)(\[\d{1,5}\](\.(id|endpoint_ids)(\[\d{1,5}\])?)?)?)?)?$/.test(path)) return;
+  if (/^[a-z_]{1,36}$/.test(reason)) return new PlanIssue(path, reason);
+}
 
 function enabled(user: User) {
   return userHasFeature(user, FEATURE_FLAG.ASSISTANT_WORKSPACE_SETUP) &&
@@ -25,6 +42,7 @@ export function workspaceSetupEnabled(user: User, thread: NyxAgentConversation) 
 const base = "/assistant/nyxagent/workspaces/proposals";
 const options = { retry: false, staleTime: Infinity, gcTime: 0, refetchOnWindowFocus: false, refetchOnReconnect: false } as const;
 const listKey = (s: Scope) => [...nyxBotQueryKeys.proposals(s.owner, s.conversation), s.revision];
+const pendingKey = (s: Scope) => [...nyxBotQueryKeys.root(s.owner), "workspace-pending", s.revision];
 const cardKey = (s: Scope, id: string, version?: number) =>
   [...nyxBotQueryKeys.root(s.owner), "workspace-card", s.conversation, s.revision, id, version ?? "current"];
 
@@ -43,6 +61,10 @@ async function request(scope: Scope, path: string, signal?: AbortSignal, body?: 
   } catch (error) {
     // Keep untrusted response text and request data out of UI and diagnostics.
     guard(scope);
+    if (error instanceof ApiError && error.status === 400) {
+      const problem = planIssue(error.errorResponse);
+      if (problem) throw problem;
+    }
     throw new Error(error instanceof ApiError ? String(error.status) : "unavailable");
   }
 }
@@ -84,8 +106,9 @@ export function useProposal(scope: Scope, reference: Reference, version?: number
   const id = reference.proposal_id;
   // Live conversation events refresh the small index. Only reload a resolved
   // plan on a new revision/decision, explicit retry or stream resync.
-  return useQuery({
+  return useQuery<Proposal>({
     ...options,
+    refetchInterval: query => !version && query.state.data?.progress?.status === "running" ? 1500 : false,
     queryKey: [...cardKey(scope, id, version), reference.version, reference.status],
     queryFn: async ({ signal }) => {
       const path = "/" + id + (version ? "?version=" + version : "");
@@ -103,10 +126,15 @@ export function useProposalChange(scope: Scope, card: Proposal) {
     retry: false, gcTime: 0, networkMode: "always",
     mutationFn: async (change: Change) => {
       const { version, digest, proposal_id } = card;
-      if (card.status !== "draft" || version !== card.current_version) throw new Error("412");
+      const resume = "resume" in change;
+      const stop = "stop" in change;
+      const status = card.progress?.status;
+      const allowed = stop ? status === "paused" || status === "running"
+        : resume ? status === "paused" : card.status === "draft";
+      if (version !== card.current_version || !allowed) throw new Error("412");
       if (Date.parse(card.expires_at) <= Date.now()) throw new Error("410");
-      const action = "plan" in change ? "edit" : "agent_ref" in change ? "confirm" : "approve";
-      const raw = await request(scope, "/" + proposal_id + "/" + action, undefined, { version, digest, ...change });
+      const action = stop ? "stop" : resume ? "resume" : "start_goal" in change ? "create" : "plan" in change ? "edit" : "agent_ref" in change ? "confirm" : "approve";
+      const raw = await request(scope, "/" + proposal_id + "/" + action, undefined, { version, digest, ...(resume || stop ? {} : change) });
       const next = parseCard(raw, card);
       if (next.version !== (action === "edit" ? version + 1 : version) ||
           (action !== "edit" && next.digest !== digest)) throw new Error("412");
@@ -115,14 +143,32 @@ export function useProposalChange(scope: Scope, card: Proposal) {
     onSuccess: async next => {
       const index = listKey(scope);
       const detail = [...cardKey(scope, next.proposal_id), next.version, next.status];
-      await Promise.all([index, detail].map(queryKey => client.cancelQueries({ queryKey })));
+      const pending = pendingKey(scope);
+      await Promise.all([index, detail, pending].map(queryKey => client.cancelQueries({ queryKey })));
       guard(scope);
       client.setQueryData<Proposal>(detail, current =>
         current && current.confirmed_agents.length > next.confirmed_agents.length ? current : next);
       client.setQueryData<Reference[]>(index, rows => rows?.map(row =>
         row.proposal_id === next.proposal_id && row.version <= next.version && row.status !== "approved"
-          ? { ...row, version: next.version, status: next.status, digest: next.digest } : row));
+          ? { ...row, version: next.version, status: next.status, digest: next.digest, expires_at: next.expires_at, creating: next.creating } : row));
+      if (next.progress) {
+        client.setQueryData<Reference[]>(pending, rows => rows?.flatMap(row => {
+          if (row.proposal_id !== next.proposal_id) return [row];
+          if (next.progress?.status === "stopped" || next.progress?.status === "complete") return [];
+          return [{ ...row, progress: next.progress }];
+        }));
+      }
       void client.invalidateQueries({ queryKey: index });
     },
+  });
+}
+
+export function usePendingSetups(scope: Scope) {
+  const user = useAuthStore(s => s.user);
+  return useQuery<Reference[]>({
+    ...options, queryKey: pendingKey(scope),
+    enabled: !!user && enabled(user) && user.id === scope.owner,
+    refetchInterval: q => q.state.data?.some(p => p.progress?.status === "running") ? 3000 : false,
+    queryFn: async ({ signal }) => proposalList.parse(await request(scope, "/pending", signal)).proposals,
   });
 }

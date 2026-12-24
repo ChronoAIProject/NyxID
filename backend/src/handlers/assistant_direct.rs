@@ -145,8 +145,7 @@ pub async fn completions(
     // The direct route owns the complete upstream contract. Caller query
     // parameters from the NyxID endpoint must not cross this platform-
     // credentialed boundary; only the fixed `chat/completions` path below is
-    // forwarded. Retained Aevatar handlers continue to preserve their query
-    // strings through the shared proxy path.
+    // forwarded.
     parts.uri = parts.uri.path().parse().map_err(|_| {
         AppError::Internal("assistant: failed to rebuild direct chat URI".to_string())
     })?;

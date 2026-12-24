@@ -14,7 +14,7 @@ import {
   ChatMessageList,
 } from "@/components/assistant/chat-message";
 import {
-  AevatarAssistantMessageList,
+  DirectAssistantMessageList,
   ChannelUserEntry,
   NyxAgentThreadMessageList,
   NyxAgentAssistantEntry,
@@ -137,7 +137,7 @@ describe("canonical chat presentation", () => {
     expect(retry).toHaveBeenCalledWith("failed-1");
 
     rerender(
-      <AevatarAssistantMessageList
+      <DirectAssistantMessageList
         session={{ ...session, conversationId: "aevatar-page" }}
         bottomInset={0}
       />,

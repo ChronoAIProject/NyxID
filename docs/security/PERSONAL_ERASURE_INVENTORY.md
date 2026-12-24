@@ -175,9 +175,9 @@ rows retain only an opaque actor ID.
 | `assistant_group_mention_notifications` | `user_id` | `personal_erasure_owner_assistant_group_mention_notifications_user_id` | One insert per mentioned participant (`collaboration_group_service::notifications::enqueue`), with seven-day TTL (`collaboration_group_service::ensure_indexes`); local cleanup needs `user_id`. | Awaited before listeners; a large build can delay startup, following `billing::usage_rollup::ensure_indexes`. |
 
 Two diagnostic predicates receive no additional index:
-`assistant_wire_logs.user_id` is opt-in diagnostic capture (request header plus
-a default-off flag, `handlers::assistant::upstream_echo_collector`) with a 15-minute
-TTL (`assistant_wire_log_service::WIRE_LOG_TTL_SECS` and `assistant_wire_log_service::store`).
+`assistant_wire_logs.user_id` covers previously captured diagnostics. Capture has
+ended. Existing rows remain subject to export, erasure and the TTL index on
+`expires_at` until they expire.
 `invocation_diagnostics.actor_user_id` is default-off, access-token failed-request
 handle issuance (`AppConfig::from_env`,
 `handlers::invocation_diagnostics::HttpInvocation::finish`), with a 60-second TTL
@@ -452,7 +452,7 @@ or authority for blanket deletion.
 
 | Group | Ownership / action | Retained or shared state |
 | --- | --- | --- |
-| Workspace setup proposals | `workspace_proposals` uses the person's `user_id` with an owner-first `(user_id, _id)` index. | Erasure fences edits and decisions and removes the pointer and every encrypted revision. All expire after seven days. |
+| Workspace setup proposals | `workspace_proposals` uses the person's `user_id` with an owner-first `(user_id, _id)` index. | Erasure fences edits and decisions and removes the pointer and every encrypted revision. Drafts expire after seven days. Creation keeps the approved version and receipts through interruptions and for seven days after completion or an owner stop. |
 | Workspace requests | `guild_links` uses the person’s `user_id` with an owner-first `(user_id, _id)` index. | Erasure closes creation and removes private routes, sealed create requests and pending input. Terminal links expire after 90 days. |
 | Workspace runs | `guild_runs` uses the person’s `user_id` with an owner-first `(user_id, _id)` index. | Erasure closes work admission. Remove attempts and sealed retry bodies under the same barrier. Terminal attempts expire after 90 days. |
 | Workspace registration | `guild_shares` uses the person’s `user_id` with an owner-first `(user_id, _id)` index. | Disable or erasure revokes the choice in the account transaction. Local cleanup and orphan removal wait for confirmed remote archive, disconnection or membership removal after any attempted publication. The workspace retains its own history. |

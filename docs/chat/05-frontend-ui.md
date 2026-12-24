@@ -1,7 +1,5 @@
 # Assistant Chat Frontend Contract
 
-Last verified against Aevatar console commit `e7ba2e6eb` (2026-08-25).
-
 ## Agent details
 
 Agent details retains Overview, Access, Skills, Memory and Channels in the existing grouped drawer. Available controls follow live ownership, sharing role, maintainer rights, lifecycle and feature flags.
@@ -189,10 +187,8 @@ that hide more content. The top fade is short and gentle. Fades update when
 scrolling, resizing, or loading content and disappear when the content fits.
 The composer keeps its existing scroll overlays and opaque bottom band.
 
-`frontend/src/pages/assistant.tsx` selects the HTTP-fixture, typed actor, or
-Direct surface. Typed query and turn ownership live in
-`frontend/src/hooks/use-assistant-chat.ts`; Direct's memory-only seam lives in
-`frontend/src/hooks/use-assistant-direct.ts`. Visible transcript contracts live
+`frontend/src/pages/assistant.tsx` selects NyxAgent, Direct or an unavailable
+state. The HTTP fixture uses the same selection rules. Visible transcript contracts live
 in `chat-message.tsx`, `chat-composer.tsx`, `assistant-sidebar.tsx`, and the
 card components.
 
@@ -274,32 +270,15 @@ retain their existing controls.
 
 ## Conversation selection
 
-The route may select a durable conversation or the entry screen. The current
-conversation is the history query result's canonical ID when available,
-otherwise the selected route ID. A typed conversation becomes addressable only
-after a valid `RUN_STARTED` adopts its server-owned `nyxid-chat-*` identity.
+New chats use NyxAgent when enabled, otherwise Direct when enabled.
+`nyxa-*` selects NyxAgent and enabled `org-guest-*` threads stay read-only.
+Direct conversations use `direct-*` IDs and live in memory only. Existing
+links never trigger a different engine or send any message automatically.
 
-Selecting a sidebar row changes the active conversation and requests composer
-focus. Selecting New chat navigates to the empty chat screen and requests focus.
-New chat issues no create request. A first send posts typed `text` lazily; it
-does not allocate a workflow placeholder or invoke a second engine.
-
-A selected `chatc-*` row is historical. Its transcript can be read and deleted,
-but its composer and actor controls are disabled. It cannot be continued,
-stopped, steered, approved, or used as an action-continuation target.
-
-A stale or missing conversation returns to a usable new-chat state. It does not retain a composer bound to a nonexistent durable ID.
-
-Each typed conversation owns a separate local session and AbortController.
-Switching away never redirects a stream into the newly selected chat. Switching
-back while it is running restores its live loading state; switching back after
-it settles shows the completed local turn. A draft ID is aliased to the
-canonical `nyxid-chat-*` ID at `RUN_STARTED`, and a queued alias navigation may
-not override a newer reader selection.
-
-With `experimental:direct-chat-engine` enabled, a draft or `direct-*` route uses
-the in-memory Direct seam. Explicit `nyxid-chat-*` and `chatc-*` routes still use
-the canonical actor/history page. Direct conversations are not persisted.
+Retired `nyxid-chat-*`, `chatc-*` and unrecognized IDs display **Chat unavailable
+here** without requesting a transcript. The sidebar and account menu stay
+available. The page offers **New chat** when an engine is enabled. With
+both engines disabled, **Open Studio** leads to `/dashboard`.
 
 ## 会话置顶 / Conversation pins
 
@@ -469,22 +448,8 @@ a stronger neutral gray fill. An assistant row composes, in order:
 - `MEDIA_CONTENT` output as `ArtifactBlock`; and
 - an error notice when the message settles in error.
 
-The actor projection renders the task plan, pending input, undecided approval,
-and v4 action cards beneath the message list. There is one actionable approval
-surface: `nyxid.approval.request`. While a 202 acknowledgement is waiting for
-the committed fact, `ApprovalCard` stays visible with `decision_submission`;
-once `latestApprovalResolution` commits a decision (`approved`, `denied`,
-`expired`, or `cancelled`), the card leaves the pinned controls footer so
-decided approvals do not stack beneath later messages.
-
-Authorization recovery accepts the typed `nyxid.authorization.required` fact
-and a strict readiness DTO carried by `TOOL_CALL_END`. A successful connection
-settles the card. Arbitrary workflow intervention and AG-UI tool-approval
-surfaces are diagnostic accumulator data only and are not interactive.
-
-Media artifacts have an 8,000,000-character inline cap. Current history rows do
-not carry media, so an artifact is visible in the live local message but is not
-reconstructed after reload.
+NyxAgent decisions and their transcript receipts follow the
+[acknowledgement contract](08-nyxagent-engine.md#acknowledgements).
 
 ### CMA submission cards
 
@@ -795,11 +760,7 @@ The idle placeholder is `Message NyxID Assistant...`. During an active turn it i
 
 When idle, the control is an icon button named `Send message`. It is disabled for blank content or while the send mutation is still starting. Once the turn is active, it is replaced in the same control slot by an icon button named `Stop assistant turn`.
 
-Stop always aborts the selected local reader, including while response headers
-are pending and state version is zero. When authoritative actor/turn identity
-and a positive state version are available, the client also sends a best-effort
-typed `task.stop`. Version fencing may disable actor controls but never local
-Stop.
+NyxAgent sends Stop to the durable turn resource. Direct cancels its local stream.
 
 The controls have stable dimensions, so the send-to-stop transition does not resize the composer.
 
@@ -828,7 +789,7 @@ Implementation: `frontend/src/components/assistant/chat-composer.tsx` and `front
 
 ## Setup links in chat
 
-NyxBot thread and group transcripts, and the retained actor transcript, wrap
+NyxBot thread and group transcripts wrap
 their existing message components in `AssistantLinkModalHost`. An ordinary
 click on a same-origin `/connect/nyx_clk_<token>` or
 `/channel-bots/connect/<platform>` link opens the shared setup component in
@@ -917,8 +878,20 @@ explains the effect on incoming work before saving. An unavailable agent
 shows its reason and prevents approval. Each agent confirmation and the
 final decision (including the coordinator) bind to the displayed version
 and digest. A conflict requires fresh review. Expired and refused proposals
-cannot be used. Approval records a decision only. It creates no workspace,
-grant or agent and starts no work.
+cannot be used. A create-ready version shows editable daily starts and a
+checked-by-default goal choice. Explain coordinator visibility before Create.
+Older approvals stay inert. Poll progress while creating. Show blocked steps
+with reasons, a link to the workspace and an owner-only retry on the card
+and workspace page. For changed or unknown steps, explain how to check
+the result and offer retry only for other eligible steps. Offer Stop setup
+while running or paused. Explain that created work stays and remaining
+steps will not run. Show the stopped result with completed and outstanding
+steps, including how to finish on the workspace page or with NyxBot.
+A connected agent needs its runner to start work.
+Show connection instructions there without requesting any key value.
+Invalid edits keep the form open. Show localized reasons beside the affected
+field, selecting the agent and expanding access when needed. Only schema
+paths and known reason codes determine these messages.
 
 ### Activity
 
@@ -1100,8 +1073,8 @@ removes its local session and server history row and navigates an active reader
 to exactly one fresh draft.
 
 Implementation: `frontend/src/components/assistant/assistant-sidebar.tsx`,
-`frontend/src/hooks/use-assistant-chat.ts`, and
-`frontend/src/lib/assistant/chat-history-api.ts`.
+`frontend/src/hooks/use-assistant-nyxagent.ts`, and
+`frontend/src/lib/assistant/nyxagent-transport.ts`.
 
 ## Loading and fetch failures
 

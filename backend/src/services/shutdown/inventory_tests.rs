@@ -740,6 +740,13 @@ const ALLOWLIST: &[(&str, &str, &str, usize, &str)] = &[
     (
         "main.rs",
         "server_run",
+        "services::assistant_workspaces::setup::spawn",
+        1,
+        "Recovery sweep for workspace setup jobs enters the shutdown runtime. Drain stops new claims, finishes the current step and releases the job. An expired lease lets another replica continue.",
+    ),
+    (
+        "main.rs",
+        "server_run",
         "services::billing::account_reconciliation::spawn",
         1,
         "Supervisor helper; its implementation enters the shutdown runtime and is independently scanned here.",

@@ -15,7 +15,7 @@ use crate::services::{
     credential_push_service, gcp_sa_service, org_service, unified_key_service,
     user_api_key_service, user_service_service,
 };
-use crate::telemetry::{TelemetryContext, TelemetryEvent, emit_event};
+use crate::telemetry::{TelemetryContext, TelemetryEvent};
 
 /// Look up the external API key without an ownership filter and check
 /// whether the actor may read it (directly or as an org member). Unauthorized
@@ -663,8 +663,8 @@ pub async fn delete_external_api_key(
     )
     .await?;
     for event in &result.deleted_services {
-        emit_event(
-            state.telemetry.as_deref(),
+        crate::telemetry::observe_and_emit(
+            &state,
             &actor,
             auth_user.api_key_id.as_deref(),
             &tele,

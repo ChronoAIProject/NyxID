@@ -143,6 +143,19 @@ export interface FeatureFlagTarget {
   slug: string | null;
 }
 
+export const featureAccessPageSchema = z.object({
+  flag_keys: z.array(z.string()),
+  people: z.array(
+    z.object({
+      id: z.string(),
+      display_name: z.string().nullable(),
+      email: z.string(),
+      enabled_features: z.array(z.string()),
+    }),
+  ),
+  next_cursor: z.string().nullable(),
+});
+
 export const featureFlagHistoryEntrySchema = z.object({
   id: z.string(),
   actor_id: z.string().nullable(),

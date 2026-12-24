@@ -42,10 +42,12 @@ export function TelegramNewConnect({
       ? request.owner_user_id
       : undefined;
   const { setValue } = form;
+  const onboarding = fullPage && search.onboarding === "nyxbot";
   const setupSearch = useCallback(
     (next: { label: string; target_org_id?: string; request_id?: string }) =>
-      returnTo ? { ...next, return_to: returnTo } : next,
-    [returnTo],
+      returnTo ? { ...next, return_to: returnTo }
+        : onboarding ? { ...next, onboarding: "nyxbot" } : next,
+    [returnTo, onboarding],
   );
   const updateSearch = useCallback(
     (next: { label: string; target_org_id?: string; request_id?: string }) =>

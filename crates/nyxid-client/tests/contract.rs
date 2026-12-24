@@ -122,9 +122,10 @@ async fn it_reads_every_answer() {
         200,
         example("/introspection/access_token"),
     );
+    let live = nyxid.confirm(&client(), &token).await.unwrap();
     assert_eq!(
-        nyxid.confirm(&client(), &token).await.unwrap().subject,
-        PERSON
+        (live.subject.as_str(), live.name.as_deref()),
+        (PERSON, Some("A Person"))
     );
     stand_in.answer(
         "/oauth/introspect",

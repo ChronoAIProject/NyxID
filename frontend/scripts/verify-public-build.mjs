@@ -10,6 +10,7 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { verifyMarkdownContract } from "./public-markdown-contract.mjs";
 import { semanticMarkdown } from "./public-content.mjs";
+import { publicPageHitLabel } from "./public-routing.mjs";
 import { Window } from "happy-dom";
 const root = path.resolve(import.meta.dirname, ".."),
   dist = path.join(root, "dist");
@@ -34,6 +35,15 @@ assert.deepEqual(
       indexable,
     })),
   "Stale publication projection; regenerate approved pages",
+);
+const hitLabels = JSON.parse(await fs.readFile(path.join(dist, "public-page-hit-labels.json"), "utf8"));
+assert.deepEqual(hitLabels, [...new Set(release.pages.map(publicPageHitLabel))].sort());
+const routing = await fs.readFile(path.join(dist, "public-routing.conf"), "utf8");
+assert.deepEqual(
+  [...routing.matchAll(/^location = (\S+) \{\n set \$nyxid_public_page "(.*?)";$/gm)]
+    .map(([, matchedPath, label]) => [matchedPath, label]),
+  release.pages.map((page) => [page.path, publicPageHitLabel(page)]),
+  "Only canonical public HTML locations receive hit labels",
 );
 const paths = new Set(release.pages.map((p) => p.path));
 assert.equal(paths.size, release.pages.length);
