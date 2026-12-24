@@ -2034,6 +2034,28 @@ async fn run_node_writer<S>(
     }
 }
 
+/// Project only heartbeat evidence. Any missing, unreadable or stale row
+/// goes through the single-node check before a disconnect.
+async fn heartbeat_page(
+    db: &mongodb::Database,
+    page: &[(String, String)],
+) -> mongodb::error::Result<std::collections::HashMap<String, Option<bson::DateTime>>> {
+    use futures::TryStreamExt;
+    #[derive(Deserialize)]
+    struct Heartbeat {
+        _id: String,
+        last_heartbeat_at: Option<bson::DateTime>,
+    }
+    let ids: Vec<_> = page.iter().map(|(id, _)| id).collect();
+    db.collection::<Heartbeat>(crate::models::node::COLLECTION_NAME)
+        .find(bson::doc! {"_id":{"$in":ids},"is_active":true})
+        .projection(bson::doc! {"_id":1,"last_heartbeat_at":1})
+        .await?
+        .map_ok(|row| (row._id, row.last_heartbeat_at))
+        .try_collect()
+        .await
+}
+
 /// Heartbeat sweep: check timeouts first, then send pings to surviving nodes.
 /// Called periodically from the background task in main.rs.
 ///
@@ -2048,16 +2070,58 @@ pub async fn node_ws_manager_heartbeat_sweep(
 ) {
     let node_connections = ws_manager.connected_nodes();
 
-    for (node_id, connection_id) in &node_connections {
-        let fence = crate::services::node_owner_service::NodeOwnerFence {
-            node_id: node_id.clone(),
-            instance_name: identity.instance_name.clone(),
-            generation_id: identity.generation_id.clone(),
-            connection_id: connection_id.clone(),
-        };
-        // 1. Check if the previous heartbeat was answered in time.
-        //    Skip for nodes with no last_heartbeat_at (newly connected).
-        let timed_out = match node_service::get_node_by_id(db, node_id).await {
+    for page in node_connections.chunks(100) {
+        let heartbeats = heartbeat_page(db, page).await.unwrap_or_else(|_| {
+            tracing::warn!("Heartbeat page selection failed, checking nodes individually");
+            Default::default()
+        });
+        for (node_id, connection_id) in page {
+            let current = heartbeats.get(node_id).is_some_and(|last| {
+                last.is_none_or(|at| {
+                    chrono::Utc::now()
+                        .signed_duration_since(at.to_chrono())
+                        .num_seconds()
+                        <= timeout_secs as i64
+                })
+            });
+            heartbeat_connection(
+                db,
+                ws_manager,
+                identity,
+                timeout_secs,
+                node_id,
+                connection_id,
+                current,
+            )
+            .await;
+        }
+    }
+    if let Err(error) =
+        crate::services::node_owner_service::clear_expired(db, chrono::Utc::now()).await
+    {
+        tracing::warn!(%error, "Failed to clear expired node owner records");
+    }
+}
+
+async fn heartbeat_connection(
+    db: &mongodb::Database,
+    ws_manager: &Arc<NodeWsManager>,
+    identity: &crate::services::node_owner_service::ReplicaIdentity,
+    timeout_secs: u64,
+    node_id: &str,
+    connection_id: &str,
+    current: bool,
+) {
+    let fence = crate::services::node_owner_service::NodeOwnerFence {
+        node_id: node_id.to_owned(),
+        instance_name: identity.instance_name.clone(),
+        generation_id: identity.generation_id.clone(),
+        connection_id: connection_id.to_owned(),
+    };
+    // 1. Check if the previous heartbeat was answered in time.
+    //    Skip for nodes with no last_heartbeat_at (newly connected).
+    let timed_out = !current
+        && match node_service::get_node_by_id(db, node_id).await {
             Ok(Some(node)) => {
                 if let Some(last_hb) = node.last_heartbeat_at {
                     let elapsed = chrono::Utc::now()
@@ -2111,27 +2175,20 @@ pub async fn node_ws_manager_heartbeat_sweep(
             }
         };
 
-        if timed_out {
-            continue;
-        }
-
-        // 2. Send the next heartbeat ping (node will respond with pong,
-        //    which updates last_heartbeat_at before the next sweep).
-        if let Err(e) = ws_manager.send_heartbeat_ping(node_id) {
-            tracing::debug!(node_id = %node_id, error = %e, "Failed to send heartbeat ping");
-            ws_manager
-                .disconnect_connection_if(node_id, connection_id, 4004, "heartbeat ping failed")
-                .await;
-            if let Err(e) = crate::services::node_owner_service::release(db, &fence).await {
-                tracing::warn!(node_id = %node_id, error = %e, "Failed to set node offline after ping failure");
-            }
-        }
+    if timed_out {
+        return;
     }
 
-    if let Err(error) =
-        crate::services::node_owner_service::clear_expired(db, chrono::Utc::now()).await
-    {
-        tracing::warn!(%error, "Failed to clear expired node owner records");
+    // 2. Send the next heartbeat ping (node will respond with pong,
+    //    which updates last_heartbeat_at before the next sweep).
+    if let Err(e) = ws_manager.send_heartbeat_ping(node_id) {
+        tracing::debug!(node_id = %node_id, error = %e, "Failed to send heartbeat ping");
+        ws_manager
+            .disconnect_connection_if(node_id, connection_id, 4004, "heartbeat ping failed")
+            .await;
+        if let Err(e) = crate::services::node_owner_service::release(db, &fence).await {
+            tracing::warn!(node_id = %node_id, error = %e, "Failed to set node offline after ping failure");
+        }
     }
 }
 

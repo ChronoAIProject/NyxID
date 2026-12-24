@@ -1058,9 +1058,32 @@ fn claim_fence(release: &Release) -> Document {
     doc! {"_id":&release.id,"claim_id":&release.claim_id,"revision":release.revision,"state":"due","$expr":{"$gt":["$lease_until","$$NOW"]}}
 }
 
+async fn release_attempts(db: &Database, remaining: usize) -> usize {
+    if remaining == 0 {
+        return 0;
+    }
+    match db
+        .collection::<Document>(RELEASES)
+        .find_one(due_release())
+        .projection(doc! {"_id":1})
+        .await
+    {
+        Ok(None) => 0,
+        Ok(Some(_)) => remaining,
+        Err(_) => {
+            tracing::warn!("Release selection failed, checking individual claims");
+            remaining
+        }
+    }
+}
+
+fn due_release() -> Document {
+    doc! {"state":"due","$expr":{"$and":[{"$lte":["$next_attempt_at","$$NOW"]},
+    {"$lte":[{"$ifNull":["$lease_until",bson::DateTime::from_millis(0)]},"$$NOW"]}]}}
+}
+
 pub(crate) async fn claim(db: &Database, id: Option<&str>) -> AppResult<Option<Release>> {
-    let mut filter = doc! {"state":"due","$expr":{"$and":[{"$lte":["$next_attempt_at","$$NOW"]},
-    {"$lte":[{"$ifNull":["$lease_until",bson::DateTime::from_millis(0)]},"$$NOW"]}]}};
+    let mut filter = due_release();
     if let Some(id) = id {
         filter.insert("_id", id);
     }
@@ -2548,7 +2571,9 @@ pub(crate) async fn sweep(state: &AppState) -> AppResult<()> {
     for row in stale {
         retire_attempt(state, &row.id, ReleaseReason::StaleSetup).await?;
     }
-    let results: Vec<_> = futures::stream::iter(0..remaining)
+    // Stale setup retirement can itself make a release due.
+    let attempts = release_attempts(&state.db, remaining).await;
+    let results: Vec<_> = futures::stream::iter(0..attempts)
         .map(|_| async {
             let Some(_work) = state.shutdown.background() else {
                 return Ok(());
@@ -3439,4 +3464,36 @@ mod org_restore_tests {
         assert_eq!(org_restore_retry_delay(5), Duration::hours(6));
         assert_eq!(org_restore_retry_delay(99), Duration::hours(6));
     }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn release_sweep_checks_for_due_work_before_claiming() {
+    use crate::services::job_health::mongo::page_tests::{add, budget, database, id};
+    let db = database("release_pages").await;
+    let state = crate::test_utils::test_app_state(db.clone());
+    let now = bson::DateTime::now();
+    let later = bson::DateTime::from_millis(now.timestamp_millis() + 3_600_000);
+    budget(DbJob::GatewayRelease, Box::pin(sweep(&state)), 14)
+        .await
+        .unwrap();
+    for (from, to) in [(0, 0), (0, 1), (1, 10), (10, 100), (100, 300)] {
+        add(&db,RELEASES,(from..to).map(|i|doc!{
+            "_id":id(i),"schema_version":1,"owner_user_id":id(i),"channel_id":id(i),"channel_bot_id":id(i),"bot_owner_id":id(i),
+            "platform":"slack","gateway_service_id":id(i),"gateway_base_url":"https://example.invalid","creator_issuer":"test",
+            "binding_id":id(i),"agent_api_key_id":id(i),"route_api_key_id":id(i),"state":"due","reason":"disconnect",
+            "next_attempt_at":later,"attempt_count":0_i64,"revision":1_i64,"created_at":now,"updated_at":now
+        })).await;
+        budget(DbJob::GatewayRelease, Box::pin(sweep(&state)), 9)
+            .await
+            .unwrap();
+    }
+    db.collection::<Document>(RELEASES)
+        .update_one(doc! {"_id":id(299)}, doc! {"$set":{"next_attempt_at":now}})
+        .await
+        .unwrap();
+    assert_eq!(release_attempts(&db, 7).await, 7);
+    assert_eq!(claim(&db, None).await.unwrap().unwrap().id, id(299));
+    assert_eq!(release_attempts(&db, 7).await, 0);
+    db.drop().await.unwrap();
 }

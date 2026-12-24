@@ -187,6 +187,14 @@ reaches the configured threshold. A human or authorized NyxBot `run now`
 request creates a manual run immediately; it does not bypass enrollment,
 redaction, bounds or review.
 
+Each minute the scheduler reads a page of up to 32 enabled configurations in
+agent ID order. Each replica keeps its own position and wraps at the end.
+It checks rollout, pending runs, maintainer revisions and possible reply
+metadata by page. Existing counts that might decrease also require a live
+check. A failed selection sends the page through the individual checks.
+Only the live path evaluates enrollment, reads evidence and admits work.
+An unreadable configuration does not hold up other agents.
+
 Creation, claiming and completion use compare-and-set updates on
 `config_revision` and a monotonically increasing fence. A worker claims one
 run with a 120-second lease and writes a terminal status on completion. The

@@ -1809,10 +1809,25 @@ pub async fn sweep(state: &crate::AppState) -> AppResult<()> {
     sweep_service(state, &MetaService::from(state)).await
 }
 
-pub(crate) async fn claim_due(db: &mongodb::Database) -> AppResult<Option<(ChannelBot, String)>> {
+async fn bot_attempts(db: &mongodb::Database) -> usize {
+    match db
+        .collection::<bson::Document>(BOTS)
+        .find_one(due_bot())
+        .projection(doc! {"_id":1})
+        .await
+    {
+        Ok(None) => 0,
+        Ok(Some(_)) => 16,
+        Err(_) => {
+            tracing::warn!("Meta reconciliation selection failed, checking individual claims");
+            16
+        }
+    }
+}
+
+fn due_bot() -> bson::Document {
     let now = bson::DateTime::now();
-    let lease = uuid::Uuid::new_v4().to_string();
-    let filter = doc! {
+    doc! {
         "platform":{"$in":["messenger","instagram"]},
         "$or":[
             {"meta_binding.subscription":{"$in":["active","pending","removal_pending","suspended"]}},
@@ -1822,8 +1837,12 @@ pub(crate) async fn claim_due(db: &mongodb::Database) -> AppResult<Option<(Chann
             {"$or":[{"meta_binding.next_reconcile_at":null},{"meta_binding.next_reconcile_at":{"$lte":now}}]},
             {"$or":[{"meta_reconcile_lease_until":null},{"meta_reconcile_lease_until":{"$lte":now}}]}
         ]
-    };
-    let bot=db.collection::<ChannelBot>(BOTS).find_one_and_update(filter,doc! {"$set":{
+    }
+}
+
+pub(crate) async fn claim_due(db: &mongodb::Database) -> AppResult<Option<(ChannelBot, String)>> {
+    let lease = uuid::Uuid::new_v4().to_string();
+    let bot=db.collection::<ChannelBot>(BOTS).find_one_and_update(due_bot(),doc! {"$set":{
         "meta_reconcile_lease_id":&lease,
         "meta_reconcile_lease_until":bson::DateTime::from_chrono(Utc::now()+Duration::seconds(120)),
         "meta_binding.next_reconcile_at":bson::DateTime::from_chrono(Utc::now()+Duration::minutes(5))
@@ -1836,7 +1855,8 @@ pub(crate) async fn sweep_service(
     service: &MetaService<'_>,
 ) -> AppResult<()> {
     use futures::{StreamExt, stream};
-    let outcomes=stream::iter(0..16).map(|_| async {
+    let attempts = bot_attempts(service.db).await;
+    let outcomes=stream::iter(0..attempts).map(|_| async {
         let Some((bot,lease))=claim_due(service.db).await? else {return Ok(());};
         let result=if !bot.is_active {
             let manual_purge = grants::manual_purge_authorized(service.db,&bot).await?;
@@ -2067,3 +2087,37 @@ pub(crate) mod targets;
 
 #[path = "channel_meta_scope_erasure.rs"]
 pub(crate) mod scope_erasure;
+
+#[cfg(test)]
+#[tokio::test]
+async fn meta_sweep_checks_for_due_work_before_claiming() {
+    use crate::services::job_health::mongo::{
+        DbJob,
+        page_tests::{add, bot, budget, database, id},
+    };
+    let db = database("meta_pages").await;
+    let state = crate::test_utils::test_app_state(db.clone());
+    let now = bson::DateTime::now();
+    let later = bson::DateTime::from_millis(now.timestamp_millis() + 3_600_000);
+    for (from, to) in [(0, 0), (0, 1), (1, 16), (16, 100), (100, 300)] {
+        add(&db,BOTS,(from..to).map(|i| {
+            let mut row=bot(i,"messenger");
+            row.insert("meta_binding",doc!{"generation":1_i64,"token_fingerprint":id(i),"grant_actor_id":id(i),"grant_subject_id":id(i),"app_id":id(i),"exclusive_routing_verified":true,"subscription":"active","next_reconcile_at":later});
+            row
+        })).await;
+        budget(DbJob::MetaChannels, Box::pin(sweep(&state)), 6)
+            .await
+            .unwrap();
+    }
+    db.collection::<bson::Document>(BOTS)
+        .update_one(
+            doc! {"_id":id(299)},
+            doc! {"$set":{"meta_binding.next_reconcile_at":now}},
+        )
+        .await
+        .unwrap();
+    assert_eq!(bot_attempts(&db).await, 16);
+    assert_eq!(claim_due(&db).await.unwrap().unwrap().0.id, id(299));
+    assert_eq!(bot_attempts(&db).await, 0);
+    db.drop().await.unwrap();
+}

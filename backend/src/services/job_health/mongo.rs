@@ -303,3 +303,5 @@ mod tests {
 
 #[cfg(test)]
 pub(crate) mod page_tests;
+#[cfg(test)]
+mod worker_tests;

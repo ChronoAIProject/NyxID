@@ -854,6 +854,9 @@ async fn create_run(
         return Ok(None);
     }
     if mode == "threshold" && candidates.len() < config.threshold as usize {
+        if candidates.len() as i64 == config.eligible_count {
+            return Ok(None);
+        }
         db.collection::<AssistantAgentLearning>(CONFIG_COLLECTION_NAME)
                     .update_one(
                         doc! {"_id": &agent.id, "config_revision": config.config_revision},
@@ -1467,89 +1470,135 @@ pub async fn run_now(state: &AppState, actor: &str, agent_id: &str) -> AppResult
     Ok(Some(id))
 }
 
-async fn tick(state: &AppState) -> AppResult<()> {
-    let configs: Vec<AssistantAgentLearning> = state
+fn enabling_actor(config: &AssistantAgentLearning) -> &str {
+    config.enabled_by.as_deref().unwrap_or(&config.owner_id)
+}
+
+async fn check_config(state: &AppState, config: &AssistantAgentLearning) -> AppResult<()> {
+    let actor = enabling_actor(config);
+    if !flag_on(&state.db, actor).await? {
+        return Ok(());
+    }
+    let Ok(agent) = super::assistant_team_service::agent(&state.db, actor, &config.agent_id).await
+    else {
+        return Ok(());
+    };
+    if agent.destroyed_at.is_some() {
+        return Ok(());
+    }
+    if agent.kind == AgentKind::Specialist && agent.user_id != actor {
+        match super::org_agent_service::maintenance_revision(&state.db, actor, &agent).await {
+            Ok(revision) if revision == config.eligibility_revision => {}
+            Ok(_) | Err(AppError::Forbidden(_)) => {
+                let _ = state
+                    .db
+                    .collection::<AssistantAgentLearning>(CONFIG_COLLECTION_NAME)
+                    .update_one(
+                        doc! {"_id": &config.agent_id},
+                        doc! {"$set": {"last_error_code": "owner_access_lost"}},
+                    )
+                    .await;
+                return Ok(());
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    let pending = state
         .db
-        .collection(CONFIG_COLLECTION_NAME)
-        .find(doc! {"enabled": true})
-        .limit(32)
+        .collection::<AssistantAgentLearningRun>(RUNS_COLLECTION_NAME)
+        .find(doc! {
+            "agent_id": &config.agent_id,
+            "status": {"$in": ["queued", "analyzing"]},
+        })
+        .sort(doc! {"created_at": 1, "_id": 1})
+        .limit(1)
         .await?
-        .try_collect()
+        .try_collect::<Vec<_>>()
         .await?;
+    if let Some(run) = pending.into_iter().next() {
+        let _ = process_with_state(state, run).await;
+        return Ok(());
+    }
+    if let Some(run) = create_run(&state.db, &agent, config, actor, "threshold").await? {
+        let _ = process_with_state(state, run).await;
+    }
+    Ok(())
+}
+
+#[path = "assistant_learning_page.rs"]
+mod page;
+
+async fn tick(state: &AppState, after: &mut String) -> AppResult<()> {
+    const PAGE: i64 = 32;
+    let configs = state
+        .db
+        .collection::<bson::Document>(CONFIG_COLLECTION_NAME);
+    let read = async |position: &str| {
+        configs
+            .find(doc! {"enabled":true,"_id":{"$gt":position}})
+            .sort(doc! {"_id":1})
+            .limit(PAGE)
+            .await?
+            .try_collect::<Vec<_>>()
+            .await
+    };
+    let mut rows = read(after).await?;
+    if rows.is_empty() && !after.is_empty() {
+        rows = read("").await?;
+    }
+    // Keep a local position only. A restart can repeat discovery safely.
+    *after = if rows.len() == PAGE as usize {
+        rows.last()
+            .and_then(|row| row.get_str("_id").ok())
+            .unwrap_or_default()
+            .to_owned()
+    } else {
+        String::new()
+    };
+    let configs: Vec<AssistantAgentLearning> = rows
+        .into_iter()
+        .filter_map(|row| {
+            bson::from_document(row)
+                .map_err(|_| tracing::warn!("Skipping unreadable learning configuration"))
+                .ok()
+        })
+        .collect();
+    let selected = match page::candidates(&state.db, &configs).await {
+        Ok(ids) => Some(ids),
+        Err(_) => {
+            tracing::warn!("Learning page selection failed, checking configurations individually");
+            None
+        }
+    };
+    let mut first = None;
     for config in configs {
+        if selected
+            .as_ref()
+            .is_some_and(|ids| !ids.contains(&config.agent_id))
+        {
+            continue;
+        }
         let Some(_claim) = state.shutdown.background() else {
             break;
         };
-        if !flag_on(
-            &state.db,
-            &config
-                .enabled_by
-                .clone()
-                .unwrap_or_else(|| config.owner_id.clone()),
-        )
-        .await?
-        {
-            continue;
-        }
-        let actor = config.enabled_by.as_deref().unwrap_or(&config.owner_id);
-        let Ok(agent) =
-            super::assistant_team_service::agent(&state.db, actor, &config.agent_id).await
-        else {
-            continue;
-        };
-        if agent.destroyed_at.is_some() {
-            continue;
-        }
-        if agent.kind == AgentKind::Specialist
-            && agent.user_id != actor
-            && super::org_agent_service::maintenance_revision(&state.db, actor, &agent)
-                .await
-                .ok()
-                != Some(config.eligibility_revision)
-        {
-            let _ = state
-                .db
-                .collection::<AssistantAgentLearning>(CONFIG_COLLECTION_NAME)
-                .update_one(
-                    doc! {"_id": &config.agent_id},
-                    doc! {"$set": {"last_error_code": "owner_access_lost"}},
-                )
-                .await;
-            continue;
-        }
-        let pending = state
-            .db
-            .collection::<AssistantAgentLearningRun>(RUNS_COLLECTION_NAME)
-            .find(doc! {
-                "agent_id": &config.agent_id,
-                "status": {"$in": ["queued", "analyzing"]},
-            })
-            .sort(doc! {"created_at": 1, "_id": 1})
-            .limit(1)
-            .await?
-            .try_collect::<Vec<_>>()
-            .await?;
-        if let Some(run) = pending.into_iter().next() {
-            let _ = process_with_state(state, run).await;
-            continue;
-        }
-        if let Some(run) = create_run(&state.db, &agent, &config, actor, "threshold").await? {
-            let _ = process_with_state(state, run).await;
+        if let Err(error) = Box::pin(check_config(state, &config)).await {
+            first.get_or_insert(error);
         }
     }
-    Ok(())
+    first.map_or(Ok(()), Err)
 }
 
 pub fn spawn(state: AppState) {
     let shutdown = state.shutdown.clone();
     shutdown.spawn_recurring(DbJob::Learning, async move {
+        let mut after = String::new();
         let mut interval = tokio::time::interval(Duration::from_secs(60));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             let Some(_work) = state.shutdown.tick(&mut interval).await else {
                 break;
             };
-            if let Err(error) = tick(&state).await {
+            if let Err(error) = tick(&state, &mut after).await {
                 tracing::warn!(
                     error_code = error.error_code(),
                     "Assistant learning worker tick failed"
@@ -1982,7 +2031,7 @@ pub(crate) mod tests {
         super::super::assistant_team_service::destroy(&state.db, ACTOR, &agent.id)
             .await
             .unwrap();
-        Box::pin(tick(&state)).await.unwrap();
+        Box::pin(tick(&state, &mut String::new())).await.unwrap();
         assert!(matches!(
             create_run(&state.db, &agent, &config, ACTOR, "threshold").await,
             Err(AppError::NotFound(_))

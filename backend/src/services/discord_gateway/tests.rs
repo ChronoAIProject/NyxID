@@ -1005,3 +1005,78 @@ async fn mixed_replica_readiness_prevents_discord_socket_activation() {
     );
     state.db.drop().await.unwrap();
 }
+
+#[tokio::test]
+async fn discovery_reads_pages_and_rechecks_the_last_free_bot() {
+    use crate::services::{
+        feature_flag_service as flags,
+        job_health::mongo::{DbJob, page_tests as pg},
+        security_readiness_service as readiness,
+    };
+    let db = pg::database("discord_pages").await;
+    let key = flags::DISCORD_GATEWAY_FLAG_KEY;
+    let scan = async |after: &mut String| {
+        let mut bots = discovery_page(&db, after).await.unwrap();
+        select_page(&db, &mut bots, &HashMap::new()).await;
+        bots
+    };
+    pg::flag(&db, key, false).await;
+    for (from, to) in [(0, 0), (0, 1), (1, 100), (100, 300)] {
+        pg::add(
+            &db,
+            COLLECTION_NAME,
+            (from..to).map(|i| pg::bot(i, "discord")),
+        )
+        .await;
+        assert!(
+            pg::budget(
+                DbJob::DiscordDiscovery,
+                scan(&mut String::new()),
+                if to == 0 { 1 } else { 3 }
+            )
+            .await
+            .is_empty()
+        );
+    }
+    readiness::ready_test_replica(&db).await;
+    readiness::stop_test_replica(&db).await;
+    readiness::refresh_test_replica_heartbeat(&db).await;
+    pg::flag(&db, key, true).await;
+    let until = bson::DateTime::from_millis(bson::DateTime::now().timestamp_millis() + 60_000);
+    pg::add(
+        &db,
+        "coordination_leases",
+        (0..297)
+            .map(|i| doc! {"_id":format!("{SOCKET_LEASE_PREFIX}{}",pg::id(i)),"expires_at":until}),
+    )
+    .await;
+    pg::add(&db,"nyxbot_channels",std::iter::once(doc!{"_id":pg::id(297),"channel_bot_id":pg::id(297),"transport":"gateway","status":"active"})).await;
+    pg::add(
+        &db,
+        "nyxbot_gateway_releases",
+        std::iter::once(doc! {"_id":pg::id(298),"channel_bot_id":pg::id(298),"state":"due"}),
+    )
+    .await;
+    let mut after = String::new();
+    assert!(
+        pg::budget(DbJob::DiscordDiscovery, scan(&mut after), 12)
+            .await
+            .is_empty()
+    );
+    assert!(
+        pg::budget(DbJob::DiscordDiscovery, scan(&mut after), 12)
+            .await
+            .is_empty()
+    );
+    db.collection::<Document>(COLLECTION_NAME)
+        .update_one(doc! {"_id":pg::id(201)}, doc! {"$unset":{"created_at":""}})
+        .await
+        .unwrap();
+    let bots = scan(&mut after).await;
+    assert_eq!(bots.len(), 1);
+    assert_eq!(bots[0].id, pg::id(299));
+    assert!(enabled(&db, &bots[0]).await.unwrap());
+    pg::flag(&db, key, false).await;
+    assert!(!enabled(&db, &bots[0]).await.unwrap());
+    db.drop().await.unwrap();
+}
