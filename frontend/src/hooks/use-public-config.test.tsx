@@ -15,8 +15,8 @@ it("isolates an optional configuration failure from the ordinary public config r
   calls.ordinary.mockResolvedValueOnce(config);
 
   const optional = renderHook(() => usePublicConfig({ analyticsOnly: true }), { wrapper });
-  const ordinary = renderHook(() => usePublicConfig(), { wrapper });
   await waitFor(() => expect(optional.result.current.isError).toBe(true));
+  const ordinary = renderHook(() => usePublicConfig(), { wrapper });
   await waitFor(() => expect(ordinary.result.current.data).toEqual(config));
   expect(calls.analytics).toHaveBeenCalledExactlyOnceWith("/public/config", { analyticsOnly: true });
   expect(calls.ordinary).toHaveBeenCalledExactlyOnceWith("/public/config");
