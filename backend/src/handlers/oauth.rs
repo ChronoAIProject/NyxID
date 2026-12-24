@@ -10,7 +10,7 @@ use zeroize::Zeroizing;
 // built-in serde_urlencoded extractors reject them (#1115).
 use axum_extra::extract::{Form, Query, QueryRejection};
 use base64::Engine as _;
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use jsonwebtoken::{Algorithm, Header, Validation, decode, encode};
 use mongodb::bson::doc;
 use serde::{Deserialize, Serialize};
@@ -3579,6 +3579,8 @@ fn directory_people<'de, D: serde::Deserializer<'de>>(
 struct PersonAnswer {
     subject: String,
     active: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    last_disabled_at: Option<DateTime<Utc>>,
 }
 
 #[derive(Serialize)]
@@ -3685,9 +3687,13 @@ async fn directory_response(
     if let Some(people) = people {
         let rows: Vec<_> = people
             .into_iter()
-            .map(|subject| PersonAnswer {
-                active: answers.active.contains(&subject),
-                subject,
+            .map(|subject| {
+                let person = answers.active.get(&subject);
+                PersonAnswer {
+                    active: person.is_some(),
+                    last_disabled_at: person.copied().flatten(),
+                    subject,
+                }
             })
             .collect();
         result["people"] = serde_json::json!(rows);
@@ -5282,11 +5288,13 @@ mod tests {
             }}).await.unwrap();
             let call = |request| directory_raw(&state, &basic, request);
             let users = db.collection::<bson::Document>(USERS);
+            let was_disabled = bson::DateTime::parse_rfc3339_str("2026-12-24T16:00:00Z").unwrap();
             users.insert_many([
                 doc!{"_id":"person","user_type":"person","is_active":true,"email":"private@example.test"},
                 doc!{"_id":"old","is_active":true},
                 doc!{"_id":"org","user_type":"org","is_active":true},
-                doc!{"_id":"disabled","user_type":"person","is_active":false},
+                doc!{"_id":"disabled","user_type":"person","is_active":false,"last_disabled_at":was_disabled},
+                doc!{"_id":"enabled_again","user_type":"person","is_active":true,"last_disabled_at":was_disabled},
                 doc!{"_id":"deleting","user_type":"person","is_active":true,"platform_personal_deleting":true},
                 doc!{"_id":"other","user_type":"other","is_active":true},
             ]).await.unwrap();
@@ -5304,7 +5312,7 @@ mod tests {
             assert_eq!(status, StatusCode::OK);
             assert_eq!(bytes, json!({"memberships":[role]}).to_string());
             let (status, bytes) = call(json!({"checks":[pair,pair],
-                "people":["person","disabled","org","missing","deleting","service","other","old","person"]})).await;
+                "people":["person","disabled","org","missing","deleting","service","other","old","person","enabled_again"]})).await;
             assert_eq!(status, StatusCode::OK);
             let answers = serde_json::from_slice::<Value>(&bytes).unwrap();
             crate::client_contract::assert_matches("/people", &answers);
@@ -5316,7 +5324,8 @@ mod tests {
                         {"subject":"org","active":false},{"subject":"missing","active":false},
                         {"subject":"deleting","active":false},{"subject":"service","active":false},
                         {"subject":"other","active":false},{"subject":"old","active":true},
-                        {"subject":"person","active":true}
+                        {"subject":"person","active":true},
+                        {"subject":"enabled_again","active":true,"last_disabled_at":"2026-12-24T16:00:00Z"}
                     ]
                 })
             );

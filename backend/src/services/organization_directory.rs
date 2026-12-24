@@ -1,6 +1,7 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use bson::{Document, doc};
+use chrono::{DateTime, Utc};
 use futures::TryStreamExt;
 use mongodb::{
     Database,
@@ -38,12 +39,15 @@ enum Row {
     Person {
         #[serde(rename = "_id")]
         id: String,
+        #[serde(default)]
+        last_disabled_at: Option<bson::DateTime>,
     },
 }
 
 pub(crate) struct Answers {
     pub roles: Vec<Option<OrgRole>>,
-    pub active: HashSet<String>,
+    /// People who can sign in, with the time their account was last disabled.
+    pub active: HashMap<String, Option<DateTime<Utc>>>,
 }
 
 pub(crate) async fn check(
@@ -65,7 +69,7 @@ pub(crate) async fn check(
     let people_pipeline = || {
         vec![
             doc! {"$match":super::auth_service::active_person_filter(doc!{"$in":people})},
-            doc! {"$project":{"_id":1}},
+            doc! {"$project":{"_id":1,"last_disabled_at":1}},
         ]
     };
     let (collection, pipeline) = if checks.is_empty() {
@@ -88,15 +92,18 @@ pub(crate) async fn check(
         (org_membership::COLLECTION_NAME, pipeline)
     };
     let mut roles = HashMap::new();
-    let mut active = HashSet::new();
+    let mut active = HashMap::new();
     let rows = read::<Row>(db, collection, pipeline).await?;
     for row in &rows {
         match row {
             Row::Membership(m) => {
                 roles.insert((&m.org_user_id, &m.member_user_id), m.role);
             }
-            Row::Person { id } => {
-                active.insert(id.clone());
+            Row::Person {
+                id,
+                last_disabled_at,
+            } => {
+                active.insert(id.clone(), last_disabled_at.map(|at| at.to_chrono()));
             }
         }
     }
