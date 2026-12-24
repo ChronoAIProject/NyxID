@@ -281,6 +281,7 @@ pub(crate) async fn introspect(
 }
 
 pub(crate) mod operations;
+pub(crate) mod setup;
 pub(crate) mod stream;
 
 #[cfg(test)]

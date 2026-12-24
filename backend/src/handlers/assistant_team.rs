@@ -1872,7 +1872,7 @@ async fn execute_authorized_tool_impl(
                 | "request_agent_skills"
                 | "record_group_task_receipt"
                 | "propose_group_task"
-        ) {
+        ) && !crate::services::assistant_workspaces::setup::TOOLS.contains(&name) {
             let class = acks::classify_owner_action(tool_name, args);
             let facts = if group_delegation || sharing_preview
                 .as_ref()
@@ -2082,6 +2082,9 @@ fn dispatch<'a>(
     delegation_approved: bool,
 ) -> futures::future::BoxFuture<'a, AppResult<(Value, bool)>> {
     match name {
+        name if crate::services::assistant_workspaces::setup::TOOLS.contains(&name) => Box::pin(
+            crate::services::assistant_workspaces::setup::tool(state, chat, name, args),
+        ),
         "propose_group_task" => Box::pin(async move {
             let input = serde_json::from_value(args.clone())
                 .map_err(|_| AppError::ValidationError("Invalid group task proposal".into()))?;

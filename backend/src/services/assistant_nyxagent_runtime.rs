@@ -2781,6 +2781,9 @@ async fn execute_turn_inner(
         Utc::now(),
     ));
     let mut guidance = guidance.to_owned();
+    if Box::pin(super::assistant_workspaces::setup::guidance(state, row)).await {
+        guidance.push_str(super::assistant_workspaces::setup::GUIDANCE);
+    }
     if !row.is_subagent()
         && !row.guest_turn
         && !row.guest_model_setup

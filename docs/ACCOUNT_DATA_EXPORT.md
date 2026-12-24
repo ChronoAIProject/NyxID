@@ -259,6 +259,7 @@ Every declared registry export view has one subsection; a source collection may 
 | `assistant` | `nyxbot_watches` | `user_id`, `conversation_id`, `kind`, `status`, `created_at`, `expires_at` |
 | `assistant` | `oracle_sessions` | `owner_user_id`, `origin`, `tag`, `turn_count`, `last_task_id`, `chatgpt_url`, `owner_worker_label`, `closed_at`, `created_at`, `updated_at` |
 | `assistant` | `oracle_tasks` | `submitter_user_id`, `kind`, `target_url`, `prompt`, `model_label`, `project_url`, `tag`, `pdf_name`, `attachment_name`, `status`, `conversation_id`, `required_worker_label`, `phase`, `phase_detail`, `response`, `response_chars`, `chatgpt_url`, `failure_reason`, `observed_model_switcher`, `observed_model_effort`, `created_at`, `updated_at`, `completed_at`, `expires_at` |
+| `assistant` | `workspace_proposals` | `user_id`, `proposal_id`, `phase`, `generation`, `conversation_id`, `turn_id`, `created_at`, `expires_at`, `approved_at` |
 | `billing` | `country_tax` | `owner_id`, `status`, `reason`, `country`, `evaluated_profile_version`, `managed_country`, `managed_tax_code`, `updated_at` |
 | `billing` | `credit_grants` | `recipient_user_id`, `target_kind`, `amount`, `remaining`, `reserved`, `scope`, `expires_at`, `reason`, `status`, `created_at`, `updated_at`, `consumed_at`, `expired_at`, `revoked_at` |
 | `billing` | `credit_schedule_recipients` | `schedule_id`, `recipient_user_id`, `anchor_at`, `next_due_at`, `is_eligible`, `created_at`, `updated_at` |
@@ -336,6 +337,10 @@ Personal-group task proposals export their reviewed contract and decision with
 the owner's source message. Internal owner-source provenance and intent digests
 are excluded. Group deletion and personal erasure remove the entire embedded
 proposal with its transcript; no separate proposal collection is retained.
+
+[Workspace setup proposals](chat/14-guild.md#workspace-setup-in-chat) export
+the current pointer and each version as owner metadata. The plan, resolved
+access, confirmation indices, ciphertext and digest stay private.
 
 The export omits password and authentication hashes, session/token hashes,
 OAuth codes and states, raw access or refresh tokens, API-key prefixes and

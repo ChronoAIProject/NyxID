@@ -170,6 +170,7 @@ pub mod user_provider_credentials;
 pub mod user_provider_token;
 pub mod user_service;
 pub mod user_service_connection;
+pub mod workspace_proposal;
 pub mod ws_frame_injection;
 
 pub mod accepted_answer;

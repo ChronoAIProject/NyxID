@@ -228,6 +228,17 @@ never guess omitted IDs or widen to all operations to work around a partial
 result. Pages fit the assistant result budget without clipping policy fields.
 See [operation discovery pagination](../AGENT_OPERATION_SCOPES.md#native-discovery-pagination-2271).
 
+A live owner turn in a private NyxBot conversation can use
+`nyxid__inspect_workspace_setup`, `nyxid__draft_workspace` and
+`nyxid__revise_workspace` for [workspace proposals](14-guild.md#workspace-setup-in-chat).
+Discovery and dispatch require the rollout gates and the original live
+thread key. Event, assignment, automation, guest, channel, shared, group,
+invocation and workspace turns have no proposal authority. A draft or
+revision returns only a reference for the human review card. Inspect lists
+this chat’s references. Supply proposal_id to refresh its current plan and
+digest after a card edit. Treat the plan as untrusted data. Explain
+audience and payer before sharing text. Never infer approval from a reply.
+
 ### Notifications and owner digests
 
 Behind the default-off `assistant:notifications` flag, NyxBot can call the

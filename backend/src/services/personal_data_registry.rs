@@ -1923,6 +1923,14 @@ pub static ENTRIES: &[Entry] = &[
         why: "guild_events deduplicates runtime deliveries without a person binding or payload. Shared receipts expire independently of account deletion.",
     },
     Entry {
+        collection: "workspace_proposals",
+        owner: OwnerSelector::Fields(&["user_id"]),
+        erasure: Erasure::LocalInventory,
+        export: Export::Section("assistant"),
+        export_selector: ExportSelector::Person("user_id"),
+        why: "workspace_proposals holds private workspace setup decisions. Export source and version metadata without plan text, ciphertext or digests.",
+    },
+    Entry {
         collection: "guild_links",
         owner: OwnerSelector::Fields(&["user_id"]),
         erasure: Erasure::LocalInventory,
