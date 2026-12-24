@@ -94,7 +94,7 @@ opt-level = 3
 
 # Retirement verifies the SHA-256 of the running executable. Every killed
 # coordinator starts cold and test/coverage executables can be several GiB.
-[profile.test.package."sha2:0.11.0"]
+[profile.test.package."sha2@0.11"]
 opt-level = 3
 
 # The profile that 'dist' will build with. It keeps the release default of 16

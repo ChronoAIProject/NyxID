@@ -68,7 +68,7 @@
     "lenis": "1.3.32",
     "lucide-react": "^0.563.0",
     "motion": "^14.0.0",
-    "posthog-js": "^1.467.2",
+    "posthog-js": "^1.467.3",
     "qrcode": "^1.5.4",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
@@ -117,7 +117,7 @@
     "typescript": "~5.9.3",
     "typescript-eslint": "^8.76.0",
     "unified": "^11.0.5",
-    "vite": "^8.4.4",
+    "vite": "^8.4.5",
     "vite-plugin-singlefile": "^2.3.4",
     "vitest": "^4.1.4"
   },
