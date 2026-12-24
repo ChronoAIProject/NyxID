@@ -899,6 +899,29 @@ the browser retries from the last position. A live stream can stay idle.
 Changes keep one key across identical retries and refresh
 the board on success or a stale revision.
 
+### Map
+
+The workspace opens in **List**. **Map** opens Team (`map=team`).
+**Work** (`map=work`) and **Show on map** follow the goal containing the
+selected `item`. The [Map reads](14-guild.md#map-reads) refresh through the
+board stream. The Map is read-only. Item links open the usual details.
+
+Team shows the appointed coordinator above departments, then leads and
+agents. A shared agent appears in each department with the other departments
+identified. Historical person leads have a neutral label. People with access
+stay in settings. **Chat** opens the signed-in owner's NyxBot or specialist
+in the assistant. Other agents show when chat is unavailable here.
+An open ask addressed to the signed-in person says **Waiting for you**.
+
+Work connects a goal to its parts with solid arrows. Dashed arrows point
+from waiting work to its blockers, including outside work. Cards identify
+handoffs, asks and reviewers. The tree view lists dependencies in words.
+Desktop supports pan, zoom and fit. Phones use the indented tree.
+Departments and finished parts can collapse. Status changes preserve the
+layout. Incomplete or unavailable pages are marked, with loading or retry
+controls where possible. The Map never infers a missing answer or a role
+from an agent's name.
+
 ### Departments
 
 The board lists [departments](14-guild.md#departments) with their lead,

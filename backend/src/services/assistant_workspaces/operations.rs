@@ -27,6 +27,7 @@ use crate::errors::AppError;
 
 mod connection;
 mod invitations;
+mod map;
 
 const PAGE_SIZE: usize = 30;
 const MAX_REPLY: usize = 2 * 1024 * 1024;
@@ -102,6 +103,9 @@ enum View {
     Connections,
     Members,
     Work,
+    Team,
+    WorkTree,
+    Waits,
     Item,
     Parts,
     Runs,
@@ -391,6 +395,8 @@ struct Item {
     goal: String,
     status: Status,
     originator: MemberId,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    root_id: Option<WorkItemId>,
     parent_id: Option<WorkItemId>,
     department_id: Option<DepartmentId>,
     #[serde(skip_deserializing)]
@@ -759,6 +765,10 @@ pub(crate) async fn read(state: &AppState, person: Person, query: Read) -> Resul
                 .await
                 .map_err(|_| Error::Unavailable)?;
         }
+        View::Team if item.is_none() => "getTeam",
+        View::WorkTree if item.is_some() => "getWorkTree",
+        View::Waits if item.is_none() => "listAsks",
+        View::Team | View::WorkTree | View::Waits => return Err(Error::Invalid),
         View::Identity => "getMe",
         View::Workspace => "getWorkspace",
         View::Agents => "listAgents",
@@ -781,7 +791,10 @@ pub(crate) async fn read(state: &AppState, person: Person, query: Read) -> Resul
     )?;
     if !matches!(view, View::Identity | View::Workspace | View::Item) {
         request.request = request.request.query(&[("limit", PAGE_SIZE)]);
-        if let Some(cursor) = cursor {
+        if matches!(view, View::Waits) {
+            request.request = request.request.query(&[("state", AskState::Open)]);
+        }
+        if let Some(cursor) = cursor.as_ref() {
             request.request = request.request.query(&[("cursor", cursor)]);
         }
         if matches!(view, View::Questions | View::Parts) {
@@ -850,6 +863,11 @@ pub(crate) async fn read(state: &AppState, person: Person, query: Read) -> Resul
         View::Comments => page::<Comment>(&bytes),
         View::Messages => page::<Message>(&bytes),
         View::Questions => page::<Question>(&bytes),
+        View::Waits => map::waits(&bytes, cursor.as_deref()),
+        View::Team | View::WorkTree => {
+            let ws = workspace.as_ref().ok_or(Error::Invalid)?;
+            map::snapshot(state, person, ws, item.is_some(), cursor.as_deref(), &bytes).await
+        }
     }
 }
 

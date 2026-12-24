@@ -892,7 +892,11 @@ const assistantWorkspacesRoute = createRoute({
   path: "/assistant/workspaces",
   getParentRoute: () => assistantLayout,
   beforeLoad: standaloneAuthBeforeLoad,
-  validateSearch: withAccountPanelSearch((search: Record<string, unknown>): { workspace?: string; item?: string } => ({
+  validateSearch: withAccountPanelSearch((search: Record<string, unknown>): {
+    workspace?: string; item?: string; map?: "team" | "work"; tree?: true;
+  } => ({
+    ...(search.map === "team" || search.map === "work" ? { map: search.map } : {}),
+    ...(search.tree === true ? { tree: true } : {}),
     ...(typeof search.workspace === "string" ? { workspace: search.workspace } : {}),
     ...(typeof search.item === "string" ? { item: search.item } : {}),
   })),

@@ -1579,3 +1579,165 @@ async fn invalid_department_fields_ids_and_routing_targets_never_reach_the_recei
     }
     assert!(server.received_requests().await.unwrap().is_empty());
 }
+
+#[tokio::test]
+async fn team_page_only_links_live_owned_agents_on_the_configured_runtime() {
+    use crate::models::{assistant_agent, guild_share};
+    use bson::{Document, doc};
+    let server = MockServer::start().await;
+    let (mut state, auth) = fixture(&format!("{}/api", server.uri())).await;
+    let config = crate::services::guild::configured();
+    let runtime = config.runtime_id.clone();
+    state.guild = Some(std::sync::Arc::new(config));
+    let person = Person::authenticated(&auth).unwrap();
+    let owner = person.user.to_string();
+    let mut agents = vec![];
+    for n in 0..6 {
+        let remote = format!("agt_{n:026}");
+        let local = Uuid::new_v4().to_string();
+        state
+            .db
+            .collection::<Document>(assistant_agent::COLLECTION_NAME)
+            .insert_one(doc! {"_id":&local,"user_id":if n==2{"other"}else{&owner},
+            "kind":if n==0{"nyxbot"}else{"specialist"},
+            "destroyed_at":if n==3{Some(bson::DateTime::now())}else{None}})
+            .await
+            .unwrap();
+        state
+            .db
+            .collection::<Document>(guild_share::COLLECTION_NAME)
+            .insert_one(
+                doc! {"agent_id":&local,"remote_id":&remote,"user_id":&owner,"desired":true,
+                "workspace_id":WS,"runtime_id":&runtime},
+            )
+            .await
+            .unwrap();
+        agents.push(json!({"id":remote,"revision":1,"name":"Writer",
+          "runtime_id":if n==4{"rtm_00000000000000000000000000"}else{&runtime},
+          "runtime_name":"private","external_id":if n==5{"mismatch"}else{&local},
+          "capabilities":[],"state":"active","enabled":true,"connected":true,"department_ids":[DEP],
+          "department_count":1,"active_runs":1,"max_concurrent_runs":2,
+          "works_on":[{"work_item_id":ITEM,"root_id":ITEM,"run_id":"run_00000000000000000000000000","key":"T-1","title":"Plan"}]}));
+    }
+    let team = json!({"departments":[{"id":DEP,"name":"Studio","leader":AGENT,"revision":1,"person":false,
+        "member_count":6,"max_concurrent_runs":6}],"agents":agents,"coordinator":AGENT,"partial":true,
+        "next_cursor":"more","as_of":"0000000000000000001"});
+    Mock::given(path(format!("/api/v1/workspaces/{WS}/team")))
+        .and(wiremock::matchers::query_param("limit", "30"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(team))
+        .mount(&server)
+        .await;
+    let read = || serde_json::from_value(json!({"view":"team","workspace":WS})).unwrap();
+    flag(&state, &auth, false).await;
+    assert_eq!(
+        operations::read(&state, person, read()).await,
+        Err(operations::Error::Refused)
+    );
+    flag(&state, &auth, true).await;
+    let result = operations::read(&state, person, read()).await.unwrap();
+    assert_eq!(result["coordinator"], AGENT);
+    assert_eq!(result["partial"], true);
+    assert_eq!(result["next_cursor"], "more");
+    assert_eq!(result["agents"][0]["chat"]["kind"], "nyxbot");
+    assert_eq!(
+        result["agents"][1]["chat"]["agent"],
+        agents[1]["external_id"]
+    );
+    for (i, a) in agents.iter().enumerate().skip(2) {
+        assert!(result["agents"][i]["chat"].is_null());
+        assert!(
+            !result
+                .to_string()
+                .contains(a["external_id"].as_str().unwrap())
+        );
+    }
+    for secret in ["private", "run_id", "external_id", "runtime_id"] {
+        assert!(!result.to_string().contains(secret));
+    }
+    assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    state.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn work_tree_accepts_a_child_and_keeps_hidden_blockers_and_omissions_explicit() {
+    let server = MockServer::start().await;
+    let (state, auth) = fixture(&server.uri()).await;
+    let person = Person::authenticated(&auth).unwrap();
+    let root = format!("wrk_{:026}", 1);
+    let blocker = format!("wrk_{:026}", 2);
+    let now = "2026-12-24T00:00:00Z";
+    let tree = json!({"root_id":root,"left_out":1,"partial":false,"next_cursor":"next","as_of":"0000000000000000003",
+      "items":[{"id":ITEM,"parent_id":root,"key":"T-2","revision":2,"title":"Plan","status":"waiting",
+      "goal":"private","holds":[],"assignee":{"type":"agent","id":AGENT},"department_id":DEP,"blocked_by":[blocker],
+      "asks":[{"id":ASK,"kind":"decision","to":{"type":"member","id":MEMBER},"detail":"private"}],
+      "created_at":now,"updated_at":now,"handoffs":2}],
+      "outside":[{"id":blocker}],"agents":[{"id":AGENT,"name":"Writer","runtime_id":"rtm_00000000000000000000000000","external_id":"private","state":"active"}]});
+    Mock::given(path(format!("/v1/workspaces/{WS}/work-items/{ITEM}/tree")))
+        .and(wiremock::matchers::query_param("cursor", "a+b"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(tree))
+        .mount(&server)
+        .await;
+    let read = serde_json::from_value(
+        json!({"view":"work_tree","workspace":WS,"item":ITEM,"cursor":"a+b"}),
+    )
+    .unwrap();
+    let result = operations::read(&state, person, read).await.unwrap();
+    assert_eq!(result["root_id"], root);
+    assert_eq!(result["items"][0]["asks"][0]["to"]["id"], MEMBER);
+    assert_eq!(result["items"][0]["handoffs"], 2);
+    assert!(result["outside"][0]["title"].is_null());
+    assert_eq!(result["left_out"], 1);
+    assert!(!result.to_string().contains("private"));
+    assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    state.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn map_rejects_invalid_targets_oversize_and_looping_pages_and_projects_open_waits() {
+    let server = MockServer::start().await;
+    let (state, auth) = fixture(&server.uri()).await;
+    let person = Person::authenticated(&auth).unwrap();
+    for fields in [
+        json!({"view":"work_tree","workspace":WS}),
+        json!({"view":"team","workspace":WS,"item":ITEM}),
+        json!({"view":"waits","workspace":WS,"item":ITEM}),
+    ] {
+        assert_eq!(
+            operations::read(&state, person, serde_json::from_value(fields).unwrap()).await,
+            Err(operations::Error::Invalid)
+        );
+    }
+    assert!(
+        serde_json::from_value::<operations::Read>(
+            json!({"view":"work_tree","workspace":WS,"item":"../work"})
+        )
+        .is_err()
+    );
+    assert!(server.received_requests().await.unwrap().is_empty());
+    let ask = json!({"work_item_id":ITEM,"state":"open","to":{"type":"member","id":MEMBER},"body":{"kind":"decision","detail":"private"}});
+    for (n, rows) in [vec![ask.clone(); 31], vec![], vec![ask]]
+        .into_iter()
+        .enumerate()
+    {
+        Mock::given(path(format!("/v1/workspaces/{WS}/asks")))
+            .and(wiremock::matchers::query_param("state", "open"))
+            .and(wiremock::matchers::query_param("cursor", n.to_string()))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(json!({"items":rows,"next_cursor":"1"})),
+            )
+            .mount(&server)
+            .await;
+        let read =
+            serde_json::from_value(json!({"view":"waits","workspace":WS,"cursor":n.to_string()}))
+                .unwrap();
+        let result = operations::read(&state, person, read).await;
+        if n == 2 {
+            let result = result.unwrap();
+            assert_eq!(result["items"][0]["item"], ITEM);
+            assert!(!result.to_string().contains("private"));
+        } else {
+            assert_eq!(result, Err(operations::Error::Unavailable));
+        }
+    }
+    state.db.drop().await.unwrap();
+}

@@ -10,7 +10,7 @@ import { FEATURE_FLAG, userHasFeature } from "@/lib/feature-flags";
 import { page, position, itemId, workspaceId, type Action } from "@/schemas/assistant_workspaces";
 
 const path = "/assistant/nyxagent/workspaces";
-type View = "departments" | "invitations" | "identity" | "mine" | "workspace" | "item" | "work" | "parts" | "runs" | "messages" | "comments" | "questions" | "members" | "agents" | "connections";
+type View = "team" | "work_tree" | "waits" | "departments" | "invitations" | "identity" | "mine" | "workspace" | "item" | "work" | "parts" | "runs" | "messages" | "comments" | "questions" | "members" | "agents" | "connections";
 export type Session = { user: string; revision: number };
 export type Board = Session & { workspace: string };
 type Request = Session & { workspace?: string; item?: string; view: View };
@@ -47,14 +47,24 @@ export function useWorkspaceRead<T>(request: Request, schema: z.ZodType<T>) {
   return useQuery({ ...options, queryKey: key(request), queryFn: ({ signal }) => read(request, schema, signal) });
 }
 
-export function useWorkspacePages<T>(request: Request, row: z.ZodType<T>) {
+export function useWorkspaceSnapshot<T extends { next_cursor?: string | null }>(
+  request: Request, schema: z.ZodType<T>, enabled = true,
+) {
   const query = useInfiniteQuery({
+    enabled,
     ...options,
     queryKey: key(request),
     initialPageParam: undefined as string | undefined,
-    queryFn: ({ signal, pageParam }) => read(request, page(row), signal, pageParam),
-    getNextPageParam: (last) => last.next_cursor ?? undefined,
+    queryFn: ({ signal, pageParam }) => read(request, schema, signal, pageParam),
+    getNextPageParam: (last, _pages, _current, previous) =>
+      last.next_cursor && !previous.includes(last.next_cursor) ? last.next_cursor : undefined,
   });
+  const next = query.data?.pages.at(-1)?.next_cursor;
+  return { ...query, interrupted: !!next && !!query.data?.pageParams.includes(next) };
+}
+
+export function useWorkspacePages<T>(request: Request, row: z.ZodType<T>) {
+  const query = useWorkspaceSnapshot(request, page(row));
   return { ...query, rows: query.data?.pages.flatMap((p) => p.items) ?? [] };
 }
 

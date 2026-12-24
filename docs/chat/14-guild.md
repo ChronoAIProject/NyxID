@@ -74,6 +74,28 @@ Reads start with the board snapshot position. The browser reconnects after
 undecodable frame or expired cursor triggers a fresh read.
 The page receives no upstream event bodies and does no periodic list reads.
 
+### Map reads
+
+The Map uses the same person token and bounded response reader. The
+`team` view calls `getTeam` once per page. Departments precede agents.
+The appointed coordinator and leads are agent IDs. Active work and
+open ask counts can be absent. A `waits` page summarizes open item asks
+from `listAsks` by recipient, kind and item only. It supplies the waiting
+person or reviewer for the board without a lookup per agent.
+
+The `work_tree` view takes an item in the workspace and calls `getWorkTree`
+once per page. It returns the goal ID, parent and blocker links, assignment,
+last holder, open ask recipients, handoff counts, named agents and visible
+outside blockers. An outside ID alone conveys no right to open its details.
+Pages carry the initial position, continuation cursor, partial flag and
+any omitted item count. A short or empty page can have a continuation.
+
+The server resolves chat links in batches against the configured runtime,
+the signed-in person's local share in this workspace and their live personal
+agent. Only a matching owner receives the local agent ID and kind. Runtime
+external IDs, run IDs, connection details and ask text stay out of the Map
+responses. Opening a chat uses the assistant's usual access checks.
+
 ### Departments
 
 The `members` view includes the active flag so names stay readable in
