@@ -166,6 +166,12 @@ async fn it_reads_every_answer() {
         nyxid.memberships(&client(), &checks).await.unwrap(),
         [Some(Role::Admin), None]
     );
+    stand_in.answer("/oauth/organization-memberships", 200, example("/people"));
+    let people = [PERSON, "44444444-4444-4444-8444-444444444444"];
+    assert_eq!(
+        nyxid.can_sign_in(&client(), &people).await.unwrap(),
+        [true, false]
+    );
 
     stand_in.answer("/oauth/token", 200, example("/grant/refresh"));
     let tokens = nyxid.refresh(&client(), &"token".into()).await.unwrap();

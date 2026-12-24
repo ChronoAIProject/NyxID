@@ -5306,8 +5306,10 @@ mod tests {
             let (status, bytes) = call(json!({"checks":[pair,pair],
                 "people":["person","disabled","org","missing","deleting","service","other","old","person"]})).await;
             assert_eq!(status, StatusCode::OK);
+            let answers = serde_json::from_slice::<Value>(&bytes).unwrap();
+            crate::client_contract::assert_matches("/people", &answers);
             assert_eq!(
-                serde_json::from_slice::<Value>(&bytes).unwrap(),
+                answers,
                 json!({
                     "memberships":[role,role],"people":[
                         {"subject":"person","active":true},{"subject":"disabled","active":false},

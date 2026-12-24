@@ -26,11 +26,11 @@ one.
 | To use | Set in NyxID |
 | --- | --- |
 | Sign-in | An OAuth client with your redirect address |
-| `confirm`, `agent_key`, `memberships`, `check_client` | A confidential OAuth client |
+| `confirm`, `agent_key`, `memberships`, `can_sign_in`, `check_client` | A confidential OAuth client |
 | `identity` | A catalog service with `identity_propagation_mode` set to `jwt` or `both` |
 | `Identity::caller` | [Principal claims](SECURITY.md#principal-claims) on that service |
 | `agent_key` | Your client in the service's [`introspection_client_ids`](AGENT_ISOLATION.md#service-bound-agent-key-introspection) |
-| `memberships` | Approval of your client for [membership checks](API.md#post-oauthorganization-memberships) |
+| `memberships`, `can_sign_in` | Approval of your client for [membership checks](API.md#post-oauthorganization-memberships) |
 | `events::read` | Your receiver for [identity events](SECURITY.md#identity-events) |
 
 Call `check_client` when the server starts. NyxID gives a client with a wrong secret the same answer as
@@ -69,9 +69,9 @@ It keeps only NyxID's public keys, for 60 seconds. When NyxID does not answer fo
 token can be checked, and every check returns `Error::Unavailable`. An unknown key id leads to a new
 question at most every 5 seconds. `forget_keys` ends the 60 seconds early.
 
-`confirm`, `agent_key`, `memberships` and `profile` ask NyxID each time. If your server keeps an answer,
-choose how long, and drop it when an [identity event](SECURITY.md#identity-events) says that it is no
-longer true. Forget everything that you keep when `events::read` returns `Change::Unknown`.
+`confirm`, `agent_key`, `memberships`, `can_sign_in` and `profile` ask NyxID each time. If your server
+keeps an answer, choose how long, and drop it when an [identity event](SECURITY.md#identity-events) says
+that it is no longer true. Forget everything that you keep when `events::read` returns `Change::Unknown`.
 
 `refresh` returns `scopes: None` when NyxID left them as they were. `revoke` ends a refresh token. NyxID
 gives the same answer when there was nothing to end.

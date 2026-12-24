@@ -467,6 +467,11 @@ async fn no_answer_is_never_a_yes_or_a_no() {
             Error::Unavailable,
             "{status}"
         );
+        assert_eq!(
+            checked.can_sign_in(&client(), &[PERSON]).await.unwrap_err(),
+            Error::Unavailable,
+            "{status}"
+        );
         nyxid.answer("/oauth/userinfo", status, body);
         assert_eq!(
             checked.profile(&access).await.unwrap_err(),
@@ -646,6 +651,50 @@ async fn memberships_keep_their_order() {
     assert_eq!(nobody, Ok(vec![None]));
 }
 
+#[tokio::test]
+async fn people_keep_their_order() {
+    const PATH: &str = "/oauth/organization-memberships";
+    let stand_in = StandIn::start().await;
+    let nyxid = stand_in.nyxid();
+    let one = |subject: &str, active: bool| json!({ "subject": subject, "active": active });
+    let ask = async |answer: Value| {
+        stand_in.answer(PATH, 200, answer);
+        nyxid.can_sign_in(&client(), &["a", "b"]).await
+    };
+    let good = json!({ "memberships": [], "people": [one("a", false), one("b", true)] });
+    assert_eq!(ask(good).await, Ok(vec![false, true]));
+    assert_eq!(
+        stand_in.asked(PATH).pop().unwrap().json,
+        json!({ "checks": [], "people": ["a", "b"] })
+    );
+    for wrong in [
+        // A NyxID that does not know the question.
+        json!({ "memberships": [] }),
+        json!({ "people": [one("b", true), one("a", true)] }),
+        json!({ "people": [one("a", true)] }),
+        json!({ "people": [one("a", true), one("b", true), one("c", true)] }),
+        json!({ "people": [{ "subject": "a" }, one("b", true)] }),
+        json!({ "people": [{ "subject": "a", "active": null }, one("b", true)] }),
+    ] {
+        assert_eq!(ask(wrong.clone()).await, Err(Error::Unavailable), "{wrong}");
+    }
+
+    // One id that cannot exist must not spoil the answers about the others.
+    let good = json!({ "people": [one("a", true), one("b", true)] });
+    stand_in.answer(PATH, 200, good);
+    let long = "x".repeat(129);
+    assert_eq!(
+        nyxid
+            .can_sign_in(&client(), &["", "a", &long, "b", " "])
+            .await,
+        Ok(vec![false, true, false, true, false])
+    );
+    let before = stand_in.asked(PATH).len();
+    assert_eq!(nyxid.can_sign_in(&client(), &[]).await, Ok(vec![]));
+    assert_eq!(nyxid.can_sign_in(&client(), &[""]).await, Ok(vec![false]));
+    assert_eq!(stand_in.asked(PATH).len(), before);
+}
+
 /// NyxID answers a question about a token with the same "no" if the server's own secret is wrong.
 #[tokio::test]
 async fn a_wrong_secret_shows_at_the_start() {
@@ -668,6 +717,10 @@ async fn a_wrong_secret_shows_at_the_start() {
         };
         assert_eq!(
             nyxid.memberships(&client(), &[check]).await,
+            Err(Error::Misconfigured)
+        );
+        assert_eq!(
+            nyxid.can_sign_in(&client(), &["s"]).await,
             Err(Error::Misconfigured)
         );
     }

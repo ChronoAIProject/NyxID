@@ -6,12 +6,17 @@ use crate::{
     nyxid::{About, read},
 };
 
-/// NyxID answers this many checks in one question.
-const CHECKS_AT_ONCE: usize = 100;
+/// NyxID answers this many checks or people in one question.
+const AT_ONCE: usize = 100;
 /// NyxID refuses the whole question if one id in it is empty or longer.
 const LONGEST_ID: usize = 128;
 /// It has the form of an id, and nobody has it.
 const NOBODY: &str = "00000000-0000-0000-0000-000000000000";
+
+/// Whether NyxID takes it for an id.
+fn is_id(text: &str) -> bool {
+    !text.trim().is_empty() && text.len() <= LONGEST_ID
+}
 
 /// What NyxID says now about an access token that still counts.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -239,11 +244,10 @@ impl NyxId {
         client: &Client,
         checks: &[Check],
     ) -> Result<Vec<Option<Role>>, Error> {
-        let is_id = |text: &str| !text.trim().is_empty() && text.len() <= LONGEST_ID;
         let possible = |check: &Check| is_id(&check.organization_id) && is_id(&check.subject);
         let asked: Vec<&Check> = checks.iter().filter(|check| possible(check)).collect();
         let mut said = Vec::with_capacity(asked.len());
-        for checks in asked.chunks(CHECKS_AT_ONCE) {
+        for checks in asked.chunks(AT_ONCE) {
             said.extend(self.some_memberships(client, checks).await?);
         }
         let mut said = said.into_iter();
@@ -268,30 +272,8 @@ impl NyxId {
         struct All {
             memberships: Vec<One>,
         }
-        let body = serde_json::to_vec(&serde_json::json!({ "checks": checks }))
-            .map_err(|_| Error::Unavailable)?;
-        let request = self.0.post("/oauth/organization-memberships");
-        let request = request.basic_auth(
-            &client.id,
-            client.secret.as_ref().map(crate::Secret::expose),
-        );
-        let (status, body) = self
-            .0
-            .ask(
-                About::Other,
-                request
-                    .header("content-type", "application/json")
-                    .body(body),
-            )
-            .await?;
-        match status {
-            StatusCode::OK => {}
-            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN | StatusCode::NOT_FOUND => {
-                return Err(Error::Misconfigured);
-            }
-            _ => return Err(Error::Unavailable),
-        }
-        let said = read::<All>(&body)?.memberships;
+        let question = serde_json::json!({ "checks": checks });
+        let said = self.directory::<All>(client, &question).await?.memberships;
         let same = |(said, check): (&One, &&Check)| {
             said.organization_id == check.organization_id && said.subject == check.subject
         };
@@ -304,24 +286,81 @@ impl NyxId {
             .collect())
     }
 
+    /// Asks NyxID which of these people can still sign in, without anyone's token. The answers are in
+    /// the order of the people. An account that is disabled, deleted or being deleted cannot, and
+    /// neither can an organization, a service account or an id that nobody has.
+    ///
+    /// It needs the same approval as [`Self::memberships`]. A NyxID that is too old for this question
+    /// gives [`Error::Unavailable`].
+    pub async fn can_sign_in(&self, client: &Client, people: &[&str]) -> Result<Vec<bool>, Error> {
+        #[derive(Deserialize)]
+        struct One {
+            subject: String,
+            active: bool,
+        }
+        #[derive(Deserialize)]
+        struct All {
+            people: Vec<One>,
+        }
+        let asked: Vec<&str> = people.iter().copied().filter(|id| is_id(id)).collect();
+        let mut said = Vec::with_capacity(asked.len());
+        for asked in asked.chunks(AT_ONCE) {
+            let question = serde_json::json!({ "checks": [], "people": asked });
+            let answers = self.directory::<All>(client, &question).await?.people;
+            if !answers
+                .iter()
+                .map(|one| one.subject.as_str())
+                .eq(asked.iter().copied())
+            {
+                return Err(Error::Unavailable);
+            }
+            said.extend(answers.into_iter().map(|one| one.active));
+        }
+        let mut said = said.into_iter();
+        Ok(people
+            .iter()
+            .map(|id| is_id(id) && said.next() == Some(true))
+            .collect())
+    }
+
+    /// Asks a question that NyxID answers only to a client that an administrator approved.
+    async fn directory<T: serde::de::DeserializeOwned>(
+        &self,
+        client: &Client,
+        question: &serde_json::Value,
+    ) -> Result<T, Error> {
+        let (status, body) = self.ask_directory(client, question).await?;
+        match status {
+            StatusCode::OK => read(&body),
+            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN | StatusCode::NOT_FOUND => {
+                Err(Error::Misconfigured)
+            }
+            _ => Err(Error::Unavailable),
+        }
+    }
+
+    async fn ask_directory(
+        &self,
+        client: &Client,
+        question: &serde_json::Value,
+    ) -> Result<(StatusCode, Vec<u8>), Error> {
+        let request = self
+            .0
+            .post("/oauth/organization-memberships")
+            .basic_auth(
+                &client.id,
+                client.secret.as_ref().map(crate::Secret::expose),
+            )
+            .header("content-type", "application/json")
+            .body(question.to_string());
+        self.0.ask(About::Other, request).await
+    }
+
     /// Whether NyxID knows this confidential client and its secret. Call it when the server starts.
     pub async fn check_client(&self, client: &Client) -> Result<(), Error> {
         let nobody =
             serde_json::json!({ "checks": [{ "organization_id": NOBODY, "subject": NOBODY }] });
-        let request = self.0.post("/oauth/organization-memberships");
-        let request = request.basic_auth(
-            &client.id,
-            client.secret.as_ref().map(crate::Secret::expose),
-        );
-        let (status, _) = self
-            .0
-            .ask(
-                About::Other,
-                request
-                    .header("content-type", "application/json")
-                    .body(nobody.to_string()),
-            )
-            .await?;
+        let (status, _) = self.ask_directory(client, &nobody).await?;
         match status {
             // It knows the client. Whether the client may ask about organizations is another matter.
             StatusCode::OK | StatusCode::FORBIDDEN => Ok(()),
