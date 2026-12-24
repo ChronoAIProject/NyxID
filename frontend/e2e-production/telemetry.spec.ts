@@ -118,11 +118,22 @@ for (const scenario of cases) {
     await page.goto(`/assistant?c=${conversationId}`);
     await expect(page.getByText("Policy feedback reply", { exact: true })).toBeVisible();
     if (oldGrant) {
-      const renewal = page.getByRole("dialog", { name: "Web pageview analytics" });
+      const viewport = page.viewportSize()!;
+      await page.setViewportSize({ width: 390, height: 560 });
+      const renewal = page.getByRole("region", { name: "Web pageview analytics" });
       await expect(renewal).toBeVisible();
+      await expect(renewal.getByRole("button", { name: "Dismiss", exact: true })).toBeInViewport();
+      const composer = page.locator("[data-composer-editor]").getByRole("textbox");
+      await composer.click();
+      await expect(composer).toBeFocused();
+      await composer.pressSequentially("Mobile draft");
+      await expect(composer).toHaveText("Mobile draft");
+      await expect(renewal).toBeVisible();
+      await composer.fill("");
       expect(deliveries).toEqual([]);
       await renewal.getByRole("button", { name: "No Thanks", exact: true }).click();
       await expect(renewal).toBeHidden();
+      await page.setViewportSize(viewport);
     } else if (shouldSend) {
       await expect.poll(() => deliveries).toEqual([{ account_id: accountId, revision: admissions[0], event: pageview }]);
     } else {

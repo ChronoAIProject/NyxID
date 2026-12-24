@@ -113,9 +113,9 @@ export function ConsentBanner({ renewWebPageviews = false }: { renewWebPageviews
       <section
         aria-labelledby={renewalTitleId}
         aria-busy={saving}
-        className="fixed right-4 bottom-[max(1rem,var(--sab,0px))] left-4 z-50 ml-auto max-w-md rounded-xl border border-border bg-surface p-5 shadow-xl"
+        className="fixed inset-x-4 top-[max(1rem,env(safe-area-inset-top))] z-50 ml-auto flex max-h-[45dvh] max-w-md flex-col rounded-xl border border-border bg-surface p-4 shadow-xl sm:p-5"
       >
-        <div className="flex items-start justify-between gap-4">
+        <div className="flex shrink-0 items-start justify-between gap-4">
           <h2 id={renewalTitleId} className="type-group-heading text-foreground">{translateUi("Web pageview analytics")}</h2>
           <Button
             variant="ghost"
@@ -124,8 +124,8 @@ export function ConsentBanner({ renewWebPageviews = false }: { renewWebPageviews
             onClick={() => setDismissedFor(accountId)}
           ><X aria-hidden="true" /></Button>
         </div>
-        <p className="mt-2 type-body text-muted-foreground">{webPageviewDisclosure()}</p>
-        <div className="mt-4 flex justify-end gap-3">
+        <p className="mt-2 min-h-0 overflow-y-auto type-body text-muted-foreground">{webPageviewDisclosure()}</p>
+        <div className="mt-4 flex shrink-0 justify-end gap-3">
           <Button variant="outline" disabled={saving} onClick={() => void choose(false)}>{translateUi("No Thanks")}</Button>
           <Button disabled={saving} aria-label={translateUi("Allow web pageviews")} onClick={() => void choose(true)}>{translateUi("Allow")}</Button>
         </div>
