@@ -106,7 +106,7 @@ axum = { workspace = true }
 # `util` for ServiceExt::oneshot, used to drive routers in tests. Axum
 # happens to enable it too, but don't rely on its feature selection.
 tower = { version = "0.5", features = ["util"] }
-tower-http = { version = "0.6", features = ["set-header", "cors"] }
+tower-http = { version = "0.7", features = ["set-header", "cors"] }
 rust-embed = { version = "8", features = ["include-exclude"] }
 constant_time_eq = "=0.4.2"
 
