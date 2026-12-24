@@ -1161,7 +1161,8 @@ async fn introspection_does_not_call_a_token_inactive_when_a_read_failed() {
         }))
         .unwrap();
         let state = axum::extract::State(f.state.clone());
-        let response = crate::handlers::oauth::introspect(state, axum::Form(request)).await;
+        let response =
+            crate::handlers::oauth::introspect(state, axum_extra::extract::Form(request)).await;
         let status = response.status();
         let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024)
             .await
