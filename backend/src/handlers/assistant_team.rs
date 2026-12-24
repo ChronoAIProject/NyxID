@@ -2019,7 +2019,12 @@ async fn execute_authorized_tool_impl(
             } else {
                 crate::services::assistant_account_tools::error_result_for
             };
-            let tool = project_error(error, Some(chat), &state.config.frontend_url);
+            let mut tool = project_error(error, Some(chat), &state.config.frontend_url);
+            if name == "list_notifications" && tool.value["error"] == "not_found" {
+                tool.value["message"] = json!(
+                    "Notifications are unavailable in this chat. Say so and stop. A settings link cannot retrieve them."
+                );
+            }
             (tool.value, true)
         }
     };
@@ -3651,6 +3656,7 @@ async fn dispatch_settings(
             }
         }
         "settings_link" => {
+            const NOTE: &str = "This link makes no change. Use the relevant tool for supported requests. Share the link only if requested or for the exact step the person must finish, such as sign-in or secret entry. Never accept secrets in chat.";
             let area = text_arg(args, "area");
             if area == "agent_details" || args.get("section").is_some() {
                 let section = args.get("section").and_then(Value::as_str);
@@ -3674,10 +3680,7 @@ async fn dispatch_settings(
                             tab: section.unwrap_or("overview"),
                         }
                         .url(&state.config.frontend_url);
-                        return Ok((
-                            json!({"area": area, "url": path, "note": "Open this agent details page in NyxID; changes remain owner actions."}),
-                            false,
-                        ));
+                        return Ok((json!({"area": area, "url": path, "note": NOTE}), false));
                     }
                     "nyxbot_settings" => {
                         crate::services::assistant_links::AssistantPage::NyxBotSettings { section }
@@ -3693,11 +3696,11 @@ async fn dispatch_settings(
                     },
                 };
                 return Ok((
-                    json!({"area": area, "url": page.url(&state.config.frontend_url), "note": "Open this settings page in NyxID; sign-in-only changes happen on the page."}),
+                    json!({"area": area, "url": page.url(&state.config.frontend_url), "note": NOTE}),
                     false,
                 ));
             }
-            if matches!(area, "triggers" | "automations") && args.get("instruction").is_some() {
+            if assistant_team_tools::webhook_prefill(args) {
                 let agent = target_agent(state, owner, args["agent"].as_str()).await?;
                 return Ok((
                     super::nyxbot::trigger_setup_link(
@@ -3767,8 +3770,7 @@ async fn dispatch_settings(
                 json!({"url": format!("{}{path}",
                     state.config.frontend_url.trim_end_matches('/')),
                     "area": area,
-                    "note": "Give the user this link; secrets and sign-in-only changes happen \
-                        on that page, never in chat."}),
+                    "note": NOTE}),
                 false,
             )
         }

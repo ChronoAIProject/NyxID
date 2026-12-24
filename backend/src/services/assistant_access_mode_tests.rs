@@ -143,6 +143,89 @@ async fn sharing_agent(f: &Fixture) -> (String, String, String) {
 }
 
 #[tokio::test]
+async fn ask_every_time_allows_navigation_but_confirms_setup_watches() {
+    use crate::handlers::assistant_team::execute_tool;
+
+    let f = orchestrator_fixture("mode_links").await;
+    set_mode(&f, AccessMode::AskEveryTime).await;
+    for area in super::assistant_team_tools::SETTINGS_AREAS {
+        assert_eq!(
+            acks::classify_owner_action("nyxid__settings_link", &json!({"area":area})),
+            acks::OwnerActionClass::Read,
+            "{area}"
+        );
+    }
+    for args in [
+        json!({"area":"agent_details","section":"overview"}),
+        json!({"area":"create_agent_key"}),
+        json!({"area":"nyxbot_settings","section":"tasks"}),
+        json!({"area":"automations"}),
+    ] {
+        let (result, error) = execute_tool(&f.state, &f.chat, "nyxid__settings_link", &args).await;
+        assert!(!error && result["url"].is_string());
+        assert!(
+            result["note"]
+                .as_str()
+                .unwrap()
+                .contains("only if requested")
+        );
+    }
+    assert!(cards(&f).await.is_empty());
+    for area in ["automations", "triggers"] {
+        let args = json!({"area":area, "instruction":"Report changes"});
+        let (result, error) = execute_tool(&f.state, &f.chat, "nyxid__settings_link", &args).await;
+        assert!(error);
+        assert_eq!(result["error"], "acknowledgement_required");
+        assert!(result.get("url").is_none());
+    }
+    f.state.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn private_owner_sees_pending_card_count_separately_from_service_requests() {
+    let f = orchestrator_fixture("mode_pending_counts").await;
+    set_mode(&f, AccessMode::AskEveryTime).await;
+    let key = ordinary_key(&f).await;
+    let listed = account(&f, "list_agent_keys", &json!({})).await.value;
+    assert_eq!(listed["total"], 1);
+    assert_eq!(listed["items"][0]["id"], key);
+    let refusal = account(
+        &f,
+        "update_agent_key",
+        &json!({"api_key_id":key,"name":"private-label"}),
+    )
+    .await;
+    assert_eq!(refusal.value["error"], "acknowledgement_required");
+    let pending = account(&f, "list_pending_approvals", &json!({}))
+        .await
+        .value;
+    assert_eq!(pending["total"], 0);
+    assert_eq!(pending["action_cards"]["count"], 1);
+    assert_eq!(pending["action_cards"]["truncated"], false);
+    assert!(pending["action_cards"]["earliest_expiry"].is_string());
+    let body = pending.to_string();
+    assert!(!body.contains("private-label") && !body.contains(&key));
+    assert!(!body.contains(refusal.value["acknowledgement_id"].as_str().unwrap()));
+    allow(&f, &refusal.value).await;
+    let after = account(&f, "list_pending_approvals", &json!({}))
+        .await
+        .value;
+    assert_eq!(after["action_cards"]["count"], 0);
+    f.state.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn specialist_account_read_excludes_owner_action_cards() {
+    let f = super::assistant_authority_tests::fixture("mode_pending_specialist").await;
+    f.allow_account().await;
+    let result = account(&f, "list_pending_approvals", &json!({})).await;
+    assert!(!result.is_error);
+    assert_eq!(result.value["action_cards"]["included"], false);
+    assert!(result.value["action_cards"].get("count").is_none());
+    f.state.db.drop().await.unwrap();
+}
+
+#[tokio::test]
 async fn account_tools_follow_each_access_mode_with_risk_on_the_card() {
     let f = orchestrator_fixture("mode_account_matrix").await;
     let service = connected(&f.state.db, &f.owner, "matrix", "https://matrix.example").await;
