@@ -191,7 +191,7 @@ nyxid update --check      # report installed vs latest, install nothing
 nyxid update --skills-only
 ```
 
-A full Codex or OpenClaw bundle update removes retired skills listed in `.nyxid-managed.json`. If your workflows depend on the Aevatar platform skills or their fallback, install them separately from Ornn after updating. Back up local edits to managed skills before updating.
+A full Codex or OpenClaw bundle update removes retired skills listed in `.nyxid-managed.json`. Back up local edits to managed skills before updating.
 
 Skills you copied manually into a runtime's skill directory (e.g. `~/.claude/skills/nyxid/`) are not tracked by the CLI and will not auto-update — re-run Step 2 to refresh them.
 

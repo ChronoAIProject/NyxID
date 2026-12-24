@@ -93,6 +93,31 @@ test("password login, custom service connection, persistent readback, deletion a
     }
   });
 
+  await test.step("old chat links and Telegram onboarding stay inside NyxID", async () => {
+    const retired: string[] = [];
+    const observe = (request: import("@playwright/test").Request) => {
+      const url = new URL(request.url());
+      if (url.hostname.endsWith(".aevatar.ai") || url.hostname === "api.telegram.org" ||
+          /\/api\/v1\/(assistant\/(conversations|chat|completions|wire-logs)|proxy\/s\/aevatar)\b/.test(url.pathname)) {
+        retired.push(url.hostname);
+      }
+    };
+    page.on("request", observe);
+    await page.goto("/assistant?c=nyxid-chat-old");
+    await expect(page.getByRole("heading", { name: "Chat unavailable here" })).toBeVisible();
+    await page.getByRole("link", { name: "New chat", exact: true }).click();
+    await expect(page.locator("[data-composer-textbox]")).toBeVisible();
+    await page.goto("/nyxbot/onboarding?step=channel&channel=telegram");
+    const setup = page.getByRole("link", { name: "Connect channel", exact: true });
+    await expect(setup).toHaveAttribute("href", "/channel-bots/connect/telegram");
+    await setup.click();
+    await expect(page).toHaveURL(/\/channel-bots\/connect\/telegram(?:\?|$)/);
+    await expect(page.getByRole("heading", { name: /Telegram/i }).first()).toBeVisible();
+    page.off("request", observe);
+    expect(retired).toEqual([]);
+    await page.goto("/keys");
+  });
+
   const label = `E2E service ${randomUUID().slice(0, 8)}`;
   // The runner owns this local endpoint. No external provider credentials
   // or account are required.

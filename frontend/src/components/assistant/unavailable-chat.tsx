@@ -10,7 +10,7 @@ export function UnavailableChat() {
   const direct = useFeature(FEATURE_FLAG.DIRECT_CHAT_ENGINE);
   return (
     <main className="flex h-full flex-col items-center justify-center gap-4">
-      <h1 className="text-lg font-semibold">{t("Chat unavailable here")}</h1>
+      <h1 className="type-assistant-section">{t("Chat unavailable here")}</h1>
       <Button asChild>
         {nyxAgent || direct ? (
           <Link to="/assistant" search={{ draft: true }} replace>{t("New chat")}</Link>

@@ -336,11 +336,11 @@ function AssistantContent({
     );
   }
   const surface = assistantChatSurface({
-      nyxagentEnabled,
-      directEnabled,
-      drafting: search.draft === true,
-      selectedConversationId: search.c,
-    });
+    nyxagentEnabled,
+    directEnabled,
+    drafting: search.draft === true,
+    selectedConversationId: search.c,
+  });
   if (surface === "nyxagent") return <NyxAgentAssistantChatPage />;
   if (surface === "direct") {
     return <DirectAssistantChatPage />;

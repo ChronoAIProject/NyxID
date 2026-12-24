@@ -1,115 +1,23 @@
 # Assistant Chat Testing and Gaps
 
-Last verified against Aevatar console and SDK commit `e7ba2e6eb` (2026-08-25).
-
-The assistant is covered at the HTTP fixture, protocol/reducer, React hook and
-component, Playwright, backend contract, and live producer-contract levels.
-The deterministic frontend suites require neither the Rust backend nor an
-external identity provider.
-
 ## HTTP fixture world
 
-Development `?mock=1` and Vitest mode install
-`globalThis.__nyxidAssistantHttpMock` from
-`frontend/src/lib/assistant/assistant-http-fixtures.ts`. The fixture is mounted
-inside `assistant-http.ts`, so the production page, chat API, SSE decoder,
-runtime accumulator, actor reducer, history decoders, session hook, and message
-components all remain in the path under test.
-
-The fixture serves the real browser endpoints:
-
-- JSON list, wrapped transcript, state, and delete responses;
-- chunked `text/event-stream` responses for `POST /assistant/chat`;
-- authoritative actor/turn identities, reasoning and text;
-- step/tool lifecycles and all supported `nyxid.*` actor facts;
-- approvals, inputs, plans, controls, v4 actions, authorization blockers, and
-  media;
-- `RUN_FINISHED`, `RUN_ERROR`, `RUN_STOPPED`, malformed frames, `[DONE]`, and
-  mixed line endings.
-
-The app-wide `frontend/src/lib/mock-data.ts` also delegates connector and channel
-setup requests to `mock-setup-journeys.ts`, so chat links use the real forms with
-local, stateful responses. Opening a form never completes the setup. Connector
-requests get fresh tokens; only explicit form submission connects the service
-or creates the bot. NyxBot resumes a waiting bot request after that submission.
-The developer mock-scenarios action now selects HTTP fixture responses and
-fixture-world state; it no longer intercepts a transport or emits synthetic
-turn events.
-
-The fixture fault object is `window.__nyxidAssistantHttpFaults`:
-
-| Control | Effect |
-| --- | --- |
-| `historyDelayMs` | delays transcript reads |
-| `historyErrorStatus` | returns a selected transcript HTTP failure |
-| `sendSilent` | emits a content-free terminal |
-| `aliasOnFirstSend` | assigns a new canonical actor on first send |
-| `firstEventSilenceMs` | delays the first stream event |
-| `progressStallMs` | stalls between meaningful frames |
-| `stateEnvelopeSequence` | returns a deterministic sequence of state envelopes |
-| `unauthorized` | chooses coded dead-session or uncoded upstream 401 attribution |
-
-## Unit and component suites
-
-The principal executable contracts are:
-
-| Suite | Coverage |
-| --- | --- |
-| `sse-frame-normalizer.test.ts` | UTF-8 chunks, CR/LF variants, oneof normalization, malformed frames, `[DONE]`, media |
-| `runtime-event-semantics.test.ts` | text/reasoning, steps, tools, terminals, redaction, authorization and media accumulation |
-| `chat-actor-state.test.ts` | live/current-state parity, state/version monotonicity, plans, inputs, approvals, actions and controls |
-| `chat-task-plan.test.ts` | strict TaskPlan and step decoding |
-| `chat-history-decoders.test.ts` | strict drained index, cursor contract, wrapped transcript and extensible stored statuses |
-| `chat-api.test.ts` | canonical command bodies, idempotency headers and pre-reader HTTP errors |
-| `assistant-http.test.ts` | cookie auth, telemetry header, attributed 401s, fixture boundary and wire-log capture |
-| `use-assistant-chat.test.tsx` | restore, identity adoption, per-conversation streaming, deadlines, watchdog, quiet Stop, 404/pending history, controls, actions and delete |
-| `chat-message.test.tsx` | halo/dots lifecycle, activity, text, errors and tail following |
-| `chat-message-cards.test.tsx` | artifact, connect and persistent approval composition |
-| `assistant-wire-replay-view.test.tsx` | canonical normalizer/accumulator replay and partial capture handling |
-| `assistant-http-fixtures.test.ts` | JSON routes, chunked streams, fixture controls and mock scenarios |
-| `direct-transport.test.ts` | Direct request bounds, SSE, timeouts, cancellation, settings and identity isolation |
-
-Component suites continue to cover the composer, sidebar, task plan, input,
-approval, connect, action, artifact, Direct controls, and wire-log panel.
-
-`frontend/src/lib/assistant/__fixtures__/aevatar-chat-history.json` uses the
-canonical wrapped `{messages, stateVersion, projectionStatus}` shape. Stored
-`status: "completed"` remains accepted as a settled message. The captured
-`aevatar-nyxid-chat-stream.sse` fixture exercises the normalizer and projection
-path.
+The HTTP fixture serves NyxAgent at `/assistant?mock=1`. It leaves retired
+endpoints unhandled. The route-selection, HTTP fixture and canonical command
+guard tests check this boundary. Direct has its own transport tests.
 
 ## Playwright
 
-`npm run test:e2e` owns the strict port-4611 Vite run. Tests open
-`/assistant?mock=1`, which lazy-loads the HTTP fixture chunk and the new page.
-Production builds cannot enable the fixture from the query string, and
-`npm run build` runs `scripts/assert-mock-footprint.mjs` to reject the forbidden
-fixture/interceptor symbols in production output.
-
-The browser specifications are:
-
-| File | Coverage |
-| --- | --- |
-| `chatting.spec.ts` | optimistic send, thinking/streaming markers, canonical reply, activity and slow-history continuity |
-| `history.spec.ts` | loading, known 404 placeholder, failure notice and usable composer |
-| `switching.spec.ts` | background streaming, live restoration, optimistic isolation and alias race protection |
-| `new-chat.spec.ts` | navigation-only drafts, lazy identity adoption, draft migration and delete |
-| `defects.spec.ts` | start/silent-turn escape, missing deep links, projection gaps, approval persistence and continuity |
-| `nav.spec.ts` | shared shell and sidebar navigation |
-| `wave2-service-actions.spec.ts` | full v4 service-action UI flows |
-| `assistant-link-modals.spec.ts` | both engines: pending connector and channel dialogs, idle/dismiss/reopen, explicit submit, decline, fresh requests, and no chat navigation or extra tab |
-
-The helpers use accessible names plus `[data-assistant-halo]`,
-`[data-streaming-dots]`, and `[data-empty-turn-error]`. Mutation-observer
-continuity probes catch one-render gaps that final-state assertions would miss.
+Run `npx playwright test e2e/retired-chat.spec.ts e2e/nyxagent.spec.ts` from
+`frontend` to cover old links and supported conversation lifecycles.
+`python3 frontend/scripts/run-core-backend-e2e.py` uses the local server
+and isolated MongoDB to verify login, readiness, retired routes, service
+management and logout.
 
 ### Interactive local setup demo
 
 Start the frontend with `npm run dev -- --host 127.0.0.1 --port 43891 --strictPort`
-and open `http://127.0.0.1:43891/assistant?mock=1&nyxbot=1`. The optional `nyxbot=1`
-selects the NyxBot fixture for that browser tab, including reloads; `nyxbot=0`
-selects the older actor fixture. The plain `?mock=1` entry enables scenario
-matching automatically on the first fixture load.
+and open `http://127.0.0.1:43891/assistant?mock=1&nyxbot=1`. Set `nyxbot=0` to preview disabled chat.
 
 - Send `connect to my github`, then click **Connect GitHub**. The modal remains
   pending until you enter `demo-github-token` and click **Approve & connect**.
@@ -121,25 +29,6 @@ matching automatically on the first fixture load.
 These are local API fixtures. They make no GitHub or Telegram calls, and do not
 test live OAuth or provider credentials. Both standalone setup routes continue
 to use the same reusable components.
-
-## Producer contract
-
-`npm run test:producer-contract` executes
-`frontend/scripts/verify-aevatar-action-wake.mjs` against a live NyxID/Aevatar
-deployment. It verifies that an empty `actions: []` continuation starts a new
-turn on the same typed actor.
-
-The command is intentionally not a local stub. It requires all four live values:
-
-```text
-NYXID_URL
-NYXID_ACCESS_TOKEN
-NYXID_AEVATAR_ACTOR_ID
-NYXID_AEVATAR_ORIGIN_TURN_ID
-```
-
-Absence of a valid access token and real actor/origin-turn IDs is an unmet
-environment prerequisite, not a producer pass.
 
 ## NyxAgent seam
 
@@ -167,7 +56,7 @@ cover live delivery, strict timestamp positioning, failed-reply ties, latest-res
 replacement, and tail placement. Component tests prove inline system-note rendering. `e2e/nyxagent.spec.ts` uses the real page with
 `nyxagentEnabled` HTTP fixtures and covers profiles, reload, Stop, context-reset
 notes (including exact DOM position and uniqueness across reload), rename/delete,
-connect links, and retained actor history. Fixtures retain
+connect links and legacy-link isolation. Fixtures retain
 a simulated server transcript/deadline in sessionStorage only in dev/tests.
 
 The test MongoDB harness defaults a single loopback seed to direct connection
@@ -225,39 +114,18 @@ access confirmation. `e2e/nyxagent-authority.spec.ts` covers service Allow/retry
 Deny/refusal, separate account/action cards, focus, persistence, the hidden-key
 toggle/detail link, Full mode without action cards and remembered new-draft mode.
 Run it and affected existing assistant/route specs with `--repeat-each 4`.
-The existing actor hook also tests an immediate send after Stop with its sidebar
-refresh deliberately stalled; the released composer cannot silently lose that send.
-
 ## Direct seam
 
 The default-off Direct engine retains its existing memory-only transport and
 OpenAI-compatible completion stream. `conversation-ids.ts` routes only
-flag-enabled drafts and `direct-*` IDs to `use-assistant-direct.ts`; typed and
-legacy IDs remain on the canonical page. Direct reuses the canonical message
+flag-enabled drafts and `direct-*` IDs to `use-assistant-direct.ts`; retired
+IDs open the unavailable page. Direct reuses the canonical message
 list, composer, shell, tail following, and quiet local Stop, but exposes no
 actor plan/input/approval/action controls. Direct conversations disappear on
 reload or identity change by design.
 
 ## Backend coverage
 
-Rust assistant service and handler tests remain authoritative for platform
-service resolution, human/cookie authentication, prefix-family path selection,
-strict command reconstruction, action manifest output, history multiplexing,
-state resources, response headers, and upstream request bodies. Frontend tests
-do not replace those server-side security boundaries.
-
-## Remaining operational gaps
-
-- Live producer verification needs the credentialed environment above and is a
-  manual contract check, not a credentialed CI job.
-- Aevatar chat history does not serialize `MEDIA_CONTENT`, so live artifacts are not
-  restored after reload.
-- Aevatar terminal settlement does not automatically reconcile the local transcript
-  against a fresh server history read.
-- `nyxid.authorization.required` connect cards are live-only and are not
-  reconstructed from transcript history or typed actor state.
-- Wire-log replay is diagnostic and inert; it does not mount approval,
-  connection, action, or actor-control side effects.
-- The Direct engine is stateless and memory-only. Its seam deliberately carries
-  a separate text-only turn reducer rather than using the typed actor reducer;
-  it is not a durable-history alternative.
+The router tests check retired paths and unsupported commands. The platform
+service guard, Direct, NyxAgent, billing and action suites cover the remaining
+assistant services.

@@ -8,7 +8,7 @@ required. Deploy both backend and frontend together so the relay accepts it.
 
 ## Coverage
 
-The native NyxAgent, Aevatar, and direct model transports report unsuccessful
+The native NyxAgent and direct model transports report unsuccessful
 HTTP requests (including 403 and 5xx), network failures, timeouts, and failed
 turns delivered inside HTTP 200 streams. Assistant history, state, management,
 and catalog requests through `assistantHttp` report HTTP/network failures;
@@ -63,9 +63,9 @@ the generic event code remains countable.
 The browser submits at most twelve properties: `error_code`, `engine`, `stage`,
 `route`, `http_status`, `upstream_error_code`, `request_id`, `correlation_id`,
 `trace_id`, `conversation_id`, `turn_id`, and `duration_ms`. Optional properties
-are omitted when unavailable. Engines are `nyxagent`, `aevatar`, `direct`, or
+are omitted when unavailable. Current engines are `nyxagent`, `direct`, or
 `unknown`; stages are `request`, `stream`, `runtime`, or `resource`. Routes use
-fixed templates such as `/assistant/conversations/:id/state`. NyxID adds its
+fixed templates such as `/assistant/nyxagent/:resource`. NyxID adds its
 existing common properties (surface, environment, and version) on the backend.
 
 The relay validates UUID correlation identifiers (including supported native

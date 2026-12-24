@@ -314,10 +314,10 @@ implemented contract and resolves its assumptions against upstream source.
 ## Engine and trust boundary
 
 New-draft precedence is `assistant:nyxagent-engine` (default **on**), then
-`experimental:direct-chat-engine` (default off), then Aevatar. Existing
-`nyxa-{32 lowercase hex}`, `direct-*`, `nyxid-chat-*`, and `chatc-*` identifiers
-select their respective enabled surface. Aevatar history and action-effect
-routes remain available. An upstream error never switches engines.
+`experimental:direct-chat-engine` (default off). Disabled drafts and retired
+actor links display an unavailable page. Existing NyxAgent and Direct links
+stay on their own engine. An upstream error never switches engines.
+Shared action-effect routes remain available.
 
 All NyxAgent routes live under the human-only `/api/v1/assistant` router.
 API keys, service-account, delegated, and relay tokens cannot use them. Each
@@ -2462,9 +2462,6 @@ Source paths and lines below refer to NxyAgent `58f647e4` in `/tmp/nxyagent`.
 | Recursion guard deployment setting | `src/config.rs:55`: `self_service_slugs(std::env::var("NYXAGENT_SERVICE_SLUG").ok().as_deref())`; `src/nyxid.rs:43`: `self_prefixes: self_prefixes(&configured_self_slugs())`; `146` filters these prefixes |
 | GET `/v1/models` | `src/api.rs:60`: `.route("/v1/models", get(models))`; `92`: `a.auth(&h).await?;`; `95`: `"id":format!("nyxagent/{n}")` |
 | DELETE `/v1/sessions/{id}` | `src/api.rs:68,73`: `for base in ["/v1/sessions", "/v1/conversations"]` / `.delete(delete_session)`; `233`: `a.responses.sessions.update(&p.owner, &id, None).await?` |
-
-Aevatar deletion/action-route retirement, the mobile app's pre-existing obsolete
-`POST /chat` use, and changes to the NxyAgent repository are outside this change.
 
 ## Testing and verification
 
