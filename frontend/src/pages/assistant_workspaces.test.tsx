@@ -3,11 +3,12 @@ import { act, cleanup, render, screen, waitFor, within } from "@testing-library/
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type { ReactNode } from "react";
+import { getAssistantIdentityRevision } from "@/lib/assistant/identity";
 import { useAuthStore } from "@/stores/auth-store";
 import { captureWorkspaceInvite, clearWorkspaceInvite, workspaceLink } from "@/lib/workspace-invite";
-import { WorkspacesPage } from "./assistant_workspaces";
+import { WorkspaceSharePage, WorkspacesPage } from "./assistant_workspaces";
 
-const location = vi.hoisted(() => ({ workspace: "", item: "" } as { workspace?: string; item?: string; map?: "team" | "work"; tree?: true; activity?: 1 }));
+const location = vi.hoisted(() => ({ workspace: "", item: "" } as { client_id?: string; return_to?: string; workspace?: string; item?: string; map?: "team" | "work"; tree?: true; activity?: 1 }));
 vi.mock("@tanstack/react-router", async (load) => ({
   ...await load<typeof import("@tanstack/react-router")>(),
   useSearch: () => location,
@@ -76,6 +77,8 @@ function event(name: string, data = "none") {
 beforeEach(() => {
   location.workspace = workspace;
   delete location.item;
+  delete location.client_id;
+  delete location.return_to;
   delete location.map;
   delete location.tree;
   delete location.activity;
@@ -682,6 +685,143 @@ function sharing(initial = unshared, nyxbot = false) {
   };
   return state;
 }
+
+const address = "https://product.example:8443/back?next=%2Fjobs&tab=a+b";
+const registered = { client_name: "<b>Studio</b>", return_to: address };
+
+function showSharingLink(answer: unknown = registered, target = address) {
+  const request = globalThis.__nyxidAssistantHttpMock!;
+  location.client_id = "studio";
+  location.return_to = target;
+  globalThis.__nyxidAssistantHttpMock = (args) => {
+    if (!args.endpoint.endsWith("/workspaces/share-return")) return request(args);
+    return answer instanceof Response ? answer : Response.json(answer);
+  };
+  render(<QueryClientProvider client={client}><WorkspaceSharePage /></QueryClientProvider>);
+}
+
+async function checkBack() {
+  const back = await screen.findByRole("link", { name: /Back to <b>Studio<\/b>.*product.example:8443/ });
+  expect(back).toHaveAttribute("rel", "noreferrer");
+  expect(back).toHaveAttribute("href", address);
+  expect(back.querySelector("b")).toBeNull();
+  expect(back.querySelector('[dir="ltr"]')).toHaveTextContent("product.example:8443");
+}
+
+it("opens an unselected choice, keeps the exact return link on close and after explicit confirmation", async () => {
+  const state = sharing();
+  const user = userEvent.setup();
+  showSharingLink();
+  const picker = await screen.findByRole("dialog", { name: "Share my agent" });
+  expect(await within(picker).findByRole("button", { name: /Writer/ })).toBeVisible();
+  expect(within(picker).getByRole("heading")).toHaveFocus();
+  expect(screen.queryByRole("combobox")).toBeNull();
+  expect(state.writes).toEqual([]);
+  await checkBack();
+  await user.keyboard("{Escape}");
+  await checkBack();
+  const reopen = screen.getByRole("button", { name: "Share my agent" });
+  await waitFor(() => expect(reopen).toHaveFocus());
+  await user.click(reopen);
+  await user.click(await screen.findByRole("button", { name: /Writer/ }));
+  expect(await screen.findByRole("combobox", { name: "Workspace tools" })).toHaveValue("off");
+  expect(state.writes).toEqual([]);
+  await checkBack();
+  state.choice = shared;
+  await user.click(screen.getByRole("button", { name: "Share" }));
+  expect(await screen.findByText("Sharing settings saved.")).toBeVisible();
+  expect(screen.queryByRole("dialog")).toBeNull();
+  expect(state.writes).toEqual([["PUT", { workspace_id: workspace, tools: "off" }]]);
+  await checkBack();
+  expect(actions).toEqual([]);
+});
+
+it.each(["missing", "bad", "workspaces off", "sharing off", "engine off"])("keeps a verified way back without reading workspaces for %s", async (reason) => {
+  if (reason === "missing") delete location.workspace;
+  if (reason === "bad") location.workspace = "../other";
+  if (reason === "workspaces off") login("first", false);
+  if (reason === "sharing off") login("first", true, true);
+  if (reason === "engine off") {
+    const user = useAuthStore.getState().user!;
+    useAuthStore.setState({ user: { ...user, capabilities: { ...user.capabilities!, enabled_features: ["assistant:workspaces", "assistant:guild"] } } });
+  }
+  showSharingLink();
+  await checkBack();
+  expect(screen.getByRole("alert")).toHaveTextContent(reason.endsWith("off") ? /isn’t enabled/ : /valid workspace ID/);
+  expect(screen.queryByRole("dialog")).toBeNull();
+  expect(seen).toEqual([]);
+});
+
+it.each(["absent", "viewer", "forbidden", "missing", "wrong workspace", "connections refused"])("hides all workspace details for %s", async (reason) => {
+  sharing();
+  const request = globalThis.__nyxidAssistantHttpMock!;
+  globalThis.__nyxidAssistantHttpMock = (args) => {
+    if (args.endpoint.includes("view=mine") && ["absent", "viewer"].includes(reason)) {
+      return Response.json({ workspaces: reason === "absent" ? [] : [{ ...place, role: "viewer" }], organizations: {}, can_create_for: [] });
+    }
+    if (args.endpoint.includes("view=workspace")) {
+      if (reason === "wrong workspace") return Response.json({ ...place, id: elsewhere });
+      if (reason !== "connections refused") return new Response(null, { status: reason === "missing" ? 404 : 403 });
+    }
+    if (args.endpoint.includes("view=connections")) return new Response(null, { status: 403 });
+    return request(args);
+  };
+  showSharingLink();
+  expect(await screen.findByRole("alert")).toHaveTextContent("You don’t have access to this workspace or action.");
+  expect(screen.queryByText(/Release team|Writer/)).toBeNull();
+  expect(seen.some((endpoint) => endpoint.includes("/agents?"))).toBe(false);
+  await checkBack();
+});
+
+it("rechecks a cached membership before showing its name or sharing controls", async () => {
+  sharing();
+  const warm = new QueryClient({ defaultOptions: { queries: { staleTime: 60_000 } } });
+  const key = ["assistant-workspaces", "first", getAssistantIdentityRevision()];
+  warm.setQueryData([...key, undefined, "mine", undefined, undefined], { workspaces: [place], organizations: {}, can_create_for: [] });
+  warm.setQueryData([...key, workspace, "workspace", undefined, undefined], place);
+  globalThis.__nyxidAssistantHttpMock = ({ endpoint }) => {
+    seen.push(endpoint);
+    return Response.json({ workspaces: [], organizations: {}, can_create_for: [] });
+  };
+  render(<QueryClientProvider client={warm}><WorkspaceSharePage /></QueryClientProvider>);
+  expect(screen.queryByText(/Release team/)).toBeNull();
+  expect(await screen.findByRole("alert")).toHaveTextContent("You don’t have access");
+  expect(seen).toEqual(["/assistant/nyxagent/workspaces?view=mine"]);
+  warm.clear();
+});
+
+it.each(["unmatched", "different address", "old replica"])("keeps the picker usable without a link for %s", async (reason) => {
+  sharing();
+  showSharingLink(reason === "old replica" ? new Response(null, { status: 404 })
+    : reason === "unmatched" ? null : { ...registered, return_to: address + "&extra=1" });
+  expect(await screen.findByRole("button", { name: /Writer/ })).toBeVisible();
+  expect(screen.queryByRole("link", { name: /Back to/ })).toBeNull();
+});
+
+it("shows the registered scheme for a native app without a host", async () => {
+  const target = "com.example.client:/back";
+  showSharingLink({ client_name: "Studio", return_to: target }, target);
+  expect(await screen.findByRole("link", { name: /Back to Studio.*com.example.client:/ })).toHaveAttribute("href", target);
+});
+
+it.each(["javascript:alert(1)", "//example.org/home"])("ignores even an echoed unsafe destination %s", async (target) => {
+  sharing();
+  showSharingLink({ ...registered, return_to: target }, target);
+  expect(await screen.findByRole("button", { name: /Writer/ })).toBeVisible();
+  expect(screen.queryByRole("link", { name: /Back to/ })).toBeNull();
+});
+
+it("opens the choice without a return pair when the connection is on the next page", async () => {
+  sharing();
+  const request = globalThis.__nyxidAssistantHttpMock!;
+  globalThis.__nyxidAssistantHttpMock = (args) => args.endpoint.includes("view=connections") && !args.endpoint.includes("cursor=")
+    ? Response.json({ items: [], next_cursor: "next" }) : request(args);
+  render(<QueryClientProvider client={client}><WorkspaceSharePage /></QueryClientProvider>);
+  await userEvent.click(await screen.findByRole("button", { name: "Load more" }));
+  expect(await screen.findByRole("button", { name: /Writer/ })).toBeVisible();
+  expect(screen.queryByRole("link", { name: /Back to/ })).toBeNull();
+  expect(actions).toEqual([]);
+});
 
 async function pickAgent(nyxbot = false) {
   const user = userEvent.setup();

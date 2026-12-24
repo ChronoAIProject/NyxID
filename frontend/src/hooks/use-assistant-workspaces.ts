@@ -5,6 +5,7 @@ import { ApiError } from "@/lib/api-error";
 import { assistantHttp, assistantJson } from "@/lib/assistant/assistant-http";
 import { CmaSseDecoder } from "@/lib/assistant/cma-session-events";
 import { getAssistantIdentityRevision } from "@/lib/assistant/identity";
+import { parseRedirectUris } from "@/lib/oauth";
 import { useAuthStore } from "@/stores/auth-store";
 import { FEATURE_FLAG, userHasFeature } from "@/lib/feature-flags";
 import { page, position, itemId, workspaceId, type Action } from "@/schemas/assistant_workspaces";
@@ -21,11 +22,19 @@ export function accountKey({ user, revision }: Session) {
   return ["assistant-workspaces", user, revision] as const;
 }
 
+function sessionUser(session: Session) {
+  const user = useAuthStore.getState().user;
+  if (session.revision !== getAssistantIdentityRevision() || session.user !== user?.id) {
+    throw new DOMException("Session ended", "AbortError");
+  }
+  return user;
+}
+
 export function guard(session: Session) {
   return () => {
-    const user = useAuthStore.getState().user;
-    if (session.revision !== getAssistantIdentityRevision() || session.user !== user?.id ||
-        !userHasFeature(user, FEATURE_FLAG.ASSISTANT_WORKSPACES)) throw new DOMException("Session ended", "AbortError");
+    if (!userHasFeature(sessionUser(session), FEATURE_FLAG.ASSISTANT_WORKSPACES)) {
+      throw new DOMException("Session ended", "AbortError");
+    }
   };
 }
 
@@ -48,16 +57,40 @@ async function read<T>(request: Request, schema: z.ZodType<T>, signal: AbortSign
 }
 
 const options = { gcTime: 0, retry: false, refetchOnWindowFocus: false, refetchOnReconnect: false } as const;
-export function useWorkspaceRead<T>(request: Request, schema: z.ZodType<T>) {
-  return useQuery({ ...options, queryKey: key(request), queryFn: ({ signal }) => read(request, schema, signal) });
+
+// The way back is a session read, independent of workspace access and sharing flags.
+export function useShareReturn(session: Session, client_id?: string, return_to?: string) {
+  return useQuery({
+    ...options,
+    enabled: !!session.user && !!client_id && !!return_to,
+    staleTime: 0,
+    queryKey: ["workspace-share-return", session.user, session.revision, client_id, return_to],
+    queryFn: async ({ signal }) => {
+      const result = await assistantJson(`${path}/share-return`, {
+        method: "POST", body: { client_id, return_to }, signal, reportErrors: false,
+        authorityGuard: () => sessionUser(session),
+      });
+      const link = z.object({ client_name: z.string(), return_to: z.string() }).nullable().parse(result);
+      if (!link || link.return_to !== return_to || parseRedirectUris(link.return_to).uris[0] !== link.return_to) return null;
+      const url = new URL(link.return_to);
+      return { name: link.client_name, href: link.return_to, host: url.host || url.protocol };
+    },
+  });
+}
+
+type ReadOptions = { enabled?: boolean; staleTime?: number };
+
+export function useWorkspaceRead<T>(request: Request, schema: z.ZodType<T>, config?: ReadOptions) {
+  return useQuery({ ...options, ...config, queryKey: key(request), queryFn: ({ signal }) => read(request, schema, signal) });
 }
 
 export function useWorkspaceSnapshot<T extends { next_cursor?: string | null }>(
-  request: Request, schema: z.ZodType<T>, enabled = true,
+  request: Request, schema: z.ZodType<T>, enabled = true, config?: Pick<ReadOptions, "staleTime">,
 ) {
   const query = useInfiniteQuery({
     enabled,
     ...options,
+    ...config,
     queryKey: key(request),
     initialPageParam: undefined as string | undefined,
     queryFn: ({ signal, pageParam }) => read(request, schema, signal, pageParam),
@@ -68,8 +101,8 @@ export function useWorkspaceSnapshot<T extends { next_cursor?: string | null }>(
   return { ...query, interrupted: !!next && !!query.data?.pageParams.includes(next) };
 }
 
-export function useWorkspacePages<T>(request: Request, row: z.ZodType<T>) {
-  const query = useWorkspaceSnapshot(request, page(row));
+export function useWorkspacePages<T>(request: Request, row: z.ZodType<T>, { enabled, ...config }: ReadOptions = {}) {
+  const query = useWorkspaceSnapshot(request, page(row), enabled, config);
   return { ...query, rows: query.data?.pages.flatMap((p) => p.items) ?? [] };
 }
 
