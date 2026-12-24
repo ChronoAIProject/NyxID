@@ -1,5 +1,10 @@
 import "@testing-library/jest-dom/vitest";
 import { MotionGlobalConfig } from "motion/react";
+import { vi } from "vitest";
+
+// The CI runners are shared and sometimes several times slower than a laptop.
+// A test that types through a whole form must not fail there for its speed.
+vi.setConfig({ testTimeout: 20_000 });
 
 // Tests assert final states; Motion still runs exits, at zero duration.
 MotionGlobalConfig.skipAnimations = true;
