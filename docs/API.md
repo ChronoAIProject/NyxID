@@ -5370,6 +5370,16 @@ all return `false`. Omitting `people` omits it from the response.
 {"memberships":[],"people":[{"subject":"user-id","active":true}]}
 ```
 
+A person who is active again after their account was disabled also has
+`last_disabled_at`, the time of the most recent disable. Keep the value, or
+its absence, with a permission the person gave you. If a later answer has
+another value, the account was disabled in between. Accounts that are not
+active never have the field. It is also absent when NyxID has no recorded time.
+
+```json
+{"subject":"user-id","active":true,"last_disabled_at":"2026-12-24T16:00:00Z"}
+```
+
 Invalid requests return 400, invalid credentials or inactive or public
 clients return 401 `invalid_client`, and unapproved clients return 403.
 The shared limit is 60 requests per client per second. A 429 includes

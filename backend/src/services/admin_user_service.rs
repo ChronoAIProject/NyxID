@@ -775,6 +775,10 @@ pub(crate) async fn apply_user_security_state_in_session(
     let mut set = doc! {"is_active":active,"updated_at":now};
     if !active {
         set.insert("platform_personal_retirement_pending", true);
+        // Disabling twice is one event, so the first time stays.
+        if current.get_bool("is_active").unwrap_or(false) {
+            set.insert("last_disabled_at", now);
+        }
     }
     if deleting {
         set.insert("platform_personal_deleting", true);
@@ -1421,6 +1425,36 @@ mod tests {
             requested.get_datetime("deletion_requested_at").unwrap()
         );
         assert!(!replayed.get_bool("is_active").unwrap());
+        db.drop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_last_disable_stays_visible_after_the_account_is_enabled_again() {
+        let db = connect_transaction_test_database("last_disabled").await;
+        let (admin, user) = (Uuid::new_v4().to_string(), Uuid::new_v4().to_string());
+        seed_person(&db, &user, "enabled-again@example.com").await;
+        let set = async |active| {
+            set_user_active(&db, &admin, &user, active).await.unwrap();
+            db.collection::<bson::Document>(USERS)
+                .find_one(doc! {"_id":&user})
+                .await
+                .unwrap()
+                .unwrap()
+                .get_datetime("last_disabled_at")
+                .ok()
+                .copied()
+        };
+        assert_eq!(set(true).await, None);
+        let first = set(false).await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        assert_eq!(
+            set(false).await,
+            Some(first),
+            "a repeat is the same disable"
+        );
+        assert_eq!(set(true).await, Some(first));
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        assert!(set(false).await.unwrap() > first);
         db.drop().await.unwrap();
     }
 
