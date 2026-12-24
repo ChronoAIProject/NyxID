@@ -13920,7 +13920,6 @@ pub(crate) mod proxy_resolution_integration_tests {
         response::{IntoResponse, Response},
         routing::{any, get, post},
     };
-    use base64::Engine as _;
     use chrono::Utc;
     use futures::{SinkExt, StreamExt};
     use mongodb::bson::doc;
