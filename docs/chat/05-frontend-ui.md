@@ -920,6 +920,22 @@ and digest. A conflict requires fresh review. Expired and refused proposals
 cannot be used. Approval records a decision only. It creates no workspace,
 grant or agent and starts no work.
 
+### Activity
+
+**Activity** (`activity=1`) shows [costs and events](14-guild.md#activity-and-costs)
+for the open workspace. The board stream refreshes both. The page keeps
+List and Map available if a reader lacks these views. Filters by agent,
+goal and event category apply to history. Load older continues even after
+a page with no matching entries. Work links open the ordinary detail page.
+
+Costs separate dated spending from live rolling limits. Changing the date
+range leaves current room and event history alone. Department meters load
+on request. A hidden amount says **Not visible to you**. A missing report
+is unknown and a partial report identifies incomplete costs. The page
+identifies who pays by agent ownership. Group rows describe the rule
+without inferring a payer split. Goal ceilings and shared limits do not
+imply an individual balance or a reset date.
+
 ### Map
 
 The workspace opens in **List**. **Map** opens Team (`map=team`).

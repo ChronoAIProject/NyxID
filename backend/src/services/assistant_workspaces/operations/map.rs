@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 use super::{AppState, AskState, Error, PAGE_SIZE, Person, Result, parse};
 use crate::models::{assistant_agent, guild_share};
 
-fn check_page(len: usize, next: Option<&str>, after: Option<&str>) -> Result<()> {
+pub(super) fn check_page(len: usize, next: Option<&str>, after: Option<&str>) -> Result<()> {
     if len > PAGE_SIZE || next.is_some_and(|s| s.is_empty() || s.len() > 512 || Some(s) == after) {
         return Err(Error::Unavailable);
     }
