@@ -6469,6 +6469,9 @@ flags, filtering the list to the caller's read scope. Each flag includes additiv
 `created_by` (null for built-ins) and `can_edit` fields. Runtime creator identity
 is immutable; changing or clearing the free-text `owner` does not change access.
 Built-in keys are reserved and cannot be claimed through creation.
+A flag that takes its default from another flag also has `follows` with the key
+of that flag. Whoever has the followed flag has this one too, unless an
+override of this flag says otherwise.
 
 `POST /api/v1/admin/feature-flags` creates a runtime flag:
 

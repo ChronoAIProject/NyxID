@@ -15,6 +15,15 @@ and consent are independent requirements. Ordinary turns use the existing
 personal feature snapshot. Reading a conversation without workspace markers adds
 no database commands.
 
+Every other workspace flag takes its default from `assistant:guild`, person by
+person. Whoever has that flag also has the workspace page and setup in chat,
+and gets later parts without another switch. A global, organization or personal
+override of one of these flags wins over that default, so a global off still
+turns one part off for everyone without an override of their own. Add a new
+workspace flag to `FOLLOWED_FLAGS` in `feature_flag_service.rs`. A test
+enforces this. A followed flag never replaces the readiness or configuration
+that a part needs.
+
 [Readiness](../SECURITY_ROLLOUT_READINESS.md) advertises `assistant:guild-v1`
 for personal registration and doing assigned work, including receiving input
 for the assigned worker. Every supporting replica enforces the stored markers
@@ -37,8 +46,8 @@ runs and receipts, retire dedicated threads and revoke their keys.
 
 ## Assistant Workspaces
 
-The personal flag `assistant:workspaces` defaults off and follows the usual
-personal overrides. [Configuration](../ENV.md#workspaces) and a live first-party
+The personal flag `assistant:workspaces` follows
+[`assistant:guild`](#availability) and the usual personal overrides. [Configuration](../ENV.md#workspaces) and a live first-party
 human session are required for the page. For the directory alone the
 configured service account calls `findWorkspaces` with the session subject
 and active organization IDs read from the primary, up to 100 per call.
@@ -157,7 +166,8 @@ A routing answer names an individual agent. No assignment accepts a person ID.
 
 ### Workspace setup in chat
 
-The personal flag `assistant:workspace-setup` defaults off. It requires
+The personal flag `assistant:workspace-setup` follows
+[`assistant:guild`](#availability). It requires
 Workspaces configuration, the personal Workspaces and NyxAgent flags, and
 [serving readiness](../SECURITY_ROLLOUT_READINESS.md) for proposal writes.
 Deploy readers first. Disable writers and drain proposals before downgrading.

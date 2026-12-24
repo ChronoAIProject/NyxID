@@ -97,6 +97,8 @@ interface FlagRow {
   readonly tags: string[];
   readonly sunset: boolean;
   readonly defaultEnabled: boolean;
+  /** The flag that decides the default of this one, person by person. */
+  readonly follows?: string;
   readonly canEdit: boolean;
   global: ScopeState;
   orgs: Assignment[];
@@ -146,6 +148,7 @@ export function AdminFeatureFlagsPage() {
     sunset: flag.sunset ?? false,
     metadataUpdatedAt: flag.metadata_updated_at ?? null,
     defaultEnabled: flag.default_enabled,
+    follows: flag.follows,
     canEdit: flag.can_edit ?? canAdminWrite(currentUser),
     global:
       flag.global_override == null
@@ -838,7 +841,9 @@ function FlagTableRows({
                   ? translateUi("On globally")
                   : globalState === "disabled"
                     ? translateUi("Off globally")
-                    : translateUi("Default · {{value1}}", { value1: flag.defaultEnabled ? translateUi("on") : translateUi("off") })}
+                    : flag.follows
+                      ? translateUi("Follows {{value1}}", { value1: flag.follows })
+                      : translateUi("Default · {{value1}}", { value1: flag.defaultEnabled ? translateUi("on") : translateUi("off") })}
               </Badge>
               {targeted.length > 0 && (
                 <Badge
@@ -862,7 +867,9 @@ function FlagTableRows({
           </DataTableCellShell>
         </TableCell>
         <TableCell className="hidden text-muted-foreground md:table-cell">
-          {flag.defaultEnabled ? translateUi("Enabled") : translateUi("Disabled")}
+          {flag.follows
+            ? translateUi("Inherited")
+            : flag.defaultEnabled ? translateUi("Enabled") : translateUi("Disabled")}
         </TableCell>
         <TableCell className="hidden lg:table-cell">
           <span className="line-clamp-2 break-words" title={groupLabel}>
@@ -968,6 +975,9 @@ function FlagTableRows({
                   disabled={!canWrite}
                   onChange={(s) => stage("global", "", s)}
                 />
+                {flag.follows && (
+                  <p className="mt-2 type-secondary text-text-tertiary">{translateUi("Whoever has {{value1}} also has this flag. A value that you set here for everyone, an organization or a person wins.", { value1: flag.follows })}</p>
+                )}
                 {isUserOnlyFlag(flag.key) && (
                   <p className="mt-2 type-secondary text-text-tertiary">{translateUi("Per-person only: global and organization enables are refused. Enable individual people under By user.")}</p>
                 )}
