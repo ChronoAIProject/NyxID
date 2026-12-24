@@ -146,12 +146,14 @@
       "access_token": "token",
       "refresh_token": "token",
       "id_token": "token",
+      "token_type": "Bearer",
       "expires_in": 900,
       "scope": "openid profile"
     },
     "refresh": {
       "access_token": "token",
       "refresh_token": "token",
+      "token_type": "Bearer",
       "expires_in": 900
     }
   },
