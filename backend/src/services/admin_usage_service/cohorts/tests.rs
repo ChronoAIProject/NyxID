@@ -383,8 +383,10 @@ async fn cohort_report_rejects_more_than_the_owner_limit() {
         .await
         .unwrap();
     let _serial = COHORT_TESTS.lock().await;
-    assert!(matches!(
-        report_with_history(&db).await,
-        Err(AppError::Conflict(_))
-    ));
+    // The refusal comes from a count, so it needs no snapshot and reads no usage.
+    let refused = report(&db, now()).await.err();
+    assert!(
+        matches!(refused, Some(AppError::Conflict(_))),
+        "{refused:?}"
+    );
 }

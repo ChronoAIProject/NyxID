@@ -1,5 +1,5 @@
 //! Bounded, identity-free cohorts over existing financial records.
-use super::{QUERY_TIMEOUT, free_grants::retry_snapshot_read};
+use super::{QUERY_TIMEOUT, free_grants::retry_snapshot_read, query_error};
 use crate::{
     errors::{AppError, AppResult},
     models::{billing_ledger, billing_topup_session, usage_meter, user},
@@ -82,20 +82,33 @@ pub async fn report(db: &Database, now: DateTime<Utc>) -> AppResult<Response> {
         .map_err(|_| AppError::RateLimitedWithRetry { retry_after: 5 })?;
     let (cohort_start, cohort_end) = window(now);
     let pipeline = pipeline(cohort_start, cohort_end);
-    let rows: Vec<Document> = tokio::time::timeout(
-        QUERY_TIMEOUT + std::time::Duration::from_secs(2),
-        retry_snapshot_read(|| async {
-            db.collection::<Document>(user::COLLECTION_NAME)
-                .aggregate(pipeline.clone())
+    let too_large = || AppError::Conflict("Cohort exceeds the owner limit".into());
+    let users = db.collection::<Document>(user::COLLECTION_NAME);
+    let rows: Vec<Document> =
+        tokio::time::timeout(QUERY_TIMEOUT + std::time::Duration::from_secs(2), async {
+            // Refuse a cohort that is too large before reading what each owner used.
+            let size = users
+                .count_documents(members(cohort_start, cohort_end))
+                .limit(MAX_OWNERS as u64 + 1)
                 .max_time(QUERY_TIMEOUT)
-                .read_concern(ReadConcern::snapshot())
-                .await?
-                .try_collect()
                 .await
-        }),
-    )
-    .await
-    .map_err(|_| AppError::AdminUsageQueryTimeout)??;
+                .map_err(query_error)?;
+            if size > MAX_OWNERS as u64 {
+                return Err(too_large());
+            }
+            retry_snapshot_read(|| async {
+                users
+                    .aggregate(pipeline.clone())
+                    .max_time(QUERY_TIMEOUT)
+                    .read_concern(ReadConcern::snapshot())
+                    .await?
+                    .try_collect()
+                    .await
+            })
+            .await
+        })
+        .await
+        .map_err(|_| AppError::AdminUsageQueryTimeout)??;
 
     let mut cells = Vec::new();
     let mut population = 0;
@@ -111,7 +124,7 @@ pub async fn report(db: &Database, now: DateTime<Utc>) -> AppResult<Response> {
         }
     }
     if population > MAX_OWNERS {
-        return Err(AppError::Conflict("Cohort exceeds the owner limit".into()));
+        return Err(too_large());
     }
 
     Ok(Response {
@@ -122,13 +135,17 @@ pub async fn report(db: &Database, now: DateTime<Utc>) -> AppResult<Response> {
     })
 }
 
+fn members(start: DateTime<Utc>, end: DateTime<Utc>) -> Document {
+    doc! {
+        "created_at":{"$gte":bson::DateTime::from_chrono(start),"$lt":bson::DateTime::from_chrono(end)},
+        "user_type":{"$in":["person","org",null]},"is_active":true,"is_admin":{"$ne":true},
+        "is_operator":{"$ne":true},"platform_personal_deleting":{"$ne":true},
+    }
+}
+
 fn pipeline(start: DateTime<Utc>, end: DateTime<Utc>) -> Vec<Document> {
     vec![
-        doc! {"$match":{
-            "created_at":{"$gte":bson::DateTime::from_chrono(start),"$lt":bson::DateTime::from_chrono(end)},
-            "user_type":{"$in":["person","org",null]},"is_active":true,"is_admin":{"$ne":true},
-            "is_operator":{"$ne":true},"platform_personal_deleting":{"$ne":true},
-        }},
+        doc! {"$match":members(start, end)},
         doc! {"$limit":MAX_OWNERS + 1},
         doc! {"$project":{
             "user_type":{"$ifNull":["$user_type","person"]},"start":"$created_at",
