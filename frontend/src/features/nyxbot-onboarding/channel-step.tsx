@@ -30,8 +30,14 @@ export function ChannelStep({
   const catalog = useChannelPlatforms();
   const enabled = (id: string) =>
     catalog.data?.platforms.some((platform) => platform.platform === id && platform.enabled) ?? false;
-  const createTelegram = enabled("telegram-new");
-  const tokenTelegram = enabled("telegram");
+  // Match the server's setup_platform. Registration can be enabled before
+  // an administrator has configured the Telegram manager.
+  const telegramAvailable = (id: "telegram-new" | "telegram") =>
+    catalog.data?.platforms.some((platform) =>
+      platform.platform === id && platform.enabled && platform.platform_credentials?.configured !== false,
+    ) ?? false;
+  const createTelegram = telegramAvailable("telegram-new");
+  const tokenTelegram = telegramAvailable("telegram");
   const available = {
     telegram: createTelegram || tokenTelegram,
     whatsapp: false,
@@ -79,9 +85,16 @@ export function ChannelStep({
         </>
       }
     >
-      <fieldset
-        className="nb-tiles nb-channel-tiles"
-      >
+      {catalog.isPending && <p role="status">{t("loading")}</p>}
+      {catalog.isError && (
+        <OnboardingNotice>
+          <p role="alert">{t("loadError")}</p>
+          <Button type="button" variant="outline" onClick={() => void catalog.refetch()}>
+            {t("retry")}
+          </Button>
+        </OnboardingNotice>
+      )}
+      <fieldset className="nb-tiles nb-channel-tiles">
         <Label asChild><legend className="sr-only">{t("channelTitle")}</legend></Label>
         {(["telegram", "whatsapp", "messenger", "instagram"] as const).map((option) => (
           <Label

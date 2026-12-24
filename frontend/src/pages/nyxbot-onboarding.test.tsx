@@ -770,13 +770,18 @@ describe("Nyxbot onboarding", () => {
     expect(redirect).toHaveBeenCalledTimes(1);
     expect(redirect.mock.calls[0]![0]).toContain("/api/v1/auth/social/github?");
   });
-  it("hands off Telegram setup to NyxID without collecting a token or registering a bot", async () => {
+  it("falls back to bot tokens when Telegram creation is enabled but unconfigured", async () => {
+    get.mockResolvedValueOnce({ platforms: [
+      { platform: "telegram-new", enabled: true, platform_credentials: { configured: false } },
+      { platform: "telegram", enabled: true },
+    ] });
     await mount();
     await toChannel();
     expect(screen.getByRole("radio", { name: /Telegram/ })).toBeChecked();
     expect(screen.getByRole("link", { name: "Connect channel" })).toHaveAttribute(
       "href", "/channel-bots/connect/telegram?onboarding=nyxbot",
     );
+    expect(await screen.findByText(/@BotFather/)).toBeVisible();
     expect(screen.queryByLabelText("Customer bot token")).not.toBeInTheDocument();
     expect(telegram).not.toHaveBeenCalled();
     expect(post).not.toHaveBeenCalled();
@@ -789,7 +794,7 @@ describe("Nyxbot onboarding", () => {
       const t = nyxbotI18n.getFixedT(null, "onboarding");
       get.mockResolvedValueOnce({ platforms: [
         { platform: "telegram", enabled: true },
-        { platform: "telegram-new", enabled: true },
+        { platform: "telegram-new", enabled: true, platform_credentials: { configured: true } },
       ] });
       await mount();
       expect(await screen.findByRole("link", { name: t("connectChannel") }))
