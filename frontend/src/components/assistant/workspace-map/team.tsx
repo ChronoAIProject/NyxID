@@ -26,6 +26,7 @@ type Props = {
   outline: boolean;
   toolbar?: ReactNode;
   actions?: ReactNode;
+  compactAgent?: (agent: TeamAgent, badge?: string, also?: string) => ReactNode;
   incomplete?: boolean;
   empty?: ReactNode;
   action?: (id: string) => ReactNode;
@@ -40,10 +41,10 @@ export function Avatar({ agent, small }: { agent: Pick<TeamAgent, "name" | "id" 
 
 // The diagram also accepts local plan references. It knows nothing about
 // workspace requests, account identity, or which destinations can be opened.
-export function TeamDiagram({ data, outline, actions, toolbar, incomplete, empty, action, open, task }: Props) {
+export function TeamDiagram({ data, outline, actions, toolbar, incomplete, empty, action, open, task, compactAgent }: Props) {
   const { departments, coordinator } = data;
   const [chosen, setFolded] = useState<Set<string>>();
-  const folded = chosen ?? new Set(outline ? departments.slice(1).map(d => d.id) : []);
+  const folded = chosen ?? new Set(outline && !compactAgent ? departments.slice(1).map(d => d.id) : []);
   const agents = new Map(data.agents.map(a => [a.id, a]));
   const memberships = new Map<string, typeof departments>();
   const groups = departments.map(d => {
@@ -64,6 +65,7 @@ export function TeamDiagram({ data, outline, actions, toolbar, incomplete, empty
     cards.set(node.id, content);
   };
   function agentCard(agent: TeamAgent, badge?: string, also?: string, chief = false) {
+    if (compactAgent) return compactAgent(agent, badge, also);
     const { id, name, role, activity } = agent;
     const title = <span title={name} className={outline ? "block type-body-strong" : "block truncate type-body-strong"}>{name}</span>;
     const job = agent.task && <span title={agent.task} className={`block type-secondary text-muted-foreground ${outline ? "" : "truncate"}`}>{agent.task}</span>;
@@ -93,15 +95,15 @@ export function TeamDiagram({ data, outline, actions, toolbar, incomplete, empty
   }
   let missing = !!incomplete;
   const root = outline ? undefined : "workspace";
-  if (root) add({ id: root, width: 282, height: 64 },
+  if (root) add({ id: root, width: compactAgent ? 224 : 282, height: compactAgent ? 42 : 64 },
     <div className={`${card} flex h-full items-center justify-center gap-3 px-4`}>
       <Building2 className="size-5 shrink-0 text-text-tertiary" /><div className="min-w-0"><div title={data.name} className="truncate type-body-strong">{data.name}</div>
-        <p className="type-secondary text-text-tertiary">{t("Departments")} · {groups.length}<span className="ml-3">{t("Agents")} · {agents.size}{missing && "+"}</span></p></div>
+        {!compactAgent && <p className="type-secondary text-text-tertiary">{t("Departments")} · {groups.length}<span className="ml-3">{t("Agents")} · {agents.size}{missing && "+"}</span></p>}</div>
     </div>);
   if (coordinator) {
     const agent = agents.get(coordinator);
     if (!agent) missing = true;
-    add({ id: "coordinator", width: 416, height: 94, parent: root },
+    add({ id: "coordinator", width: 416, height: compactAgent ? 68 : 94, parent: root },
       agent ? agentCard(agent, t("Coordinator"), undefined, true)
         : <p className={`${card} p-4 text-center type-secondary`}>{t("Coordinator details unavailable")}</p>);
   }
@@ -109,7 +111,7 @@ export function TeamDiagram({ data, outline, actions, toolbar, incomplete, empty
     const closed = folded.has(d.id);
     const parent = "dept/" + d.id;
     const legacy = !d.lead && d.person;
-    add({ id: parent, parent: coordinator ? "coordinator" : root, width: 224, height: legacy ? 66 : 46 },
+    add({ id: parent, parent: coordinator ? "coordinator" : root, width: 224, height: compactAgent ? 38 : legacy ? 66 : 46 },
       <button type="button" aria-expanded={!closed} className={`assistant-ui ${focus} flex h-full w-full cursor-pointer items-center gap-2.5 text-left ${outline ? "border-t border-line py-3" : card + " px-4"}`}
         onClick={() => {
           const next = new Set(folded);
@@ -128,22 +130,22 @@ export function TeamDiagram({ data, outline, actions, toolbar, incomplete, empty
       const lead = id === d.lead;
       const also = memberships.get(id)?.filter(group => group.id !== d.id).map(group => group.name).join(", ");
       add({ id: parent + "/" + id, parent: lead || !d.lead ? parent : parent + "/" + d.lead,
-        width: lead ? 270 : 222, height: also ? 154 : 122 },
+        width: compactAgent ? 334 : lead ? 270 : 222, height: compactAgent ? (also ? 90 : 68) : also ? 154 : 122 },
       agentCard(agent, lead ? t("Lead") : undefined, also));
     }
   }
   const collapsed = new Set([...folded].map(id => "dept/" + id));
   return <>
-    <Canvas team outline={outline} nodes={nodes} folded={collapsed} toolbar={toolbar} incomplete={missing}
+    <Canvas team embedded={!!compactAgent} outline={outline} nodes={nodes} folded={collapsed} toolbar={toolbar} incomplete={missing}
       actions={<>{(outline || departments.length > 3) && departments.length > 0 && <Button variant="text" onClick={() => setFolded(
         folded.size === departments.length ? new Set() : new Set(departments.map(d => d.id)))}>
         {folded.size === departments.length ? t("Expand all") : t("Collapse all")}</Button>}{actions}</>}
       render={box => cards.get(box.id)} />
     {!departments.length && empty}
-    {!!other.length && <section className="flex flex-wrap items-center gap-3 border-t border-line py-4 md:gap-6 md:bg-slab md:px-6">
+    {!!other.length && <section className={compactAgent ? "flex flex-wrap items-center gap-2 p-3" : "flex flex-wrap items-center gap-3 border-t border-line py-4 md:gap-6 md:bg-slab md:px-6"}>
       <h3 className="type-secondary-emphasis text-text-tertiary">{t("No department")}</h3>
       {other.map(a => outline || a.task || !departments.length
-        ? <div key={a.id} className="w-full md:w-60">{agentCard(a)}</div>
+        ? <div key={a.id} className={compactAgent ? "w-full" : "w-full md:w-60"}>{agentCard(a)}</div>
         : <div key={a.id} className="flex min-w-0 items-center gap-2 type-secondary-emphasis">
           <Avatar agent={a} small /><span className="truncate" title={a.role}>{a.name}{a.role && <span className="text-text-tertiary"> · {a.role}</span>}</span>
           {a.activity && <Status activity={a.activity} />}{action?.(a.id)}

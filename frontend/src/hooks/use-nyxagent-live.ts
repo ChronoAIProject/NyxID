@@ -46,7 +46,7 @@ export function nyxAgentLiveRefresh(
         };
       }
       return {
-        now: [nyxBotQueryKeys.history(userId, event.id)],
+        now: [nyxBotQueryKeys.history(userId, event.id), nyxBotQueryKeys.proposals(userId, event.id)],
         activity: true,
         lists: listsChanged
           ? [nyxBotQueryKeys.threads(userId), nyxBotQueryKeys.agents(userId)]
