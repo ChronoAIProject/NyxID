@@ -211,6 +211,7 @@ impl Fixture {
     }
     fn request(&self, payload: &Value) -> (HeaderMap, Vec<u8>) {
         if self.bot.platform == "whatsapp" {
+            use crate::crypto::hmac_keys::HmacKeyInit;
             use hmac::{Hmac, Mac};
             let body = serde_json::to_vec(payload).unwrap();
             let mut mac = Hmac::<sha2::Sha256>::new_from_slice(b"native-meta-app-secret").unwrap();
@@ -225,7 +226,7 @@ impl Fixture {
             (headers, body)
         } else {
             use base64::Engine;
-            use cbc::cipher::{BlockEncryptMut, KeyIvInit, block_padding::Pkcs7};
+            use cbc::cipher::{BlockModeEncrypt, KeyIvInit, block_padding::Pkcs7};
             use sha2::{Digest, Sha256};
             let plain = serde_json::to_vec(payload).unwrap();
             let iv = [17_u8; 16];
@@ -233,7 +234,7 @@ impl Fixture {
             let mut buffer = plain.clone();
             buffer.resize(plain.len() + 16, 0);
             let ciphertext = cbc::Encryptor::<aes::Aes256>::new(&key, (&iv).into())
-                .encrypt_padded_mut::<Pkcs7>(&mut buffer, plain.len())
+                .encrypt_padded::<Pkcs7>(&mut buffer, plain.len())
                 .unwrap();
             let mut combined = iv.to_vec();
             combined.extend_from_slice(ciphertext);

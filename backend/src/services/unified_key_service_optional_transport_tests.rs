@@ -225,6 +225,7 @@ async fn mcp_echo(f: &Fixture) -> serde_json::Value {
         &f.state.token_exchange_cache,
         &f.state.cloud_response_cache,
         &McpExecContext {
+        principal: Box::new(crate::services::identity_service::PrincipalClaims::Person),
             strict_response_utf8: false,
             execution_permission: None,
 

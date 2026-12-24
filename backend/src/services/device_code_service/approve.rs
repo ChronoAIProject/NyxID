@@ -139,7 +139,7 @@ pub async fn approve(
         return Err(error);
     }
 
-    let refresh_token = Zeroizing::new(hex::encode(rand::random::<[u8; 32]>()));
+    let refresh_token = Zeroizing::new(crate::crypto::token::generate_random_token());
     let refresh_token_hash = hash_token(refresh_token.as_str());
     let sealed = async {
         super::record::Binding::new(

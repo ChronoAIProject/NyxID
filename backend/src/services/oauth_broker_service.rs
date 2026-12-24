@@ -2690,8 +2690,10 @@ mod tests {
 
         use hmac::Mac as _;
         type HmacSha256 = hmac::Hmac<sha2::Sha256>;
-        let mut mac =
-            <HmacSha256 as hmac::Mac>::new_from_slice(raw_secret.as_bytes()).expect("HMAC key");
+        let mut mac = <HmacSha256 as crate::crypto::hmac_keys::HmacKeyInit>::new_from_slice(
+            raw_secret.as_bytes(),
+        )
+        .expect("HMAC key");
         mac.update(&captured.body);
         let expected_signature = format!("sha256={}", hex::encode(mac.finalize().into_bytes()));
         assert_eq!(captured.signature, expected_signature);

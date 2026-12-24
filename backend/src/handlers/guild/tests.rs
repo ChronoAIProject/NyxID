@@ -252,6 +252,37 @@ async fn source_limit_ignores_untrusted_forwarding_and_precedes_body_read() {
 }
 
 #[tokio::test]
+async fn coordinator_asks_use_the_ask_subject_without_routing_to_work() {
+    let (db, app) = setup().await;
+    let mut events = vec![event(1)];
+    for (n, kind) in ["created", "answered", "escalated", "canceled"]
+        .iter()
+        .enumerate()
+    {
+        let mut ask = event(n + 2);
+        let id = format!("ask_{:026}", n + 2);
+        ask["type"] = json!(format!("ask.{kind}"));
+        ask["dataschema"] = json!(format!("{SCHEMA_BASE}/ask.{kind}.json"));
+        ask["subject"] = json!(id);
+        ask["data"] = json!({"id":id, "revision":1, "kind":"question","state":"open",
+            "from":{"type":"member","id":format!("mem_{:026}",1)},
+            "to":{"type":"agent","id":format!("agt_{:026}",1)}});
+        events.push(ask);
+    }
+    let mut wrong = events[1].clone();
+    wrong["subject"] = events[0]["subject"].clone();
+    check(&app, batch(&[wrong]), StatusCode::BAD_REQUEST).await;
+    check(&app, batch(&events), StatusCode::ACCEPTED).await;
+    let rows = db.collection::<Document>(COLLECTION_NAME);
+    assert_eq!(
+        rows.count_documents(doc! {"sequence":{"$gt":1}, "route":null})
+            .await
+            .unwrap(),
+        4
+    );
+}
+
+#[tokio::test]
 async fn rejects_bad_envelopes_and_malformed_known_events_atomically() {
     let (db, app) = setup().await;
     let mut mixed = event(2);
@@ -320,8 +351,10 @@ async fn concurrent_replay_and_rebatch_preserve_one_expiring_receipt_per_event()
         .unwrap()
         .unwrap();
     assert_eq!(unknown.get_str("event_type").unwrap(), "unknown");
+    assert_eq!(original.len(), 10);
+    assert!(original.get_document("route").unwrap().contains_key("item"));
+    assert_eq!(unknown.len(), 9);
     for row in [original, unknown] {
-        assert_eq!(row.len(), 9);
         assert!(uuid::Uuid::parse_str(row.get_str("_id").unwrap()).is_ok());
         assert!(!row.to_string().contains("must-not-persist"));
     }

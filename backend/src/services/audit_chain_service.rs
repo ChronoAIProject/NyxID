@@ -1,10 +1,11 @@
 use std::collections::BTreeMap;
 
+use crate::crypto::hmac_keys::HmacKeyInit;
 use chrono::{DateTime, TimeZone, Utc};
 use futures::TryStreamExt;
 use hmac::{Hmac, Mac};
 use mongodb::bson::doc;
-use rand::Rng;
+use rand::RngExt;
 use serde::Serialize;
 use sha2::Sha256;
 use zeroize::Zeroizing;
@@ -621,7 +622,7 @@ fn is_duplicate_key_error(error: &mongodb::error::Error) -> bool {
 
 async fn sleep_before_retry(attempt: usize) {
     let base_ms = 5_u64.saturating_mul(1_u64 << attempt.min(5));
-    let jitter_ms = rand::thread_rng().gen_range(0..=10);
+    let jitter_ms = rand::rng().random_range(0..=10);
     tokio::time::sleep(std::time::Duration::from_millis(base_ms + jitter_ms)).await;
 }
 
@@ -761,6 +762,10 @@ mod tests {
         prepare_chained_entry(&mut a, 1, GENESIS_PREV_HASH.to_string(), &key).expect("prepare a");
         prepare_chained_entry(&mut b, 1, GENESIS_PREV_HASH.to_string(), &key).expect("prepare b");
 
+        assert_eq!(
+            a.entry_hash.as_deref(),
+            Some("5f7dc9be4a0b579017007d13a8bfd5f8d552a116fa0267e4c8508c45a2fa19fe")
+        );
         assert_eq!(a.entry_hash, b.entry_hash);
         assert_eq!(a.entry_hash.as_deref().expect("hash").len(), 64);
     }

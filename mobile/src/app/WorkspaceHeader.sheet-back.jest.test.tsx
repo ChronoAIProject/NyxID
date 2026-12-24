@@ -203,7 +203,11 @@ describe.each([
     );
   }
   async function mountEditor(inSheet: boolean) {
-    const navigation = createNavigationContainerRef();
+    const navigation = createNavigationContainerRef<{
+      Host: undefined;
+      Previous: undefined;
+      Editor: { agentId: string; field: string };
+    }>();
     await render(
       <NavigationContainer
         ref={navigation}

@@ -1,0 +1,175 @@
+import { useState, type ReactNode } from "react";
+import { Link, useNavigate } from "@tanstack/react-router";
+import { ListTree, MessageCircle, Network } from "lucide-react";
+import { useMediaQuery } from "@/hooks/use-media-query";
+import { useFeature } from "@/hooks/use-feature-flag";
+import { ApiError } from "@/lib/api-error";
+import { FEATURE_FLAG } from "@/lib/feature-flags";
+import {
+  useWorkspacePages, useWorkspaceRead, useWorkspaceSnapshot, useWorkspaceStream,
+  type Board,
+} from "@/hooks/use-assistant-workspaces";
+import { translateUi as t } from "@/i18n/use-ui-translation";
+import { NativeSelect } from "@/components/ui/native-select";
+import * as schema from "@/schemas/assistant_workspaces";
+import { team, wait, workTree, type Named } from "@/schemas/workspace-map";
+import { AssistantButton as Button } from "../ui/button";
+import { DepartmentDialog } from "../workspace-departments";
+import { focus } from "./canvas";
+import { teamModel } from "./model";
+import { TeamDiagram } from "./team";
+import { WorkDiagram } from "./work";
+
+type Props = {
+  board: Board;
+  workspace: { name: string; state: string };
+  work: ReturnType<typeof useWorkspacePages<schema.Item>>;
+  role?: string;
+  mode: "team" | "work";
+  tree: boolean;
+  selected?: string;
+  header: ReactNode;
+  back: ReactNode;
+  problem: (error: unknown) => string;
+  label: (code: string) => string;
+};
+
+const route = "/assistant/workspaces";
+
+function CreateDepartment({ board, close }: { board: Board; close: () => void }) {
+  const departments = useWorkspacePages({ ...board, view: "departments" }, schema.department);
+  const agents = useWorkspacePages({ ...board, view: "agents" }, schema.agent);
+  return <DepartmentDialog board={board} agents={agents} departments={departments} editable close={close}
+    who={a => agents.rows.find(agent => agent.id === a.id)?.name ?? t("Agent")} />;
+}
+
+export default function WorkspaceMap({ board, workspace, work, role, mode, tree, selected, header, back, problem, label }: Props) {
+  const id = board.workspace;
+  const navigate = useNavigate();
+  const desktop = useMediaQuery("(min-width: 768px)");
+  const outline = tree || !desktop;
+  const [create, setCreate] = useState(false);
+  const canChat = useFeature(FEATURE_FLAG.NYXAGENT_ENGINE);
+  const isTeam = mode === "team";
+  const first = work.rows[0];
+  const item = selected ?? first?.root_id ?? first?.id;
+  const identity = useWorkspaceRead({ ...board, view: "identity" }, schema.memberId.nullable());
+  const members = useWorkspacePages({ ...board, view: "members" }, schema.member);
+  const groups = useWorkspaceSnapshot({ ...board, view: "team" }, team, isTeam);
+  const waits = useWorkspaceSnapshot({ ...board, view: "waits" }, schema.page(wait), isTeam);
+  const plans = useWorkspaceSnapshot({ ...board, view: "work_tree", item }, workTree, !isTeam && !!item);
+  const departments = useWorkspaceSnapshot({ ...board, view: "departments" }, schema.page(schema.department), !isTeam && !!item);
+  // The board list starts before these reads. Replay from that position so
+  // changes while the lazy chunk or a snapshot loads also invalidate it.
+  const live = useWorkspaceStream(board, work.data?.pages[0]?.as_of);
+  if (live === "refused") return <>{back}<p role="alert">{t("You don’t have access to this workspace or action.")}</p></>;
+  const queries = [
+    work, members, ...(isTeam ? [groups, waits] : item ? [plans, departments] : []),
+  ];
+  const errors = [...queries, identity].filter(q => q.isError);
+  const denied = errors.find(q => q.error instanceof ApiError && [401, 403].includes(q.error.status));
+  if (denied) return <>{back}<p role="alert">{problem(denied.error)}</p></>;
+  const more = queries.filter(q => q.hasNextPage);
+  const loading = queries.some(q => q.isPending) || identity.isPending;
+  const incomplete = !!errors.length || !!more.length || queries.some(q => q.interrupted);
+  const teamPages = isTeam ? groups.data?.pages ?? [] : [];
+  const pages = isTeam ? [] : plans.data?.pages ?? [];
+  const names = new Map([
+    ...members.rows.map(m => [m.id, m.display_name] as const),
+    ...teamPages.flatMap(p => p.agents).map(a => [a.id, a.name] as const),
+    ...pages.flatMap(p => p.agents).map(a => [a.id, a.name] as const),
+    ...(departments.data?.pages ?? []).flatMap(p => p.items).map(d => [d.id, d.name] as const),
+  ]);
+  const who = (actor: schema.Actor) => names.get(actor.id ?? "") || (actor.type === "member" ? t("A person") : label(actor.type));
+  const chat = (agent: Named) => canChat && agent.chat
+    ? <Link to="/assistant" search={{ agent: agent.chat.agent }} className={`assistant-ui ${focus} inline-flex shrink-0 items-center gap-1 rounded-lg px-1 py-0.5 type-secondary-emphasis text-violet-deep hover:bg-overlay`}>
+      <MessageCircle className="size-3.5" />{t("Chat")}</Link>
+    : <span className="min-w-0 text-right type-group-label text-text-tertiary" title={t("Chat unavailable here")}>{t("Chat unavailable here")}</span>;
+  const goals = new Map<string, string>();
+  for (const row of work.rows) {
+    if (!row.parent_id) goals.set(row.id, row.key + " · " + row.title);
+  }
+  const goal = pages[0]?.root_id ?? item;
+  const root = pages.flatMap(p => p.items).find(row => row.id === goal);
+  if (goal && !goals.has(goal)) goals.set(goal, root ? root.key + " · " + root.title : t("Goal"));
+  const search = { workspace: id, map: mode, item: isTeam ? undefined : item, tree: tree || undefined };
+  const toolbar = <>
+    <nav aria-label={t("Map view")} className="flex gap-1 rounded-full bg-quiet p-1">
+      {(["team", "work"] as const).map(tab =>
+        <Link key={tab} to={route} search={{ ...search, map: tab, item: tab === "work" ? item : undefined }}
+          aria-current={tab === mode ? "page" : undefined}
+          className={`${focus} rounded-full px-4 py-1.5 type-secondary-emphasis ${tab === mode ? "bg-box text-foreground shadow-box" : "text-muted-foreground hover:bg-overlay"}`}>
+          {tab === "team" ? t("Team") : t("Work")}
+        </Link>)}
+    </nav>
+    {!isTeam && goals.size > 1 && <div className="order-last w-full md:order-none md:w-60">
+      <NativeSelect aria-label={t("Goal")} value={goal} onChange={e => void navigate({ to: route, search: { ...search, item: e.target.value } })}>
+        {[...goals].map(([key, text]) => <option key={key} value={key}>{text}</option>)}
+      </NativeSelect>
+    </div>}
+  </>;
+  const actions = desktop && <Button variant="text" asChild>
+    <Link to={route} search={{ ...search, tree: tree ? undefined : true }}>
+      {outline ? <><Network />{t("Graph view")}</> : <><ListTree />{t("Tree view")}</>}
+    </Link>
+  </Button>;
+  const main = isTeam ? groups : item ? plans : null;
+  const ready = !main?.isPending;
+  function retry() {
+    for (const query of errors) {
+      if ("isFetchNextPageError" in query && query.isFetchNextPageError) void query.fetchNextPage();
+      else void query.refetch();
+    }
+  }
+  const editable = workspace.state === "active" && (role === "owner" || role === "admin");
+  function hierarchy() {
+    const model = teamModel(teamPages, work.rows, waits.data?.pages.flatMap(p => p.items) ?? [], identity.data, who, label);
+    const { agents, tasks } = model;
+    return <TeamDiagram data={{ ...model.data, name: workspace.name }} outline={outline} toolbar={toolbar} actions={actions}
+      incomplete={incomplete || model.incomplete || loading}
+      empty={!groups.hasNextPage && !model.incomplete && <div className="flex flex-wrap items-center justify-center gap-3 px-3 pb-4 type-secondary text-text-tertiary">
+        {agents.size ? t("No departments yet.") : t("No agents yet. Open List to see how to add one.")}
+        {editable && !!agents.size && <Button size="sm" onClick={() => setCreate(true)}>{t("Create department")}</Button>}
+      </div>}
+      action={key => chat(agents.get(key)!)}
+      open={(key, title) => tasks.has(key) ? <Link to={route} className={`${focus} min-w-0 hover:text-violet-deep`}
+        search={{ workspace: id, item: tasks.get(key) }}>{title}</Link> : title}
+      task={(key, title) => {
+        const primary = tasks.get(key);
+        const links = (agents.get(key)?.work ?? []).filter(row => row.id !== primary);
+        return <>
+          <Link to={route} className={`${focus} block hover:underline`}
+            search={{ workspace: id, item: primary, map: "work", tree: tree || undefined }}>{title}</Link>
+          {outline && links.map(row => <Link key={row.id} to={route}
+            className={`${focus} block type-secondary text-muted-foreground hover:underline`}
+            search={{ workspace: id, item: row.id, map: "work", tree: tree || undefined }}>{row.title}</Link>)}
+        </>;
+      }} />;
+  }
+  return <>
+    <div className="flex items-center justify-between gap-3">
+      {back}
+      <span role="status" className="flex items-center gap-2 type-secondary text-text-tertiary">
+        <span className={`size-1.5 rounded-full ${live === "live" ? "bg-success" : "bg-warning"}`} />
+        {live === "live" ? t("Live") : live === "connecting" ? t("Connecting…") : t("Reconnecting")}
+      </span>
+    </div>
+    <header className="flex flex-wrap items-center justify-between gap-3">{header}</header>
+    {!!errors.length && <div role="alert" className="flex items-center gap-2 type-secondary">
+      {problem(errors[0]!.error)}
+      <Button variant="quiet" onClick={retry}>{t("Retry")}</Button>
+    </div>}
+    <section className="min-w-0 md:overflow-hidden md:rounded-[18px] md:border md:border-line md:bg-background/75">
+      {!ready || (main?.isError && !main.isFetchNextPageError) ? <div className="flex flex-wrap items-center gap-3 p-4">
+        {toolbar}{!ready && <span role="status">{t("Loading…")}</span>}
+      </div> : isTeam ? hierarchy() :
+        <WorkDiagram key={item} workspace={id} who={who} me={identity.data} label={label} pages={pages} chat={chat}
+          outline={outline} toolbar={toolbar} actions={actions} incomplete={incomplete || loading} />}
+      {!!more.length && <div className="flex justify-center py-3">
+        <Button variant="quiet" disabled={more.some(q => q.isFetching)}
+          onClick={() => more.forEach(q => void q.fetchNextPage())}>{t("Load more")}</Button>
+      </div>}
+    </section>
+    {editable && create && isTeam && <CreateDepartment board={board} close={() => setCreate(false)} />}
+  </>;
+}

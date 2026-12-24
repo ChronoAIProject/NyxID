@@ -31,6 +31,7 @@ pub(crate) fn configuration(
 }
 
 fn slack_headers(body: &[u8]) -> HeaderMap {
+    use crate::crypto::hmac_keys::HmacKeyInit;
     use hmac::{Hmac, Mac};
     let timestamp = chrono::Utc::now().timestamp().to_string();
     let mut mac = Hmac::<sha2::Sha256>::new_from_slice(b"synthetic-signing-key").unwrap();
@@ -440,6 +441,7 @@ async fn discord_real_chat_input_dm_interactions_validate_controls_options_conte
     );
 }
 pub(crate) fn x_headers(body: &[u8]) -> HeaderMap {
+    use crate::crypto::hmac_keys::HmacKeyInit;
     use base64::Engine;
     use hmac::{Hmac, Mac};
     let mut mac = Hmac::<sha2::Sha256>::new_from_slice(b"synthetic-x-client-secret").unwrap();

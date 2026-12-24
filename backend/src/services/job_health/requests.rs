@@ -1,4 +1,5 @@
 //! Per-process HTTP series. Only first admission of a label pair can grow the registry.
+use super::histogram::Histogram;
 use axum::http::StatusCode;
 use std::{
     cell::Cell,
@@ -117,7 +118,9 @@ impl Requests {
         }
         writeln!(text, "# HELP {HEADER_HISTOGRAM} Seconds from admission to response headers.\n# TYPE {HEADER_HISTOGRAM} histogram").unwrap();
         for counters in &series {
-            counters.render_header_histogram(text);
+            counters
+                .headers
+                .render(text, HEADER_HISTOGRAM, &counters.labels, &HEADER_BOUNDS_MS);
         }
     }
 }
@@ -134,34 +137,7 @@ struct Counters {
     client_errors_total: AtomicU64,
     too_many_requests_total: AtomicU64,
     server_errors_total: AtomicU64,
-    header_bins: [AtomicU64; HEADER_BOUNDS_MS.len() + 1],
-    response_header_microseconds_total: AtomicU64,
-}
-
-impl Counters {
-    fn render_header_histogram(&self, text: &mut String) {
-        let labels = &self.labels;
-        let mut count = 0;
-        for (ms, bin) in HEADER_BOUNDS_MS.iter().zip(&self.header_bins) {
-            count += bin.load(Relaxed);
-            let seconds = *ms as f64 / 1000.0;
-            writeln!(
-                text,
-                r#"{HEADER_HISTOGRAM}_bucket{{{labels},le="{seconds}"}} {count}"#
-            )
-            .unwrap();
-        }
-        // Derive +Inf and _count from the same scan even when new responses arrive.
-        count += self.header_bins[HEADER_BOUNDS_MS.len()].load(Relaxed);
-        let sum = self.response_header_microseconds_total.load(Relaxed) as f64 / 1_000_000.0;
-        writeln!(
-            text,
-            r#"{HEADER_HISTOGRAM}_bucket{{{labels},le="+Inf"}} {count}"#
-        )
-        .unwrap();
-        writeln!(text, "{HEADER_HISTOGRAM}_sum{{{labels}}} {sum}").unwrap();
-        writeln!(text, "{HEADER_HISTOGRAM}_count{{{labels}}} {count}").unwrap();
-    }
+    headers: Histogram<{ HEADER_BOUNDS_MS.len() }>,
 }
 
 type Family = (
@@ -226,7 +202,7 @@ const FAMILIES: [Family; 10] = [
         "response_header_microseconds_total",
         "counter",
         "Cumulative microseconds from admission to response headers.",
-        |c| &c.response_header_microseconds_total,
+        |c| &c.headers.micros,
     ),
 ];
 
@@ -251,11 +227,7 @@ impl InFlight {
         } else if status.is_server_error() {
             self.counters.server_errors_total.fetch_add(1, Relaxed);
         }
-        let bin = HEADER_BOUNDS_MS.partition_point(|&ms| elapsed > Duration::from_millis(ms));
-        self.counters.header_bins[bin].fetch_add(1, Relaxed);
-        self.counters
-            .response_header_microseconds_total
-            .fetch_add(elapsed.as_micros() as u64, Relaxed);
+        self.counters.headers.observe(&HEADER_BOUNDS_MS, elapsed);
     }
 
     pub(crate) fn read(&self, bytes: u64, crossed_large_threshold: bool) {

@@ -235,7 +235,9 @@ Both archive modes use 19 isolated Ubuntu runners with nextest
 `--partition hash:N/19`. Each has its own MongoDB replica set. New tests
 participate automatically. The ordinary lane also runs billing smoke. The
 report downloads only its lane's shard artifacts into separate directories
-so pooled LLVM filenames cannot overwrite each other. It checks every job,
+so pooled LLVM filenames cannot overwrite each other. A lone artifact extracts
+directly into the download directory. Its `shard-number` restores the directory
+name for diagnostics. The report requires a successful download, checks every job,
 compares binary and test names against the complete archive inventory exactly
 once, and stages all coverage profiles for the 73% gate. Baseline reuse
 requires the build identity and an identity from every expected shard.
@@ -1406,8 +1408,8 @@ CodeQL only generates its config; the helper suites already run in CI's Detect
 Changes job. An exception from the generator fails the Rust analysis before
 initialization, and a regression test verifies that no config is published on
 that path. Conservative unresolved-module results are still logged and retain
-full scope, as described above. Scope artifacts use `upload-artifact@v4` like
-the other workflows.
+full scope, as described above. The `codeql-rust-scope` artifact contains the
+generated configuration and exclusion list.
 
 A scoped PR analysis compared with a full base shows alerts in excluded test
 files as fixed in that PR's view (five in the measured snapshot). PR analysis

@@ -42,8 +42,8 @@ test("native Metro imports each icon from its published implementation and erase
     );
     assert.deepEqual(bindings, [
       ["Languages", "languages.mjs"],
-      ["Warning", "triangle-alert.mjs"],
-      ["TriangleAlert", "triangle-alert.mjs"],
+      ["Warning", "triangle-exclamation-point.mjs"],
+      ["TriangleAlert", "triangle-exclamation-point.mjs"],
     ]);
   }
 });

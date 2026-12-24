@@ -1,5 +1,6 @@
 //! Human-only HTTP adapter. Detached execution owns the upstream stream and permit;
 //! a browser is only a subscriber. Stop is a durable, owner-scoped request.
+use crate::services::job_health::assistant::LiveReply;
 use axum::{
     Json,
     body::Body,
@@ -15,7 +16,6 @@ use futures::StreamExt;
 use mongodb::bson::doc;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-#[cfg(test)]
 use std::time::Instant;
 use std::{collections::HashMap, convert::Infallible, time::Duration};
 #[cfg(test)]
@@ -2388,7 +2388,11 @@ pub async fn stop(
 ) -> AppResult<StatusCode> {
     let user_id = auth.user_id.to_string();
     engine::require_enabled(&state.db, &user_id).await?;
-    let target = engine::get_public(&state.db, &user_id, &id).await?;
+    engine::require_public_conversation(&id)?;
+    let target = engine::get(&state.db, &user_id, &id).await?;
+    if target.guild_run_id.is_some() {
+        super::login_client_context::require_first_party_human(&auth)?;
+    }
     use crate::models::assistant_conversation::GallerySkillState;
     let target = if crate::services::assistant_skill_templates::launch(&target)
         .is_some_and(|launch| launch.state() == GallerySkillState::Queued)
@@ -3320,6 +3324,7 @@ pub async fn turns(
     auth: AuthUser,
     request: Request<Body>,
 ) -> AppResult<Response> {
+    let started = Instant::now();
     let user_id = auth.user_id.to_string();
     use crate::services::assistant_model_policy as policies;
     let features = engine::require_enabled_features(&state.db, &user_id).await?;
@@ -3384,7 +3389,16 @@ pub async fn turns(
         start_turn(&state, auth, &start, policy, permit),
     )
     .await?;
-    let mut response = subscribe_events(receiver);
+    state
+        .jobs
+        .assistant
+        .turn_admission
+        .observe(started.elapsed());
+    let mut response = subscribe_events(
+        receiver,
+        LiveReply::new(state.jobs.assistant.clone()),
+        started,
+    );
     if first_party
         && let Some(id) = row
             .active_turn
@@ -3490,7 +3504,8 @@ pub(crate) async fn start_turn_with_handoff(
     {
         let _ = crate::services::assistant_notification_service::enabled(&state.db, &user_id).await;
     }
-    let mut metadata = if engine::restart_enabled(&state.db, &user_id)
+    let mut metadata = if start.guild.is_none()
+        && engine::restart_enabled(&state.db, &user_id)
         && (!team_candidate || team_ready)
         && voice_request_id.is_none()
         && !start.guest
@@ -3538,6 +3553,17 @@ pub(crate) async fn start_turn_with_handoff(
     }
     if let Some(watch) = crate::services::async_service_operation::bound(&state.db, &row).await? {
         crate::services::async_service_operation::apply_delivery(&mut row, &watch);
+    }
+    if crate::services::guild::requester::report_only(&row) {
+        let saved = row
+            .active_turn
+            .as_ref()
+            .and_then(|t| t.events.first())
+            .and_then(|e| e.reply_to.first())
+            .cloned();
+        if row.channel.is_none() {
+            row.reply_channel = saved
+        }
     }
     let mut text = engine::turn_input(&row, start);
     if start.origin == crate::models::assistant_conversation::TurnOrigin::Channel
@@ -3728,7 +3754,7 @@ pub(super) async fn restart_metadata(
 
 #[cfg(test)]
 pub(crate) fn subscribe_events_for_test(receiver: broadcast::Receiver<Value>) -> Response {
-    subscribe_events(receiver)
+    subscribe_events(receiver, LiveReply::new(Default::default()), Instant::now())
 }
 
 #[derive(Deserialize)]
@@ -3783,7 +3809,11 @@ pub async fn resume_events(
     })))
 }
 
-fn subscribe_events(mut receiver: broadcast::Receiver<Value>) -> Response {
+fn subscribe_events(
+    mut receiver: broadcast::Receiver<Value>,
+    mut timing: LiveReply,
+    started: Instant,
+) -> Response {
     let stream = async_stream::stream! {
         loop {
             let event = match receiver.recv().await {
@@ -3791,6 +3821,7 @@ fn subscribe_events(mut receiver: broadcast::Receiver<Value>) -> Response {
                 Err(broadcast::error::RecvError::Lagged(_)) => continue,
                 Err(broadcast::error::RecvError::Closed) => break,
             };
+            timing.event(&event, started.elapsed());
             let terminal = event["event"] == "turn.completed";
             yield Ok::<_, Infallible>(
                 Event::default()

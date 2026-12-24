@@ -14,6 +14,7 @@ import { usePublicConfig } from "./hooks/use-public-config";
 import { initTelemetry, identify as telemetryIdentify } from "./lib/telemetry";
 import { isSessionResumeLogin } from "./lib/return-url";
 import { isPublicPath } from "./lib/public-paths";
+import { clearWorkspaceInvite } from "./lib/workspace-invite";
 import { subscribeAssistantIdentity } from "./lib/assistant/identity";
 import { announceAssistantAccount } from "./lib/assistant/account-session";
 import { discardUnrelatedSkillSetup, endSkillSetupSsoOnAuthBack, pendingSkillSetupLanding, skillSetupReturn } from "./lib/assistant/skill-template-handoff";
@@ -59,7 +60,8 @@ function isPublicBrowserEntry(path: string): boolean {
 }
 subscribeCrashPermission(queryClient);
 
-subscribeAssistantIdentity((userId) => {
+subscribeAssistantIdentity((userId, previousUserId) => {
+  if (previousUserId) clearWorkspaceInvite();
   queryClient.removeQueries({ queryKey: ["assistant"] });
   queryClient.removeQueries({ queryKey: ["assistant-wire-log"] });
   queryClient.removeQueries({ queryKey: ["cma-session"] });
@@ -183,10 +185,8 @@ function Root() {
       // `getMatchedRoutes` is a synchronous, pure matcher (no dependency
       // on the router having loaded yet), so `foundRoute === undefined`
       // is a reliable "this path matches no route" signal here.
-      const pathMatchesRoute = Boolean(
-        router.getMatchedRoutes(path).foundRoute,
-      );
-      if (pathMatchesRoute && !isPublicBrowserEntry(path)) {
+      const [, , foundRoute] = router.getMatchedRoutes(path);
+      if (foundRoute && !isPublicBrowserEntry(path)) {
         preserveTelegramClaimForLogin();
         router.navigate({
           to: "/login",

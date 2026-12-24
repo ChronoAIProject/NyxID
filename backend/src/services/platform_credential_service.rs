@@ -862,7 +862,7 @@ pub async fn update(
         .and_then(|row| row.get_document("secrets").ok())
         .is_some_and(|secrets| secrets.contains_key(VERIFY_TOKEN_FIELD));
     if regenerate_verify_token || (needs_token && !has_verify_token) {
-        let token = Zeroizing::new(hex::encode(rand::random::<[u8; 32]>()));
+        let token = Zeroizing::new(crate::crypto::token::generate_random_token());
         let encrypted = bson::Binary {
             subtype: bson::spec::BinarySubtype::Generic,
             bytes: encrypt_platform_field(keys, &id, VERIFY_TOKEN_FIELD, token.as_bytes()).await?,

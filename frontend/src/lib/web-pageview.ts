@@ -31,9 +31,9 @@ export function observeWebPageviews(router: AnyRouter, options: PageviewOptions)
     const pathname = normalizedPath(browserPath);
     if (pathname !== normalizedPath(router.history.location.pathname)) return;
     const matches = router.state.matches;
-    const blocked = matches.find((match) => match.status !== "success" || match.globalNotFound);
+    const blocked = matches.find((match) => match.status !== "success" || match._notFound);
     if (blocked) {
-      if (blocked.status === "error" || blocked.status === "notFound" || blocked.globalNotFound) {
+      if (blocked.status === "error" || blocked.status === "notFound" || blocked._notFound) {
         visit = undefined;
       }
       return;

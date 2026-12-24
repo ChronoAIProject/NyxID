@@ -1978,6 +1978,7 @@ Update a downstream service. Only the provided fields are updated (partial updat
 | `identity_include_user_id`  | boolean | No | Include `X-NyxID-User-Id` header when propagating identity |
 | `identity_include_email`    | boolean | No | Include `X-NyxID-User-Email` header when propagating identity |
 | `identity_include_name`     | boolean | No | Include `X-NyxID-User-Name` header when propagating identity |
+| `identity_include_principal` | boolean | No | Admin only, HTTP catalog service. Enable [signed principal claims and ordinary key introspection fields](SECURITY.md#principal-claims). Defaults to false. This setting is read from the catalog and is excluded from connection identity resync. |
 | `identity_jwt_audience`     | string  | No | Custom JWT `aud` claim for identity assertions (defaults to service `base_url`) |
 
 At least one field must be provided.
@@ -4710,7 +4711,7 @@ Forward any HTTP request to a registered downstream service. NyxID resolves the 
 
 For ordinary HTTP requests by UUID, slug or selected pool, NyxID matches `Idempotency-Key` case-insensitively and forwards one unchanged value on every direct or node attempt, including failover. Identical values collapse to one. Different values, invalid UTF-8 or a conflict with any non-overridable catalog or user default return HTTP 400 (`validation_error`) before dispatch. Overridable defaults yield to the caller. Defaults cannot supply a missing key. The proxy rejects credential injection under this name. Scheduled operations retain their separate server-owned replay policy. The resource-request proof still refuses requests carrying a key.
 
-**Identity Propagation:** If the service has `identity_propagation_mode` set to `headers` or `both`, NyxID injects identity headers (`X-NyxID-User-Id`, `X-NyxID-User-Email`, `X-NyxID-User-Name`) based on the service configuration. If set to `jwt` or `both`, a short-lived RS256-signed identity assertion JWT is added as `X-NyxID-Identity-Token` (60-second lifetime).
+**Identity Propagation:** If the service has `identity_propagation_mode` set to `headers` or `both`, NyxID injects identity headers (`X-NyxID-User-Id`, `X-NyxID-User-Email`, `X-NyxID-User-Name`) based on the service configuration. If set to `jwt` or `both`, a short-lived RS256-signed identity assertion JWT is added as `X-NyxID-Identity-Token` (60-second lifetime). A catalog administrator can opt in to [principal kind and agent IDs](SECURITY.md#principal-claims) with `identity_include_principal`.
 
 **Credential Delegation:** If the service has provider requirements configured, NyxID resolves the user's provider tokens and injects them into the outbound request. Required provider tokens cause the request to fail if missing; optional tokens are silently skipped.
 
@@ -9723,11 +9724,11 @@ status; completion still requires proof from the originating Telegram account.
 
 ## Webhooks
 
-### Guild events
+### Workspace events
 
 `POST /guild/events` accepts a signed `application/cloudevents-batch+json`
 array of 1–100 events from one workspace. It uses a runtime signature without
-a user token. With [Guild](ENV.md#guild) unavailable the path is unregistered.
+a user token. With [Workspaces](ENV.md#workspaces) unavailable the path is unregistered.
 The receiver limits requests by source IP, checks the declared length and
 caps the raw body at 1 MiB. Send one each of `webhook-id`, `webhook-timestamp`
 and `webhook-signature`. The current or configured previous secret must verify
@@ -10074,6 +10075,9 @@ rejected. Every read and preview uses the acting person's live source access.
 
 | Method and path | Behavior |
 | --- | --- |
+| `GET /api/v1/assistant/nyxagent/workspaces` | [Workspaces](chat/14-guild.md#assistant-workspaces) read by `view` (mine, workspace, identity, work, members, agents, departments, connections, item, parts, runs, messages, comments, questions, invitations, team, work_tree, waits), with `workspace`, `item` and opaque `cursor` as applicable. Lists use pages of 30 except the membership snapshot. [Map snapshots](chat/14-guild.md#map-reads) use the same cursor and stream positions. |
+| `POST /api/v1/assistant/nyxagent/workspaces` | JSON with UUID `key`, `workspace` (except new workspace) and `action` (kind new_workspace, settings, create_department, edit_department, archive_department, create, comment, answer, review, decide, route, assign, start, resume, cancel, connect_nyxid, create_invitation, revoke_invitation, preview_invitation or accept_invitation). Resume takes `item` and the exact `run` from the item detail’s optional `resume_run` field. Preview and acceptance take an invitation ID and token in the request body. See [planning and invitations](chat/14-guild.md#planning-and-invitations). Each user action keeps its idempotency key across retries. Settings require the workspace revision. [Department edits and archives](chat/14-guild.md#departments) require the department revision. Each becomes the upstream `If-Match`. Body limit 96 KiB, upstream replies 2 MiB and 10 seconds. |
+| `GET /api/v1/assistant/nyxagent/workspaces/events` | Workspaces SSE with `workspace` and optional 19-digit `after`. Only live, changed, gap, refused and retry signals reach the page. Their data is a sequence, or `none` without one. Resume after the last sequence. |
 | `GET /api/v1/assistant/nyxagent/notifications` | Cursor-paged list, `limit` 1–50, `unread_only`, `pending_only`, comma-separated `kind` filter; returns previews, canonical links, `next_cursor` and server `as_of` fence |
 | `GET /api/v1/assistant/nyxagent/notifications/summary` | Unread and pending-decision counts plus bounded per-source markers |
 | `POST /api/v1/assistant/nyxagent/notifications/read` | Exactly one of `ids` (at most 100), `source: {type,id}`, or `all: true` with server `before` fence; idempotent |
@@ -10384,7 +10388,7 @@ conversation cursors for ordinary history discovery and uses a guest ID with
 `nyxid nyxbot history <id>` to read the guest transcript. A server without
 guest discovery continues to serve ordinary conversations.
 
-## Personal Guild sharing
+## Personal workspace sharing
 
 `/api/v1/assistant/nyxagent/agents/{id}/guild` requires a first-party
 human credential for the person who owns the live agent. A foreign,
@@ -10401,7 +10405,7 @@ directory disclosure, authority, billing and the standing child-work approval.
 PUT requires configuration, personal feature access and fleet readiness.
 A missing gate returns 404. An ineligible workspace returns 400. Verification
 failure, a conflicting change or a different workspace before archive returns
-409. Status is `pending`, `active`, `disabled` (Guild switch), `paused` (local
+409. Status is `pending`, `active`, `disabled` (workspace switch), `paused` (local
 gate), `blocked` (workspace or member), `retrying`, `archiving` or `archived`
 (including never shared). No status grants authority on its own.
 

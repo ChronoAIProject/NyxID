@@ -1,7 +1,7 @@
 //! One durable slot per agent. A MongoDB change stream wakes the worker.
 //! The local sweep also recovers abandoned leases. No Guild status polling.
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
 
 use std::{sync::Arc, time::Duration};
 
@@ -242,21 +242,74 @@ async fn one(state: &AppState, runtime: &str) -> AppResult<bool> {
 // made while a stream was unavailable. A stable decision sends nothing.
 async fn check_local(db: &Database, runtime: &str) -> AppResult<()> {
     let shares = db.collection::<Share>(COLLECTION_NAME);
-    let mut cursor = shares
-        .find(doc! {"runtime_id":runtime, "desired":true, "due_at":null})
-        .await?;
-    while let Some(row) = cursor.try_next().await? {
-        let name = local_name(db, &row).await?;
-        if row.handle_hash != handle_hash(name.as_deref()) {
+    let mut after = String::new();
+    loop {
+        let rows: Vec<_> = shares
+            .find(doc! {"runtime_id":runtime,"desired":true,
+            "due_at":null,"_id":{"$gt":&after}})
+            .sort(doc! {"_id":1})
+            .limit(limits::ELIGIBILITY_BATCH)
+            .await?
+            .try_collect()
+            .await?;
+        let Some(last) = rows.last() else { break };
+        after.clone_from(&last.id);
+        let names = registration::eligible_names(db, &rows).await?;
+        let changes:Vec<_> = rows.iter().filter(|row|row.handle_hash != handle_hash(names.get(&row.agent_id).map(String::as_str)))
+            .map(|row|doc!{"_id":&row.id,"generation":row.generation,"sync_revision":row.sync_revision}).collect();
+        if !changes.is_empty() {
             shares
-                .update_one(
-                    doc! {"_id":row.id,"generation":row.generation,"due_at":null},
-                    dirty(),
-                )
+                .update_many(doc! {"$or":changes,"due_at":null,"desired":true}, dirty())
                 .await?;
+        }
+        if rows.len() < limits::ELIGIBILITY_BATCH as usize {
+            break;
         }
     }
     Ok(())
+}
+
+async fn eligibility(state: &AppState, runtime: &str) -> AppResult<()> {
+    use crate::services::coordination_service::{LeaseStore, cluster_lease_runtime};
+    let lease = cluster_lease_runtime();
+    let name = format!("guild-eligibility:{runtime}");
+    let Some(token) = lease
+        .acquire_background(&state.db, &name, &state.shutdown)
+        .await?
+    else {
+        return Ok(());
+    };
+    // Retain leadership across ticks so staggered replicas cannot each scan
+    // once a minute. Renewal failure cancels even a partially read page.
+    let scan = async {
+        loop {
+            if check_local(&state.db, runtime).await.is_err() {
+                tracing::warn!("Guild registration eligibility check deferred");
+            }
+            tokio::select! {
+                ()=state.shutdown.intake_stopped()=>break,
+                ()=tokio::time::sleep(limits::ELIGIBILITY_INTERVAL)=>{}
+            }
+        }
+    };
+    lease.run_while_renewed(&state.db, &token, scan).await;
+    LeaseStore::release(&state.db, &token).await?;
+    Ok(())
+}
+
+async fn warn_unconfigured(db: Database) {
+    match db
+        .collection::<Share>(COLLECTION_NAME)
+        .count_documents(doc! {"may_be_live":true})
+        .await
+    {
+        Ok(0) => {}
+        Ok(count) => tracing::warn!(
+            count,
+            "Guild configuration absent with outstanding shares. Account erasure awaits withdrawal"
+        ),
+        Err(_) => tracing::warn!("Guild outstanding share count unavailable"),
+    }
 }
 
 async fn listen(db: &Database, wake: &Notify) -> AppResult<()> {
@@ -286,8 +339,14 @@ async fn listen(db: &Database, wake: &Notify) -> AppResult<()> {
     Ok(())
 }
 
-pub(crate) fn spawn(state: AppState) {
-    let Some(config) = &state.guild else { return };
+pub(crate) fn spawn(state: AppState, engine: Arc<dyn super::worker::Engine>) {
+    super::worker::spawn(state.clone(), engine);
+    let Some(config) = &state.guild else {
+        state
+            .shutdown
+            .spawn_worker(warn_unconfigured(state.db.clone()));
+        return;
+    };
     let runtime = config.runtime_id.clone();
     let wake = Arc::new(Notify::new());
     let listener = wake.clone();
@@ -317,12 +376,12 @@ pub(crate) fn spawn(state: AppState) {
         loop {
             tokio::select! {
                 () = checks.shutdown.intake_stopped() => return,
-                () = tokio::time::sleep(limits::SYNC_SWEEP) => {}
+                () = tokio::time::sleep(limits::ELIGIBILITY_INTERVAL) => {}
             }
             let Some(config) = &checks.guild else { return };
             tokio::select! {
                 () = checks.shutdown.intake_stopped() => return,
-                result = check_local(&checks.db, &config.runtime_id) => if result.is_err() {
+                result = eligibility(&checks, &config.runtime_id) => if result.is_err() {
                     tracing::warn!("Guild registration eligibility check deferred");
                 }
             }

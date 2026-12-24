@@ -441,6 +441,56 @@ Alert on any exhaustion with
 For mean backoff per capacity refusal, divide the summed rate of wait seconds
 by the summed rate of refusals over the same window and origins.
 
+On Linux with glibc, the listener also exports the gauge
+`nyxid_allocator_bytes{state}`. `in_use` is memory that the process has
+allocated and not freed. `retained` is memory that it freed and the allocator
+keeps for reuse. Read both beside the resident set size: growth in `retained`
+is not a leak. Other platforms export no such series.
+
+**NyxAgent phase timing.** The private listener exports the classic histogram
+`nyxid_assistant_phase_seconds{phase}` with the 20 fixed phases below. Each
+process starts at zero and exports 400 samples, including cumulative buckets
+with inclusive bounds of 0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.2, 0.3, 0.5,
+1, 2, 3, 4, 5, 10, 30, 60 and `+Inf` seconds, plus `_sum` and `_count`.
+Labels carry no model, user, turn or content. Check scrape coverage per replica.
+
+| Phase | Interval |
+| --- | --- |
+| `turn_admission` | POST turns handler entry after authentication through successful turn start. |
+| `first_event`, `engine_accepted`, `first_text` | Same start through the original SSE subscriber's first event, first accepted status and first nonblank `block.delta`, respectively, before yielding the corresponding frame. |
+| `accepted_to_text`, `text_to_terminal` | Observed acceptance to first text, then first text to a successful terminal event. |
+| `engine_prepare` | Shared turn execution entry to first engine dispatch. |
+| `engine_headers` | Each successful engine dispatch through response headers, including final send checks. |
+| `engine_text`, `engine_output_write` | From that response's headers to the execution's first nonempty decoded text (may include whitespace), and time awaiting its first-output write. |
+| `model_admission` | Direct proxy exchange start after authentication to the forwarding marker. |
+| `assistant_check`, `billing_admission`, `funding_transaction`, `assistant_revalidation` | Time in each recorded proxy admission operation. Funding runs inside billing. Skipped operations contribute no sample. |
+| `model_headers` | Forwarding marker through downstream response headers, including final send checks. |
+| `model_output`, `model_text` | Model response headers to receipt of the chunk completing the first semantic output (including supported reasoning or tool deltas) and first nonblank text delta, respectively. Includes local acceptance work and waits before reading the chunk. |
+| `model_output_write`, `model_text_relay` | Time awaiting the first semantic output write, and time from receipt of the first text chunk through successful enqueue to the relay. These overlap when the same chunk triggers both. |
+
+The original POST excludes replay, network transit to the client and rendering.
+Disconnected or failed turns contribute only milestones reached. Engine execution
+can continue after disconnect and covers other origins too. Proxy measurements
+cover successful assistant model SSE responses on the direct path, excluding
+setup, pool and node responses. One turn may trigger multiple calls.
+Compare counts and distributions separately. Adding or subtracting
+percentiles cannot isolate a stage.
+
+For one deployment, use the same environment selector throughout. These queries
+give p95 seconds by phase and the fraction of observed first texts within three
+seconds. Check the first-text count against admissions separately for missing text.
+
+```promql
+histogram_quantile(0.95,
+  sum by (phase, le) (rate(nyxid_assistant_phase_seconds_bucket[5m]))
+)
+```
+
+```promql
+sum(rate(nyxid_assistant_phase_seconds_bucket{phase="first_text",le="3"}[5m]))
+  / sum(rate(nyxid_assistant_phase_seconds_count{phase="first_text"}[5m]))
+```
+
 The listener exposes ten scalar HTTP metrics and one classic histogram for
 requests admitted to the public and API routers. Each observed `{route,service}`
 pair produces all ten scalar samples and 17 histogram samples, even before
@@ -639,10 +689,10 @@ terminating Pods, and retain `up == 0` as a distinct scrape failure by matching
   unless on(cluster, namespace, pod) up{<nyxid_selector>}
 ```
 
-Missing-series detection checks the 58 fixed samples on each successful target.
+Worker and capacity missing-series detection checks 58 fixed samples on each successful target.
 They comprise the worker enabled, timestamp and state gauges, `nyxid_draining`
 and the twelve assistant capacity counters. The query selects those families
-explicitly so its count is independent of HTTP traffic.
+explicitly so its count is independent of HTTP traffic and phase histograms.
 
 ```promql
 (up{<nyxid_selector>} == 1)

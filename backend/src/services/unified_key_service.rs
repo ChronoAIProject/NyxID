@@ -13,7 +13,7 @@ use std::collections::{HashMap, HashSet};
 use chrono::Utc;
 use futures::TryStreamExt;
 use mongodb::bson::{self, doc};
-use rand::Rng;
+use rand::RngExt;
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 use zeroize::Zeroizing;
@@ -220,10 +220,10 @@ fn generate_slug_from_label(label: &str) -> String {
 }
 
 fn random_slug_suffix() -> String {
-    let mut rng = rand::thread_rng();
+    let mut rng = crate::crypto::os_rng();
     (0..RANDOM_SLUG_SUFFIX_LEN)
         .map(|_| {
-            let idx: u8 = rng.gen_range(0..36);
+            let idx: u8 = rng.random_range(0..36);
             if idx < 10 {
                 (b'0' + idx) as char
             } else {
@@ -1577,6 +1577,7 @@ pub(super) async fn create_key_inner(
             identity_include_user_id: false,
             identity_include_email: false,
             identity_include_name: false,
+            identity_include_principal: false,
             identity_jwt_audience: None,
             forward_access_token: false,
             inject_delegation_token: false,
@@ -5787,6 +5788,7 @@ mod tests {
             identity_include_user_id: true,
             identity_include_email: true,
             identity_include_name: false,
+            identity_include_principal: false,
             identity_jwt_audience: Some("https://aud.example.com".to_string()),
             forward_access_token: false,
             inject_delegation_token: true,

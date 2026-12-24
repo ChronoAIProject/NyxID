@@ -3447,6 +3447,12 @@ async fn handle_tools_call_inner(
     billing_egress_permit: crate::services::billing::route_inventory::BillingEgressPermit,
 ) -> Response {
     if let Some(chat) = auth.chat.as_ref() {
+        if chat.workspace_report() {
+            return app_error_to_rpc(
+                request.id.clone(),
+                &crate::errors::AppError::AssistantTurnRequired,
+            );
+        }
         match crate::services::assistant_guest_model_setup::is_setup(
             &state.db,
             &chat.conversation_id,
@@ -5153,6 +5159,15 @@ fn mcp_exec_context<'a>(auth: &'a McpAuthContext) -> mcp_service::McpExecContext
     );
     restrictions.oauth_lineage = auth.oauth_lineage.clone();
     mcp_service::McpExecContext {
+        principal: Box::new(
+            crate::services::identity_service::PrincipalClaims::authenticated(
+                &auth.auth_method,
+                &auth.user_id,
+                auth.api_key_id.as_deref(),
+                auth.chat.as_ref(),
+                auth.org_agent_access.as_deref(),
+            ),
+        ),
         strict_response_utf8: false,
         execution_permission: auth.execution_permission.as_ref(),
         attachment_owner_key: auth.attachment_chat().is_some(),
@@ -13839,6 +13854,7 @@ mod skill_authoring_discovery_tests {
         auth.is_api_key = true;
         auth.api_key_id = Some("chat-key".into());
         auth.chat = Some(ChatAuthority {
+            guild: None,
             key_version: 0,
             turn_usage: None,
             voice_parent_conversation_id: None,

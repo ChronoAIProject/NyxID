@@ -4,6 +4,7 @@ use super::{
     replay::{Dependents, Observations, Snapshot},
     *,
 };
+use crate::crypto::hmac_keys::HmacKeyInit;
 use crate::{
     config::AppConfig,
     services::{
@@ -14,7 +15,7 @@ use crate::{
 use counts::{FamilyReport, Receipt, Totals};
 use futures::StreamExt;
 use hmac::{Hmac, Mac};
-use rand::RngCore;
+use rand::Rng;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use store::Store;
@@ -153,7 +154,7 @@ pub(crate) async fn start(
         generation: census.generation(),
     };
     let mut seed = vec![0; 32];
-    rand::thread_rng().fill_bytes(&mut seed);
+    crate::crypto::os_rng().fill_bytes(&mut seed);
     let baseline_lifecycle_revision = if ring.revision > 0 {
         Some(key_lifecycle::retirement::revision_at(&db, start.time).await?)
     } else {

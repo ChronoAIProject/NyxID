@@ -1,0 +1,117 @@
+import { z } from "zod";
+
+export const id = (prefix: string) => z.string().regex(new RegExp(`^${prefix}_[0-7][0-9a-hjkmnp-tv-z]{25}$`));
+export const workspaceId = id("wsp");
+export const itemId = id("wrk");
+export const actor = z.object({ type: z.string(), id: z.string().optional() });
+const access = z.enum(["invite_only","members"]);
+export type Access = z.infer<typeof access>;
+export const memberId = id("mem");
+export const membership = z.object({
+  id: workspaceId, name: z.string(), role: z.string(), owner: actor, state: z.string(), entered: z.boolean(),
+});
+export const directory = z.object({
+  // Workspace IDs are time-ordered ULIDs. Entry is a flag, not a timestamp.
+  workspaces: membership.array().transform((rows) => rows.sort((a, b) =>
+    Number(b.state === "active") - Number(a.state === "active") ||
+    Number(b.entered) - Number(a.entered) ||
+    (a.id < b.id ? 1 : a.id > b.id ? -1 : 0))),
+  can_create_for: z.array(z.object({ id: z.string(), name: z.string() })),
+  organizations: z.record(z.string(), z.string()),
+});
+export const workspace = z.object({
+  nyxid_runtime: id("rtm").nullish(), spend_unit: z.string().nullish(),
+  id: workspaceId, name: z.string(), owner: actor, state: z.string(), revision: z.number().int().positive(), organization_access: access.nullish(),
+});
+export const agent = z.object({
+  id: id("agt"), name: z.string(), runtime_id: id("rtm"), owner: actor,
+  state: z.string(), enabled: z.boolean(), access: z.string().optional(),
+});
+export const member = z.object({
+  id: memberId, display_name: z.string(), active: z.boolean().optional(),
+});
+const party = z.discriminatedUnion("type", [
+  z.object({ type: z.literal("member"), id: memberId }),
+  z.object({ type: z.literal("agent"), id: id("agt") }),
+]);
+export const department = z.object({
+  id: id("dep"), name: z.string(), description: z.string(), revision: z.number().int().positive(),
+  leader: party, members: z.array(party), routing: z.enum(["leader", "open", "unknown"]),
+  state: z.string(),
+});
+export type Department = z.infer<typeof department>;
+type DepartmentFields = {
+  name: string;
+  description: string;
+  leader: string;
+  members: string[];
+  routing: "leader" | "open";
+};
+export const connection = z.object({ runtime_id: id("rtm"), delivery_state: z.string(), scopes: z.array(z.string()).default([]) });
+const result = z.object({ summary: z.string() }).nullish();
+const failure = z.object({ message: z.string() }).nullish();
+export const workItem = z.object({
+  id: itemId, key: z.string(), title: z.string(), goal: z.string(), status: z.string(),
+  assignee: actor.nullish(), result, failure,
+  originator: memberId.optional(), leader: actor.nullish(),
+  root_id: itemId.nullish(), department_id: id("dep").nullish(), parent_id: itemId.nullish(), parent_open: z.boolean().nullish(),
+  acceptance_criteria: z.array(z.string()), blocked_by: z.array(itemId),
+  holds: z.array(z.string()), resume_run: id("run").nullish(),
+  waiting_for: z.object({ type: z.string(), reason: z.string().nullish(), until: z.string().nullish() }).nullish(),
+});
+export const run = z.object({
+  id: id("run"), state: z.string(), holder: actor, started_at: z.string(),
+  progress: z.object({ message: z.string(), percent: z.number().nullish() }).nullish(),
+  note: z.string().nullish(), result, failure,
+});
+export const message = z.object({ id: id("gdn"), from: actor, text: z.string(), created_at: z.string() });
+export const comment = z.object({ id: id("cmt"), author: actor, text: z.string(), created_at: z.string() });
+export const question = z.object({
+  id: id("ask"), from: actor, to: actor, state: z.string(),
+  body: z.object({
+    kind: z.string(), text: z.string().optional(), choices: z.array(z.string()).optional(),
+    options: z.array(z.string()).optional(), unclaimed: z.boolean().optional(),
+    detail: z.string().nullish(), reason: z.string().optional(), declined_reason: z.string().nullish(),
+  }),
+  answer: z.object({
+    text: z.string().optional(), verdict: z.string().optional(), feedback: z.string().optional(),
+    assignee: actor.nullish(), choice: z.string().optional(), note: z.string().optional(),
+  }).nullish(),
+});
+export const invitationRole = z.enum(["viewer", "member", "admin"]);
+export const invitation = z.object({ id: id("inv"), role: invitationRole, expires_at: z.string() });
+export const invitationPreview = z.object({
+  workspace_name: z.string(), role: invitationRole, expires_at: z.string(), current_role: z.string().nullish(),
+});
+export const createdInvitation = z.object({ invitation, token: z.string().regex(/^[a-zA-Z0-9_-]{43}$/) });
+export type InviteRole = z.infer<typeof invitationRole>;
+export type Decision = "accept" | "cancel" | "continue" | "reassign";
+export const position = z.string().regex(/^\d{19}$/);
+export function page<T>(row: z.ZodType<T>) {
+  return z.object({
+    items: z.array(row).max(30), next_cursor: z.string().max(512).nullish(), as_of: position.nullish(),
+  });
+}
+
+export type Actor = z.infer<typeof actor>;
+export type Membership = z.infer<typeof membership>;
+export type Agent = z.infer<typeof agent>;
+export type Item = z.infer<typeof workItem>;
+export type Question = z.infer<typeof question>;
+export type Action =
+  | { kind: "new_workspace"; name: string; key_prefix: string; organization?: string; access?: Access }
+  | { kind: "create_department"; fields: DepartmentFields }
+  | { kind: "edit_department"; department: string; revision: number; fields: Partial<DepartmentFields> }
+  | { kind: "archive_department"; department: string; revision: number }
+  | { kind: "settings"; name: string; revision: number; access?: Access }
+  | { kind: "create"; title: string; goal: string; assignee?: string }
+  | { kind: "comment"; item: string; text: string }
+  | { kind: "connect_nyxid" }
+  | { kind: "start"; item: string }
+  | { kind: "assign"; item: string; assignee: string }
+  | { kind: "route"; ask: string; assignee: string }
+  | { kind: "decide"; ask: string; choice: Decision; assignee?: string }
+  | { kind: "resume"; item: string; run: string }
+  | { kind: "cancel"; item: string; reason: string }
+  | { kind: "answer"; ask: string; text: string }
+  | { kind: "review"; ask: string; approve: boolean; feedback: string };

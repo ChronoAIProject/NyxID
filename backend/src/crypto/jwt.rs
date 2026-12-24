@@ -7,7 +7,7 @@ pub(crate) fn test_rotation_keys() -> (JwtKeys, JwtKeys) {
     KEYS.get_or_init(|| {
         use rsa::pkcs8::EncodePublicKey;
         fn pair(dir: &Path) -> (JwtKeys, String) {
-            let private = RsaPrivateKey::new(&mut rand::thread_rng(), 3072).unwrap();
+            let private = RsaPrivateKey::new(&mut rsa::rand_core::OsRng, 3072).unwrap();
             let private_path = dir.join("private.pem");
             let public_path = dir.join("public.pem");
             fs::write(
@@ -607,6 +607,9 @@ fn generate_access_token_for_client(
     client_id: Option<&str>,
     protected_consent: Option<&crate::models::consent::ProtectedConsentRef>,
 ) -> Result<String, AppError> {
+    if let Some(id) = client_id {
+        crate::services::assistant_workspaces::ordinary_client(id)?;
+    }
     let now = Utc::now().timestamp();
     let cnf = if dpop_jkt.is_some() || mtls_x5t_s256.is_some() {
         Some(Cnf {
@@ -1191,6 +1194,10 @@ fn generate_delegated_access_token_inner(
     restrictions: Option<&TokenRestrictionClaims>,
     origin: DelegationOrigin,
 ) -> Result<(String, String), AppError> {
+    crate::services::assistant_workspaces::ordinary_client(acting_client_id)?;
+    if let Some(id) = receiving_client_id {
+        crate::services::assistant_workspaces::ordinary_client(id)?;
+    }
     let now = Utc::now().timestamp();
     let jti = Uuid::new_v4().to_string();
 
@@ -1268,6 +1275,7 @@ pub fn generate_id_token(
     access_token: Option<&str>,
     auth_ctx: Option<&IdTokenAuthContext>,
 ) -> Result<String, AppError> {
+    crate::services::assistant_workspaces::ordinary_client(audience)?;
     let now = Utc::now().timestamp();
 
     // Compute at_hash per OIDC Core Section 3.1.3.6: left half of SHA-256
@@ -1316,6 +1324,7 @@ pub fn generate_browser_sso_id_token(
     access_token: &str,
     ttl: i64,
 ) -> Result<String, AppError> {
+    crate::services::assistant_workspaces::ordinary_client(audience)?;
     let iat = Utc::now().timestamp();
     let hash = Sha256::digest(access_token.as_bytes());
     let mut header = Header::new(Algorithm::RS256);
@@ -1438,7 +1447,9 @@ pub fn verify_token(keys: &JwtKeys, config: &AppConfig, token: &str) -> Result<C
     // refused; without it, serde would ignore the unknown claim and the old
     // token would decode as an ordinary access token, reopening the replay
     // hole. Safe to delete once no pre-migration token can still be live.
-    if token_data.claims.assistant_forward == Some(true) {
+    if token_data.header.typ.as_deref() == Some(crate::services::assistant_workspaces::TOKEN_TYPE)
+        || token_data.claims.assistant_forward == Some(true)
+    {
         return Err(AppError::Unauthorized("Invalid token".to_string()));
     }
 
@@ -1629,7 +1640,7 @@ mod tests {
 
     /// Generate a test RSA key pair (2048-bit for speed) and return JwtKeys + AppConfig.
     fn test_keys_and_config() -> (JwtKeys, AppConfig) {
-        let mut rng = rand::thread_rng();
+        let mut rng = rsa::rand_core::OsRng;
         let private_key = RsaPrivateKey::new(&mut rng, 2048).unwrap();
         let public_key = private_key.to_public_key();
 

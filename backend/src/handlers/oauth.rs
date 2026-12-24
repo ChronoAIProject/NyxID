@@ -230,6 +230,8 @@ pub struct IntrospectRequest {
 
 #[derive(Debug, Serialize)]
 pub struct IntrospectResponse {
+    #[serde(flatten)]
+    pub principal: Option<Box<crate::services::identity_service::PrincipalClaims>>,
     pub active: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub aud: Option<String>,
@@ -814,6 +816,7 @@ pub async fn authorize(
         }
     };
 
+    crate::services::assistant_workspaces::ordinary_client(&params.client_id)?;
     if browser_sso_provider::is_configured(&state.config, &params.client_id) {
         return authorize_browser_sso(&state, opt_auth, &params, is_browser_mode).await;
     }
@@ -2747,6 +2750,17 @@ pub async fn token(
     headers: HeaderMap,
     Form(body): Form<TokenRequest>,
 ) -> Response {
+    for id in body.client_id.as_deref().into_iter().chain(
+        parse_basic_client_credentials(&headers)
+            .ok()
+            .flatten()
+            .as_ref()
+            .map(|(id, _)| id.as_str()),
+    ) {
+        if let Err(err) = crate::services::assistant_workspaces::ordinary_client(id) {
+            return oauth_error_response(err);
+        }
+    }
     if let Some(id) = body.client_id.as_deref()
         && browser_sso_provider::is_configured(&state.config, id)
     {
@@ -3658,6 +3672,7 @@ pub async fn introspect(
     Form(body): Form<IntrospectRequest>,
 ) -> Response {
     let inactive = IntrospectResponse {
+        principal: None,
         active: false,
         aud: None,
         scope: None,
@@ -3697,6 +3712,26 @@ pub async fn introspect(
         }
         Err(_) => return Json(inactive).into_response(),
     };
+
+    if crate::services::assistant_workspaces::is_profile(&body.token) {
+        let answer =
+            crate::services::assistant_workspaces::introspect(&state, &client, &body.token).await;
+        let response = match answer {
+            Ok(Some(person)) => Json(IntrospectResponse {
+                active: true,
+                sub: Some(person.sub),
+                client_id: Some(person.client_id),
+                token_type: Some(person.token_type),
+                exp: Some(person.exp),
+                iat: Some(person.iat),
+                ..inactive
+            })
+            .into_response(),
+            Ok(None) => Json(inactive).into_response(),
+            Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+        };
+        return crate::mw::browser_cookies::private_response(response);
+    }
 
     if body.token_type_hint.as_deref() == Some("resource_request") {
         let Some(service_id) = body.service_id.as_deref() else {
@@ -3740,6 +3775,7 @@ pub async fn introspect(
         };
         return Json(IntrospectResponse {
             active: true,
+            principal: evidence.principal,
             aud: Some(evidence.service_id),
             sub: Some(evidence.subject),
             token_type: Some("api_key".into()),
@@ -3780,6 +3816,7 @@ pub async fn introspect(
 
         return Json(IntrospectResponse {
             active: true,
+            principal: None,
             aud: None,
             scope: Some(binding.scopes.join(" ")),
             resource: None,
@@ -3911,6 +3948,7 @@ pub async fn introspect(
 
     Json(IntrospectResponse {
         active: true,
+        principal: None,
         aud: None,
         scope: Some(claims.scope),
         resource: response_resources(claims.resources.unwrap_or_default()),
@@ -4243,6 +4281,8 @@ pub async fn revoke(
 
 #[derive(Debug, Deserialize)]
 pub struct RegisterClientRequest {
+    // DCR assigns a UUID. Only the reserved namespace needs explicit rejection.
+    pub client_id: Option<serde_json::Value>,
     pub client_name: Option<String>,
     pub redirect_uris: Option<Vec<String>>,
     // The response advertises the effective supported grant/response types.
@@ -4278,6 +4318,15 @@ pub async fn register_client(
     payload: Result<Json<RegisterClientRequest>, JsonRejection>,
 ) -> Response {
     let body = match payload {
+        Ok(Json(body))
+            if body
+                .client_id
+                .as_ref()
+                .and_then(|v| v.as_str())
+                .is_some_and(crate::services::assistant_workspaces::reserved) =>
+        {
+            return oauth_error_response(AppError::BadRequest("Invalid client identifier".into()));
+        }
         Ok(Json(body)) => body,
         Err(rejection) => {
             let (status, reason, description) =
@@ -6603,6 +6652,7 @@ mod tests {
         let (status, Json(response)) = register_client_inner(
             &state,
             RegisterClientRequest {
+                client_id: None,
                 client_name: Some("Aevatar".to_string()),
                 redirect_uris: Some(vec!["http://localhost/callback".to_string()]),
                 grant_types: None,
@@ -6644,6 +6694,7 @@ mod tests {
         let (status, Json(response)) = register_client_inner(
             &state,
             RegisterClientRequest {
+                client_id: None,
                 client_name: Some("MCP Client".to_string()),
                 redirect_uris: Some(vec!["http://localhost/callback".to_string()]),
                 grant_types: None,
@@ -6692,6 +6743,7 @@ mod tests {
         let (status, Json(response)) = register_client_inner(
             &state,
             RegisterClientRequest {
+                client_id: None,
                 client_name: Some("Narrow Client".to_string()),
                 redirect_uris: Some(vec!["http://localhost/callback".to_string()]),
                 grant_types: None,
@@ -6739,6 +6791,7 @@ mod tests {
         let err = register_client_inner(
             &state,
             RegisterClientRequest {
+                client_id: None,
                 client_name: Some("Aevatar".to_string()),
                 redirect_uris: Some(vec!["http://localhost/callback".to_string()]),
                 grant_types: None,
@@ -6764,6 +6817,7 @@ mod tests {
         let (status, Json(response)) = register_client_inner(
             &state,
             RegisterClientRequest {
+                client_id: None,
                 client_name: Some("Aevatar".to_string()),
                 redirect_uris: Some(vec!["http://localhost/callback".to_string()]),
                 grant_types: None,
@@ -7535,6 +7589,7 @@ mod tests {
         let result = register_client_inner(
             &state,
             RegisterClientRequest {
+                client_id: None,
                 client_name: Some("Bad Scope".to_string()),
                 redirect_uris: Some(vec!["http://localhost/callback".to_string()]),
                 grant_types: None,
@@ -7559,6 +7614,7 @@ mod tests {
         let (_status, Json(response)) = register_client_inner(
             &state,
             RegisterClientRequest {
+                client_id: None,
                 client_name: Some("Default Scope".to_string()),
                 redirect_uris: Some(vec!["http://localhost/callback".to_string()]),
                 grant_types: None,

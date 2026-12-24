@@ -3452,6 +3452,16 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
                 .put(handlers::assistant_team::update_settings),
         )
         .route(
+            "/nyxagent/workspaces",
+            get(handlers::assistant_workspaces::read)
+                .post(handlers::assistant_workspaces::change)
+                .layer(axum::extract::DefaultBodyLimit::max(96 * 1024)),
+        )
+        .route(
+            "/nyxagent/workspaces/events",
+            get(handlers::assistant_workspaces::events),
+        )
+        .route(
             "/nyxagent/notifications",
             get(handlers::assistant_notifications::list),
         )

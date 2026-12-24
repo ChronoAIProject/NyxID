@@ -129,6 +129,7 @@ def controls():
         (pdf, '/* Aes256Gcm */ let _ = r#"authenticated::observe"#;', set()),
         (pdf, "use aes_gcm::{Aes256Gcm as C, KeyInit};", {"aes_gcm", "Aes256Gcm"}),
         (pdf, "use aes_gcm as cipher; use cipher::*;", {"aes_gcm"}),
+        ("backend/src/crypto/hmac_keys.rs", "use aes_gcm::Aes256Gcm;", {"aes_gcm", "Aes256Gcm"}),
         (pdf, "use cbc as cipher; use cipher::*;", {"cbc"}),
         ("backend/src/services/channel_adapters/lark.rs", "use aes_gcm as cipher;", {"aes_gcm"}),
         (pdf, "pub(crate) use rf::authenticated as api;", {"authenticated"}),

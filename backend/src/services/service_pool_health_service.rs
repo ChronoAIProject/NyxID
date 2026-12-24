@@ -92,10 +92,8 @@ pub async fn scope_from_resolution(
     if let Some(id) = &target_id {
         projection.destination_base_url = resolution.target.service.destination_targets[id].clone();
     }
-    let destination_fingerprint = format!(
-        "{:x}",
-        Sha256::digest(projection.destination_base_url.as_bytes())
-    );
+    let destination_fingerprint =
+        hex::encode(Sha256::digest(projection.destination_base_url.as_bytes()));
     let credential_identity = projection
         .credential
         .override_api_key_id
@@ -135,7 +133,7 @@ pub async fn scope_from_resolution(
             .or(Some(projection.credential.credential_epoch))
             .unwrap_or(1),
         destination_fingerprint,
-        config_fingerprint: format!("{:x}", Sha256::digest(&config)),
+        config_fingerprint: hex::encode(Sha256::digest(&config)),
         model,
     })
 }

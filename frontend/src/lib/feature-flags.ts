@@ -54,6 +54,7 @@ export const FEATURE_FLAG = {
   // Default off: the Notifications bell, feed, sidebar unread markers and push switches.
   ASSISTANT_NOTIFICATIONS: "assistant:notifications",
   ASSISTANT_GUILD: "assistant:guild",
+  ASSISTANT_WORKSPACES: "assistant:workspaces",
   // Default off: personalised blob avatars, moods and the avatar editor.
   ASSISTANT_AVATARS: "assistant:avatars",
   MACHINE_CAPABILITIES: "assistant:machine-capabilities",

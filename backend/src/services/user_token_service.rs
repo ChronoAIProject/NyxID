@@ -1091,9 +1091,9 @@ pub(crate) async fn initiate_oauth_connect_with_audit(
 
     let authorization_nonce = provider.authorization_nonce_required.then(|| {
         use base64::Engine;
-        use rand::RngCore;
+        use rand::Rng;
         let mut bytes = [0u8; 32];
-        rand::rngs::OsRng.fill_bytes(&mut bytes);
+        crate::crypto::os_rng().fill_bytes(&mut bytes);
         base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
     });
 

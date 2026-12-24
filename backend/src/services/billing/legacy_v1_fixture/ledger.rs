@@ -11,11 +11,12 @@
 
 use std::sync::OnceLock;
 
+use crate::crypto::hmac_keys::HmacKeyInit;
 use chrono::{DateTime, TimeZone, Utc};
 use futures::TryStreamExt;
 use hmac::{Hmac, Mac};
 use mongodb::bson::doc;
-use rand::Rng;
+use rand::RngExt;
 use serde::Serialize;
 use sha2::Sha256;
 use uuid::Uuid;
@@ -905,6 +906,6 @@ fn is_duplicate_key_error(error: &mongodb::error::Error) -> bool {
 
 async fn sleep_before_retry(attempt: usize) {
     let base_ms = 5_u64.saturating_mul(1_u64 << attempt.min(5));
-    let jitter_ms = rand::thread_rng().gen_range(0..=10);
+    let jitter_ms = rand::rng().random_range(0..=10);
     tokio::time::sleep(std::time::Duration::from_millis(base_ms + jitter_ms)).await;
 }

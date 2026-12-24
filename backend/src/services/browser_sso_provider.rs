@@ -131,6 +131,7 @@ fn valid_callback(config: &AppConfig, raw: &str) -> bool {
 }
 
 pub async fn registration(db: &Database, config: &AppConfig, id: &str) -> AppResult<Registration> {
+    super::assistant_workspaces::ordinary_client(id)?;
     if !is_configured(config, id) {
         return Err(denied());
     }
@@ -169,6 +170,7 @@ pub async fn provision(db: &Database, config: &AppConfig, disable: bool) -> AppR
         .as_deref()
         .ok_or_else(denied)?;
     let revision = Uuid::new_v4().to_string();
+    super::assistant_workspaces::ordinary_client(id)?;
     if disable {
         let result = clients(db)
             .update_one(

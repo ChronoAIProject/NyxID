@@ -68,6 +68,7 @@ pub(crate) fn render(jobs: &Jobs, draining: bool) -> String {
     writeln!(text, "# HELP nyxid_draining Whether this process is intentionally draining.\n# TYPE nyxid_draining gauge\nnyxid_draining {}", u8::from(draining))
         .expect("format metrics into String");
     jobs.capacity.render(&mut text);
+    jobs.assistant.render(&mut text);
     jobs.requests.render(&mut text);
     text
 }
@@ -92,7 +93,7 @@ pub(crate) fn router(jobs: Arc<Jobs>, runtime: Runtime) -> Router {
                     ),
                     (header::CACHE_CONTROL, "no-store"),
                 ],
-                render(&jobs, runtime.is_draining()),
+                render(&jobs, runtime.is_draining()) + &super::memory::render(),
             )
         }),
     )

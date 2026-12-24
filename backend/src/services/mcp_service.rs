@@ -173,6 +173,8 @@ impl McpBillingRouteContextBuilder {
 /// node allow-list enforcement. OAuth and session callers pass `api_key_id:
 /// None` and `allow_all_nodes: true`, preserving their existing behavior.
 pub struct McpExecContext<'a> {
+    /// Caller evidence only. Exact approvals retain it without granting chat capabilities.
+    pub principal: Box<super::identity_service::PrincipalClaims>,
     pub(crate) execution_permission:
         Option<&'a std::sync::Arc<super::execution_permission_dispatch::RequestContext>>,
     /// Verified direct API-key authentication, required for generic chat file
@@ -2971,8 +2973,8 @@ pub fn generate_tool_definitions(
     // -- Meta-tools (always present) --
     tools.push(McpToolDefinition {
         name: "nyx__search_tools".to_string(),
-        description: "Search connected tools by keyword. Search for the requested action or output \
-            before telling the user a capability is unavailable. At equal relevance, saved connection order \
+        description: "Search by action or output when the tool or schema is unknown. Reuse known schemas. Check availability \
+            before declining a request. At equal relevance, saved connection order \
             refills only the existing slots of the same catalog service; unrelated services keep \
             their slots. This order is advisory: choose the appropriate tool for the task. For a Lark/Feishu /wiki/ document link, search wiki_get_node; resolve its node token, then read the supported object on the same connection. Never ask the owner to extract a hidden docx ID. If no connection exists, discover services and use nyx__connect_service for a hosted link; specialists require an explicit grant."
             .to_string(),
@@ -3098,9 +3100,8 @@ pub fn generate_tool_definitions(
 
     tools.push(McpToolDefinition {
         name: "nyx__call_tool".to_string(),
-        description: "Execute any connected tool by name. Use nyx__search_tools first to \
-            discover available tools and their inputSchema, then invoke them through this \
-            tool. Pass the tool_name and arguments_json (a JSON string containing all \
+        description: "Execute a known tool by name without a search. Use nyx__search_tools \
+            for a missing name or inputSchema. Pass the tool_name and arguments_json (a JSON string containing all \
             required parameters from the tool's inputSchema). For chat Notion block reads, \
             use result_query to retrieve relevant sections from the returned block page."
             .to_string(),
@@ -3109,7 +3110,7 @@ pub fn generate_tool_definitions(
             "properties": {
                 "tool_name": {
                     "type": "string",
-                    "description": "The full tool name from search results (e.g., 'chrono-graph-service__get_api_graphs_by_graphid_snapshot')"
+                    "description": "The exact tool name, including its service prefix"
                 },
                 "arguments_json": {
                     "type": "string",
@@ -7355,15 +7356,24 @@ async fn execute_tool_resolved_inner(
             // MCP tool calls are reachable by SA tokens (authenticate_mcp accepts
             // `claims.sa` and uses the SA id), and an SA has no users doc; without this
             // fallback the identity token would never be emitted for an SA on this path.
+            // Some exact approvals resolve the owner's connection for an SA.
+            // Keep the assertion bound to its authenticated actor when opted in.
+            let subject = if target.service.identity_include_principal
+                && matches!(target.service.identity_propagation_mode.as_str(), "jwt" | "both")
+            {
+                exec_ctx.actor_user_id.unwrap_or(user_id)
+            } else {
+                user_id
+            };
             let principal: Option<identity_service::Principal> = match db
                 .collection::<User>(USERS)
-                .find_one(doc! { "_id": user_id })
+                .find_one(doc! { "_id": subject })
                 .await?
             {
                 Some(user) => Some(identity_service::Principal::from(&user)),
                 None => db
                     .collection::<ServiceAccount>(SERVICE_ACCOUNTS)
-                    .find_one(doc! { "_id": user_id })
+                    .find_one(doc! { "_id": subject })
                     .await?
                     .as_ref()
                     .map(identity_service::Principal::from),
@@ -7386,6 +7396,7 @@ async fn execute_tool_resolved_inner(
                         jwt_keys,
                         config,
                         principal,
+                        &exec_ctx.principal,
                         &target,
                         billing_context_builder.user_service_id.as_deref(),
                         node_route.as_ref(),
@@ -9960,6 +9971,9 @@ mod tests {
                     &state.token_exchange_cache,
                     &state.cloud_response_cache,
                     &McpExecContext {
+                        principal: Box::new(
+                            crate::services::identity_service::PrincipalClaims::Person,
+                        ),
                         strict_response_utf8: false,
                         execution_permission: None,
                         attachment_owner_key: false,
@@ -12076,6 +12090,7 @@ mod tests {
         role: crate::models::assistant_conversation::AgentRole,
     ) -> crate::services::assistant_acknowledgement_service::ChatAuthority {
         crate::services::assistant_acknowledgement_service::ChatAuthority {
+            guild: None,
             key_version: 0,
             turn_usage: None,
             voice_parent_conversation_id: None,
@@ -17787,6 +17802,7 @@ mod tests {
                 identity_include_user_id: false,
                 identity_include_email: false,
                 identity_include_name: false,
+                identity_include_principal: false,
                 identity_jwt_audience: None,
                 forward_access_token: false,
                 inject_delegation_token: false,

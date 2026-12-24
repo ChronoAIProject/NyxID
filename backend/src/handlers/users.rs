@@ -824,10 +824,14 @@ pub async fn get_me(
         let permissions = role_service::profile_permissions(&state.db, &user_model, role).await?;
         Ok((role, permissions))
     };
-    let ((platform_role, permissions), enabled_features) = tokio::try_join!(
+    let ((platform_role, permissions), mut enabled_features) = tokio::try_join!(
         roles,
         crate::services::feature_flag_service::resolve_personal_features(&state.db, user_id)
     )?;
+    if state.workspaces.is_none() {
+        enabled_features
+            .retain(|key| key != crate::services::feature_flag_service::WORKSPACES_FLAG_KEY);
+    }
     let role = platform_role.as_str().to_owned();
     let (is_admin, is_operator) = platform_role.legacy_flags();
     let operator_holds =

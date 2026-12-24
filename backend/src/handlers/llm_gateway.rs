@@ -3783,6 +3783,16 @@ mod tests {
     }
 
     #[test]
+    fn standalone_llm_gateway_drops_spoofed_assertions() {
+        let mut incoming = axum::http::HeaderMap::new();
+        incoming.insert("x-nyxid-identity-token", "spoof".parse().unwrap());
+        incoming.insert("x-nyxid-agent-id", "spoof".parse().unwrap());
+        let forwarded =
+            crate::services::proxy_service::collect_forward_headers(&convert_headers(&incoming));
+        assert!(forwarded.is_empty());
+    }
+
+    #[test]
     fn convert_headers_handles_empty_map() {
         let headers = axum::http::HeaderMap::new();
         let converted = convert_headers(&headers);

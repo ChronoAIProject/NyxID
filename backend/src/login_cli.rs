@@ -144,9 +144,9 @@ fn parse_callback_request(request: &str, expected_state: &str) -> Option<String>
 }
 
 fn generate_state() -> String {
-    use rand::RngCore;
+    use rand::Rng;
     let mut bytes = [0u8; 16];
-    rand::rngs::OsRng.fill_bytes(&mut bytes);
+    crate::crypto::os_rng().fill_bytes(&mut bytes);
     hex::encode(bytes)
 }
 

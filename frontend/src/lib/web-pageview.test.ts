@@ -29,7 +29,7 @@ function routerHarness(path = "/assistant") {
     location: { pathname: path },
     statusCode: 200,
     isLoading: false,
-    matches: [{ pathname: path, fullPath: path, status: "success", globalNotFound: false }],
+    matches: [{ pathname: path, fullPath: path, status: "success", _notFound: false }],
   };
   const history = { location: { pathname: path } };
   const subscribers: Array<(event: { toLocation: typeof state.location }) => void> = [];
@@ -46,7 +46,7 @@ function routerHarness(path = "/assistant") {
       pathname: result.matchedPath ?? pathname,
       fullPath,
       status: result.matchStatus ?? "success",
-      globalNotFound: result.globalNotFound ?? false,
+      _notFound: result.globalNotFound ?? false,
     }];
     state.statusCode = result.statusCode ?? 200;
     for (const subscriber of subscribers) subscriber({ toLocation: state.location });

@@ -292,11 +292,11 @@ pub async fn verification(
 }
 
 pub fn new_link_code() -> zeroize::Zeroizing<String> {
-    use rand::Rng;
+    use rand::RngExt;
     const ALPHABET: &[u8] = b"abcdefghjkmnpqrstuvwxyz23456789";
-    let mut rng = rand::thread_rng();
+    let mut rng = crate::crypto::os_rng();
     let tail: String = (0..12)
-        .map(|_| ALPHABET[rng.gen_range(0..ALPHABET.len())] as char)
+        .map(|_| ALPHABET[rng.random_range(0..ALPHABET.len())] as char)
         .collect();
     zeroize::Zeroizing::new(format!("nyxlink_{tail}"))
 }

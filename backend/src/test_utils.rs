@@ -2378,7 +2378,7 @@ fn generate_test_jwt_material() -> (JwtKeys, serde_json::Value) {
     use rsa::traits::PublicKeyParts;
     use sha2::{Digest, Sha256};
 
-    let mut rng = rand::thread_rng();
+    let mut rng = rsa::rand_core::OsRng;
     let private_key =
         rsa::RsaPrivateKey::new(&mut rng, 2048).expect("generate test RSA private key");
     let public_key = private_key.to_public_key();
@@ -2480,6 +2480,7 @@ pub(crate) fn test_app_state_with_config(db: mongodb::Database, config: AppConfi
         shutdown: crate::services::shutdown::Runtime::default(),
         crash_reports: Arc::new(Default::default()),
         guild: None,
+        workspaces: None,
         db: db.clone(),
         config: config.clone(),
         jwt_keys,
@@ -3200,6 +3201,7 @@ pub(crate) fn test_auto_connected_catalog_service()
         identity_include_user_id: true,
         identity_include_email: true,
         identity_include_name: false,
+        identity_include_principal: false,
         identity_jwt_audience: Some("https://aud.example.com".to_string()),
         forward_access_token: false,
         inject_delegation_token: false,

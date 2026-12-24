@@ -54,6 +54,9 @@ pub(super) async fn ensure_indexes(db: &Database) -> mongodb::error::Result<()> 
                 )
                 .build(),
             IndexModel::builder()
+                .keys(doc! {"runtime_id":1,"desired":1,"due_at":1,"_id":1})
+                .build(),
+            IndexModel::builder()
                 .keys(doc! {"runtime_id":1, "due_at":1})
                 .build(),
         ])
@@ -98,7 +101,7 @@ impl From<Option<Share>> for Selection {
 
 #[derive(Deserialize)]
 pub(super) struct Agent {
-    kind: AgentKind,
+    pub(super) kind: AgentKind,
     pub name: String,
 }
 
@@ -127,10 +130,77 @@ pub(super) async fn agent(db: &Database, owner: &str, id: &str) -> AppResult<Opt
         .find_one(live_agent(owner, id))
         .projection(doc! {"name":1, "kind":1})
         .await?;
-    Ok(row.filter(|a| match a.kind {
+    Ok(row.filter(valid_agent))
+}
+
+fn valid_agent(a: &Agent) -> bool {
+    match a.kind {
         AgentKind::Nyxbot => a.name == team::NYXBOT_NAME,
         AgentKind::Specialist => team::valid_name(&a.name),
-    }))
+    }
+}
+
+pub(super) async fn eligible_names(
+    db: &Database,
+    rows: &[Share],
+) -> AppResult<std::collections::HashMap<String, String>> {
+    use futures::TryStreamExt;
+    let mut names = std::collections::HashMap::new();
+    if !ready(db).await? {
+        return Ok(names);
+    }
+    let owners: Vec<_> = rows.iter().map(|s| s.user_id.as_str()).collect();
+    let users: Vec<bson::Document> = db
+        .collection(USERS)
+        .find(doc! {
+            "_id":{"$in":&owners},"is_active":true,"platform_personal_deleting":{"$ne":true},
+            "$or":[{"user_type":"person"},{"user_type":{"$exists":false}}]
+        })
+        .projection(doc! {"_id":1})
+        .await?
+        .try_collect()
+        .await?;
+    let ids: Vec<_> = users.iter().filter_map(|u| u.get_str("_id").ok()).collect();
+    let enabled = flags::personal_batch(
+        db,
+        &ids,
+        &[
+            flags::ASSISTANT_GUILD_FLAG_KEY,
+            flags::NYXAGENT_ENGINE_FLAG_KEY,
+        ],
+    )
+    .await?;
+    let mut filter = live_agent("", "");
+    filter.insert(
+        "_id",
+        doc! {"$in":rows.iter().map(|s|&s.agent_id).collect::<Vec<_>>()},
+    );
+    filter.insert(
+        "user_id",
+        doc! {"$in":enabled.into_iter().collect::<Vec<_>>()},
+    );
+    #[derive(Deserialize)]
+    struct Entry {
+        _id: String,
+        user_id: String,
+        #[serde(flatten)]
+        agent: Agent,
+    }
+    let mut agents = db
+        .collection::<Entry>(AGENTS)
+        .find(filter)
+        .projection(doc! {"user_id":1,"name":1,"kind":1})
+        .await?;
+    while let Some(a) = agents.try_next().await? {
+        if valid_agent(&a.agent)
+            && rows
+                .iter()
+                .any(|s| s.agent_id == a._id && s.user_id == a.user_id)
+        {
+            names.insert(a._id, a.agent.name);
+        }
+    }
+    Ok(names)
 }
 
 #[cfg(test)]
@@ -147,11 +217,19 @@ pub(super) async fn enabled(db: &Database, owner: &str) -> AppResult<bool> {
     {
         return Ok(false);
     }
+    ready(db).await
+}
+
+pub(super) async fn ready(db: &Database) -> AppResult<bool> {
+    capability_ready(db, READINESS).await
+}
+
+pub(super) async fn capability_ready(db: &Database, capability: &str) -> AppResult<bool> {
     #[cfg(test)]
     if TEST_READY.try_with(|_| ()).is_ok() {
         return Ok(true);
     }
-    match security_readiness_service::require_serving(db, READINESS).await {
+    match security_readiness_service::require_serving(db, capability).await {
         Ok(()) => Ok(true),
         Err(AppError::SecurityReadinessUnavailable) => Ok(false),
         Err(error) => Err(error),
@@ -189,7 +267,7 @@ struct Target {
 }
 
 fn changed() -> AppError {
-    AppError::Conflict("Guild sharing changed or archive is pending".into())
+    AppError::Conflict("Workspace sharing changed or the agent is still being archived.".into())
 }
 
 pub(crate) async fn update(
@@ -233,11 +311,9 @@ pub(crate) async fn update(
         })
         .await
         .unwrap_or(Err(Unavailable))
-        .map_err(|_| AppError::Conflict("Guild could not verify sharing".into()))?
+        .map_err(|_| AppError::Conflict("NyxID could not verify workspace sharing.".into()))?
         .filter(|b| b.publish)
-        .ok_or_else(|| {
-            AppError::BadRequest("Guild sharing unavailable for this workspace".into())
-        })?;
+        .ok_or_else(|| AppError::BadRequest("Sharing is unavailable in this workspace.".into()))?;
         if !enabled(db, owner).await? {
             return Err(absent());
         }

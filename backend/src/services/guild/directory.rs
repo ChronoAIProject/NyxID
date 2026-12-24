@@ -20,15 +20,34 @@ use super::limits::{ACTIVE_PER_AGENT, DIRECTORY_TIMEOUT};
 /// Do not propagate kit errors. They can include remote messages or URLs.
 pub(super) struct Unavailable;
 
-impl From<guild_client::Error> for Unavailable {
-    fn from(_: guild_client::Error) -> Self {
-        Self
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
+use zeroize::Zeroizing;
+
+pub(super) struct Token {
+    account: String,
+    secret: Zeroizing<String>,
+    bearer: Zeroizing<String>,
+    principal: String,
+    expires: i64,
+    invalid: Arc<AtomicBool>,
+}
+
+pub(super) fn unauthorized(error: &guild_client::Error) -> bool {
+    match error {
+        guild_client::Error::Refused(r) => r.problem.status == 401,
+        guild_client::Error::Status { status, .. } => status.as_u16() == 401,
+        _ => false,
     }
 }
 
+#[derive(Clone)]
 pub(super) struct Directory {
-    client: Client,
+    pub(super) client: Client,
     runtime: RuntimeId,
+    invalid: Arc<AtomicBool>,
 }
 
 pub(super) struct Binding {
@@ -42,31 +61,64 @@ impl Directory {
     pub async fn connect(state: &AppState) -> Result<Self, Unavailable> {
         let config = state.guild.as_ref().ok_or(Unavailable)?;
         let runtime = RuntimeId::try_from(config.runtime_id.clone()).map_err(|_| Unavailable)?;
-        let token = service_account_service::authenticate_client_credentials(
-            &state.db,
-            &state.config,
-            &state.jwt_keys,
-            &config.service_account_id,
-            config.service_account_secret.expose(),
-            None,
-        )
-        .await
-        .map_err(|_| Unavailable)?
-        .access_token;
-        let principal = jwt::verify_token(&state.jwt_keys, &state.config, &token)
-            .map_err(|_| Unavailable)?
-            .sub;
+        // One cache on the process-wide configuration. Serialize issuance only.
+        // An old unauthorized reply cannot invalidate a newer token.
+        let mut slot = config.token.lock().await;
+        if !slot.as_ref().is_some_and(|t| {
+            t.account == config.service_account_id
+                && t.secret.as_str() == config.service_account_secret.expose()
+                && t.expires > chrono::Utc::now().timestamp() + super::limits::TOKEN_MARGIN_SECONDS
+                && !t.invalid.load(Ordering::Acquire)
+        }) {
+            *slot = None;
+            let bearer = Zeroizing::new(
+                service_account_service::authenticate_client_credentials(
+                    &state.db,
+                    &state.config,
+                    &state.jwt_keys,
+                    &config.service_account_id,
+                    config.service_account_secret.expose(),
+                    None,
+                )
+                .await
+                .map_err(|_| Unavailable)?
+                .access_token,
+            );
+            let claims = jwt::verify_token(&state.jwt_keys, &state.config, &bearer)
+                .map_err(|_| Unavailable)?;
+            *slot = Some(Token {
+                account: config.service_account_id.clone(),
+                secret: Zeroizing::new(config.service_account_secret.expose().to_owned()),
+                principal: claims.sub,
+                expires: claims.exp,
+                bearer,
+                invalid: Default::default(),
+            });
+        }
+        let token = slot.as_ref().ok_or(Unavailable)?;
+        let principal = token.principal.clone();
+        let invalid = token.invalid.clone();
+        let credential = Credential::Bearer(token.bearer.to_string());
+        drop(slot);
         let http = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .timeout(DIRECTORY_TIMEOUT)
             .build()
             .map_err(|_| Unavailable)?;
-        let client = Client::new(http, config.url.as_str(), Some(Credential::Bearer(token)));
-        let me = client.get_me().await?;
+        let client = Client::new(http, config.url.as_str(), Some(credential));
+        let directory = Self {
+            client: client.as_runtime(&runtime),
+            runtime: runtime.clone(),
+            invalid,
+        };
+        let me = client.get_me().await.map_err(|e| directory.rejected(&e))?;
         if me.person_present || me.subject != principal || !me.runtimes.contains(&runtime) {
             return Err(Unavailable);
         }
-        let info = client.get_runtime(&runtime).await?;
+        let info = client
+            .get_runtime(&runtime)
+            .await
+            .map_err(|e| directory.rejected(&e))?;
         if info.id != runtime
             || info.principal != principal
             || info.state != Lifecycle::Active
@@ -75,10 +127,14 @@ impl Directory {
         {
             return Err(Unavailable);
         }
-        Ok(Self {
-            client: client.as_runtime(&runtime),
-            runtime,
-        })
+        Ok(directory)
+    }
+
+    pub(super) fn rejected(&self, error: &guild_client::Error) -> Unavailable {
+        if unauthorized(error) {
+            self.invalid.store(true, Ordering::Release);
+        }
+        Unavailable
     }
 
     /// None is authoritative disconnection or member removal. Transport
@@ -96,7 +152,8 @@ impl Directory {
             let page = self
                 .client
                 .list_runtime_connections(&self.runtime, &query)
-                .await?;
+                .await
+                .map_err(|e| self.rejected(&e))?;
             if let Some(row) = page.items.into_iter().find(|c| c.workspace_id == workspace) {
                 if row.runtime_id != self.runtime {
                     return Err(Unavailable);
@@ -107,13 +164,21 @@ impl Directory {
                 return Ok(None);
             }
         };
-        let info = self.client.get_workspace(&workspace).await?;
+        let info = self
+            .client
+            .get_workspace(&workspace)
+            .await
+            .map_err(|e| self.rejected(&e))?;
         if info.id != workspace {
             return Err(Unavailable);
         }
         query.cursor = None;
         let member = loop {
-            let page = self.client.list_members(&workspace, &query).await?;
+            let page = self
+                .client
+                .list_members(&workspace, &query)
+                .await
+                .map_err(|e| self.rejected(&e))?;
             if let Some(row) = page
                 .items
                 .into_iter()
@@ -190,7 +255,8 @@ impl Directory {
         let agent = self
             .client
             .put_agent(&binding.workspace, &self.runtime, &row.agent_id, &request)
-            .await?;
+            .await
+            .map_err(|e| self.rejected(&e))?;
         if agent.runtime_id != self.runtime
             || agent.external_id != row.agent_id
             || agent.name != request.name

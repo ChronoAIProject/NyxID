@@ -259,10 +259,12 @@ function AutomationPreferencesForm({
   }, [timezone, minimum, hourly, daily, reset]);
   // ChangeReview reads the last committed draft after saving. Let it see
   // the reset before closing the inline editor unmounts the review.
-  const { isDirty, isSubmitSuccessful } = form.formState;
+  // A reset inside handleSubmit clears React Hook Form's submission flags.
+  const { isDirty } = form.formState;
+  const [closeAfterReset, setCloseAfterReset] = useState(false);
   useEffect(() => {
-    if (isSubmitSuccessful && !isDirty && !error) onSaved?.();
-  }, [isSubmitSuccessful, isDirty, error, onSaved]);
+    if (closeAfterReset && !isDirty && !error) onSaved?.();
+  }, [closeAfterReset, isDirty, error, onSaved]);
   const submit = form.handleSubmit(async (v) => {
     setError(undefined);
     try {
@@ -271,6 +273,7 @@ function AutomationPreferencesForm({
       );
       if (changes.length) await save(Object.fromEntries(changes));
       form.reset(v);
+      if (onSaved) setCloseAfterReset(true);
     } catch (e) {
       setError(message(e));
     }

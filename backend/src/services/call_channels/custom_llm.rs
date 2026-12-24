@@ -1,5 +1,6 @@
 //! Authorized ElevenLabs Chat Completions SSE profile. Provider history is untrusted.
 use super::{binding, coordinator, session};
+use crate::crypto::hmac_keys::HmacKeyInit;
 use crate::{
     AppState,
     errors::{AppError, AppResult},

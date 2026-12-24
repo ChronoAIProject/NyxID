@@ -628,8 +628,8 @@ pub(crate) async fn record_image_read(
     if chat.guest {
         return Err(unavailable());
     }
-    let digest = format!("{:x}", Sha256::digest(bytes));
-    let proof = format!("{:x}", Sha256::digest(format!("{handle}:{id}:{digest}")));
+    let digest = hex::encode(Sha256::digest(bytes));
+    let proof = hex::encode(Sha256::digest(format!("{handle}:{id}:{digest}")));
     db.collection::<Document>(COLLECTION).update_one(doc! {"_id":proof},doc! {"$setOnInsert":{
         "kind":"platform_model_image","context":handle,"attachment_id":id,"digest":digest,
         "user_id":&chat.user_id,"conversation_id":&chat.conversation_id,"api_key_id":&chat.api_key_id,"turn_id":&chat.turn_id,
@@ -655,7 +655,7 @@ pub(crate) fn image_digests(value: &Value) -> AppResult<HashSet<String>> {
         let bytes = base64::engine::general_purpose::STANDARD
             .decode(data)
             .map_err(|_| unavailable())?;
-        digests.insert(format!("{:x}", Sha256::digest(&bytes)));
+        digests.insert(hex::encode(Sha256::digest(&bytes)));
     }
     Ok(digests)
 }
@@ -710,11 +710,8 @@ pub(crate) async fn claim_occurrence(
 ) -> AppResult<String> {
     let occurrence = uuid::Uuid::parse_str(occurrence)
         .map_err(|_| AppError::BadRequest("Invalid model occurrence".into()))?;
-    let id = format!(
-        "{:x}",
-        Sha256::digest(format!("{}:{occurrence}", admission.handle))
-    );
-    let digest = format!("{:x}", Sha256::digest(body));
+    let id = hex::encode(Sha256::digest(format!("{}:{occurrence}", admission.handle)));
+    let digest = hex::encode(Sha256::digest(body));
     let inserted = db.collection::<Document>(COLLECTION).update_one(doc! {"_id":&id},doc! {"$setOnInsert":{
         "kind":"platform_model_occurrence","context":&admission.handle,"digest":&digest,
         "user_id":&admission.user_id,"conversation_id":&admission.conversation_id,"turn_id":&admission.turn_id,

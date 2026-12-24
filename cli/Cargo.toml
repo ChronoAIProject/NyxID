@@ -38,12 +38,14 @@ regex = "1"
 tough = { version = "0.22", default-features = false }
 clap = { version = "4.6", features = ["derive", "env"] }
 reqwest = { version = "0.12", features = ["json", "rustls-tls", "stream"], default-features = false }
-dirs = "6"
+dirs = "7"
 open = "5"
 rpassword = "7.5.1"
 urlencoding = "2.1"
-rand = "0.8"
+rand = "0.10.4"
 hex = "0.4"
+# ed25519-dalek 2 accepts the rand_core 0.6 traits.
+rand_core = { version = "0.6", features = ["getrandom"] }
 ed25519-dalek = { version = "2", features = ["alloc", "rand_core"] }
 comfy-table = "7"
 url = "2"
@@ -60,11 +62,11 @@ russh = "0.65.1"
 
 # Node agent dependencies
 toml = "1.0"
-base64 = "0.22"
-sha2 = "0.10"
-hmac = "0.12"
-hkdf = "0.12"
-aes-gcm = "0.10"
+base64 = "0.23"
+sha2 = "0.11"
+hmac = "0.13"
+hkdf = "0.13"
+aes-gcm = "0.11.1"
 zeroize = { version = "1", features = ["derive", "serde"] }
 
 # Telemetry (first-run consent TTY detection)
@@ -110,7 +112,6 @@ constant_time_eq = "=0.4.2"
 
 [dev-dependencies]
 p256 = "0.13"
-rand_10 = { package = "rand", version = "0.10" }
 rcgen = "0.14"
 tokio-rustls = "0.26"
 nyxid-service-adapters = { path = "../service-adapters", features = ["test-support"] }
@@ -124,4 +125,4 @@ wiremock = "0.6"
 x11rb = { version = "0.14", features = ["xtest", "xfixes"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
-screencapturekit = "11"
+screencapturekit = "12"

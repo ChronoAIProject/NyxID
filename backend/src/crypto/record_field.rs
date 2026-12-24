@@ -124,7 +124,7 @@ mod tests {
     #[tokio::test]
     async fn explicit_dispatch_accepts_authenticated_v0_magic_nonce_and_never_downgrades_v3() {
         use aes_gcm::{
-            Aes256Gcm, Nonce,
+            Aes256Gcm,
             aead::{Aead, KeyInit},
         };
         let mut keys = crate::test_utils::test_encryption_keys();
@@ -133,10 +133,7 @@ mod tests {
         let mut legacy = nonce.to_vec();
         legacy.extend(
             cipher
-                .encrypt(
-                    Nonce::from_slice(&nonce),
-                    b"distinctive-legacy-material".as_slice(),
-                )
+                .encrypt((&nonce).into(), b"distinctive-legacy-material".as_slice())
                 .unwrap(),
         );
         assert!(legacy.starts_with(b"\x03NYX"));

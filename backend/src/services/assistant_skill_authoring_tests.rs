@@ -1151,19 +1151,21 @@ fn authoring_guidance_uses_three_parts_and_existing_skills_first() {
     ] {
         assert!(GUIDANCE.contains(text), "{text}");
     }
-    assert!(prompt.ends_with(" Description=role/scope; persona=tone; skills=procedures."));
     for preserved in [
-        "Use nyxid__get_settings; nyxid__update_settings only on owner request.",
-        "Link wider approvals/uncovered settings with nyxid__settings_link.",
-        "the owner's account and connected services.",
-        "When the owner must finish a connect link, channel bot setup or verification outside chat, explain what to do and end your turn.",
-        "NyxID resumes you when they finish; never ask them to reply that they are done or connected.",
-        "Service approvals wait for the owner in the app, phone or Telegram and continue automatically; report timeouts.",
-        "After posting work, end your turn; NyxID wakes you with replies when the group is quiet so you can report back.",
-        "Link existing personal or organization bots from nyxid__list_channel_bots to yourself or a personal specialist with nyxid__connect_channel_bot. Create Telegram, Discord, Slack, Lark or other bots with nyxid__channel_bot_setup_link; share its link, never request bot secrets in chat or send the user to Studio.",
-        "and ask the owner when unsure.",
-        "When work is specialized or parallel, or the user asks for an agent",
-        "Never tell the user to create an agent themselves. An agent key is different: a raw API key the user creates on its settings page.",
+        "Description defines role and scope, persona sets tone, skills give procedures.",
+        "Use nyxid__update_settings only on owner request.",
+        "Share a page only when asked or for the exact step only the person can finish.",
+        "Never ask for, reveal or store secrets.",
+        "explain the remaining step and end your turn.",
+        "NyxID resumes watched tasks. Never ask for a reply saying it is done.",
+        "Service approvals wait for the owner in the app, phone or Telegram and continue automatically.",
+        "End your turn after posting work. NyxID wakes you when the group is quiet",
+        "Link an existing personal or organization bot to yourself or a personal specialist",
+        "For a new bot use nyxid__channel_bot_setup_link",
+        "Deny unrelated requests and ask the owner when unsure.",
+        "reuse a fit or create a specialist",
+        "Only the owner edits your persona.",
+        "Never retry a denial.",
     ] {
         assert!(prompt.contains(preserved), "{preserved}");
     }
@@ -5428,8 +5430,7 @@ async fn owner_edit_starts_an_improve_draft_from_the_exact_pinned_package() {
     let encoded = record::body(&f.state.encryption_keys, &proposal)
         .await
         .unwrap();
-    let mut mac =
-        <Hmac<Sha256> as Mac>::new_from_slice(f.state.audit_chain_hmac_key.as_slice()).unwrap();
+    let mut mac = Hmac::<Sha256>::new_from_slice(f.state.audit_chain_hmac_key.as_slice()).unwrap();
     mac.update(b"nyxid-authored-skill-v1\0");
     mac.update(proposal.agent_id.as_bytes());
     mac.update(&encoded);

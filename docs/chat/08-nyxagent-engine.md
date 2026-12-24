@@ -17,6 +17,12 @@ model image round; legacy tool images preserve automatic inspection.
 
 ## Turn diagnostics and context continuity
 
+The private [phase histograms](../SERVICE_MONITORING.md#listener-and-metric-contract)
+measure the original live POST, shared engine execution and model callback
+separately. For perceived latency, compare the server's first nonblank
+`block.delta` with a client-side SSE measurement. A reasoning delta may precede
+text, and a response header alone does not indicate either milestone.
+
 For a direct slug proxy callback, `Proxy exchange phase diagnostics` reports
 integer milliseconds. `authentication_ms` measures the extractor before the
 handler starts `target_resolution_admission_ms`. That interval ends at the
@@ -1045,6 +1051,15 @@ account inventory is:
 | Approvals | `list_approval_configs`, `set_approval_mode`, `list_pending_approvals` | None |
 | CMA | `list_cma_resources`, `cma_save_attachment`, `cma_guide` | None |
 
+`list_agent_keys` excludes managed chat keys before counting and truncating.
+`list_pending_approvals` keeps `total` and `items` scoped to service requests.
+In the owner's private NyxBot user turn it also returns `action_cards` with
+the visible count, earliest expiry and a truncation flag. It uses the same
+pending candidates and visibility checks as the Approvals view, scanning
+at most 100 candidates. A truncated count is a lower bound. Other contexts
+get an explicit scope notice and no card metadata. The tool never decides
+a request or returns card contents, IDs or retry arguments.
+
 The CMA tools follow their own eligibility instead of the specialist rule above:
 they are listed only when the owner has `assistant:cma-sandboxes` and the chat's
 agent has live CMA authority (NyxBot when the `cma` catalog service is available;
@@ -1536,6 +1551,30 @@ exclusions. Inbound media and rollback completion gates remain defined in
 [Assistant uploads](10-uploads.md#channel-rollout-and-rollback).
 
 ## Task completion and knowledge retrieval
+
+NyxBot's owner instructions include a short map of native operations by area. The initial
+tool list can be partial. Call visible tools directly. Other known
+`nyxid__` operations can run through
+`nyx__call_tool` with its full name and JSON arguments. Look up missing
+schemas and unfamiliar operations before declining a request. A complete
+roster without a match settles a private lookup. Do not search the web
+for that item. Carry out requested work, verify the result, report what
+happened and stop. Send a link only for requested navigation or the exact
+step that requires the person. A link and a pending card never prove completion.
+The map grants no access. Orchestrator threads with owner authority retain
+the map, schedules, connections and setup guidance across chat, channel,
+phone and private voice tasks. Guests, guest model setup, shared threads,
+collaboration and controlled invocations omit the map. Specialists keep
+their own instructions. The [external call adapters](../NYXBOT_SERVICE_ADAPTERS.md)
+admit guest turns on specialists. Caller ID grants no owner authority.
+
+[Voice tasks](11-voice.md#quick-path) can use existing grants and automatic
+permissions. They cannot initiate approval requests, list private action
+cards or recover saved files through `nyx__artifact_delivery`.
+
+`task_status` reports chat execution evidence. It cannot list workspace items
+or blockers. State that gap without inferring workspace state from chat,
+notifications or approvals.
 
 Both NyxBot and specialist base instructions favor the shortest sufficient
 authorized path to a completed answer. Reuse available tool schemas and current
@@ -2138,6 +2177,10 @@ next-send and shutdown recovery described above.
 
 ## Session instructions and per-turn context
 
+The local 6 KiB cost guard covers the stable owner role and scheduling
+instructions including their separator. Additional context and the durable
+recap have separate budgets.
+
 The deployed NyxAgent passes `instructions` to Codex as `developerInstructions`.
 Codex exposes those instructions in the initial session context, but does not
 make replacements model-visible on an ordinary resume. NyxID MUST therefore
@@ -2455,9 +2498,19 @@ bandwidth measurements are in [validation and measurements](../MACHINE_NODES.md#
 
 ## Trigger turns
 
-[Guild work](14-guild.md#stored-markers) reserves a separate execution
-marker. Ordinary admission and key authority reject marked executions even
-when the personal flag is off. A Guild marker never supplies a schedule claim.
+[Workspace assignments](14-guild.md#stored-markers) reserves a separate execution
+marker. Ordinary admission rejects marked executions. The dedicated key
+requires a live [worker lease](14-guild.md#worker-leases-and-input) and
+current sharing authority. A workspace marker never supplies a schedule claim.
+Internal steering binds the active session and response and records workspace
+input as an event. The [workspace worker](14-guild.md#worker-leases-and-input)
+distinguishes requester corrections from colleague information and handles
+interruption recovery on a fresh claim. Public steering still requires a
+first-party person.
+A [return to the creator](14-guild.md#work-and-return-routing) uses the
+original chat and a separate event admission. Its callback allows only
+stateless model generation with tools disabled. An owner message during
+that delivery receives `turn_active`.
 
 Scheduled and assistant-webhook work enters the same engine with
 `TurnOrigin::Trigger`, `guest = false` and an internal fenced `TurnClaim`.
@@ -3351,8 +3404,7 @@ starts, through the existing hosted connect flow (see `NYXBOT_FIRST_RUN.md`).
 The server returns only currently connectable catalog options, and reuses a
 verified existing connection instead of asking to add another one. With neither
 an existing connection nor a connectable provider, clients start the original
-suggestion prompt so NyxBot can guide setup. No assistant
-instruction or approval format changes; the 4 KiB base-prompt bound is unchanged.
+suggestion prompt so NyxBot can guide setup.
 
 First-party turn requests may send `Accept-Language`, a bounded language tag.
 Web reads the active UI locale from the shared i18next instance, including live

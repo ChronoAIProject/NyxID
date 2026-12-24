@@ -1,5 +1,6 @@
 #![allow(dead_code)]
 
+use crate::crypto::hmac_keys::HmacKeyInit;
 use crate::services::identity_event_service::{self as identity, Event as IdentityEvent};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use chrono::{DateTime, Duration, Utc};
@@ -9,7 +10,7 @@ use mongodb::{
     bson::{self, Binary, Bson, doc, spec::BinarySubtype},
     options::ReturnDocument,
 };
-use rand::{Rng, RngCore, rngs::OsRng};
+use rand::{Rng, RngExt};
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
@@ -987,15 +988,15 @@ fn collection_for_protocol(
 
 fn generate_device_code() -> String {
     let mut bytes = [0u8; 32];
-    OsRng.fill_bytes(&mut bytes);
+    crate::crypto::os_rng().fill_bytes(&mut bytes);
     format!("{AUTH_DEVICE_CODE_PREFIX}{}", URL_SAFE_NO_PAD.encode(bytes))
 }
 
 pub(crate) fn generate_user_code() -> String {
-    let mut rng = OsRng;
+    let mut rng = crate::crypto::os_rng();
     (0..AUTH_DEVICE_USER_CODE_LEN)
         .map(|_| {
-            let idx = rng.gen_range(0..AUTH_DEVICE_USER_CODE_ALPHABET.len());
+            let idx = rng.random_range(0..AUTH_DEVICE_USER_CODE_ALPHABET.len());
             AUTH_DEVICE_USER_CODE_ALPHABET[idx] as char
         })
         .collect()

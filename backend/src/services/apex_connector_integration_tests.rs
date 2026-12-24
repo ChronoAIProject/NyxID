@@ -267,7 +267,7 @@ async fn apex_router_connect_callback_jwks_and_credential_bound_dispatch() {
         StatusCode::NOT_FOUND
     );
     use p256::pkcs8::{EncodePrivateKey, LineEnding};
-    let imported_key = p256::SecretKey::random(&mut rand::rngs::OsRng);
+    let imported_key = p256::SecretKey::random(&mut p256::elliptic_curve::rand_core::OsRng);
     let imported_pem = imported_key.to_pkcs8_pem(LineEnding::LF).unwrap();
     let expected_kid = super::client_assertion_service::public_jwk(&imported_key)["kid"]
         .as_str()

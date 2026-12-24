@@ -1669,6 +1669,10 @@ async fn drive_owner_turn(
             .await;
         }
     }
+    if super::guild::requester::report_only(&row) && Box::pin(super::guild::requester::before_publish(&state,&row)).await.is_err(){
+        result.text.clear();
+        result.error=Some(engine::TurnError::internal("credential_revoked","workspace_access"));
+    }
     // Never echo the system-managed credential, even if an upstream reflects it.
     result.text = super::assistant_citation_markers::sanitize(&result.text)
         .replace(credential.raw_key.as_str(), "[redacted]");
@@ -2559,6 +2563,7 @@ async fn execute_turn_inner(
         &super::execution_permission_dispatch::proposals::continuation::OwnerContinuation,
     >,
 ) -> Result<TurnResult, TurnError> {
+    let mut preparing = Some(Instant::now());
     let platform_plan = if row.model.starts_with("nyxid/") {
         if row.guest_turn {
             return Err(TurnError::new("model_unavailable"));
@@ -2783,14 +2788,14 @@ async fn execute_turn_inner(
         && state.billing.billing_enabled()
         && state.billing.lago_configured()
     {
-        guidance.push_str("\nWhen the owner asks about credits or how to add them, give a nyxid__settings_link with area billing and section billing/topup. Never guess the balance or issue automatic credit reminders.\n");
+        guidance.push_str("\nWhen the owner wants to add credits or asks for the link, give a nyxid__settings_link with area billing and section billing/topup. Never guess the balance or issue automatic credit reminders.\n");
     }
     if platform_models && !row.is_subagent() {
         if super::assistant_platform_model::own::enabled(&state.db, &row.user_id)
             .await
             .unwrap_or(false)
         {
-            guidance.push_str("\nFor questions about personal model keys or alternatives to buying credits, explain that the owner can choose a connected inference provider or custom endpoint in Model > Use your own key. Auto never uses personal keys. Give the owner a nyxid__settings_link with area agent_details, agent nyxbot and section overview. Use nyx__connect_service for a named provider setup request. Never request or accept a secret in chat. A specialist needs access to the selected connection.\n");
+            guidance.push_str("\nFor questions about personal model keys or alternatives to buying credits, explain that the owner can choose a connected inference provider or custom endpoint in Model > Use your own key. Auto never uses personal keys. Only for requested navigation or the private selection step, give a nyxid__settings_link with area agent_details, agent nyxbot and section overview. Use nyx__connect_service for a named provider setup request. Never request or accept a secret in chat. A specialist needs access to the selected connection.\n");
         }
         if !row.invocation_controlled
             && !row.guest_turn
@@ -3155,12 +3160,13 @@ async fn execute_turn_inner(
     } else {
         None
     };
-    let mut continuations =
-        crate::services::assistant_continuation::Continuations::new(if row.guest_model_setup {
+    let mut continuations = crate::services::assistant_continuation::Continuations::new(
+        if row.guest_model_setup || super::guild::requester::report_only(row) {
             0
         } else {
             settings.max_auto_continuations
-        });
+        },
+    );
     let mut expected_window = turn
         .restart_admission
         .as_ref()
@@ -3617,6 +3623,9 @@ async fn execute_turn_inner(
             .await
             .map_err(|error| retained_guard_error(error, "permission_release"))?;
         }
+        if let Some(start) = preparing.take() {
+            state.jobs.assistant.engine_prepare.observe(start.elapsed());
+        }
         let dispatched = tokio::time::Instant::now();
         let dispatched_at = Utc::now();
         let mut first_byte = super::assistant_start_retry::FirstByteDeadline::new(
@@ -4001,6 +4010,12 @@ async fn execute_turn_inner(
             }
             continue;
         }
+        let engine_headers = Instant::now();
+        state
+            .jobs
+            .assistant
+            .engine_headers
+            .observe(dispatched.elapsed());
         // The short deadline belongs only to startup refusal retries. Accepted
         // work and its later continuations retain the normal response budget.
         start_retries = 0;
@@ -4102,6 +4117,8 @@ async fn execute_turn_inner(
                 decoded?;
                 if !first_output_recorded && !raw.is_empty() {
                     first_output_recorded = true;
+                    state.jobs.assistant.engine_text.observe(engine_headers.elapsed());
+                    let write = Instant::now();
                     if originally_retained {
                         super::assistant_turn_observability::first_output_owned(&state.db, row,
                             turn.restart_admission.as_ref().map(|_| request_key.as_str())).await
@@ -4109,6 +4126,7 @@ async fn execute_turn_inner(
                     } else {
                         let _ = super::assistant_turn_observability::first_output(&state.db, row).await;
                     }
+                    state.jobs.assistant.engine_output_write.observe(write.elapsed());
                 }
                 if let Some(mut created) = decoder.created.take() {
                     created.credential_api_key_id = credential.api_key_id.clone();

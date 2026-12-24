@@ -3,6 +3,7 @@
 //! Implements the server-side verification of the Telegram Login Widget
 //! callback data, as described at <https://core.telegram.org/widgets/login>.
 
+use crate::crypto::hmac_keys::HmacKeyInit;
 use hmac::{Hmac, Mac};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;

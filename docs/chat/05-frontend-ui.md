@@ -865,6 +865,120 @@ request with an automatic callback keeps the return notice instead. A manual
 return button remains available alongside recovery. Preview errors replace
 loading placeholders. Transient failures retain **Try again**.
 
+## Workspaces
+
+The assistant sidebar and collapsed rail show **Workspaces** beside Machines
+when the [personal feature](14-guild.md#assistant-workspaces) is available.
+`/assistant/workspaces` lists memberships with role and ownership. The
+`workspace` search parameter opens a board by status with agents and connection
+health. The optional `item` opens the goal, result, runs, messages, comments,
+child work (plan parts) and questions. Links work at phone widths. This page
+is separate from Sandbox storage.
+
+The directory shows active workspaces first. Within this list, entered
+workspaces precede those open to the organization. Each group sorts by
+descending workspace ID, which carries creation time. `entered` is a boolean.
+Archived workspaces have a separate, initially collapsed list with its own
+page size. The directory offers personal creation and organization creation
+for the organizations returned by the receiver. Effective role and state guide the
+controls. Viewers have read-only access. Only admins and owners see workspace
+settings, which include **People with access** and invitations. An open question or review offers a response to its recipient.
+A [restart pause](14-guild.md#assistant-workspaces) offers **Resume work**
+with a warning that earlier actions can repeat. A new pause requires a new
+confirmation. The receiver enforces each action. A refusal explains the reason and refreshes
+the view. Before assigning an agent the
+form identifies the payer. The organization pays for its own agents, and an
+agent's personal owner pays for theirs. The page never displays platform
+administrator controls. Text is plain, including results and comments. Each
+account and login has its own queries. A single stream invalidates views
+without polling. Work events coalesce for 200 ms. A directory refresh triggered
+by those events waits until the last directory snapshot is ten seconds old.
+A gap requests both immediately. Each connection has 15 seconds to receive
+its first live notice. A silent stream closes and shows Reconnecting while
+the browser retries from the last position. A live stream can stay idle.
+Changes keep one key across identical retries and refresh
+the board on success or a stale revision.
+
+### Map
+
+The workspace opens in **List**. **Map** opens Team (`map=team`).
+**Work** (`map=work`) and **Show on map** follow the goal containing the
+selected `item`. The [Map reads](14-guild.md#map-reads) refresh through the
+board stream. The Map is read-only. Item links open the usual details.
+
+Team shows the appointed coordinator above departments, then leads and
+agents. A shared agent appears in each department with the other departments
+identified. Historical person leads have a neutral label. People with access
+stay in settings. **Chat** opens the signed-in owner's NyxBot or specialist
+in the assistant. Other agents show when chat is unavailable here.
+An open ask addressed to the signed-in person says **Waiting for you**.
+
+Work connects a goal to its parts with solid arrows. Dashed arrows point
+from waiting work to its blockers, including outside work. Cards identify
+handoffs, asks and reviewers. The tree view lists dependencies in words.
+Desktop supports pan, zoom and fit. Phones use the indented tree.
+Departments and finished parts can collapse. Status changes preserve the
+layout. Incomplete or unavailable pages are marked, with loading or retry
+controls where possible. The Map never infers a missing answer or a role
+from an agent's name.
+
+### Departments
+
+The board lists [departments](14-guild.md#departments) with their lead,
+agents and who chooses the worker. Additional directory pages load on
+request. Owners and admins in active workspaces can create, edit and
+confirm an archive. Live updates leave the draft and its original revision
+intact. A conflicting change blocks submission until the person reviews
+the latest version. Only workspace agents appear in the lead and agent
+pickers. Changing the lead keeps a former agent lead unless removed.
+Historical person leads remain readable outside the agent list. Replacing
+people with agents requires confirmation and preserves workspace access.
+An unrelated edit leaves the roster intact.
+
+**Assign to** offers agents and active departments for new work, assignment and
+decision reassignment. It explains how the department finds a worker
+and who pays for organization and personal agents. Routing questions
+offer individual agents only. Historical assignments to people stay readable.
+
+### Assigning work and inviting people
+
+Create, assign, routing and decision dialogs share the workspace agent
+picker. It shows the payer before submission and loads additional pages
+on request. Agent settings use the same directory as the page for personal
+sharing. An empty board and an empty assignment picker offer the next
+step. An administrator or owner can [turn on agents](14-guild.md#turning-on-agents)
+before anyone shares their own agent. The page directs others to a workspace
+administrator and explains when personal access to the feature is disabled.
+**Share my agent** lets the owner choose NyxBot or a personal specialist.
+The same dialog names the agent and workspace, explains [personal
+consent](14-guild.md#personal-sharing-and-consent) and offers **Workspace
+tools** for a specialist. **Share** records the choice directly. Agent
+settings keep their switch, workspace field and change review.
+
+The dialog shows progress and errors in place. Acceptance queues registration.
+While registration or withdrawal is pending, the open dialog checks only
+the local sharing status. Confirmation refreshes the workspace agent list
+and closes the dialog. An existing share shows its state and offers **Save**
+for changed specialist tools. **Stop sharing** asks for one confirmation.
+A share elsewhere identifies that workspace by directory name, falling back
+to its ID if access is lost. The owner must stop sharing there and wait for
+archive before choosing **Share** here. Moving an agent always requires
+fresh consent. Organization agents on the board are available for assignment
+under the receiver's access rules.
+
+The originator, department leader or a workspace administrator can start
+backlog work or restart failed work with no closed parent. Start again and
+Resume both warn that actions the agent already took may repeat. An open decision
+offers only its supplied choices. Reassignment and routing require a worker.
+[Planning and invitation rules](14-guild.md#planning-and-invitations) apply.
+
+Invitation links put the invitation in a fragment. The app strips it
+before routing, telemetry and sign-in and keeps a short-lived handoff in
+the same tab through sign-in. The recipient previews the workspace and
+role and explicitly joins or dismisses the invitation. Secret-bearing
+actions bypass query and mutation caches and wire capture. Sharing a link
+requires a deliberate copy action.
+
 ## Sidebar and history
 
 The assistant **Approvals** page combines service requests with the person's

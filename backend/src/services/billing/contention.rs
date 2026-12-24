@@ -2,7 +2,7 @@
 use std::time::{Duration, Instant};
 
 use crate::errors::AppError;
-use rand::Rng;
+use rand::RngExt;
 
 type WalletKey = (String, String);
 static WALLET_QUEUES: std::sync::LazyLock<
@@ -95,7 +95,7 @@ impl Budget {
 
 fn delay(attempt: u32) -> Duration {
     let ceiling = (5_u64 << attempt.saturating_sub(1).min(4)).min(80);
-    Duration::from_millis(rand::thread_rng().gen_range((ceiling * 3 / 4).max(5)..=ceiling))
+    Duration::from_millis(rand::rng().random_range((ceiling * 3 / 4).max(5)..=ceiling))
 }
 
 /// The driver retries an aborted snapshot inside and_run2, before the outer

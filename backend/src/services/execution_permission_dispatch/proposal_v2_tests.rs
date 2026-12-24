@@ -1530,7 +1530,10 @@ async fn v2_notifies_inline_before_first_wait_poll_once_and_polls_at_legacy_cade
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let certificate = rcgen::generate_simple_self_signed(vec!["api.telegram.org".into()]).unwrap();
     let root = reqwest::Certificate::from_pem(certificate.cert.pem().as_bytes()).unwrap();
-    let tls = rustls::ServerConfig::builder()
+    let provider = rustls::crypto::CryptoProvider::get_default().unwrap();
+    let tls = rustls::ServerConfig::builder_with_provider(provider.clone())
+        .with_safe_default_protocol_versions()
+        .unwrap()
         .with_no_client_auth()
         .with_single_cert(
             vec![certificate.cert.der().clone()],

@@ -34,7 +34,7 @@ This document details NyxID's security architecture, threat mitigations, and ope
 Server-held credential fields use **AES-256-GCM** (Galois/Counter Mode). Passwords and session tokens use hashes; account/profile metadata is not universally encrypted at the application layer:
 
 - **Key size:** 256 bits (32 bytes); the local KEK comes from `ENCRYPTION_KEY` (64 hex characters), while AWS/GCP KMS providers wrap DEKs through KMS
-- **Nonce:** Random 96-bit (12-byte) nonce generated per encryption operation via `OsRng`
+- **Nonce:** Each encryption uses a fresh 96-bit (12-byte) nonce from the operating system's random number generator.
 - **Authentication:** GCM provides authenticated encryption -- tampering is detected on decryption
 
 ### Ciphertext Formats
@@ -328,7 +328,7 @@ This prevents CRLF injection attacks where a malicious display name like `"Alice
 ### Short-Lived Identity JWTs
 
 Identity assertion JWTs have a 60-second TTL to minimize the replay window. Claims include:
-- `sub` -- User ID
+- `sub` -- Existing user or service account subject
 - `iss` -- NyxID issuer
 - `aud` -- Target service (scoped, preventing cross-service reuse)
 - `jti` -- Unique token ID
@@ -347,11 +347,26 @@ For every other destination, including another owner's node, the assertion carri
 ### Claim Minimization
 
 Each service explicitly opts into which claims to include:
-- `identity_include_user_id` -- User ID
+- `identity_include_user_id` -- User ID header. The assertion always includes `sub`.
 - `identity_include_email` -- Email address
 - `identity_include_name` -- Display name
+- `identity_include_principal` -- [Signed caller kind and verified agent identifiers](#principal-claims)
 
-Services only receive the identity information they need.
+### Principal claims
+
+A platform administrator can set `identity_include_principal` on an HTTP catalog service. The default is false because a persistent key ID lets receivers correlate requests. This switch applies to signed identity tokens in `jwt` or `both` mode and to [active ordinary key introspection](AGENT_ISOLATION.md#service-bound-agent-key-introspection). It adds no plain headers. User connections cannot set or override it. Changing it takes effect on the next resolution, including for existing connections. A change to the catalog base URL or destination targets clears the switch unless an administrator explicitly enables it for the new destination.
+
+| Field | Meaning |
+| --- | --- |
+| `principal_kind` | `person` for a session or ordinary user access token, `service_account` for client credentials, `agent` for key, relay or delegated calls and server operations on behalf of an owner |
+| `api_key_id` | Authenticated parent key ID, including login children, scheduled keys and verified relay bindings. Matches ordinary key introspection's `jti`. The assertion's own `jti` stays unique per issuance. |
+| `owner_sub` | The person or organization responsible for a keyed agent. For an ordinary key this equals `sub`. For a shared specialist it identifies the agent owner while `sub` remains the actor. |
+| `org_id` | Organization subject for an organization-owned key or an organization-bound agent. Using an organization connection alone does not establish this binding. |
+| `agent_id` | Durable agent ID from the verified assistant thread. It survives key replacement. Names and credential IDs cannot substitute for it. |
+
+These fields identify the caller without granting authority or proving a human is present. Shared and guest turns carry `agent` when an assertion is permitted. They never identify a guest as a signed-in person. Calls without a verified key omit the key and agent identifiers. The proxy ignores incoming identity-token and agent headers. Receivers verify the signature, issuer, audience, expiry and expected `nyx_service_id` before reading claims. A missing kind means unknown. A service requiring an agent binding must reject missing evidence. Deploy readers and all issuing replicas before enabling the switch. Older issuers omit these claims.
+
+The [destination rule](#identity-assertion-destination) still applies. A linked connection must resolve to the catalog base URL before any catalog-defined target selection. A private endpoint override, custom connection or another owner's node cannot acquire the new fields. The same checks apply before direct and node dispatch for HTTP, WebSocket and MCP. Shared connections still require identity propagation to be disabled. Standalone LLM gateway requests do not send an identity token. Model calls through the proxy use its normal policy. Request-bound resource proofs remain separate.
 
 ---
 
@@ -727,7 +742,7 @@ When processing a Telegram callback, the handler verifies that `callback_query.m
 | Entropy        | ~41 bits (36^8 combinations)                       |
 | Expiry         | 5 minutes                                          |
 | Usage          | Single-use (cleared after successful linking)      |
-| Generation     | `rand::thread_rng()` with `gen_range(0..36)`       |
+| Generation     | OS randomness with `random_range(0..36)`           |
 
 ### Idempotency
 

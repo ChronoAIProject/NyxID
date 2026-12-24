@@ -74,9 +74,9 @@ test("built login submits and completes MFA under enforcing CSP", async ({ page 
   await page.getByRole("button", { name: "Sign in", exact: true }).click();
   await expect(page.getByRole("heading", { name: "MFA verification" })).toBeVisible();
   expect(submitted).toBe(true);
-  await page.getByRole("textbox", { name: "Authenticator or recovery code" }).fill("123456");
+  await page.getByRole("textbox", { name: "Authenticator code", exact: true }).fill("123456");
   await page.getByRole("button", { name: "Verify", exact: true }).click();
-  await expect(page).toHaveURL(/\/dashboard$/);
+  await expect(page).toHaveURL(/\/assistant$/);
   expect(authenticated).toBe(true);
 });
 
@@ -133,12 +133,16 @@ test("rejects injected inline scripts, event handlers and unlisted connections",
 });
 
 test("blocks WebAssembly compilation and JavaScript eval", async ({ page }, testInfo) => {
-  testInfo.annotations.push({ type: "expected-csp", description: JSON.stringify({ directive: "script-src", blocked: "eval" }) });
+  for (const blocked of ["eval", "wasm-eval"]) {
+    testInfo.annotations.push({ type: "expected-csp", description: JSON.stringify({ directive: "script-src", blocked }) });
+  }
   await page.goto("/login");
   const result = await page.evaluate(async () => {
     // The smallest valid module: magic number and version.
     const wasm = await WebAssembly.compile(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]))
       .then(() => "compiled", () => "blocked");
+    // Run eval in a browser task, outside the debugger's evaluation context.
+    await new Promise<void>((resolve) => setTimeout(resolve, 0));
     let evaluated = "ran";
     try {
       (0, eval)("1");
@@ -167,10 +171,17 @@ test("standalone credential page keeps its policy and packaged SRI assets", asyn
 });
 
 test("legal pages execute the external theme asset under the same CSP", async ({ page }) => {
-  await page.addInitScript(() => localStorage.setItem("nyxid.theme", JSON.stringify({ state: { mode: "light" } })));
+  await page.emulateMedia({ colorScheme: "dark" });
+  await page.addInitScript(() => localStorage.setItem("nyxid-theme", "light"));
   for (const url of ["/privacy", "/terms", "/data-deletion"]) {
     await page.goto(url);
-    await expect(page.locator("html")).toHaveClass(/theme-light/);
-    expect(await page.locator("script:not([src])").count()).toBe(0);
+    await expect(page.locator("html")).toHaveAttribute("data-theme", "light");
+    await expect(page.locator("script[src]")).toHaveAttribute("src", /^\/assets\/legal-theme-[a-f0-9]{16}\.js$/);
+    const inline = page.locator("script:not([src])");
+    await expect(inline).toHaveCount(1);
+    await expect(inline).toHaveAttribute("type", "application/ld+json");
+    const metadata = JSON.parse(await inline.textContent() ?? "");
+    expect(metadata).toMatchObject({ "@context": "https://schema.org", "@type": "WebPage" });
+    expect(new URL(metadata.url).pathname).toBe(url);
   }
 });

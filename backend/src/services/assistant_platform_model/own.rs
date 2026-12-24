@@ -298,7 +298,7 @@ impl Bound {
         format!(
             "{PREFIX}{}.{:.32}.{:.36}",
             self.connection,
-            format!("{hash:x}"),
+            hex::encode(hash),
             provider
         )
     }

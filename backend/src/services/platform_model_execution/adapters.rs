@@ -39,7 +39,7 @@ impl Native {
         }
     }
     pub fn digest(self) -> String {
-        format!("{:x}", Sha256::digest(self.fixture().as_bytes()))
+        hex::encode(Sha256::digest(self.fixture().as_bytes()))
     }
 }
 pub(super) fn unsupported() -> AppError {

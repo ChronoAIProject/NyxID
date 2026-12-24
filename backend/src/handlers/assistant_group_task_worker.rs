@@ -41,6 +41,7 @@ pub(super) async fn run(state: &AppState, document: &Document) -> AppResult<()> 
 
     let prompt = tasks::prompt(&state.db, &job, &task).await?;
     let start = TurnStart {
+        guild: None,
         title_language: None,
         automation_work: None,
         automation_parent: None,

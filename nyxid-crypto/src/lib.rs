@@ -6,8 +6,8 @@ mod fingerprint;
 
 use std::fmt;
 
+use chacha20poly1305::XChaCha20Poly1305;
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
-use chacha20poly1305::{Key, XChaCha20Poly1305, XNonce};
 use hkdf::Hkdf;
 use rand_core::{OsRng, RngCore};
 use sha2::Sha256;
@@ -86,10 +86,10 @@ fn encrypt_with_secret_and_nonce(
     }
     let key = derive_key(shared.as_bytes(), &context.kdf_info_bytes()?)?;
     let aad = context.aad_bytes()?;
-    let cipher = XChaCha20Poly1305::new(Key::from_slice(key.as_slice()));
+    let cipher = XChaCha20Poly1305::new((&*key).into());
     let ciphertext = cipher
         .encrypt(
-            XNonce::from_slice(&nonce),
+            (&nonce).into(),
             Payload {
                 msg: plaintext,
                 aad: &aad,
@@ -154,10 +154,10 @@ pub fn decrypt(
     let shared = node_secret.diffie_hellman(&PublicKey::from(envelope.admin_pubkey));
     let key = derive_key(shared.as_bytes(), &context.kdf_info_bytes()?)?;
     let aad = context.aad_bytes()?;
-    let cipher = XChaCha20Poly1305::new(Key::from_slice(key.as_slice()));
+    let cipher = XChaCha20Poly1305::new((&*key).into());
     let plaintext = cipher
         .decrypt(
-            XNonce::from_slice(&envelope.nonce),
+            (&envelope.nonce).into(),
             Payload {
                 msg: envelope.ciphertext.as_slice(),
                 aad: &aad,
@@ -290,10 +290,9 @@ mod tests {
     #[cfg(feature = "decrypt")]
     #[test]
     fn decrypt_rejects_oversized_ciphertext_before_crypto() {
-        use chacha20poly1305::aead::AeadCore;
-
         let recipient = generate_node_keypair();
-        let nonce = XChaCha20Poly1305::generate_nonce(&mut OsRng).into();
+        let mut nonce = [0u8; 24];
+        OsRng.fill_bytes(&mut nonce);
         let envelope = CiphertextEnvelope::new(
             VERSION_V1,
             *recipient.public_key(),
@@ -355,6 +354,12 @@ mod tests {
         let node_private = decode_private_key_b64u(&fixture.node_private_key).unwrap();
         let node_public = decode_b64u_array::<32>("node_public_key", &fixture.node_public_key)
             .expect("fixture node pubkey");
+        let derived = PublicKey::from(&StaticSecret::from(*node_private));
+        assert_eq!(derived.as_bytes(), &node_public);
+        assert_eq!(
+            encode_private_key_b64u(&node_private).as_str(),
+            fixture.node_private_key
+        );
         let admin_private = StaticSecret::from(
             decode_b64u_array::<32>("admin_private_key", &fixture.admin_private_key).unwrap(),
         );
@@ -372,6 +377,20 @@ mod tests {
         assert_eq!(generated, fixture.envelope);
         let decrypted = decrypt(&fixture.envelope, &node_private, &ctx).unwrap();
         assert_eq!(decrypted.as_slice(), fixture.plaintext.as_bytes());
+    }
+
+    #[cfg(feature = "decrypt")]
+    #[test]
+    fn generated_node_keypairs_match_their_serialized_secrets() {
+        let first = generate_node_keypair();
+        let second = generate_node_keypair();
+        assert_ne!(first.public_key(), second.public_key());
+        for pair in [first, second] {
+            let encoded = encode_private_key_b64u(pair.private_key());
+            let secret = decode_private_key_b64u(&encoded).unwrap();
+            let public = PublicKey::from(&StaticSecret::from(*secret));
+            assert_eq!(pair.public_key(), public.as_bytes());
+        }
     }
 
     #[test]

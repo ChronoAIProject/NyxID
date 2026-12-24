@@ -205,7 +205,7 @@ async fn assert_closed(
         Err(AppError::Forbidden(_))
     ));
     let body = serde_json::to_vec(&serde_json::json!({"message_id": "legacy-message", "platform": "telegram", "correlation_id": "legacy-correlation", "conversation_id": "-700", "sender_id": "800", "text": "Guest message"})).unwrap();
-    let hash = format!("{:x}", Sha256::digest(&body));
+    let hash = hex::encode(Sha256::digest(&body));
     let token = crate::crypto::jwt::generate_relay_callback_token(
         &f.state.jwt_keys,
         &f.state.config,

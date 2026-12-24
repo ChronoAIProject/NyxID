@@ -122,6 +122,12 @@ async fn relay_response_inner(
             let checkpoint_eligible = status.is_success()
                 && crate::services::billing::usage_checkpoint::supports_path(path);
             let model_request = model_request.clone().filter(|_| status.is_success());
+            let model_metrics = model_request
+                .as_ref()
+                .filter(|_| !setup_model)
+                .map(|_| state.jobs.assistant.clone());
+            let headers_at = exchange_diagnostics.headers_at;
+            let mut waiting_for_text = model_metrics.is_some();
 
             crate::turn_trace::spawn_cleanup(async move {
                 let mut exchange_diagnostics = ProxyStreamDiagnostics::new(exchange_diagnostics);
@@ -178,6 +184,9 @@ async fn relay_response_inner(
                             return;
                         }
                         Ok(Ok(Some(Ok(bytes)))) => {
+                            // Timestamp receipt before usage checkpoints or the first-output write.
+                            let received = waiting_for_text.then(std::time::Instant::now);
+                            let mut first_text = None;
                             response_len += bytes.len() as i64;
                             observe_sse_chunk(
                                 &mut sse_buffer,
@@ -194,8 +203,22 @@ async fn relay_response_inner(
                                 for &byte in &bytes {
                                     let _ = observer.push_byte(byte);
                                 }
+                                if let (Some(metrics), Some(at)) = (&model_metrics, received)
+                                    && observer.has_text()
+                                {
+                                    metrics.model_text.observe(at.duration_since(headers_at));
+                                    waiting_for_text = false;
+                                    first_text = Some((metrics, at));
+                                }
                                 if observer.take_first_output() {
+                                    if let (Some(metrics), Some(at)) = (&model_metrics, received) {
+                                        metrics.model_output.observe(at.duration_since(headers_at));
+                                    }
+                                    let write = std::time::Instant::now();
                                     let _ = request.first_output().await;
+                                    if let Some(metrics) = &model_metrics {
+                                        metrics.model_output_write.observe(write.elapsed());
+                                    }
                                 }
                                 if observer.framing_invalid() && !framing_fault_recorded {
                                     let _ = request.fault("unknown", false).await;
@@ -236,6 +259,9 @@ async fn relay_response_inner(
                                 )
                                 .await;
                                 return;
+                            }
+                            if let Some((metrics, at)) = first_text {
+                                metrics.model_text_relay.observe(at.elapsed());
                             }
                         }
                         Ok(Ok(Some(Err(e)))) => {

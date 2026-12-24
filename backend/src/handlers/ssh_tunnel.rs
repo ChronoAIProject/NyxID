@@ -1773,6 +1773,7 @@ mod tests {
             identity_include_user_id: false,
             identity_include_email: false,
             identity_include_name: false,
+            identity_include_principal: false,
             identity_jwt_audience: None,
             forward_access_token: false,
             inject_delegation_token: false,

@@ -475,6 +475,7 @@ pub async fn service_to_response_with_viewer(
         identity_include_user_id: s.identity_include_user_id,
         identity_include_email: s.identity_include_email,
         identity_include_name: s.identity_include_name,
+        identity_include_principal: s.identity_include_principal,
         identity_jwt_audience: s.identity_jwt_audience,
         forward_access_token: s.forward_access_token,
         inject_delegation_token: s.inject_delegation_token,

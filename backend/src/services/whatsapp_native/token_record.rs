@@ -68,7 +68,7 @@ pub async fn native_verify_token(
     config: &NativeWhatsapp,
 ) -> AppResult<Zeroizing<String>> {
     let proposal = if config.native_verify_token_encrypted.is_none() {
-        let generated = Zeroizing::new(hex::encode(rand::random::<[u8; 32]>()));
+        let generated = Zeroizing::new(crate::crypto::token::generate_random_token());
         Some(
             seal(keys, config, &generated)
                 .await

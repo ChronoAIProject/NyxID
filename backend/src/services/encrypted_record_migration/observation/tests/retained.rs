@@ -38,6 +38,13 @@ async fn retained_fixture(f: &Family, k: &EncryptionKeys, current: bool) -> (Doc
                 }
                 plain = br#"{"content_type":"text/plain","text":"hello","sections":[]}"#.to_vec();
             }
+            Adapter::GuildRun => {
+                let link = f.entry.collection == "guild_links";
+                row.extend(doc! {"phase":if link {"creating"} else {"held"}, "generation":1_i64});
+                absent.insert("phase", "ended");
+                path.extend([if link { "create" } else { "briefing" }, "1"]);
+                plain = b"{}".to_vec();
+            }
             Adapter::GeminiCallSignature => {
                 row.extend(doc! {"public_model":"nyxid/gemini","call_id":"call_a_0"});
                 path.extend(["nyxid/gemini", "call_a_0"]);
@@ -120,7 +127,7 @@ async fn retained_fixture(f: &Family, k: &EncryptionKeys, current: bool) -> (Doc
             label,
             bin(seal(k, f.collection(), "row", "owner", &path, &plain).await),
         );
-        if current {
+        if current && !matches!(f.entry.adapter, Adapter::GuildRun) {
             if marker == "secret_context_versions" {
                 versions.insert(label, 3);
             } else {
@@ -168,7 +175,16 @@ async fn retained_storage_registry_matrix() {
     let mut seen = BTreeSet::new();
     for f in families().filter(|f| super::super::retained::source_companions(f.entry).is_some()) {
         seen.insert(f.collection());
-        for current in [true, false] {
+        // Guild has only ever stored contextual envelopes.
+        for current in
+            [true, false]
+                .into_iter()
+                .take(if matches!(f.entry.adapter, Adapter::GuildRun) {
+                    1
+                } else {
+                    2
+                })
+        {
             let mut writer = test_encryption_keys();
             writer.set_contextual_record_writes(current);
             let (row, absent) = retained_fixture(&f, &writer, current).await;
@@ -229,7 +245,8 @@ async fn retained_storage_registry_matrix() {
             }
         }
     }
-    assert_eq!(seen.len(), 11);
+    assert_eq!(seen.len(), 13);
+    assert!(seen.contains("guild_links"));
 }
 
 #[tokio::test]

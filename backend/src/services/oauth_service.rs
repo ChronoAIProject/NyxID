@@ -26,6 +26,7 @@ pub async fn validate_client(
     client_id: &str,
     redirect_uri: &str,
 ) -> AppResult<OauthClient> {
+    super::assistant_workspaces::ordinary_client(client_id)?;
     // Always apply the execution-time redirect policy before looking at any
     // stored registration branch. Legacy rows and native registrations
     // must receive exactly the same scheme checks as new registrations.
@@ -264,6 +265,7 @@ pub async fn create_authorization_code_with_consent(
     incremental_consent: Option<&crate::models::consent::IncrementalConsent>,
     protected_consent: Option<&crate::models::consent::ProtectedConsentRef>,
 ) -> AppResult<String> {
+    super::assistant_workspaces::ordinary_client(client_id)?;
     super::consent_service::validate_protected_reference(
         db,
         user_id,
@@ -314,6 +316,7 @@ pub async fn authenticate_client(
     client_id: &str,
     client_secret: Option<&str>,
 ) -> AppResult<OauthClient> {
+    super::assistant_workspaces::ordinary_client(client_id)?;
     let client = db
         .collection::<OauthClient>(OAUTH_CLIENTS)
         .find_one(doc! { "_id": client_id })
@@ -429,6 +432,7 @@ pub async fn issue_oauth_refresh_token(
     allow_all_services: bool,
     protected_consent: Option<&crate::models::consent::ProtectedConsentRef>,
 ) -> AppResult<IssuedOAuthRefreshToken> {
+    super::assistant_workspaces::ordinary_client(client_id)?;
     let user_uuid = Uuid::parse_str(user_id)
         .map_err(|e| AppError::Internal(format!("Invalid user_id for refresh token: {e}")))?;
     let (refresh_token_jwt, refresh_token_jti) =
@@ -537,6 +541,7 @@ pub async fn exchange_authorization_code(
     dpop_jkt: Option<&str>,
     mtls_x5t_s256: Option<&str>,
 ) -> AppResult<ExchangedTokens> {
+    super::assistant_workspaces::ordinary_client(client_id)?;
     // Load the live client before claiming the code. Policy uncertainty must
     // leave the code usable, and a non-broker client needs no policy refresh.
     // Keep the active filter so soft-deleted clients cannot redeem old codes.

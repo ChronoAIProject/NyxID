@@ -1,0 +1,1743 @@
+use super::*;
+use crate::{
+    crypto::jwt,
+    models::{
+        oauth_client::ScopeProvenance,
+        user::{PlatformRole, UserType},
+    },
+    mw::auth::AuthMethod,
+    services::{feature_flag_service as flags, oauth_client_service, role_service, token_service},
+    test_utils::{connect_transaction_test_database, test_app_state, test_auth_user, test_user},
+};
+use axum::{
+    Router,
+    body::{Body, to_bytes},
+    http::{Request, StatusCode},
+    response::Response,
+};
+use serde_json::{Value, json};
+use tower::ServiceExt;
+use wiremock::{
+    Mock, MockServer, ResponseTemplate,
+    matchers::{method, path},
+};
+
+const CLIENT: &str = "nyxid-workspaces-web";
+pub(super) const WS: &str = "wsp_00000000000000000000000000";
+const ITEM: &str = "wrk_00000000000000000000000000";
+const ASK: &str = "ask_00000000000000000000000000";
+
+async fn client(state: &AppState, id: &str) -> AppResult<(OauthClient, Option<String>)> {
+    oauth_client_service::create_client_with_id(
+        &state.db,
+        id,
+        "Receiver",
+        &["https://example.com/cb".into()],
+        "confidential",
+        "admin",
+        "",
+        "openid",
+        ScopeProvenance::Explicit,
+        false,
+        None,
+        None,
+        &[],
+    )
+    .await
+}
+
+pub(super) async fn flag(state: &AppState, auth: &AuthUser, enabled: bool) {
+    let user = auth.user_id.to_string();
+    flags::set_platform_override(
+        &state.db,
+        flags::WORKSPACES_FLAG_KEY,
+        &flags::FlagTarget::User(user.clone()),
+        enabled,
+        &user,
+    )
+    .await
+    .unwrap();
+}
+
+async fn login(state: &AppState, admin: bool) -> AuthUser {
+    let id = Uuid::new_v4().to_string();
+    let mut account = test_user(&id, UserType::Person);
+    if admin {
+        role_service::seed_system_roles(&state.db).await.unwrap();
+        let roles = role_service::get_platform_role_ids(&state.db)
+            .await
+            .unwrap();
+        role_service::add_platform_role_id(&mut account.role_ids, PlatformRole::Admin, &roles);
+        account.is_admin = true;
+    }
+    state
+        .db
+        .collection(user::COLLECTION_NAME)
+        .insert_one(account)
+        .await
+        .unwrap();
+    let session = token_service::create_session(&state.db, &id, None, None)
+        .await
+        .unwrap();
+    let mut auth = test_auth_user(&id);
+    auth.session_id = Some(session.session_id.parse().unwrap());
+    auth
+}
+
+pub(super) async fn fixture(base: &str) -> (AppState, AuthUser) {
+    let db = connect_transaction_test_database("assistant_workspaces").await;
+    let mut state = test_app_state(db);
+    state.shutdown = Default::default();
+    state.workspaces = Config::new(base, CLIENT.into(), "receiver".into());
+    let auth = login(&state, true).await;
+    flag(&state, &auth, true).await;
+    (state, auth)
+}
+
+async fn body(response: Response) -> Value {
+    serde_json::from_slice(&to_bytes(response.into_body(), 1024 * 1024).await.unwrap()).unwrap()
+}
+
+async fn inspection(app: &Router, caller: &str, secret: &str, token: &str) -> Response {
+    app.clone().oneshot(Request::post("/oauth/introspect")
+        .header("content-type", "application/x-www-form-urlencoded")
+        .body(Body::from(format!("client_id={caller}&client_secret={secret}&token={token}&token_type_hint=access_token"))).unwrap()).await.unwrap()
+}
+
+async fn inspect(app: &Router, caller: &str, secret: &str, token: &str) -> Value {
+    let response = inspection(app, caller, secret, token).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    body(response).await
+}
+
+#[tokio::test]
+async fn drain_returns_unavailable_for_new_reads_and_writes_without_contacting_the_receiver() {
+    use crate::handlers::assistant_workspaces::{change, read};
+    use axum::{
+        Json,
+        extract::{Query, State},
+    };
+
+    let server = MockServer::start().await;
+    let (state, auth) = fixture(&server.uri()).await;
+    state.shutdown.begin_drain();
+    let query = serde_json::from_value(json!({"view":"identity","workspace":WS})).unwrap();
+    let request = serde_json::from_value(json!({
+        "workspace":WS, "key":Uuid::new_v4(),
+        "action":{"kind":"comment","item":ITEM,"text":"ok"}
+    }))
+    .unwrap();
+    for response in [
+        read(State(state.clone()), auth.clone(), Ok(Query(query))).await,
+        change(State(state), auth, Ok(Json(request))).await,
+    ] {
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(body(response).await, json!({"error":"unavailable"}));
+    }
+    assert!(server.received_requests().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn drain_returns_503_for_valid_profile_introspection_without_reporting_inactive() {
+    let (state, auth) = fixture("https://example.invalid").await;
+    let secret = client(&state, "receiver").await.unwrap().1.unwrap();
+    let other = client(&state, "another").await.unwrap().1.unwrap();
+    let token = Person::authenticated(&auth)
+        .unwrap()
+        .mint(&state)
+        .await
+        .unwrap();
+    let app = crate::routes::build_router_with_state(state.clone())
+        .0
+        .with_state(state.clone());
+    assert_eq!(
+        inspect(&app, "receiver", &secret, &token).await["active"],
+        true
+    );
+    state.shutdown.begin_drain();
+    let response = inspection(&app, "receiver", &secret, &token).await;
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(response.headers()["cache-control"], "no-store");
+    assert!(
+        to_bytes(response.into_body(), 1024)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        inspect(&app, "another", &other, &token).await,
+        json!({"active":false})
+    );
+    flag(&state, &auth, false).await;
+    assert_eq!(
+        inspect(&app, "receiver", &secret, &token).await,
+        json!({"active":false})
+    );
+    let mine = serde_json::from_value(json!({"view":"mine"})).unwrap();
+    let person = Person::authenticated(&auth).unwrap();
+    assert_eq!(
+        operations::read(&state, person, mine).await,
+        Err(operations::Error::Refused)
+    );
+}
+
+#[test]
+fn only_live_first_party_credential_kinds_can_enter() {
+    let mut auth = test_auth_user(&Uuid::new_v4().to_string());
+    assert!(Person::authenticated(&auth).is_err());
+    auth.session_id = Some(Uuid::new_v4());
+    for kind in [
+        AuthMethod::ApiKey,
+        AuthMethod::ServiceAccount,
+        AuthMethod::Delegated,
+        AuthMethod::Relay,
+    ] {
+        auth.auth_method = kind;
+        assert!(Person::authenticated(&auth).is_err());
+    }
+    auth.auth_method = AuthMethod::AccessToken;
+    auth.oauth_client_id = Some("client".into());
+    assert!(Person::authenticated(&auth).is_err());
+    auth.oauth_client_id = None;
+    assert!(Person::authenticated(&auth).is_ok());
+    auth.acting_client_id = Some("actor".into());
+    assert!(Person::authenticated(&auth).is_err());
+}
+
+#[tokio::test]
+async fn live_admin_token_has_no_operator_authority_and_no_consent_or_refresh() {
+    let (state, auth) = fixture("https://example.invalid").await;
+    let (_, secret) = client(&state, "receiver").await.unwrap();
+    let secret = secret.unwrap();
+    let (_, other) = client(&state, "another").await.unwrap();
+    let app = crate::routes::build_router_with_state(state.clone())
+        .0
+        .with_state(state.clone());
+    let person = Person::authenticated(&auth).unwrap();
+    let token = person.mint(&state).await.unwrap();
+    let decoded = jsonwebtoken::decode::<Value>(&token, &state.jwt_keys.decoding, &{
+        let mut p = Validation::new(Algorithm::RS256);
+        p.set_audience(&[state.config.jwt_audience()]);
+        p
+    })
+    .unwrap();
+    assert_eq!(decoded.header.typ.as_deref(), Some(TOKEN_TYPE));
+    let c = decoded.claims;
+    assert_eq!(c.as_object().unwrap().len(), 11);
+    assert_eq!(c["name"], "Test User");
+    assert_eq!(c["aud"], state.config.jwt_audience());
+    assert_eq!(c["purpose"], PURPOSE);
+    assert_eq!(c["sid"], person.sid.to_string());
+    assert_eq!(
+        c["exp"].as_i64().unwrap() - c["iat"].as_i64().unwrap(),
+        LIFETIME
+    );
+    assert!(c.get("scope").is_none());
+    let normal = jwt::generate_access_token(
+        &state.jwt_keys,
+        &state.config,
+        &person.user,
+        "openid",
+        Some(&jwt::RbacClaimData {
+            roles: None,
+            groups: None,
+            permissions: None,
+            sid: Some(person.sid.to_string()),
+        }),
+        None,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    let standard = inspect(&app, "receiver", &secret, &normal).await;
+    assert_eq!(standard["active"], true);
+    assert_eq!(standard["scope"], "openid");
+    assert!(!standard["roles"].as_array().unwrap().is_empty());
+    assert!(standard["permissions"].is_array());
+    assert!(standard["groups"].is_array());
+    let active = inspect(&app, "receiver", &secret, &token).await;
+    assert_eq!(
+        active,
+        json!({"active":true, "client_id":CLIENT, "token_type":"access", "sub":person.user, "iat":c["iat"], "exp":c["exp"]})
+    );
+    let inactive = json!({"active":false});
+    assert_eq!(
+        inspect(&app, "another", &other.unwrap(), &token).await,
+        inactive
+    );
+    assert_eq!(inspect(&app, "receiver", "wrong", &token).await, inactive);
+    let mut off = state.clone();
+    off.workspaces = None;
+    assert!(person.mint(&off).await.is_err());
+    assert_eq!(
+        inspect(
+            &crate::routes::build_router().0.with_state(off),
+            "receiver",
+            &secret,
+            &token
+        )
+        .await,
+        inactive
+    );
+    flag(&state, &auth, false).await;
+    assert_eq!(inspect(&app, "receiver", &secret, &token).await, inactive);
+    flag(&state, &auth, true).await;
+    for enabled in [false, true] {
+        state
+            .db
+            .collection::<bson::Document>(user::COLLECTION_NAME)
+            .update_one(
+                doc! {"_id":person.user.to_string()},
+                doc! {"$set":{"is_active":enabled}},
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            inspect(&app, "receiver", &secret, &token).await["active"],
+            enabled
+        );
+    }
+    let sessions = state
+        .db
+        .collection::<bson::Document>(session::COLLECTION_NAME);
+    let sid = person.sid.to_string();
+    for revoked in [true, false] {
+        sessions
+            .update_one(doc! {"_id":&sid}, doc! {"$set":{"revoked":revoked}})
+            .await
+            .unwrap();
+        assert_eq!(
+            inspect(&app, "receiver", &secret, &token).await["active"],
+            !revoked
+        );
+    }
+    token_service::revoke_session(
+        &state.db,
+        &sid,
+        token_service::RevocationReason::Logout,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(inspect(&app, "receiver", &secret, &token).await, inactive);
+    assert!(person.mint(&state).await.is_err());
+    assert_eq!(
+        state
+            .db
+            .collection::<bson::Document>(crate::models::refresh_token::COLLECTION_NAME)
+            .count_documents(doc! {"client_id":CLIENT})
+            .await
+            .unwrap(),
+        0
+    );
+}
+
+#[tokio::test]
+async fn ordinary_decoders_routes_and_grants_reject_workspaces() {
+    let (state, auth) = fixture("https://example.invalid").await;
+    let token = Person::authenticated(&auth)
+        .unwrap()
+        .mint(&state)
+        .await
+        .unwrap();
+    let mut old = Validation::new(Algorithm::RS256);
+    old.set_audience(&[state.config.jwt_audience()]);
+    old.set_issuer(&[&state.config.jwt_issuer]);
+    let error =
+        jsonwebtoken::decode::<jwt::Claims>(&token, &state.jwt_keys.decoding, &old).unwrap_err();
+    assert!(error.to_string().contains("scope"));
+    assert!(jwt::verify_token(&state.jwt_keys, &state.config, &token).is_err());
+    assert!(client(&state, CLIENT).await.is_err());
+    assert!(
+        crate::services::oauth_service::issue_oauth_refresh_token(
+            &state.db,
+            &state.config,
+            &state.jwt_keys,
+            CLIENT,
+            &auth.user_id.to_string(),
+            "openid",
+            &[],
+            &[],
+            false,
+            None
+        )
+        .await
+        .is_err()
+    );
+    let issue = |id| {
+        jwt::generate_oauth_access_token(
+            &state.jwt_keys,
+            &state.config,
+            &auth.user_id,
+            "openid",
+            None,
+            None,
+            None,
+            None,
+            None,
+            id,
+        )
+    };
+    assert!(issue(CLIENT).is_err());
+    let ordinary = issue("normal-client").unwrap();
+    assert_eq!(
+        jwt::verify_token(&state.jwt_keys, &state.config, &ordinary)
+            .unwrap()
+            .scope,
+        "openid"
+    );
+    let (public, private) = crate::routes::build_router_with_state(state.clone());
+    let public = public.with_state(state.clone());
+    let private = private.with_state(state.clone());
+    for (router, uri) in [
+        (&public, "/oauth/userinfo"),
+        (&private, "/api/v1/users/me"),
+        (&private, "/api/v1/proxy/example"),
+        (&private, "/mcp"),
+    ] {
+        let result = router
+            .clone()
+            .oneshot(
+                Request::get(uri)
+                    .header("authorization", format!("Bearer {}", token.as_str()))
+                    .header("accept", "text/event-stream")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(result.status().as_u16(), 401 | 403),
+            "{uri} {}",
+            result.status()
+        );
+    }
+    let authorize = format!(
+        "/oauth/authorize?response_type=code&client_id={CLIENT}&redirect_uri=https%3A%2F%2Fexample.com%2Fcb"
+    );
+    let denied = public
+        .clone()
+        .oneshot(
+            Request::get(authorize)
+                .header("accept", "application/json")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert!(denied.status().is_client_error());
+    let register = public
+        .clone()
+        .oneshot(
+            Request::post("/oauth/register")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({"client_id":CLIENT,"redirect_uris":["https://example.com/cb"]})
+                        .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert!(register.status().is_client_error());
+    let (_, secret) = client(&state, "exchange").await.unwrap();
+    for form in [
+        format!("grant_type=authorization_code&client_id={CLIENT}&code=x"),
+        format!("grant_type=refresh_token&client_id={CLIENT}&refresh_token=x"),
+        format!("grant_type=client_credentials&client_id={CLIENT}&client_secret=x"),
+        format!(
+            "grant_type=urn:ietf:params:oauth:grant-type:token-exchange&client_id=exchange&client_secret={}&subject_token={}&subject_token_type=urn:ietf:params:oauth:token-type:access_token",
+            secret.unwrap(),
+            token.as_str()
+        ),
+    ] {
+        let response = public
+            .clone()
+            .oneshot(
+                Request::post("/oauth/token")
+                    .header("content-type", "application/x-www-form-urlencoded")
+                    .body(Body::from(form))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert!(response.status().is_client_error(), "{}", response.status());
+        assert!(!body(response).await.to_string().contains(token.as_str()));
+    }
+}
+
+#[tokio::test]
+async fn flag_session_and_ids_gate_every_request() {
+    let server = MockServer::start().await;
+    let (state, auth) = fixture(&server.uri()).await;
+    let person = Person::authenticated(&auth).unwrap();
+    let other = login(&state, false).await;
+    let mut fake = auth.clone();
+    fake.session_id = other.session_id;
+    assert!(
+        Person::authenticated(&fake)
+            .unwrap()
+            .mint(&state)
+            .await
+            .is_err()
+    );
+    let mine = || serde_json::from_value(json!({"view":"mine"})).unwrap();
+    flag(&state, &auth, false).await;
+    assert_eq!(
+        operations::read(&state, person, mine()).await,
+        Err(operations::Error::Refused)
+    );
+    for bad in ["..", "x/y", "wsp_%2f", "?", "#"] {
+        assert!(
+            serde_json::from_value::<operations::Read>(json!({"view":"work","workspace":bad}))
+                .is_err()
+        );
+        assert!(
+            serde_json::from_value::<operations::Read>(
+                json!({"view":"item","workspace":WS,"item":bad})
+            )
+            .is_err()
+        );
+        assert!(serde_json::from_value::<operations::Change>(json!({"workspace":WS,"key":Uuid::new_v4(),"action":{"kind":"answer","ask":bad,"text":"x"}})).is_err());
+    }
+    assert!(server.received_requests().await.unwrap().is_empty());
+    flag(&state, &auth, true).await;
+    flag(&state, &other, true).await;
+    assert!(
+        serde_json::from_value::<operations::Read>(json!({"view":"mine","subject":other.user_id}))
+            .is_err()
+    );
+    Mock::given(path("/v1/me"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!({"subject":person.user,"memberships":[]})),
+        )
+        .mount(&server)
+        .await;
+    let identity = || serde_json::from_value(json!({"view":"identity","workspace":WS})).unwrap();
+    assert_eq!(
+        operations::read(&state, person, identity()).await.unwrap(),
+        Value::Null
+    );
+    assert_eq!(
+        operations::read(&state, Person::authenticated(&other).unwrap(), identity()).await,
+        Err(operations::Error::Refused)
+    );
+    let calls = server.received_requests().await.unwrap();
+    assert_eq!(calls.len(), 2);
+    assert!(calls[0].headers["authorization"] != calls[1].headers["authorization"]);
+    let header = person.bearer(&state).await.unwrap();
+    assert!(header.is_sensitive());
+    assert!(!format!("{header:?}").contains("Bearer"));
+}
+
+#[tokio::test]
+async fn changes_use_only_declared_paths_and_keep_the_action_key() {
+    let server = MockServer::start().await;
+    let (state, auth) = fixture(&server.uri()).await;
+    let person = Person::authenticated(&auth).unwrap();
+    let base = format!("/v1/workspaces/{WS}");
+    for (kind, suffix, code, fields) in [
+        (
+            "create",
+            "work-items".to_string(),
+            201,
+            json!({"title":"one","goal":"two"}),
+        ),
+        (
+            "comment",
+            format!("work-items/{ITEM}/comments"),
+            201,
+            json!({"item":ITEM,"text":"two"}),
+        ),
+        (
+            "cancel",
+            format!("work-items/{ITEM}/close"),
+            200,
+            json!({"item":ITEM,"reason":"done"}),
+        ),
+        (
+            "review",
+            format!("asks/{ASK}/answer"),
+            200,
+            json!({"ask":ASK,"approve":false,"feedback":"more"}),
+        ),
+        (
+            "answer",
+            format!("asks/{ASK}/answer"),
+            200,
+            json!({"ask":ASK,"text":"yes"}),
+        ),
+    ] {
+        let mut action = fields;
+        action["kind"] = json!(kind);
+        let key = Uuid::new_v4();
+        Mock::given(method("POST"))
+            .and(path(format!("{base}/{suffix}")))
+            .respond_with(
+                ResponseTemplate::new(code).set_body_json(json!({"id":ITEM, "secret":"redacted"})),
+            )
+            .mount(&server)
+            .await;
+        for _ in 0..2 {
+            let change =
+                serde_json::from_value(json!({"workspace":WS,"key":key,"action":action})).unwrap();
+            let result = operations::change(&state, person, change).await.unwrap();
+            assert!(result.get("secret").is_none());
+            let calls = server.received_requests().await.unwrap();
+            assert_eq!(
+                calls.last().unwrap().headers["idempotency-key"],
+                key.to_string()
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn receiver_failures_are_distinct_and_never_forward_private_details() {
+    let server = MockServer::start().await;
+    let (state, auth) = fixture(&server.uri()).await;
+    for (status, key) in [
+        (403, "refused"),
+        (404, "missing"),
+        (409, "conflict"),
+        (412, "changed"),
+        (429, "busy"),
+        (503, "unavailable"),
+    ] {
+        server.reset().await;
+        Mock::given(path("/v1/me"))
+            .respond_with(|request: &wiremock::Request| {
+                ResponseTemplate::new(403)
+                    .set_body_string(request.headers["authorization"].to_str().unwrap())
+            })
+            .mount(&server)
+            .await;
+        if status != 403 {
+            server.reset().await;
+            Mock::given(path("/v1/me"))
+                .respond_with(ResponseTemplate::new(status).set_body_string("private details"))
+                .mount(&server)
+                .await;
+        }
+        let response = crate::handlers::assistant_workspaces::read(
+            axum::extract::State(state.clone()),
+            auth.clone(),
+            Ok(axum::extract::Query(
+                serde_json::from_value(json!({"view":"identity","workspace":WS})).unwrap(),
+            )),
+        )
+        .await;
+        assert_eq!(response.status().as_u16(), status);
+        assert_eq!(response.headers()["cache-control"], "no-store");
+        assert_eq!(body(response).await, json!({"error":key}));
+    }
+}
+
+#[tokio::test]
+async fn directory_uses_only_active_session_memberships_and_its_own_principal() {
+    use crate::{
+        models::{org_membership, service_account},
+        services::{guild, service_account_service},
+    };
+    let server = MockServer::start().await;
+    let (mut state, auth) = fixture(&server.uri()).await;
+    let who = auth.user_id.to_string();
+    let other = login(&state, false).await;
+    flag(&state, &other, true).await;
+    let (sa, _) = service_account_service::create_service_account(
+        &state.db,
+        "Directory",
+        None,
+        "openid",
+        &[],
+        None,
+        &who,
+    )
+    .await
+    .unwrap();
+    let mut config = guild::configured();
+    config.service_account_id = sa.client_id;
+    let hash = crate::crypto::token::hash_token(config.service_account_secret.expose());
+    state
+        .db
+        .collection::<bson::Document>(service_account::COLLECTION_NAME)
+        .update_one(
+            doc! {"_id":&sa.id},
+            doc! {"$set":{"client_secret_hash":hash}},
+        )
+        .await
+        .unwrap();
+    state.guild = Some(std::sync::Arc::new(config));
+
+    let mut live = String::new();
+    for (active, revoked) in [(true, false), (true, true), (false, false)] {
+        let id = Uuid::new_v4().to_string();
+        let mut org = test_user(&id, UserType::Org);
+        org.is_active = active;
+        state
+            .db
+            .collection(user::COLLECTION_NAME)
+            .insert_one(org)
+            .await
+            .unwrap();
+        state.db.collection(org_membership::COLLECTION_NAME).insert_one(doc!{
+            "_id":Uuid::new_v4().to_string(), "org_user_id":&id,"member_user_id":&who,"role":"admin",
+            "created_at":bson::DateTime::now(),"revoked_at":revoked.then(bson::DateTime::now)
+        }).await.unwrap();
+        if active && !revoked {
+            live = id;
+        }
+    }
+    let place = json!({"id":WS,"name":"Studio","state":"active","role":"viewer","entered":false,
+        "owner":{"type":"organization","id":live}});
+    for (user, ids, rows) in [
+        (who.clone(), json!([live]), json!([place])),
+        (other.user_id.to_string(), json!([]), json!([])),
+    ] {
+        let shutdown = state.shutdown.clone();
+        Mock::given(method("POST"))
+            .and(path("/v1/people/workspaces"))
+            .and(wiremock::matchers::body_json(
+                json!({"subject":user,"organization_ids":ids}),
+            ))
+            .respond_with(move |_: &wiremock::Request| {
+                // Drain while the second lookup is in flight. Its final live
+                // session check still runs and the admitted read can finish.
+                if ids == json!([]) {
+                    shutdown.begin_drain();
+                }
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"workspaces":rows,"can_create_for":ids}))
+            })
+            .mount(&server)
+            .await;
+    }
+    let mine = || serde_json::from_value(json!({"view":"mine"})).unwrap();
+    let person = Person::authenticated(&auth).unwrap();
+    flag(&state, &auth, false).await;
+    assert_eq!(
+        operations::read(&state, person, mine()).await,
+        Err(operations::Error::Refused)
+    );
+    assert!(server.received_requests().await.unwrap().is_empty());
+    flag(&state, &auth, true).await;
+    let page = operations::read(&state, person, mine()).await.unwrap();
+    assert_eq!(page["workspaces"], json!([place]));
+    assert_eq!(
+        page["can_create_for"],
+        json!([{"id":live,"name":"Test Org"}])
+    );
+    let empty = operations::read(&state, Person::authenticated(&other).unwrap(), mine())
+        .await
+        .unwrap();
+    assert_eq!(empty["workspaces"], json!([]));
+    assert!(state.shutdown.is_draining());
+    let requests = server.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 2);
+    for request in requests {
+        let token = request.headers["authorization"]
+            .to_str()
+            .unwrap()
+            .strip_prefix("Bearer ")
+            .unwrap();
+        let claims = jwt::verify_token(&state.jwt_keys, &state.config, token).unwrap();
+        assert_eq!(claims.sub, sa.id);
+        assert_eq!(claims.sa, Some(true));
+    }
+}
+
+#[tokio::test]
+async fn workspace_creation_and_settings_use_the_person_and_revision() {
+    let server = MockServer::start().await;
+    let (state, auth) = fixture(&server.uri()).await;
+    let person = Person::authenticated(&auth).unwrap();
+    let org = Uuid::new_v4();
+    for (workspace, kind, fields) in [
+        (None, "new_workspace", json!({"key_prefix":"TEAM"})),
+        (
+            None,
+            "new_workspace",
+            json!({"key_prefix":"TEAM","organization":org,"access":"members"}),
+        ),
+        (
+            Some(WS),
+            "settings",
+            json!({"revision":7,"access":"invite_only"}),
+        ),
+    ] {
+        server.reset().await;
+        let mut action = fields;
+        action["kind"] = json!(kind);
+        action["name"] = json!("Studio");
+        let url = workspace
+            .map(|id| format!("/v1/workspaces/{id}"))
+            .unwrap_or_else(|| "/v1/workspaces".into());
+        let (verb, status) = if workspace.is_some() {
+            ("PATCH", 200)
+        } else {
+            ("POST", 201)
+        };
+        Mock::given(method(verb))
+            .and(path(url))
+            .respond_with(ResponseTemplate::new(status).set_body_json(json!({"id":WS})))
+            .mount(&server)
+            .await;
+        let key = Uuid::new_v4();
+        let input =
+            serde_json::from_value(json!({"key":key,"workspace":workspace,"action":action}))
+                .unwrap();
+        operations::change(&state, person, input).await.unwrap();
+        let calls = server.received_requests().await.unwrap();
+        let call = &calls[0];
+        assert_eq!(call.headers["idempotency-key"], key.to_string());
+        assert!(is_profile(
+            &call.headers["authorization"].to_str().unwrap()[7..]
+        ));
+        let body: Value = call.body_json().unwrap();
+        if workspace.is_some() {
+            assert_eq!(call.headers["if-match"], r#""7""#);
+            assert_eq!(
+                body,
+                json!({"name":"Studio","organization_access":"invite_only"})
+            );
+        } else if action.get("organization").is_some() {
+            assert_eq!(body["organization_access"], "members");
+            assert_eq!(body["owner"], json!({"type":"organization","id":org}));
+        } else {
+            assert_eq!(body["owner"], json!({"type":"person","id":auth.user_id}));
+            assert!(body.get("organization_access").is_none());
+        }
+    }
+}
+
+#[tokio::test]
+async fn successful_echo_and_error_detail_never_reach_the_page_logs_or_audit() {
+    use futures::TryStreamExt;
+    #[derive(Clone, Default)]
+    struct Capture(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+    impl std::io::Write for Capture {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let server = MockServer::start().await;
+    let (state, auth) = fixture(&server.uri()).await;
+    let log = Capture::default();
+    let writer = log.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .without_time()
+        .with_ansi(false)
+        .with_env_filter("nyxid_server=trace,nyxid=trace,reqwest=debug")
+        .with_writer(move || writer.clone())
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+    let invitation_secret = "k".repeat(43);
+    for status in [200, 409] {
+        server.reset().await;
+        Mock::given(method("POST")).respond_with(
+            ResponseTemplate::new(status).set_body_json(json!({
+            "workspace_name": invitation_secret,"role":"member","expires_at":"2026-12-30T03:00:00Z",
+            "detail":invitation_secret
+        }))).mount(&server).await;
+        let response = crate::handlers::assistant_workspaces::change(
+            axum::extract::State(state.clone()),
+            auth.clone(),
+            Ok(axum::Json(request_change(
+                json!({"kind":"preview_invitation", "invitation":LINK,"token":invitation_secret}),
+                Uuid::new_v4(),
+            ))),
+        )
+        .await;
+        assert!(response.status().is_client_error() || response.status().is_server_error());
+        assert!(
+            !body(response)
+                .await
+                .to_string()
+                .contains(&invitation_secret)
+        );
+        server.reset().await;
+        Mock::given(path(format!("/v1/workspaces/{WS}")))
+            .respond_with(move |request: &wiremock::Request|{
+                let echo=request.headers["authorization"].to_str().unwrap();
+                ResponseTemplate::new(status).set_body_json(json!({
+                    "id":WS,"name":echo,"revision":1,"state":"active","owner":{"type":"person","id":"example"},
+                    "code":"already_answered","detail":echo
+                }))
+            }).mount(&server).await;
+        let response = crate::handlers::assistant_workspaces::read(
+            axum::extract::State(state.clone()),
+            auth.clone(),
+            Ok(axum::extract::Query(
+                serde_json::from_value(json!({"view":"workspace","workspace":WS})).unwrap(),
+            )),
+        )
+        .await;
+        assert_eq!(
+            body(response).await,
+            if status == 200 {
+                json!({"error":"unavailable"})
+            } else {
+                json!({"error":"already_answered"})
+            }
+        );
+        let calls = server.received_requests().await.unwrap();
+        let token = &calls[0].headers["authorization"].to_str().unwrap()[7..];
+        let audit: Vec<_> = state
+            .db
+            .collection::<bson::Document>(crate::models::audit_log::COLLECTION_NAME)
+            .find(doc! {})
+            .await
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        assert!(!String::from_utf8_lossy(&log.0.lock().unwrap()).contains(token));
+        assert!(audit.iter().all(|doc| !doc.to_string().contains(token)));
+        assert!(!String::from_utf8_lossy(&log.0.lock().unwrap()).contains(&invitation_secret));
+        assert!(
+            audit
+                .iter()
+                .all(|doc| !doc.to_string().contains(&invitation_secret))
+        );
+    }
+}
+
+const DEP: &str = "dep_00000000000000000000000000";
+const MEMBER: &str = "mem_00000000000000000000000000";
+const AGENT: &str = "agt_00000000000000000000000000";
+const LINK: &str = "inv_00000000000000000000000000";
+
+fn request_change(action: Value, key: Uuid) -> operations::Change {
+    serde_json::from_value(json!({"workspace":WS,"key":key,"action":action})).unwrap()
+}
+
+#[tokio::test]
+async fn reads_a_routing_answer_naming_a_department() {
+    let server = MockServer::start().await;
+    let (state, auth) = fixture(&server.uri()).await;
+    let person = Person::authenticated(&auth).unwrap();
+    let agent = json!({"type":"agent","id":AGENT});
+    let assignee = json!({"type":"department","id":DEP});
+    Mock::given(method("GET"))
+        .and(path(format!("/v1/workspaces/{WS}/asks")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"items":[{
+            "id":ASK, "from":agent, "to":agent, "state":"answered",
+            "body":{"kind":"routing"}, "answer":{"kind":"routing","assignee":assignee}
+        }]})))
+        .mount(&server)
+        .await;
+    let read =
+        serde_json::from_value(json!({"view":"questions","workspace":WS,"item":ITEM})).unwrap();
+    let result = operations::read(&state, person, read).await.unwrap();
+    assert_eq!(result["items"][0]["answer"]["assignee"], assignee);
+    state.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn planning_and_ask_answers_use_the_person_and_exact_wire_shape() {
+    let server = MockServer::start().await;
+    let (state, auth) = fixture(&server.uri()).await;
+    let person = Person::authenticated(&auth).unwrap();
+    let agent = json!({"type":"agent","id":AGENT});
+    let department = json!({"type":"department","id":DEP});
+    let answer = format!("asks/{ASK}/answer");
+    for (action, suffix, expected) in [
+        (
+            json!({"kind":"assign","item":ITEM,"assignee":DEP}),
+            format!("work-items/{ITEM}/assign"),
+            json!({"assignee":department,"note":""}),
+        ),
+        (
+            json!({"kind":"decide","ask":ASK,"choice":"reassign","assignee":DEP}),
+            answer.clone(),
+            json!({"answer":{"kind":"decision","choice":"reassign","assignee":department,"note":""}}),
+        ),
+        (
+            json!({"kind":"assign","item":ITEM,"assignee":AGENT}),
+            format!("work-items/{ITEM}/assign"),
+            json!({"assignee":agent,"note":""}),
+        ),
+        (
+            json!({"kind":"start","item":ITEM}),
+            format!("work-items/{ITEM}/start"),
+            Value::Null,
+        ),
+        (
+            json!({"kind":"route","ask":ASK,"assignee":AGENT}),
+            answer.clone(),
+            json!({"answer":{"kind":"routing","assignee":agent,"note":""}}),
+        ),
+        (
+            json!({"kind":"decide","ask":ASK,"choice":"continue"}),
+            answer.clone(),
+            json!({"answer":{"kind":"decision","choice":"continue","note":""}}),
+        ),
+        (
+            json!({"kind":"decide","ask":ASK,"choice":"reassign","assignee":AGENT}),
+            answer,
+            json!({"answer":{"kind":"decision","choice":"reassign","assignee":agent,"note":""}}),
+        ),
+    ] {
+        server.reset().await;
+        Mock::given(method("POST"))
+            .and(path(format!("/v1/workspaces/{WS}/{suffix}")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"private":"ignored"})))
+            .mount(&server)
+            .await;
+        let key = Uuid::new_v4();
+        let response = operations::change(&state, person, request_change(action, key))
+            .await
+            .unwrap();
+        assert_eq!(response, json!({"ok":true}));
+        let requests = server.received_requests().await.unwrap();
+        let sent = &requests[0];
+        assert_eq!(sent.headers["idempotency-key"], key.to_string());
+        assert!(is_profile(
+            &sent.headers["authorization"].to_str().unwrap()[7..]
+        ));
+        if expected.is_null() {
+            assert!(sent.body.is_empty());
+        } else {
+            assert_eq!(sent.body_json::<Value>().unwrap(), expected);
+        }
+    }
+    server.reset().await;
+    for action in [
+        json!({"kind":"decide","ask":ASK,"choice":"reassign"}),
+        json!({"kind":"decide","ask":ASK,"choice":"cancel","assignee":AGENT}),
+        json!({"kind":"decide","ask":ASK,"choice":"bad"}),
+    ] {
+        assert_eq!(
+            operations::change(&state, person, request_change(action, Uuid::new_v4())).await,
+            Err(operations::Error::Invalid)
+        );
+    }
+    assert!(server.received_requests().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn invitation_lifecycle_keeps_secrets_out_of_paths_and_projects_only_public_fields() {
+    let server = MockServer::start().await;
+    let (state, auth) = fixture(&server.uri()).await;
+    let person = Person::authenticated(&auth).unwrap();
+    let url = format!("/v1/workspaces/{WS}/invitations");
+    let token = "m".repeat(43);
+    let expires = "2026-12-30T03:00:00Z";
+    let link = json!({"id":LINK, "role":"member", "expires_at":expires});
+    let mut raw = link.clone();
+    raw["extra"] = json!(token);
+    let preview =
+        json!({"workspace_name":"North","role":"member","expires_at":expires,"current_role":null});
+    let key = Uuid::new_v4();
+    for (verb, suffix, status, result) in [
+        (
+            "POST",
+            "".into(),
+            201,
+            json!({"invitation":raw,"token":token}),
+        ),
+        ("GET", "".into(), 200, json!({"items":[raw]})),
+        ("POST", format!("/{LINK}/preview"), 200, preview.clone()),
+        (
+            "POST",
+            format!("/{LINK}/accept"),
+            200,
+            json!({"secret":token}),
+        ),
+        ("DELETE", format!("/{LINK}"), 204, Value::Null),
+    ] {
+        let response = ResponseTemplate::new(status);
+        Mock::given(method(verb))
+            .and(path(format!("{url}{suffix}")))
+            .respond_with(if status == 204 {
+                response
+            } else {
+                response.set_body_json(result)
+            })
+            .mount(&server)
+            .await;
+    }
+    let response = crate::handlers::assistant_workspaces::change(
+        axum::extract::State(state.clone()),
+        auth.clone(),
+        Ok(axum::Json(request_change(
+            json!({"kind":"create_invitation","role":"member"}),
+            key,
+        ))),
+    )
+    .await;
+    assert_eq!(response.headers()["cache-control"], "no-store");
+    let created = body(response).await;
+    assert_eq!(created["invitation"], link);
+    assert!(created["token"] == token);
+    let list = serde_json::from_value(json!({"workspace":WS,"view":"invitations"})).unwrap();
+    let page = operations::read(&state, person, list).await.unwrap();
+    assert_eq!(page["items"], json!([link]));
+    for (action, expected) in [
+        (
+            json!({"kind":"preview_invitation","invitation":LINK,"token":token}),
+            preview,
+        ),
+        (
+            json!({"kind":"accept_invitation","invitation":LINK,"token":token}),
+            json!({"ok":true}),
+        ),
+        (
+            json!({"kind":"revoke_invitation","invitation":LINK}),
+            json!({"ok":true}),
+        ),
+    ] {
+        let result = operations::change(&state, person, request_change(action, key))
+            .await
+            .unwrap();
+        assert_eq!(result, expected);
+    }
+    let requests = server.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 5);
+    for (n, req) in requests.iter().enumerate() {
+        assert!(!req.url.as_str().contains(&token));
+        assert!(is_profile(
+            &req.headers["authorization"].to_str().unwrap()[7..]
+        ));
+        assert_eq!(
+            req.headers.contains_key("idempotency-key"),
+            matches!(n, 0 | 3)
+        );
+        if matches!(n, 2 | 3) {
+            assert!(req.body_json::<Value>().unwrap() == json!({"token":token}));
+        }
+    }
+    for id in ["inv_bad", "inv_../other", "inv_%2f", WS] {
+        assert!(serde_json::from_value::<operations::Change>(json!({"workspace":WS,"key":key,"action":{"kind":"revoke_invitation","invitation":id}})).is_err());
+    }
+    for action in [
+        json!({"kind":"create_invitation","role":"owner"}),
+        json!({"kind":"accept_invitation","token":"bad","invitation":LINK}),
+    ] {
+        assert_eq!(
+            operations::change(&state, person, request_change(action, key)).await,
+            Err(operations::Error::Invalid)
+        );
+    }
+    flag(&state, &auth, false).await;
+    assert_eq!(
+        operations::change(
+            &state,
+            person,
+            request_change(
+                json!({"kind":"accept_invitation","token":token,"invitation":LINK}),
+                key
+            )
+        )
+        .await,
+        Err(operations::Error::Refused)
+    );
+    assert_eq!(server.received_requests().await.unwrap().len(), 5);
+}
+
+#[tokio::test]
+async fn planning_facts_are_loaded_from_the_item_not_from_user_input_or_extra_fields() {
+    const PARENT: &str = "wrk_00000000000000000000000001";
+    let server = MockServer::start().await;
+    let (state, auth) = fixture(&server.uri()).await;
+    let person = Person::authenticated(&auth).unwrap();
+    let read =
+        || serde_json::from_value(json!({"workspace":WS,"view":"item","item":ITEM})).unwrap();
+    let leader = json!({"type":"member","id":MEMBER});
+    for (status, open) in [("completed", false), ("working", true)] {
+        server.reset().await;
+        for (suffix, body) in [
+            (
+                format!("work-items/{ITEM}"),
+                json!({"id":ITEM,"key":"EX-4","title":"Work","goal":"Goal","status":"failed",
+                "originator":MEMBER,"department_id":DEP,"parent_id":PARENT,"holds":[],"blocked_by":[],"acceptance_criteria":[],
+                "parent_open":!open,"leader":null}),
+            ),
+            (
+                format!("departments/{DEP}"),
+                json!({"leader":leader,"state":"active","instructions":"private"}),
+            ),
+            (
+                format!("work-items/{PARENT}"),
+                json!({"status":status,"goal":"private"}),
+            ),
+        ] {
+            Mock::given(method("GET"))
+                .and(path(format!("/v1/workspaces/{WS}/{suffix}")))
+                .respond_with(ResponseTemplate::new(200).set_body_json(body))
+                .mount(&server)
+                .await;
+        }
+        let result = operations::read(&state, person, read()).await.unwrap();
+        assert_eq!(result["leader"], leader);
+        assert_eq!(result["parent_open"], open);
+        assert!(!result.to_string().contains("private"));
+    }
+}
+
+#[tokio::test]
+async fn connecting_requires_worker_support_and_never_edits_a_listed_runtime() {
+    use crate::services::{guild, security_readiness_service as readiness};
+    use operations::Error;
+    let server = MockServer::start().await;
+    let (mut state, auth) = fixture(&server.uri()).await;
+    let person = Person::authenticated(&auth).unwrap();
+    let config = guild::configured();
+    let runtime = config.runtime_id.clone();
+    state.guild = Some(std::sync::Arc::new(config));
+    let connect = || request_change(json!({"kind":"connect_nyxid"}), Uuid::new_v4());
+    assert!(serde_json::from_value::<operations::Change>(json!({
+        "workspace":WS,"key":Uuid::new_v4(),"action":{"kind":"connect_nyxid","scopes":["workspace_read"]}
+    })).is_err());
+    let response = crate::handlers::assistant_workspaces::change(
+        axum::extract::State(state.clone()),
+        auth.clone(),
+        Ok(axum::Json(connect())),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    assert_eq!(body(response).await, json!({"error":"agents_disabled"}));
+    assert!(server.received_requests().await.unwrap().is_empty());
+    let user = auth.user_id.to_string();
+    readiness::ready_test_replica(&state.db).await;
+    for key in [
+        flags::NYXAGENT_ENGINE_FLAG_KEY,
+        flags::ASSISTANT_GUILD_FLAG_KEY,
+    ] {
+        flags::set_platform_override(
+            &state.db,
+            key,
+            &flags::FlagTarget::User(user.clone()),
+            true,
+            &user,
+        )
+        .await
+        .unwrap();
+    }
+    let root = format!("/v1/workspaces/{WS}");
+    let scopes = json!(["agents_manage", "work_perform", "work_create"]);
+    let connection = json!({"runtime_id":runtime,"delivery_state":"healthy","scopes":scopes});
+    for exists in [true, false] {
+        server.reset().await;
+        Mock::given(method("GET"))
+            .and(path(root.clone()))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "id":WS,"name":"Team","owner":{"type":"person","id":user},
+                "state":"active","revision":1,"spend_unit":"credit"
+            })))
+            .mount(&server)
+            .await;
+        let items = if exists {
+            vec![connection.clone()]
+        } else {
+            vec![]
+        };
+        Mock::given(method("GET"))
+            .and(path(format!("{root}/runtimes")))
+            .respond_with(move |request: &wiremock::Request| {
+                let body = if request
+                    .url
+                    .query_pairs()
+                    .any(|(k, v)| k == "cursor" && v == "after")
+                {
+                    json!({"items":items})
+                } else {
+                    json!({"items":[],"next_cursor":"after"})
+                };
+                ResponseTemplate::new(200).set_body_json(body)
+            })
+            .mount(&server)
+            .await;
+        Mock::given(method("PUT"))
+            .and(path(format!("{root}/runtimes/{runtime}")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(&connection))
+            .mount(&server)
+            .await;
+        let result = operations::change(&state, person, connect()).await;
+        let requests = server.received_requests().await.unwrap();
+        if exists {
+            assert_eq!(result, Err(Error::Conflict));
+            assert_eq!(requests.len(), 3);
+        } else {
+            assert_eq!(result, Ok(json!({"ok":true})));
+            assert_eq!(requests.len(), 4);
+            assert_eq!(
+                requests[3].body_json::<Value>().unwrap(),
+                json!({"scopes":scopes})
+            );
+            assert!(!requests[3].headers.contains_key("idempotency-key"));
+        }
+        assert!(
+            requests
+                .iter()
+                .all(|r| is_profile(&r.headers["authorization"].to_str().unwrap()[7..]))
+        );
+    }
+    readiness::stop_test_replica(&state.db).await;
+}
+
+#[tokio::test]
+async fn resume_requires_the_exact_interrupted_assignment_and_uses_the_person() {
+    let server = MockServer::start().await;
+    let (state, auth) = fixture(&server.uri()).await;
+    let person = Person::authenticated(&auth).unwrap();
+    let item = format!("/v1/workspaces/{WS}/work-items/{ITEM}");
+    let run = "run_00000000000000000000000001";
+    let different = "run_00000000000000000000000002";
+    let key = Uuid::new_v4();
+    Mock::given(method("GET"))
+        .and(path(&item))
+        .respond_with(ResponseTemplate::new(200).set_body_json(
+            json!({"id":ITEM,"key":"P-1","title":"Test","goal":"Test","status":"waiting","originator":"mem_00000000000000000000000000",
+            "waiting_for":{"type":"authorization","reason":"Check what happened"},
+            "holds":[],"blocked_by":[],"acceptance_criteria":[],"fence":7,"resume_run":different}),
+        ))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path(format!("{item}/resume")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"id":ITEM})))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let query =
+        || serde_json::from_value(json!({"view":"item","workspace":WS,"item":ITEM})).unwrap();
+    let request = |id: &str| {
+        serde_json::from_value(
+            json!({"workspace":WS,"key":key,"action":{"kind":"resume","item":ITEM,"run":id}}),
+        )
+        .unwrap()
+    };
+    let first = operations::read(&state, person, query()).await.unwrap();
+    assert!(first.get("resume_run").is_none() && first.get("fence").is_none());
+    assert!(matches!(
+        operations::change(&state, person, request(run)).await,
+        Err(operations::Error::Changed)
+    ));
+    state
+        .db
+        .collection::<bson::Document>(crate::models::guild_run::COLLECTION_NAME)
+        .insert_one(doc! {
+        "workspace_id":WS,"item":ITEM,"fence":7_i64,"run_id":run,"restart_pause":true})
+        .await
+        .unwrap();
+    let next = operations::read(&state, person, query()).await.unwrap();
+    assert_eq!(next["resume_run"], run);
+    assert!(matches!(
+        operations::change(&state, person, request(different)).await,
+        Err(operations::Error::Changed)
+    ));
+    operations::change(&state, person, request(run))
+        .await
+        .unwrap();
+    let calls = server.received_requests().await.unwrap();
+    let sent = calls.last().unwrap();
+    assert_eq!(sent.headers["idempotency-key"], key.to_string());
+    assert!(!sent.headers.contains_key("acting-as"));
+    assert!(sent.headers.contains_key("authorization"));
+    assert_eq!(
+        sent.body_json::<Value>().unwrap(),
+        json!({"run_id":run,"note":""})
+    );
+    state.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn departments_page_is_bounded_and_only_projects_team_facts() {
+    let server = MockServer::start().await;
+    let (state, auth) = fixture(&format!("{}/api/", server.uri())).await;
+    let person = Person::authenticated(&auth).unwrap();
+    let fields = json!({
+        "id":DEP,"name":"Editorial","description":"<b>Copy</b>","revision":4,
+        "leader":{"type":"member","id":MEMBER},"members":[{"type":"agent","id":AGENT}],
+        "routing":"leader","state":"active"
+    });
+    let mut row = fields.clone();
+    row["instructions"] = json!("private");
+    row["extensions"] = json!({"private":true});
+    let cursor = "?//example.test/%2F&limit=200";
+    let read = || {
+        serde_json::from_value(json!({"workspace":WS,"view":"departments","cursor":cursor}))
+            .unwrap()
+    };
+    for (count, status) in [(1, 200), (31, 200), (1, 403)] {
+        server.reset().await;
+        Mock::given(method("GET"))
+            .and(path(format!("/api/v1/workspaces/{WS}/departments")))
+            .and(wiremock::matchers::query_param("cursor", cursor))
+            .and(wiremock::matchers::query_param("limit", "30"))
+            .respond_with(
+                ResponseTemplate::new(status)
+                    .set_body_json(json!({"items":vec![row.clone(); count],"next_cursor":"next"})),
+            )
+            .mount(&server)
+            .await;
+        let result = operations::read(&state, person, read()).await;
+        if status == 403 {
+            assert_eq!(result, Err(operations::Error::Refused));
+        } else if count > 30 {
+            assert_eq!(result, Err(operations::Error::Unavailable));
+        } else {
+            assert_eq!(
+                result.unwrap(),
+                json!({"items":[fields],"next_cursor":"next"})
+            );
+        }
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 1);
+        assert!(is_profile(
+            &requests[0].headers["authorization"].to_str().unwrap()[7..]
+        ));
+    }
+}
+
+#[tokio::test]
+async fn historical_names_include_access_state_without_subjects_or_roles() {
+    let server = MockServer::start().await;
+    let (state, auth) = fixture(&server.uri()).await;
+    let person = Person::authenticated(&auth).unwrap();
+    Mock::given(path(format!("/v1/workspaces/{WS}/members")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"items":[
+          {"id":MEMBER,"display_name":"Taylor","active":false,"role":"admin","subject":"private"}
+        ]})))
+        .mount(&server)
+        .await;
+    let members = serde_json::from_value(json!({"workspace":WS,"view":"members"})).unwrap();
+    assert_eq!(
+        operations::read(&state, person, members).await.unwrap(),
+        json!({"items":[{"id":MEMBER,"display_name":"Taylor","active":false}]})
+    );
+}
+
+#[tokio::test]
+async fn department_changes_keep_the_original_revision_and_the_person_on_retries() {
+    let server = MockServer::start().await;
+    let (state, auth) = fixture(&server.uri()).await;
+    let person = Person::authenticated(&auth).unwrap();
+    let other = "agt_00000000000000000000000001";
+    let fields = json!({"name":"Editorial","description":"Copy","leader":AGENT,
+          "members":[other],"routing":"open"});
+    let mut update = fields.clone();
+    update["leader"] = json!({"type":"agent","id":AGENT});
+    update["members"] = json!([{"type":"agent","id":other}]);
+    let mut create = update.clone();
+    create["instructions"] = json!("");
+    create["limits"] = json!({});
+    create["extensions"] = json!({});
+    let path_base = format!("/v1/workspaces/{WS}/departments");
+    let single = format!("{path_base}/{DEP}");
+    for (action, endpoint, expected, status) in [
+        (
+            json!({"kind":"create_department","fields":fields}),
+            path_base.as_str(),
+            create,
+            201,
+        ),
+        (
+            json!({"kind":"edit_department","department":DEP,"revision":7,"fields":fields}),
+            single.as_str(),
+            update.clone(),
+            200,
+        ),
+        (
+            json!({"kind":"edit_department","department":DEP,"revision":7,"fields":{"description":""}}),
+            single.as_str(),
+            json!({"description":""}),
+            200,
+        ),
+        (
+            json!({"kind":"archive_department","department":DEP,"revision":7}),
+            single.as_str(),
+            json!({"state":"archived"}),
+            200,
+        ),
+        (
+            json!({"kind":"archive_department","department":DEP,"revision":7}),
+            single.as_str(),
+            json!({"state":"archived"}),
+            412,
+        ),
+        (
+            json!({"kind":"edit_department","department":DEP,"revision":7,"fields":fields}),
+            single.as_str(),
+            update.clone(),
+            412,
+        ),
+    ] {
+        server.reset().await;
+        let key = Uuid::new_v4();
+        Mock::given(method(if status == 201 { "POST" } else { "PATCH" }))
+            .and(path(endpoint))
+            .respond_with(
+                ResponseTemplate::new(status)
+                    .set_body_json(json!({"id":DEP,"instructions":"private"})),
+            )
+            .mount(&server)
+            .await;
+        for _ in 0..2 {
+            let response = crate::handlers::assistant_workspaces::change(
+                axum::extract::State(state.clone()),
+                auth.clone(),
+                Ok(axum::Json(request_change(action.clone(), key))),
+            )
+            .await;
+            if status == 412 {
+                assert_eq!(response.status(), StatusCode::PRECONDITION_FAILED);
+                assert_eq!(body(response).await, json!({"error":"changed"}));
+            } else {
+                assert_eq!(body(response).await, json!({"ok":true}));
+            }
+        }
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 2);
+        for sent in requests {
+            assert_eq!(sent.headers["idempotency-key"], key.to_string());
+            assert!(is_profile(
+                &sent.headers["authorization"].to_str().unwrap()[7..]
+            ));
+            assert_eq!(
+                sent.headers.get("if-match").map(|x| x.to_str().unwrap()),
+                (status != 201).then_some("\"7\"")
+            );
+            assert_eq!(sent.body_json::<Value>().unwrap(), expected);
+        }
+    }
+    server.reset().await;
+    Mock::given(method("POST"))
+        .and(path(format!("/v1/workspaces/{WS}/work-items")))
+        .respond_with(ResponseTemplate::new(201).set_body_json(json!({"id":ITEM})))
+        .mount(&server)
+        .await;
+    let action = json!({"kind":"create","title":"Copy","goal":"Publish","assignee":DEP});
+    operations::change(&state, person, request_change(action, Uuid::new_v4()))
+        .await
+        .unwrap();
+    let sent = server.received_requests().await.unwrap();
+    assert_eq!(
+        sent[0].body_json::<Value>().unwrap()["assignee"],
+        json!({"type":"department","id":DEP})
+    );
+}
+
+#[tokio::test]
+async fn invalid_department_fields_ids_and_routing_targets_never_reach_the_receiver() {
+    let server = MockServer::start().await;
+    let (state, auth) = fixture(&server.uri()).await;
+    let person = Person::authenticated(&auth).unwrap();
+    for action in [
+        json!({"kind":"archive_department","department":format!("{DEP}/../x"),"revision":1}),
+        json!({"kind":"archive_department","department":AGENT,"revision":1}),
+        json!({"kind":"archive_department","department":DEP}),
+        json!({"kind":"archive_department","department":DEP,"revision":1,"state":"active"}),
+        json!({"kind":"route","ask":ASK,"assignee":MEMBER}),
+        json!({"kind":"assign","item":ITEM,"assignee":MEMBER}),
+        json!({"kind":"decide","ask":ASK,"choice":"reassign","assignee":MEMBER}),
+        json!({"kind":"create","title":"Title","goal":"Goal","assignee":MEMBER}),
+        json!({"kind":"create_department","fields":{"name":"Design","leader":MEMBER,"routing":"open"}}),
+        json!({"kind":"create_department","fields":{"name":"Design","leader":AGENT,"members":[MEMBER],"routing":"leader"}}),
+        json!({"kind":"edit_department","department":DEP,"revision":1,"fields":{"leader":MEMBER}}),
+        json!({"kind":"edit_department","department":DEP,"revision":1,"fields":{"members":[MEMBER]}}),
+        json!({"kind":"route","ask":ASK,"assignee":DEP}),
+        json!({"kind":"assign","item":ITEM,"assignee":format!("{DEP}?x")}),
+        json!({"kind":"edit_department","department":DEP,"revision":1,"fields":{"instructions":"no"}}),
+        json!({"kind":"edit_department","department":DEP,"revision":1,"fields":{"leader":{"type":"member","id":AGENT}}}),
+    ] {
+        assert!(
+            serde_json::from_value::<operations::Change>(
+                json!({"workspace":WS,"key":Uuid::new_v4(),"action":action})
+            )
+            .is_err()
+        );
+    }
+    for fields in [
+        json!({}),
+        json!({"name":"  "}),
+        json!({"name":"文".repeat(101)}),
+        json!({"description":"x".repeat(2001)}),
+        json!({"routing":"future"}),
+        json!({"members":vec![AGENT;201]}),
+    ] {
+        let action =
+            json!({"kind":"edit_department","department":DEP,"revision":1,"fields":fields});
+        assert_eq!(
+            operations::change(&state, person, request_change(action, Uuid::new_v4())).await,
+            Err(operations::Error::Invalid)
+        );
+    }
+    for revision in [0_u64, 9_007_199_254_740_992] {
+        let action = json!({"kind":"archive_department","department":DEP,"revision":revision});
+        assert_eq!(
+            operations::change(&state, person, request_change(action, Uuid::new_v4())).await,
+            Err(operations::Error::Invalid)
+        );
+    }
+    assert!(server.received_requests().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn team_page_only_links_live_owned_agents_on_the_configured_runtime() {
+    use crate::models::{assistant_agent, guild_share};
+    use bson::{Document, doc};
+    let server = MockServer::start().await;
+    let (mut state, auth) = fixture(&format!("{}/api", server.uri())).await;
+    let config = crate::services::guild::configured();
+    let runtime = config.runtime_id.clone();
+    state.guild = Some(std::sync::Arc::new(config));
+    let person = Person::authenticated(&auth).unwrap();
+    let owner = person.user.to_string();
+    let mut agents = vec![];
+    for n in 0..6 {
+        let remote = format!("agt_{n:026}");
+        let local = Uuid::new_v4().to_string();
+        state
+            .db
+            .collection::<Document>(assistant_agent::COLLECTION_NAME)
+            .insert_one(doc! {"_id":&local,"user_id":if n==2{"other"}else{&owner},
+            "kind":if n==0{"nyxbot"}else{"specialist"},
+            "destroyed_at":if n==3{Some(bson::DateTime::now())}else{None}})
+            .await
+            .unwrap();
+        state
+            .db
+            .collection::<Document>(guild_share::COLLECTION_NAME)
+            .insert_one(
+                doc! {"agent_id":&local,"remote_id":&remote,"user_id":&owner,"desired":true,
+                "workspace_id":WS,"runtime_id":&runtime},
+            )
+            .await
+            .unwrap();
+        agents.push(json!({"id":remote,"revision":1,"name":"Writer",
+          "runtime_id":if n==4{"rtm_00000000000000000000000000"}else{&runtime},
+          "runtime_name":"private","external_id":if n==5{"mismatch"}else{&local},
+          "capabilities":[],"state":"active","enabled":true,"connected":true,"department_ids":[DEP],
+          "department_count":1,"active_runs":1,"max_concurrent_runs":2,
+          "works_on":[{"work_item_id":ITEM,"root_id":ITEM,"run_id":"run_00000000000000000000000000","key":"T-1","title":"Plan"}]}));
+    }
+    let team = json!({"departments":[{"id":DEP,"name":"Studio","leader":AGENT,"revision":1,"person":false,
+        "member_count":6,"max_concurrent_runs":6}],"agents":agents,"coordinator":AGENT,"partial":true,
+        "next_cursor":"more","as_of":"0000000000000000001"});
+    Mock::given(path(format!("/api/v1/workspaces/{WS}/team")))
+        .and(wiremock::matchers::query_param("limit", "30"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(team))
+        .mount(&server)
+        .await;
+    let read = || serde_json::from_value(json!({"view":"team","workspace":WS})).unwrap();
+    flag(&state, &auth, false).await;
+    assert_eq!(
+        operations::read(&state, person, read()).await,
+        Err(operations::Error::Refused)
+    );
+    flag(&state, &auth, true).await;
+    let result = operations::read(&state, person, read()).await.unwrap();
+    assert_eq!(result["coordinator"], AGENT);
+    assert_eq!(result["partial"], true);
+    assert_eq!(result["next_cursor"], "more");
+    assert_eq!(result["agents"][0]["chat"]["kind"], "nyxbot");
+    assert_eq!(
+        result["agents"][1]["chat"]["agent"],
+        agents[1]["external_id"]
+    );
+    for (i, a) in agents.iter().enumerate().skip(2) {
+        assert!(result["agents"][i]["chat"].is_null());
+        assert!(
+            !result
+                .to_string()
+                .contains(a["external_id"].as_str().unwrap())
+        );
+    }
+    for secret in ["private", "run_id", "external_id", "runtime_id"] {
+        assert!(!result.to_string().contains(secret));
+    }
+    assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    state.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn work_tree_accepts_a_child_and_keeps_hidden_blockers_and_omissions_explicit() {
+    let server = MockServer::start().await;
+    let (state, auth) = fixture(&server.uri()).await;
+    let person = Person::authenticated(&auth).unwrap();
+    let root = format!("wrk_{:026}", 1);
+    let blocker = format!("wrk_{:026}", 2);
+    let now = "2026-12-24T00:00:00Z";
+    let tree = json!({"root_id":root,"left_out":1,"partial":false,"next_cursor":"next","as_of":"0000000000000000003",
+      "items":[{"id":ITEM,"parent_id":root,"key":"T-2","revision":2,"title":"Plan","status":"waiting",
+      "goal":"private","holds":[],"assignee":{"type":"agent","id":AGENT},"department_id":DEP,"blocked_by":[blocker],
+      "asks":[{"id":ASK,"kind":"decision","to":{"type":"member","id":MEMBER},"detail":"private"}],
+      "created_at":now,"updated_at":now,"handoffs":2}],
+      "outside":[{"id":blocker}],"agents":[{"id":AGENT,"name":"Writer","runtime_id":"rtm_00000000000000000000000000","external_id":"private","state":"active"}]});
+    Mock::given(path(format!("/v1/workspaces/{WS}/work-items/{ITEM}/tree")))
+        .and(wiremock::matchers::query_param("cursor", "a+b"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(tree))
+        .mount(&server)
+        .await;
+    let read = serde_json::from_value(
+        json!({"view":"work_tree","workspace":WS,"item":ITEM,"cursor":"a+b"}),
+    )
+    .unwrap();
+    let result = operations::read(&state, person, read).await.unwrap();
+    assert_eq!(result["root_id"], root);
+    assert_eq!(result["items"][0]["asks"][0]["to"]["id"], MEMBER);
+    assert_eq!(result["items"][0]["handoffs"], 2);
+    assert!(result["outside"][0]["title"].is_null());
+    assert_eq!(result["left_out"], 1);
+    assert!(!result.to_string().contains("private"));
+    assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    state.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn map_rejects_invalid_targets_oversize_and_looping_pages_and_projects_open_waits() {
+    let server = MockServer::start().await;
+    let (state, auth) = fixture(&server.uri()).await;
+    let person = Person::authenticated(&auth).unwrap();
+    for fields in [
+        json!({"view":"work_tree","workspace":WS}),
+        json!({"view":"team","workspace":WS,"item":ITEM}),
+        json!({"view":"waits","workspace":WS,"item":ITEM}),
+    ] {
+        assert_eq!(
+            operations::read(&state, person, serde_json::from_value(fields).unwrap()).await,
+            Err(operations::Error::Invalid)
+        );
+    }
+    assert!(
+        serde_json::from_value::<operations::Read>(
+            json!({"view":"work_tree","workspace":WS,"item":"../work"})
+        )
+        .is_err()
+    );
+    assert!(server.received_requests().await.unwrap().is_empty());
+    let ask = json!({"work_item_id":ITEM,"state":"open","to":{"type":"member","id":MEMBER},"body":{"kind":"decision","detail":"private"}});
+    for (n, rows) in [vec![ask.clone(); 31], vec![], vec![ask]]
+        .into_iter()
+        .enumerate()
+    {
+        Mock::given(path(format!("/v1/workspaces/{WS}/asks")))
+            .and(wiremock::matchers::query_param("state", "open"))
+            .and(wiremock::matchers::query_param("cursor", n.to_string()))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(json!({"items":rows,"next_cursor":"1"})),
+            )
+            .mount(&server)
+            .await;
+        let read =
+            serde_json::from_value(json!({"view":"waits","workspace":WS,"cursor":n.to_string()}))
+                .unwrap();
+        let result = operations::read(&state, person, read).await;
+        if n == 2 {
+            let result = result.unwrap();
+            assert_eq!(result["items"][0]["item"], ITEM);
+            assert!(!result.to_string().contains("private"));
+        } else {
+            assert_eq!(result, Err(operations::Error::Unavailable));
+        }
+    }
+    state.db.drop().await.unwrap();
+}

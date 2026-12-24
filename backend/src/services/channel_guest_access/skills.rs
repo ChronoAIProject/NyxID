@@ -981,6 +981,7 @@ impl Permit {
 
     // Bind the publisher-visible capability to this credential record without exposing its ID.
     fn credential_fingerprint(&self, state: &crate::AppState) -> String {
+        use crate::crypto::hmac_keys::HmacKeyInit;
         use hmac::{Hmac, Mac};
 
         let mut mac = Hmac::<Sha256>::new_from_slice(state.audit_chain_hmac_key.as_slice())

@@ -9,6 +9,7 @@ const UNREACHABLE_TARGET_MARKERS: &[&str] = &[
 use crate::services::channel_media_service as media;
 use crate::services::channel_platform::{FetchedMedia, MediaCapabilities, MediaKind};
 
+use crate::crypto::hmac_keys::HmacKeyInit;
 use axum::http::{HeaderMap, StatusCode};
 use hmac::{Hmac, Mac};
 use serde_json::{Value, json};

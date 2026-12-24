@@ -1206,8 +1206,8 @@ fn cli_guidance_reaches_both_roles_and_confines_cli_to_cma_sandboxes() {
             row.guest_turn = guest_turn;
             let prompt = base_prompt(&row, None);
             for guidance in [
-                "Avoid CLI commands",
-                "If a CLI is absolutely necessary",
+                "Prefer NyxID tools and service operations",
+                "Never bypass a denial",
                 "CMA (slug cma) sandbox command tool",
                 "only when the owner names that machine",
                 "Guests retain their existing tool limits",
@@ -7176,6 +7176,7 @@ async fn platform_thread_requires_live_turn_with_ordinary_rollout_disabled() {
     let db = connect_transaction_test_database("nyxa_platform_gate_off").await;
     let owner = Uuid::new_v4().to_string();
     let mut fence = AssistantTurnFence {
+        guild: None,
         channel_adapter_origin: None,
         invocation_id: None,
         invocation_controlled: false,
@@ -9235,6 +9236,45 @@ fn channel_model_first_output_excludes_keepalives_and_reports_once() {
 }
 
 #[test]
+fn model_first_text_excludes_tools_reasoning_and_blank_deltas() {
+    use crate::services::assistant_model_observer::{Protocol, StreamObserver};
+    for (protocol, output, text) in [
+        (
+            Protocol::Responses,
+            r#"{"type":"response.reasoning_summary_text.delta","delta":"thinking"}"#,
+            r#"{"type":"response.output_text.delta","delta":"42"}"#,
+        ),
+        (
+            Protocol::ChatCompletions,
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0}]}}]}"#,
+            r#"{"choices":[{"delta":{"content":"42"}}]}"#,
+        ),
+        (
+            Protocol::Anthropic,
+            r#"{"type":"content_block_delta","delta":{"thinking":"thinking"}}"#,
+            r#"{"type":"content_block_delta","delta":{"text":"42"}}"#,
+        ),
+    ] {
+        let mut observer = StreamObserver::new(protocol);
+        observer.event(None, output);
+        assert!(observer.take_first_output());
+        observer.event(None, &text.replace("42", "   "));
+        assert!(!observer.has_text());
+        for byte in format!("data: {text}\n\n").bytes() {
+            observer.push_byte(byte);
+        }
+        assert!(observer.has_text());
+        assert!(!observer.take_first_output());
+        for failure in ["invalid", r#"{"type":"error"}"#] {
+            let mut failed = StreamObserver::new(protocol);
+            failed.event(None, failure);
+            failed.event(None, text);
+            assert!(!failed.has_text());
+        }
+    }
+}
+
+#[test]
 fn response_notices_accept_only_the_bounded_known_image_code() {
     for (code, expected) in [
         (json!("image_input_unsupported"), true),
@@ -9372,25 +9412,134 @@ async fn real_work_run_signal_accumulates_across_continuations_under_same_owner(
 }
 
 #[test]
-fn connect_guidance_gives_link_and_existing_facts_immediately_for_both_roles() {
+fn connection_instructions_match_who_can_mint_links() {
     let mut row = stale_test_row(Utc::now());
-    for role in [AgentRole::Orchestrator, AgentRole::Subagent] {
-        row.role = role;
-        let prompt = base_prompt(&row, None);
-        for guidance in [
+    let prompt = base_prompt(&row, None);
+    for guidance in [
+        "call nyx__connect_service immediately",
+        "Give its hosted link immediately",
+        "existing connections in one short line",
+        "Never ask whether to proceed",
+        "suggest reusing an existing connection instead",
+        "Never guess the provider account identity",
+        "Honor one-step success",
+        "For already_connected",
+        "no separate account to add",
+        "Explain connect_unavailable reasons plainly",
+    ] {
+        assert!(prompt.contains(guidance), "{guidance}");
+    }
+    row.role = AgentRole::Subagent;
+    let specialist = base_prompt(&row, None);
+    assert!(specialist.contains("Specialists cannot mint links"));
+    assert!(specialist.contains("separate specialist grant"));
+    assert!(!specialist.contains("call nyx__connect_service immediately"));
+}
+
+#[test]
+fn owner_tool_map_names_real_operations_and_limits_lookup() {
+    use crate::services::assistant_continuation::native_activity_names;
+    for name in [SYSTEM_PROMPT, SCHEDULE_PROMPT, SUBAGENT_PROMPT]
+        .into_iter()
+        .flat_map(|text| text.split(|c: char| !c.is_ascii_alphanumeric() && c != '_'))
+        .filter(|word| word.starts_with("nyx__") || word.starts_with("nyxid__"))
+    {
+        assert!(native_activity_names().contains(name), "{name}");
+    }
+    for rule in [
+        "nyxid__list_subagents",
+        "nyxid__list_pending_approvals",
+        "nyxid__list_agent_keys",
+        "nyxid__list_my_services",
+        "nyxid__list_notifications if available",
+        "nyx__call_tool",
+        "only for a missing tool or schema",
+        "One complete roster lookup with no match is an answer",
+        "Never search the web for a missing private item",
+        "After a complete answer or a miss, stop",
+        "cannot list workspace items or blockers",
+    ] {
+        assert!(SYSTEM_PROMPT.contains(rule), "{rule}");
+    }
+}
+
+#[test]
+fn restricted_threads_do_not_inherit_the_owner_tool_map() {
+    let row = stale_test_row(Utc::now());
+    let check = |thread: &AssistantConversation, owner: bool| {
+        let prompt = base_prompt(thread, None);
+        for (index, guidance) in [
+            SYSTEM_PROMPT,
+            SCHEDULE_PROMPT,
+            "nyxid__update_agent_key",
+            "nyxid__spawn_subagent",
+            "nyxid__create_group",
+            "nyxid__create_schedule",
+            "nyxid__forget",
             "call nyx__connect_service immediately",
-            "Give its hosted link immediately",
-            "existing connections in one short line",
-            "Never ask whether to proceed",
-            "suggest reusing an existing connection instead",
-            "never guess the provider account identity",
-            "Honor one-step success",
-            "For already_connected",
-            "no separate account to add",
-            "Explain connect_unavailable reasons plainly",
-            "Specialists cannot mint links",
-        ] {
-            assert!(prompt.contains(guidance), "missing {guidance} for {role:?}");
+            "first read nyxid__channel_setup_guide",
+            crate::services::machine_tools::SETUP_INSTRUCTIONS,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert_eq!(prompt.contains(guidance), owner, "owner guidance {index}");
+        }
+        prompt
+    };
+    check(&row, true);
+    let mut voice = row.clone();
+    voice.voice_parent_conversation_id = Some("parent".into());
+    voice.active_turn.as_mut().unwrap().voice_request_id = Some("voice".into());
+    assert!(check(&voice, true).contains("cannot request new approvals"));
+
+    // Test the authority boundary independently of the adapter. Current
+    // external phone bindings admit guests to specialists only.
+    for platform in ["twilio.conversation_relay", "telegram"] {
+        let mut channel = row.clone();
+        let origin = ChannelOrigin {
+            org_execution: None,
+            native_event_id: None,
+            nyxbot_channel_id: "channel".into(),
+            platform: platform.into(),
+            partition: "thread".into(),
+            thread: None,
+        };
+        channel.channel = Some(origin.clone());
+        let turn = channel.active_turn.as_mut().unwrap();
+        turn.origin = TurnOrigin::Channel;
+        turn.asked_from = Some(origin);
+        check(&channel, true);
+        channel.guest_turn = true;
+        assert!(check(&channel, false).contains(LIMITED_PROMPT));
+        channel.role = AgentRole::Subagent;
+        check(&channel, false);
+    }
+    for mut limited in [
+        AssistantConversation {
+            guest_turn: true,
+            ..row.clone()
+        },
+        AssistantConversation {
+            guest_model_setup: true,
+            ..row.clone()
+        },
+        AssistantConversation {
+            shared_agent_thread: true,
+            ..row.clone()
+        },
+        AssistantConversation {
+            role: AgentRole::Subagent,
+            ..row.clone()
+        },
+        AssistantConversation {
+            invocation_controlled: true,
+            ..row.clone()
+        },
+    ] {
+        for origin in [TurnOrigin::Channel, TurnOrigin::Group, TurnOrigin::User] {
+            limited.active_turn.as_mut().unwrap().origin = origin;
+            check(&limited, false);
         }
     }
 }

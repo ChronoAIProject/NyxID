@@ -22,6 +22,50 @@ use wiremock::{
     matchers::{method, path},
 };
 
+async fn assert_guest_assertion(
+    state: &crate::AppState,
+    row: &crate::models::assistant_conversation::AssistantConversation,
+    chat: &acks::ChatAuthority,
+    org: Option<&str>,
+) {
+    use crate::services::identity_service::{self, PrincipalClaims};
+    assert!(chat.guest);
+    let access = chat.org_agent_access.as_deref();
+    // A guest context without a matching authenticated key cannot identify
+    // either the person behind the chat or a particular agent.
+    for key in [None, Some("different-key")] {
+        let caller = PrincipalClaims::authenticated(
+            &crate::mw::auth::AuthMethod::AccessToken,
+            &row.user_id,
+            key,
+            Some(chat),
+            access,
+        );
+        let claims = identity_service::signed_test_claims(state, &row.user_id, &caller).await;
+        assert_eq!(claims["principal_kind"], "agent");
+        for field in ["api_key_id", "agent_id", "owner_sub", "org_id"] {
+            assert!(claims.get(field).is_none());
+        }
+    }
+    for caller in [
+        PrincipalClaims::for_turn(row, access),
+        PrincipalClaims::authenticated(
+            &crate::mw::auth::AuthMethod::ApiKey,
+            &row.user_id,
+            Some(&row.credential_api_key_id),
+            Some(chat),
+            access,
+        ),
+    ] {
+        let claims = identity_service::signed_test_claims(state, &row.user_id, &caller).await;
+        assert_eq!(claims["principal_kind"], "agent");
+        assert_eq!(claims["api_key_id"], row.credential_api_key_id);
+        assert_eq!(claims["agent_id"], chat.agent_id);
+        assert_eq!(claims["owner_sub"], org.unwrap_or(&row.user_id));
+        assert_eq!(claims.get("org_id").and_then(Value::as_str), org);
+    }
+}
+
 fn archive(main: &str, supporting: &str) -> Vec<u8> {
     let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
     for (path, text) in [("SKILL.md", main), ("references/help.md", supporting)] {
@@ -317,6 +361,7 @@ async fn skill_read_source_channel_guest_exact_file_preload_and_live_revocation(
         .await
         .unwrap()
         .unwrap();
+    assert_guest_assertion(state, &row, &chat, None).await;
     let agent = team::agent_for_conversation(db, &row).await.unwrap();
     let owner_system = system::for_person(db, &f.owner, false)
         .await
@@ -925,6 +970,7 @@ async fn channel_guest_skill_org_capability_uses_live_payer_and_maintainer() {
         .await
         .unwrap()
         .unwrap();
+    assert_guest_assertion(state, &row, &chat, Some(&f.org.org)).await;
     let payer = chat
         .org_agent_access
         .as_ref()

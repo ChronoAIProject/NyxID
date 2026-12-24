@@ -1460,18 +1460,35 @@ pub(crate) async fn restrict_callback(
     body: bytes::Bytes,
 ) -> AppResult<bytes::Bytes> {
     let Some(chat) = chat else { return Ok(body) };
-    if !is_setup(db, &chat.conversation_id).await? {
+    let report = chat.workspace_report();
+    if !report && !is_setup(db, &chat.conversation_id).await? {
         return Ok(body);
     }
     if chat.guest || !chat.turn_live || chat.turn_stopped {
         return Err(AppError::AssistantTurnRequired);
     }
+    restrict_generation(
+        report,
+        target.service.inference.is_some(),
+        method,
+        path,
+        body,
+    )
+}
+
+pub(crate) fn restrict_generation(
+    report: bool,
+    inference: bool,
+    method: &str,
+    path: &str,
+    body: bytes::Bytes,
+) -> AppResult<bytes::Bytes> {
     let mut parsed: serde_json::Value =
         serde_json::from_slice(&body).unwrap_or(serde_json::Value::Null);
-    if target.service.inference.is_none()
-        || method != "POST"
-        || !execution::stateless_model_transport(path, &parsed)
-    {
+    if !inference || method != "POST" || !execution::stateless_model_transport(path, &parsed) {
+        if report {
+            return Err(AppError::AssistantTurnRequired);
+        }
         return Err(AppError::Forbidden(
             "Visitor setup only admits stateless model generation".into(),
         ));
@@ -1481,6 +1498,9 @@ pub(crate) async fn restrict_callback(
         .strip_prefix("v1/")
         .unwrap_or(path.trim_matches('/'));
     if !matches!(path, "responses" | "chat/completions" | "messages") {
+        if report {
+            return Err(AppError::AssistantTurnRequired);
+        }
         return Err(AppError::Forbidden(
             "Visitor setup requires a generation callback".into(),
         ));
@@ -1491,6 +1511,11 @@ pub(crate) async fn restrict_callback(
     } else {
         json!("none")
     };
+    if report {
+        return serde_json::to_vec(&parsed)
+            .map(bytes::Bytes::from)
+            .map_err(|_| AppError::AssistantTurnRequired);
+    }
     // Token knobs are not route identity. Never modify model, target, semantic
     // headers or prompt; this remains NyxAgent's genuine configured owner call.
     let object = parsed.as_object_mut().expect("validated generation object");

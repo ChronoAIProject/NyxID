@@ -264,9 +264,9 @@ pub fn client_id_form_field(provider: &ProviderConfig, client_id: &str) -> (Stri
 
 /// Generate a PKCE code verifier (43-128 characters, URL-safe).
 pub fn generate_code_verifier() -> String {
-    use rand::RngCore;
+    use rand::Rng;
     let mut bytes = [0u8; 32];
-    rand::thread_rng().fill_bytes(&mut bytes);
+    crate::crypto::os_rng().fill_bytes(&mut bytes);
     base64::Engine::encode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, bytes)
 }
 
