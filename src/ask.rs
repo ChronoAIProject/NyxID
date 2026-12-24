@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     AccessToken, Agent, AgentKey, Client, Error, NyxId, Refusal, Service,
-    nyxid::{About, read},
+    nyxid::{About, name, read},
 };
 
 /// NyxID answers this many checks or people in one question.
@@ -120,6 +120,7 @@ pub struct Membership {
 struct Introspection {
     active: bool,
     sub: Option<String>,
+    #[serde(default, deserialize_with = "name")]
     name: Option<String>,
     token_type: Option<String>,
     scope: Option<String>,
@@ -376,11 +377,13 @@ impl NyxId {
         struct Belongs {
             org_id: String,
             role: Said,
+            #[serde(default, deserialize_with = "name")]
             name: Option<String>,
         }
         #[derive(Deserialize)]
         struct UserInfo {
             sub: String,
+            #[serde(default, deserialize_with = "name")]
             name: Option<String>,
             email: Option<String>,
             email_verified: Option<bool>,

@@ -109,6 +109,21 @@ async fn somebody_signs_in() {
 }
 
 #[tokio::test]
+async fn somebody_whose_name_is_no_text_signs_in_without_one() {
+    let stand_in = StandIn::start().await;
+    let nyxid = stand_in.nyxid();
+    for name in [json!(7), json!({ "first": "A" }), Value::Null] {
+        let (sign_in, query) = start(&nyxid);
+        grant(&stand_in, &query["nonce"], &json!({ "name": name }));
+        let signed_in = finish(&nyxid, sign_in.memory, &query["state"])
+            .await
+            .unwrap();
+        assert_eq!(signed_in.person.subject, PERSON);
+        assert_eq!(signed_in.person.name, None);
+    }
+}
+
+#[tokio::test]
 async fn a_sign_in_that_began_elsewhere_does_not_count() {
     let stand_in = StandIn::start().await;
     let nyxid = stand_in.nyxid();

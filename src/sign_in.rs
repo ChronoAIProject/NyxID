@@ -8,7 +8,7 @@ use url::Url;
 
 use crate::{
     Client, Error, NyxId, Refusal, Secret,
-    nyxid::{About, read},
+    nyxid::{About, name, read},
 };
 
 /// What a sign-in asks for.
@@ -103,6 +103,7 @@ struct IdClaims {
     sub: String,
     nonce: Option<String>,
     at_hash: Option<String>,
+    #[serde(default, deserialize_with = "name")]
     name: Option<String>,
     email: Option<String>,
     email_verified: Option<bool>,
