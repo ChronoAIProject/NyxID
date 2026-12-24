@@ -1043,13 +1043,24 @@ account inventory is:
 
 | Area | Tools (prefix every name with `nyxid__`) | Destructive |
 | --- | --- | --- |
-| Agent keys | `list_agent_keys`, `get_agent_key`, `update_agent_key`, `delete_agent_key`, `list_agent_key_bindings`, `bind_agent_key_credential`, `unbind_agent_key_credential` | `delete_agent_key`, `unbind_agent_key_credential` |
+| Agent keys | `list_agent_keys`, `get_agent_key`, `get_agent_key_operations`, `create_key_request`, `request_key_rotation`, `update_agent_key`, `delete_agent_key`, `list_agent_key_bindings`, `bind_agent_key_credential`, `unbind_agent_key_credential` | `request_key_rotation`, `delete_agent_key`, `unbind_agent_key_credential` |
 | Phone and speech capabilities | `list_channel_adapters` | None |
 | Channel bots/routes | `list_channel_bots`, `get_channel_bot`, `update_channel_bot`, `delete_channel_bot`, `list_channel_routes`, `set_channel_route`, `delete_channel_route` | `delete_channel_bot`, `delete_channel_route` |
 | Connected services | `list_my_services`, `set_service_enabled`, `delete_service` | `delete_service` |
 | Nodes | `list_nodes`, `delete_node` | `delete_node` |
 | Approvals | `list_approval_configs`, `set_approval_mode`, `list_pending_approvals` | None |
 | CMA | `list_cma_resources`, `cma_save_attachment`, `cma_guide` | None |
+
+In a private personal NyxBot user turn, `create_key_request` (Sensitive) and
+`request_key_rotation` (Destructive) prepare an [owner-only issue request](../API_KEY_ISSUANCE.md#nyxbot-key-requests).
+Use the usual action card or automatic receipt. Resolve the requested
+personal connections and exact key version before asking. Report the
+pending step and give the returned link. Never ask for or display the key
+in chat. The tool result is evidence of preparation only. A specialist,
+guest, channel, shared or group chat, voice task, automation, invocation
+or workspace turn cannot prepare a request. `get_agent_key_operations`
+reads the owner's ordinary key operation metadata under the existing
+account read policy. It omits input values and literal rules.
 
 `list_agent_keys` excludes managed chat keys before counting and truncating.
 `list_pending_approvals` keeps `total` and `items` scoped to service requests.
@@ -1079,8 +1090,8 @@ including `is_active`; lifecycle uses the existing enable/disable/delete paths.
 Keys, bindings, bots, routes, services, nodes and approval settings retain owner
 checks and not-found shaping. Responses explicitly project safe fields.
 
-Creating/rotating keys, entering credentials/tokens, deciding approvals, organization
-administration and billing are excluded; users complete those in the UI. Credential
+Only a signed-in person can issue and receive keys, enter credentials, decide
+approvals, administer organizations or manage billing. Credential
 entry through the existing MCP connect helper is likewise refused for conversation
 keys. Full access does not bypass these boundaries or the ban on
 self-widening/assistant route agents, which covers subagent keys too.

@@ -904,6 +904,18 @@ const assistantWorkspacesRoute = createRoute({
   component: () => <AssistantPage view="workspaces" />,
 });
 
+const assistantWorkspaceShareRoute = createRoute({
+  path: "/assistant/workspaces/share",
+  getParentRoute: () => assistantLayout,
+  beforeLoad: standaloneAuthBeforeLoad,
+  validateSearch: withAccountPanelSearch((search) => ({
+    ...(typeof search.workspace === "string" ? { workspace: search.workspace } : {}),
+    ...(typeof search.client_id === "string" ? { client_id: search.client_id } : {}),
+    ...(typeof search.return_to === "string" ? { return_to: search.return_to } : {}),
+  })),
+  component: () => <AssistantPage view="workspace-share" />,
+});
+
 const assistantMachinesRoute = createRoute({
   path: "/assistant/machines",
   onError: (error) => captureUnexpectedNyxbotError(error, "/assistant/machines"),
@@ -1048,7 +1060,9 @@ const keysRoute = createRoute({
   // service scope in the Agent Key create dialog.
   validateSearch: (
     search: Record<string, unknown>,
-  ): { tab?: string; slug?: string; action?: string; service?: string; view?: string; pool?: string; org?: string } => ({
+  ): { tab?: string; slug?: string; action?: string; service?: string; view?: string; pool?: string; org?: string; keyRequest?: string } => ({
+    ...(typeof search.keyRequest === "string" && /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(search.keyRequest)
+      ? { keyRequest: search.keyRequest } : {}),
     ...(import.meta.env.DEV && search.view === "routing" ? { view: "routing" } : {}),
     ...(typeof search.tab === "string" ? { tab: search.tab } : {}),
     ...(typeof search.slug === "string" && search.slug.length > 0
@@ -1540,6 +1554,7 @@ const routeTree = rootRoute.addChildren([
     assistantAutomationsRoute,
     assistantMachinesRoute,
     assistantWorkspacesRoute,
+    assistantWorkspaceShareRoute,
     assistantSandboxesRoute,
     assistantSandboxDetailRoute,
     assistantCmaAgentRoute,

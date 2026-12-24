@@ -365,6 +365,8 @@ struct Workspace {
     revision: Revision,
     organization_access: Option<Access>,
     spend_unit: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    created_at: Option<Timestamp>,
     #[serde(skip_deserializing)]
     nyxid_runtime: Option<String>,
 }

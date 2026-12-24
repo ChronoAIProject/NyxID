@@ -1,0 +1,383 @@
+use reqwest::StatusCode;
+use serde::{Deserialize, Serialize};
+
+use crate::{
+    AccessToken, Agent, AgentKey, Client, Error, NyxId, Refusal, Service,
+    nyxid::{About, read},
+};
+
+/// NyxID answers this many checks in one question.
+const CHECKS_AT_ONCE: usize = 100;
+/// NyxID refuses the whole question if one id in it is empty or longer.
+const LONGEST_ID: usize = 128;
+/// It has the form of an id, and nobody has it.
+const NOBODY: &str = "00000000-0000-0000-0000-000000000000";
+
+/// What NyxID says now about an access token that still counts.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LiveToken {
+    /// The person or service account.
+    pub subject: String,
+    /// Their roles in NyxID.
+    pub roles: Vec<String>,
+    /// Their permissions in NyxID.
+    pub permissions: Vec<String>,
+}
+
+/// An agent key that counts, and what it may do in NyxID.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AgentKeyAnswer {
+    /// Which key it is, and whose. The owner is not the caller.
+    pub agent: Agent,
+    /// The key's scopes.
+    pub scopes: Vec<String>,
+    /// The owner's permissions in NyxID.
+    pub permissions: Vec<String>,
+    /// When it stops to count, in seconds since 1970. None if it has no end.
+    pub expires: Option<i64>,
+}
+
+/// Whether somebody belongs to an organization.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+pub struct Check {
+    /// The organization's id.
+    pub organization_id: String,
+    /// The person's id.
+    pub subject: String,
+}
+
+/// What somebody is in an organization.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Role {
+    /// They may look.
+    Viewer,
+    /// They may work.
+    Member,
+    /// They may manage it.
+    Admin,
+}
+
+/// A role as NyxID says it. One that this version does not know gives nothing.
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Said {
+    Viewer,
+    Member,
+    Admin,
+    #[serde(other)]
+    Unknown,
+}
+
+impl Said {
+    fn role(self) -> Option<Role> {
+        match self {
+            Self::Viewer => Some(Role::Viewer),
+            Self::Member => Some(Role::Member),
+            Self::Admin => Some(Role::Admin),
+            Self::Unknown => None,
+        }
+    }
+}
+
+/// Who a person is.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Profile {
+    /// Their id.
+    pub subject: String,
+    /// Their name.
+    pub name: Option<String>,
+    /// Their email address.
+    pub email: Option<String>,
+    /// Whether NyxID has checked the address.
+    pub email_verified: bool,
+    /// The address of their picture.
+    pub picture: Option<String>,
+    /// Their organizations. None if NyxID does not tell this client, which is not the same as an empty
+    /// list.
+    pub organizations: Option<Vec<Membership>>,
+}
+
+/// One organization of a person.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Membership {
+    /// The organization's id.
+    pub organization_id: String,
+    /// Its name, if NyxID tells this client.
+    pub organization_name: Option<String>,
+    /// What the person is there.
+    pub role: Role,
+}
+
+#[derive(Deserialize)]
+struct Introspection {
+    active: bool,
+    sub: Option<String>,
+    token_type: Option<String>,
+    scope: Option<String>,
+    roles: Option<Vec<String>>,
+    permissions: Option<Vec<String>>,
+    aud: Option<String>,
+    /// The id of an agent key.
+    jti: Option<String>,
+    exp: Option<i64>,
+    org_id: Option<String>,
+}
+
+impl NyxId {
+    /// Asks NyxID whether an access token still counts at this moment. It does not if the person was
+    /// disabled or took back what they allowed your client.
+    ///
+    /// It says nothing about sign-out. A person who signs out at NyxID, or whose every token was ended
+    /// there, still has a good access token until it expires, after 15 minutes at most by default. The
+    /// [events](crate::events) tell you sooner, and [`Self::refresh`] fails once every token was ended.
+    ///
+    /// NyxID gives the same "no" if your client's own secret is wrong. Call [`Self::check_client`] when
+    /// the server starts, so that this does not look as if everybody had signed out.
+    pub async fn confirm(&self, client: &Client, token: &AccessToken) -> Result<LiveToken, Error> {
+        let said = self
+            .introspect(
+                About::Other,
+                client,
+                token.token.expose(),
+                &[("token_type_hint", "access_token")],
+            )
+            .await?;
+        if !said.active || said.token_type.as_deref() != Some("access") {
+            return Err(Refusal::Inactive.into());
+        }
+        if said.sub.as_deref() != Some(&token.subject) {
+            return Err(Refusal::Subject.into());
+        }
+        Ok(LiveToken {
+            subject: token.subject.clone(),
+            roles: said.roles.unwrap_or_default(),
+            permissions: said.permissions.unwrap_or_default(),
+        })
+    }
+
+    /// Asks NyxID about an agent key that calls your server directly. It counts if it is active and may
+    /// use your service. An administrator lists your client in `introspection_client_ids` of the service.
+    ///
+    /// Each call is a question, also for a key that somebody made up. Limit how often one address may
+    /// send you a key that does not count.
+    pub async fn agent_key(
+        &self,
+        client: &Client,
+        service: &Service,
+        key: &str,
+    ) -> Result<AgentKeyAnswer, Error> {
+        let more = [
+            ("token_type_hint", "api_key"),
+            ("service_id", service.id.as_str()),
+        ];
+        let said = self.introspect(About::AgentKey, client, key, &more).await?;
+        if !said.active {
+            return Err(Refusal::Inactive.into());
+        }
+        if said.token_type.as_deref() != Some("api_key") {
+            return Err(Refusal::Kind.into());
+        }
+        if said.aud.as_deref() != Some(&service.id) {
+            return Err(Refusal::Audience.into());
+        }
+        let filled = |text: Option<String>| {
+            text.filter(|text| !text.is_empty())
+                .ok_or(Refusal::Malformed)
+        };
+        let key = AgentKey {
+            id: filled(said.jti)?,
+            owner: filled(said.sub)?,
+        };
+        Ok(AgentKeyAnswer {
+            agent: Agent {
+                key: Some(key),
+                organization: said.org_id,
+                agent_id: None,
+            },
+            scopes: said
+                .scope
+                .unwrap_or_default()
+                .split_whitespace()
+                .map(str::to_owned)
+                .collect(),
+            permissions: said.permissions.unwrap_or_default(),
+            expires: said.exp,
+        })
+    }
+
+    async fn introspect(
+        &self,
+        about: About,
+        client: &Client,
+        token: &str,
+        more: &[(&str, &str)],
+    ) -> Result<Introspection, Error> {
+        let mut form = client.fields();
+        form.push(("token", token));
+        form.extend(more);
+        let (status, body) = self
+            .0
+            .ask(about, self.0.post_form("/oauth/introspect", &form)?)
+            .await?;
+        match status {
+            StatusCode::OK => read(&body),
+            _ => Err(Error::Unavailable),
+        }
+    }
+
+    /// Asks NyxID who belongs to which organization, without anyone's token. The answers are in the
+    /// order of the checks, and None means that there is no such membership.
+    ///
+    /// A platform administrator of NyxID approves the client for it.
+    pub async fn memberships(
+        &self,
+        client: &Client,
+        checks: &[Check],
+    ) -> Result<Vec<Option<Role>>, Error> {
+        let is_id = |text: &str| !text.trim().is_empty() && text.len() <= LONGEST_ID;
+        let possible = |check: &Check| is_id(&check.organization_id) && is_id(&check.subject);
+        let asked: Vec<&Check> = checks.iter().filter(|check| possible(check)).collect();
+        let mut said = Vec::with_capacity(asked.len());
+        for checks in asked.chunks(CHECKS_AT_ONCE) {
+            said.extend(self.some_memberships(client, checks).await?);
+        }
+        let mut said = said.into_iter();
+        let role = |check| possible(check).then(|| said.next().flatten()).flatten();
+        Ok(checks.iter().map(role).collect())
+    }
+
+    async fn some_memberships(
+        &self,
+        client: &Client,
+        checks: &[&Check],
+    ) -> Result<Vec<Option<Role>>, Error> {
+        #[derive(Deserialize)]
+        struct One {
+            organization_id: String,
+            subject: String,
+            /// A field that is missing is no answer, and not a role that is missing.
+            #[serde(deserialize_with = "Option::deserialize")]
+            role: Option<Said>,
+        }
+        #[derive(Deserialize)]
+        struct All {
+            memberships: Vec<One>,
+        }
+        let body = serde_json::to_vec(&serde_json::json!({ "checks": checks }))
+            .map_err(|_| Error::Unavailable)?;
+        let request = self.0.post("/oauth/organization-memberships");
+        let request = request.basic_auth(
+            &client.id,
+            client.secret.as_ref().map(crate::Secret::expose),
+        );
+        let (status, body) = self
+            .0
+            .ask(
+                About::Other,
+                request
+                    .header("content-type", "application/json")
+                    .body(body),
+            )
+            .await?;
+        match status {
+            StatusCode::OK => {}
+            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN | StatusCode::NOT_FOUND => {
+                return Err(Error::Misconfigured);
+            }
+            _ => return Err(Error::Unavailable),
+        }
+        let said = read::<All>(&body)?.memberships;
+        let same = |(said, check): (&One, &&Check)| {
+            said.organization_id == check.organization_id && said.subject == check.subject
+        };
+        if said.len() != checks.len() || !said.iter().zip(checks).all(same) {
+            return Err(Error::Unavailable);
+        }
+        Ok(said
+            .into_iter()
+            .map(|one| one.role.and_then(Said::role))
+            .collect())
+    }
+
+    /// Whether NyxID knows this confidential client and its secret. Call it when the server starts.
+    pub async fn check_client(&self, client: &Client) -> Result<(), Error> {
+        let nobody =
+            serde_json::json!({ "checks": [{ "organization_id": NOBODY, "subject": NOBODY }] });
+        let request = self.0.post("/oauth/organization-memberships");
+        let request = request.basic_auth(
+            &client.id,
+            client.secret.as_ref().map(crate::Secret::expose),
+        );
+        let (status, _) = self
+            .0
+            .ask(
+                About::Other,
+                request
+                    .header("content-type", "application/json")
+                    .body(nobody.to_string()),
+            )
+            .await?;
+        match status {
+            // It knows the client. Whether the client may ask about organizations is another matter.
+            StatusCode::OK | StatusCode::FORBIDDEN => Ok(()),
+            StatusCode::UNAUTHORIZED => Err(Error::Misconfigured),
+            _ => Err(Error::Unavailable),
+        }
+    }
+
+    /// What NyxID says now about the person who holds a token: their name, and their organizations if
+    /// the token has the scope `org_memberships:read`.
+    pub async fn profile(&self, token: &AccessToken) -> Result<Profile, Error> {
+        #[derive(Deserialize)]
+        struct Belongs {
+            org_id: String,
+            role: Said,
+            name: Option<String>,
+        }
+        #[derive(Deserialize)]
+        struct UserInfo {
+            sub: String,
+            name: Option<String>,
+            email: Option<String>,
+            email_verified: Option<bool>,
+            picture: Option<String>,
+            org_memberships: Option<Vec<Belongs>>,
+        }
+        let request = self
+            .0
+            .get("/oauth/userinfo")
+            .bearer_auth(token.token.expose());
+        let (status, body) = self.0.ask(About::Other, request).await?;
+        match status {
+            StatusCode::OK => {}
+            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => {
+                return Err(Refusal::Inactive.into());
+            }
+            _ => return Err(Error::Unavailable),
+        }
+        let said: UserInfo = read(&body)?;
+        if said.sub != token.subject {
+            return Err(Refusal::Subject.into());
+        }
+        let membership = |one: Belongs| {
+            let role = one.role.role()?;
+            let organization_name = one.name.filter(|name| !name.is_empty());
+            Some(Membership {
+                organization_id: one.org_id,
+                organization_name,
+                role,
+            })
+        };
+        Ok(Profile {
+            subject: said.sub,
+            name: said.name,
+            email: said.email,
+            email_verified: said.email_verified == Some(true),
+            picture: said.picture,
+            organizations: said
+                .org_memberships
+                .map(|all| all.into_iter().filter_map(membership).collect()),
+        })
+    }
+}

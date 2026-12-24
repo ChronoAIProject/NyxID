@@ -5348,7 +5348,9 @@ Token introspection endpoint per [RFC 7662](https://tools.ietf.org/html/rfc7662)
 }
 ```
 
-The endpoint always returns 200. Invalid tokens, expired tokens, revoked tokens, and requests with invalid client credentials all return `{"active": false}`.
+Invalid tokens, expired tokens, revoked tokens, and requests with invalid client credentials all return 200 with `{"active": false}`.
+
+**Response (503) -- No answer:** NyxID could not read what it needs, usually with error 12900 (`oauth_authority_unavailable`). This says nothing about the token. Keep the session and ask again.
 
 **Example:**
 
@@ -10021,10 +10023,13 @@ rejected. Every read and preview uses the acting person's live source access.
 
 | Method and path | Behavior |
 | --- | --- |
+| `GET /api/v1/assistant/nyxagent/key-requests/{id}` | First-party owner only. Review a [NyxBot key request](API_KEY_ISSUANCE.md#nyxbot-key-requests) including its action, name, services, predecessor and expiry. No issuance. |
+| `POST /api/v1/assistant/nyxagent/key-requests/{id}` | First-party owner with write access. Send an empty JSON object to issue exactly the prepared key. The successful response contains `id`, `expires_at` and one-time `full_key` with caching disabled. Unknown, foreign, expired or used requests cannot reveal a value. |
 | `GET /api/v1/assistant/nyxagent/workspaces` | [Workspaces](chat/14-guild.md#assistant-workspaces) read by `view` (mine, workspace, identity, work, members, agents, departments, connections, item, parts, runs, messages, comments, questions, invitations, team, work_tree, waits, [activity, usage, period_use](chat/14-guild.md#activity-and-costs)), with `workspace`, `item` and opaque `cursor` as applicable. Lists use pages of 30 except the membership snapshot. [Map snapshots](chat/14-guild.md#map-reads) use the same cursor and stream positions. |
 | `POST /api/v1/assistant/nyxagent/workspaces` | JSON with UUID `key`, `workspace` (except new workspace) and `action` (kind new_workspace, settings, create_department, edit_department, archive_department, create, comment, answer, review, decide, route, assign, start, resume, cancel, connect_nyxid, create_invitation, revoke_invitation, preview_invitation or accept_invitation). Resume takes `item` and the exact `run` from the item detail’s optional `resume_run` field. Preview and acceptance take an invitation ID and token in the request body. See [planning and invitations](chat/14-guild.md#planning-and-invitations). Each user action keeps its idempotency key across retries. Settings require the workspace revision. [Department edits and archives](chat/14-guild.md#departments) require the department revision. Each becomes the upstream `If-Match`. Body limit 96 KiB, upstream replies 2 MiB and 10 seconds. |
 | `GET` and `POST /api/v1/assistant/nyxagent/workspaces/proposals…` | [Workspace setup proposals](#workspace-setup-proposals) in a private owner chat. |
 | `GET /api/v1/assistant/nyxagent/workspaces/events` | Workspaces SSE with `workspace` and optional 19-digit `after`. Only live, changed, gap, refused and retry signals reach the page. Their data is a sequence, or `none` without one. Resume after the last sequence. |
+| `POST /api/v1/assistant/nyxagent/workspaces/share-return` | [Check a return link](#open-the-sharing-choice-from-another-product) for the signed-in person. Read only. |
 | `GET /api/v1/assistant/nyxagent/notifications` | Cursor-paged list, `limit` 1–50, `unread_only`, `pending_only`, comma-separated `kind` filter; returns previews, canonical links, `next_cursor` and server `as_of` fence |
 | `GET /api/v1/assistant/nyxagent/notifications/summary` | Unread and pending-decision counts plus bounded per-source markers |
 | `POST /api/v1/assistant/nyxagent/notifications/read` | Exactly one of `ids` (at most 100), `source: {type,id}`, or `all: true` with server `before` fence; idempotent |
@@ -10396,6 +10401,41 @@ the same closed `reason` as the draft tools. This includes `draft_limit` at
 `plan` and `version_limit` at `version`. No submitted text is echoed.
 
 ## Personal workspace sharing
+
+### Open the sharing choice from another product
+
+Send the person's browser to `/assistant/workspaces/share?workspace=<id>`
+on the NyxID web origin. Use the workspace ID from your workspace service.
+To offer a way back, also supply your active OAuth application's `client_id`
+and a `return_to` matching one of its registered redirect URIs exactly,
+including path, port and query. Encode each parameter value once.
+
+```text
+/assistant/workspaces/share?workspace=wsp_00000000000000000000000000&client_id=studio&return_to=https%3A%2F%2Fstudio.example%2Fworkspaces
+```
+
+Sign-in preserves the address. The person chooses their agent and any
+workspace tools, then confirms sharing on NyxID. Other parameters are
+ignored. A person without access sees no workspace details. If personal
+sharing is disabled, the page says so. A verified **Back to** link shows
+the registered app name and destination host (the scheme for a native
+redirect without a host). A missing or unmatched pair omits the link.
+A missing or invalid workspace ID shows a short error. The verified link
+remains available on errors and after closing the dialog or sharing.
+NyxID never follows it automatically and
+sends no referrer, identity, workspace ID or result. Do not put secrets
+in the address. Your product receives no new permission.
+
+The page checks the optional pair with
+`POST /api/v1/assistant/nyxagent/workspaces/share-return` and a JSON body
+`{"client_id":"studio","return_to":"https://studio.example/workspaces"}`.
+This private read requires a first-party human session even when sharing
+is disabled. It returns HTTP 200 with `{"client_name":"Studio","return_to":"https://studio.example/workspaces"}`
+or JSON `null` for any invalid or unmatched pair. The limit is 30 checks
+per person per minute (HTTP 429). OAuth clients cannot call this or any
+other NyxAgent endpoint.
+
+### Personal agent choice
 
 `/api/v1/assistant/nyxagent/agents/{id}/guild` requires a first-party
 human credential for the person who owns the live agent. A foreign,

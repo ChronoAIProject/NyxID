@@ -115,7 +115,9 @@ export function Costs(ctx: Context) {
   const groups = new Map(ctx.departments.rows.map(d => [d.id, d.name]));
   for (const row of departments.rows) groups.set(row.id, row.name);
   const total = summary.rows[0];
-  const available = queries.find(q => q.since && Date.parse(q.since) > Date.parse(dates.from))?.since;
+  // Nothing is missing before the workspace existed.
+  const start = Math.max(Date.parse(dates.from), Date.parse(ctx.workspace.created_at ?? dates.from));
+  const available = queries.find(q => q.since && Date.parse(q.since) > start)?.since;
   const date = getCalendarDateFormatter();
   const failed = queries.filter(q => q.isError);
   const loading = queries.some(q => q.isPending);

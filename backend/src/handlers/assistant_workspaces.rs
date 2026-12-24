@@ -13,7 +13,7 @@ use crate::{
     AppState,
     mw::auth::AuthUser,
     services::assistant_workspaces::{
-        Person,
+        self, Person, ShareReturn,
         operations::{self, Change, Error, Read},
     },
 };
@@ -217,6 +217,21 @@ fn reply(result: Result<Value, Error>) -> Response {
             .insert(header::RETRY_AFTER, "5".parse().unwrap());
     }
     private(response)
+}
+
+pub async fn share_return(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    payload: Result<Json<ShareReturn>, JsonRejection>,
+) -> Response {
+    let Ok(person) = Person::authenticated(&auth) else {
+        return reply(Err(Error::Refused));
+    };
+    let pair = payload.ok().map(|Json(body)| body);
+    match assistant_workspaces::share_return(&state, person, pair).await {
+        Ok(link) => private(Json(link).into_response()),
+        Err(error) => reply(Err(error)),
+    }
 }
 
 pub async fn read(

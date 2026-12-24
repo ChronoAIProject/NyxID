@@ -34,7 +34,9 @@ async fn proxy_2113_write_preconditions_reach_direct_and_real_node_http() {
                 (Some("\"1\""), None | Some(DATE)) | (None, Some(DATE)) => (200, "updated"),
                 _ => (400, "invalid_precondition"),
             };
-            ResponseTemplate::new(status).set_body_json(serde_json::json!({"result":result}))
+            ResponseTemplate::new(status)
+                .insert_header("stream-id", "stream-one")
+                .set_body_json(serde_json::json!({"result":result}))
         })
         .mount(&downstream)
         .await;
@@ -112,6 +114,12 @@ async fn proxy_2113_write_preconditions_reach_direct_and_real_node_http() {
                         .headers_mut()
                         .insert("if-unmodified-since", date.parse().unwrap());
                 }
+                const LEASE: [&str; 3] = ["acting-as", "acting-run", "fencing-token"];
+                for name in LEASE {
+                    request
+                        .headers_mut()
+                        .insert(name, format!("the {name}").parse().unwrap());
+                }
                 for name in [
                     "authorization",
                     "cookie",
@@ -151,6 +159,11 @@ async fn proxy_2113_write_preconditions_reach_direct_and_real_node_http() {
                     received_header(last, "if-unmodified-since"),
                     unmodified_since
                 );
+                for name in LEASE {
+                    let sent = format!("the {name}");
+                    assert_eq!(received_header(last, name), Some(sent.as_str()));
+                }
+                assert_eq!(response.headers()["stream-id"], "stream-one");
                 assert_eq!(
                     response.status(),
                     expected,

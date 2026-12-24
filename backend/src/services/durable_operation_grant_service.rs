@@ -682,6 +682,9 @@ fn constrained_headers(
                 | "if-modified-since"
                 | "if-match"
                 | "if-unmodified-since"
+                | "acting-as"
+                | "acting-run"
+                | "fencing-token"
                 | "http-referer"
                 | "x-title"
         ) || ["x-openclaw-", "x-amz-", "x-goog-", "x-openrouter-"]
@@ -2034,7 +2037,13 @@ mod tests {
 
     #[test]
     fn precondition_2113_durable_grants_require_declared_constrained_headers() {
-        for name in ["if-match", "if-unmodified-since"] {
+        for name in [
+            "if-match",
+            "if-unmodified-since",
+            "acting-as",
+            "acting-run",
+            "fencing-token",
+        ] {
             let mut endpoint = endpoint();
             let mut headers = HeaderMap::new();
             headers.insert(name, "revision-one".parse().unwrap());

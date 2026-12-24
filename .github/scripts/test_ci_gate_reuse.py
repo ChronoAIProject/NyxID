@@ -331,6 +331,7 @@ class GateReuseTests(unittest.TestCase):
                               "Rust Features (aws-and-gcp-kms)"),
             "cli-test": ("CLI Test",),
             "permissions-test": ("Google Permissions",),
+            "rust-client-test": ("Rust Client",),
             "coverage-cli": ("Coverage (CLI)",),
         }
         for job_id, names in expected.items():

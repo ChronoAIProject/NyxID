@@ -93,7 +93,8 @@ Each page makes one request. There is no privileged retry.
 - `usage` calls `getUsage` with `by` (workspace, root, department or agent)
   and inclusive UTC dates `from` and `to` spanning at most 92 days. Each
   breakdown is independent. A missing amount is private. Runs of unknown
-  cost and the start of counting qualify the reported spend.
+  cost qualify the reported spend, and so does a start of counting that is
+  later than both the first date and the workspace's creation.
 - `period_use` calls `getPeriodUse` for the workspace and deployment,
   optionally including one `department`. Current rolling run and spend
   meters include their duration, ceiling, visible use and remaining room,
@@ -323,6 +324,14 @@ ordinary overflow cannot evict them. A return uses a dedicated `Event`
 admission. Only the W19 events below permit a continuation.
 
 ## Personal sharing and consent
+
+The [sharing address](../API.md#open-the-sharing-choice-from-another-product)
+conveys no authority. The return check requires a live first-party person
+but is independent of workspace configuration, membership and personal
+flags. It reads only the local client registration. The OAuth redirect
+policy applies, with an additional exact string match even for public
+clients and loopback ports. It mints no token and contacts no destination.
+Older replicas without the read leave sharing usable without a return link.
 
 Only a first-party person may share their own NyxBot or live personal
 specialist with one workspace. Sharing starts off. The registration uses
