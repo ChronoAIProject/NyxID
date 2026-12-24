@@ -828,9 +828,9 @@ pub(crate) fn description(name: &str) -> &'static str {
             "Test an active schedule once now, under its normal authority, overlap and run budgets."
         }
         "spawn_subagent" => {
-            "Create a new agent: a persistent specialist with its own keys, memory and \
+            "Create a new agent: a persistent specialist with its own credentials, memory and \
             threads. Use it whenever the user asks you to create, make or set up an agent, \
-            assistant or bot for a job. Its keys can use only the services listed in \
+            assistant or bot for a job. Its credentials can use only the services listed in \
             services (plus the platform model chosen for it) and nothing else, so list \
             exactly the services the job needs. Put its \
             role and scope in description, tone and style in persona; repeatable procedures, \
@@ -976,10 +976,10 @@ pub(crate) fn description(name: &str) -> &'static str {
             Use get_settings for questions and update_settings for supported changes. Do not offer \
             a page after a complete answer or a missing item. For nyxbot_settings use notifications \
             for push, automations for budgets and channels for chat setup. Other areas notifications, \
-            automations and channel_bots have separate destinations. Use create_agent_key for secure \
-            key issuance. Keep secrets, sign-in, profile, billing and agent access modes with the owner. \
+            automations and channel_bots have separate destinations. Prepare keys through the dedicated \
+            key tools. Keep secrets, sign-in, profile, billing and agent access modes with the owner. \
             add_service returns nyx__connect_service guidance. Never send /keys or Plugins for connecting. \
-            With instruction, triggers and automations create a webhook setup watch. Use dedicated threads \
+            With instruction, triggers and automations start a webhook setup watch. Use dedicated threads \
             unless the owner explicitly accepts untrusted text persisting into later full-authority \
             home turns outside webhook confirmations."
         }

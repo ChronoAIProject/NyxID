@@ -725,6 +725,22 @@ async fn ensure_core_indexes(db: &Database) -> Result<(), mongodb::error::Error>
         )
         .await?;
 
+    // Only pending NyxBot key requests carry this field. Completed receipts retain
+    // their idempotency record without keeping a pending plan.
+    action_receipts
+        .create_index(
+            IndexModel::builder()
+                .keys(doc! {"key_request_expires_at": 1})
+                .options(
+                    IndexOptions::builder()
+                        .sparse(true)
+                        .expire_after(std::time::Duration::ZERO)
+                        .build(),
+                )
+                .build(),
+        )
+        .await?;
+
     // First-factor challenges are physically separate from authenticated sessions,
     // including while old replicas still ignore additive session purpose fields.
     let challenges =

@@ -35,6 +35,7 @@ const { mockNavigate, mockPoolOwner, state } = vi.hoisted(() => ({
       view?: string;
       pool?: string;
       org?: string;
+      keyRequest?: string;
     },
     keys: [] as KeyInfo[],
     keysLoading: false,
@@ -180,6 +181,13 @@ vi.mock("@/components/dashboard/api-key-table", () => ({
   ApiKeyTable: ({ viewMode }: { readonly viewMode: string }) => (
     <div data-testid="api-key-table" data-view={viewMode} />
   ),
+}));
+
+vi.mock("@/components/dashboard/api-key-request-dialog", () => ({
+  ApiKeyRequestDialog: ({ requestId, dismiss }: {
+    readonly requestId: string;
+    readonly dismiss: () => void;
+  }) => <button onClick={dismiss}>{requestId}</button>,
 }));
 
 vi.mock("@/components/dashboard/api-key-create-dialog", () => ({
@@ -810,6 +818,17 @@ describe("KeysPage", () => {
     expect(
       screen.getByRole("button", { name: /create api key/i }),
     ).toBeInTheDocument();
+  });
+
+  it("opens only the requested key review and clears the locator on dismissal", () => {
+    state.search = { tab: "nyxid", keyRequest: "review-id", action: "create-key" };
+    render(<KeysPage />);
+    expect(screen.getByTestId("api-key-create-dialog")).toHaveAttribute("data-open", "false");
+    expect(mockNavigate).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "review-id" }));
+    expect(mockNavigate).toHaveBeenCalledWith({
+      to: "/keys", search: { tab: "nyxid" }, replace: true,
+    });
   });
 
   it("auto-opens the prefilled Add Key dialog from a ?slug= deep link and clears the slug", async () => {

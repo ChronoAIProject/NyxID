@@ -932,7 +932,9 @@ fn minimal_args(name: &str, id: &str) -> Value {
             .as_array()
             .map(|values| values[0].clone())
             .unwrap_or_else(|| {
-                if property["type"] == "boolean" {
+                if property["type"] == "integer" {
+                    json!(1)
+                } else if property["type"] == "boolean" {
                     json!(true)
                 } else {
                     json!(id)
@@ -945,7 +947,7 @@ fn minimal_args(name: &str, id: &str) -> Value {
 
 #[test]
 fn native_inventory_is_closed_and_schemas_exclude_secret_inputs() {
-    assert_eq!(tools::TOOL_NAMES.len(), 26);
+    assert_eq!(tools::TOOL_NAMES.len(), 29);
     assert_eq!(
         tools::TOOL_NAMES
             .iter()
@@ -1038,13 +1040,7 @@ fn native_inventory_is_closed_and_schemas_exclude_secret_inputs() {
                 })
         );
     }
-    for excluded in [
-        "create_agent_key",
-        "rotate_agent_key",
-        "decide_approval",
-        "manage_org",
-        "billing",
-    ] {
+    for excluded in ["decide_approval", "manage_org", "billing"] {
         assert!(tools::validate_arguments(excluded, &json!({})).is_err());
     }
     assert!(
@@ -1358,6 +1354,14 @@ async fn native_inventory(full: bool) {
         call(&f, "get_agent_key", json!({"api_key_id": key})).await["name"],
         "ci-bot"
     );
+    call(&f, "create_key_request", json!({"name":"reporting"})).await;
+    call(
+        &f,
+        "request_key_rotation",
+        json!({"api_key_id":key,"state_version":1}),
+    )
+    .await;
+    call(&f, "get_agent_key_operations", json!({"api_key_id":key})).await;
     let updated = call(&f, "update_agent_key", json!({"api_key_id": key, "name": "release-bot",
         "description": "CI deploys", "platform": "generic", "callback_url": "https://agent.example.com/new",
         "rate_limit_per_second": 10, "rate_limit_burst": 20, "allow_all_services": false,
@@ -1622,6 +1626,8 @@ async fn native_key_tools_hide_another_owners_existing_key_even_with_full_access
         .unwrap();
     for name in [
         "get_agent_key",
+        "get_agent_key_operations",
+        "request_key_rotation",
         "update_agent_key",
         "delete_agent_key",
         "list_agent_key_bindings",
