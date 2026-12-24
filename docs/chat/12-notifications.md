@@ -442,7 +442,9 @@ Owners who want a report in a channel chat select automation `deliver_to: chat`.
 what they missed, or an automation asks for a digest, NyxBot calls it. It is
 available only with the notification flag on, in the owner's NyxBot threads,
 including trigger turns for scheduled digests. Specialists, guests, collaboration
-execution threads and external plugin clients cannot use it.
+execution threads and external plugin clients cannot use it. When the tool
+is unavailable, NyxBot reports that it cannot read notifications here.
+It does not infer an empty feed or offer a settings link.
 
 Arguments are optional RFC3339 `since`, a `kinds` subset, `unread_only` (default
 true) and `limit` (1–50). Results use the same authorized, bounded metadata,

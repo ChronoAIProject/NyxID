@@ -2741,7 +2741,7 @@ A disabled option blocks new enrollment while persisted work continues draining.
 
 ### Onboarding context and audience decisions (#2318)
 
-A hosted bot-setup watch retains an optional, server-authored `source_turn_id` from the exact live chat authority, bound by `source_connect_link_id` to the exact hosted request. If an old replica replaces the request but leaves these unknown fields, the mismatched link makes the context unknown. On completion it reads at most four retained messages around that turn in the requesting owner's conversation, retaining a bounded excerpt of the preceding questions and the partial answer in the setup notice. This historical context is not new authority. Missing/legacy origin, deleted history, or a context reset yields an explicit unknown-context instruction; NyxBot must recover the unanswered questions. The existing outcome sentence stays first so web/mobile keep their compact channel-status label; historical context follows only for the model. Escaped excerpts remain complete JSON and bounded. The setup notice alone has a 4,800-character ceiling. The stable system/schedule prompt still satisfies its 4 KiB compile-time limit.
+A hosted bot-setup watch retains an optional, server-authored `source_turn_id` from the exact live chat authority, bound by `source_connect_link_id` to the exact hosted request. If an old replica replaces the request but leaves these unknown fields, the mismatched link makes the context unknown. On completion it reads at most four retained messages around that turn in the requesting owner's conversation, retaining a bounded excerpt of the preceding questions and the partial answer in the setup notice. This historical context is not new authority. Missing/legacy origin, deleted history, or a context reset yields an explicit unknown-context instruction; NyxBot must recover the unanswered questions. The existing outcome sentence stays first so web/mobile keep their compact channel-status label; historical context follows only for the model. Escaped excerpts remain complete JSON and bounded. The setup notice alone has a 4,800-character ceiling. The stable owner role and scheduling text share the [engine's instruction budget](08-nyxagent-engine.md#session-instructions-and-per-turn-context).
 
 Creating/linking a personal bot does not mean onboarding is complete and never widens its `private_chats`: a new personal binding is `owner`. NyxBot must not propose `everyone` merely because setup finished. It keeps unanswered questions pending and proposes a wider audience only when the owner asks or actual configuration and a customer test support readiness. Explicit owner opening remains allowed; no keyword classifier, new approval format, readiness veto, or second confirmation is introduced.
 
@@ -2771,8 +2771,15 @@ an enrolled organization-specialist execution lane. See
 owner's panel settings, `limits` keyed by each numeric field with `minimum` and
 `maximum`, and `sections` entries with section ID and URL. It exposes no owner
 information beyond REST GET, excludes voice and the legacy approval switch, and
-accepts no owner selector. Cite the relevant section URL when answering a settings
-question. Specialists and guests are refused before settings access.
+accepts no owner selector. Answer settings questions from the returned values.
+Give a link only on request or for the specific step the person must complete.
+Specialists and guests are refused before settings access.
+
+Navigation with `nyxid__settings_link` is Read, including agent details and
+connection guidance. A webhook prefill (`triggers` or `automations` with
+`instruction`) creates a setup watch and stays Change. Channel bot and
+machine setup links also create state and retain their confirmation policy.
+The link itself never proves an action was performed.
 
 `nyxid__settings_link` accepts optional `section` with
 `area: "nyxbot_settings"`. Allowed values are `permissions`,

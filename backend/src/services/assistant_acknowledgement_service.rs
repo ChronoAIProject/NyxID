@@ -536,6 +536,9 @@ pub fn known_action_class(tool: &str, args: &Value) -> Option<OwnerActionClass> 
             _ => true,
         })
     };
+    if name == "settings_link" && !team::webhook_prefill(args) {
+        return Some(Read);
+    }
     Some(if team::read_only(name) {
         Read
     } else if team::destructive(name)
@@ -1326,6 +1329,19 @@ mod access_mode_tests {
             ),
             ("nyxid__delete_schedule", none.clone(), Destructive),
             ("nyxid__message_subagent", none.clone(), Change),
+            (
+                "nyxid__settings_link",
+                json!({"area":"agent_details"}),
+                Read,
+            ),
+            ("nyxid__settings_link", json!({"area":"automations"}), Read),
+            (
+                "nyxid__settings_link",
+                json!({"area":"triggers","instruction":"test"}),
+                Change,
+            ),
+            ("nyxid__machine_setup_link", none.clone(), Change),
+            ("nyxid__channel_bot_setup_link", none.clone(), Change),
             ("nyxid__list_schedules", none.clone(), Read),
         ] {
             assert_eq!(

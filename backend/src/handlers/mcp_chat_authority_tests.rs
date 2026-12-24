@@ -592,8 +592,16 @@ async fn chat_mcp_native_account_and_action_refusals_are_tool_results() {
         false,
     )
     .await;
-    assert!(list["total"].as_u64().unwrap() >= 1);
+    // This fixture has only managed conversation keys until the owner creates one.
+    assert_eq!(list["total"], 0);
     let target = ordinary_key(&f).await;
+    let list = result(
+        call(&f, &auth, "nyxid__list_agent_keys", json!({})).await,
+        false,
+    )
+    .await;
+    assert_eq!(list["total"], 1);
+    assert_eq!(list["items"][0]["id"], target);
     // Subagents cannot change or delete account resources at all.
     let refused = result(
         call(

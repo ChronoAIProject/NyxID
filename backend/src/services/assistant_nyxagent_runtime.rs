@@ -2787,14 +2787,14 @@ async fn execute_turn_inner(
         && state.billing.billing_enabled()
         && state.billing.lago_configured()
     {
-        guidance.push_str("\nWhen the owner asks about credits or how to add them, give a nyxid__settings_link with area billing and section billing/topup. Never guess the balance or issue automatic credit reminders.\n");
+        guidance.push_str("\nWhen the owner wants to add credits or asks for the link, give a nyxid__settings_link with area billing and section billing/topup. Never guess the balance or issue automatic credit reminders.\n");
     }
     if platform_models && !row.is_subagent() {
         if super::assistant_platform_model::own::enabled(&state.db, &row.user_id)
             .await
             .unwrap_or(false)
         {
-            guidance.push_str("\nFor questions about personal model keys or alternatives to buying credits, explain that the owner can choose a connected inference provider or custom endpoint in Model > Use your own key. Auto never uses personal keys. Give the owner a nyxid__settings_link with area agent_details, agent nyxbot and section overview. Use nyx__connect_service for a named provider setup request. Never request or accept a secret in chat. A specialist needs access to the selected connection.\n");
+            guidance.push_str("\nFor questions about personal model keys or alternatives to buying credits, explain that the owner can choose a connected inference provider or custom endpoint in Model > Use your own key. Auto never uses personal keys. Only for requested navigation or the private selection step, give a nyxid__settings_link with area agent_details, agent nyxbot and section overview. Use nyx__connect_service for a named provider setup request. Never request or accept a secret in chat. A specialist needs access to the selected connection.\n");
         }
         if !row.invocation_controlled
             && !row.guest_turn

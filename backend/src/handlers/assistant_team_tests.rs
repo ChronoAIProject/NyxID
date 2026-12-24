@@ -5433,6 +5433,13 @@ async fn notification_tool_is_hidden_and_refused_while_flag_is_off() {
         execute_tool(&state, &chat, "nyxid__list_notifications", &json!({})).await;
     assert!(error, "{result}");
     assert_eq!(result["error"], "not_found");
+    assert!(
+        result["message"]
+            .as_str()
+            .unwrap()
+            .contains("Notifications are unavailable")
+    );
+    assert!(result.get("url").is_none());
     server.abort();
     state.db.drop().await.unwrap();
 }

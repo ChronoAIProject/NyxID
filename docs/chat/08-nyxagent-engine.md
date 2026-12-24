@@ -1045,6 +1045,15 @@ account inventory is:
 | Approvals | `list_approval_configs`, `set_approval_mode`, `list_pending_approvals` | None |
 | CMA | `list_cma_resources`, `cma_save_attachment`, `cma_guide` | None |
 
+`list_agent_keys` excludes managed chat keys before counting and truncating.
+`list_pending_approvals` keeps `total` and `items` scoped to service requests.
+In the owner's private NyxBot user turn it also returns `action_cards` with
+the visible count, earliest expiry and a truncation flag. It uses the same
+pending candidates and visibility checks as the Approvals view, scanning
+at most 100 candidates. A truncated count is a lower bound. Other contexts
+get an explicit scope notice and no card metadata. The tool never decides
+a request or returns card contents, IDs or retry arguments.
+
 The CMA tools follow their own eligibility instead of the specialist rule above:
 they are listed only when the owner has `assistant:cma-sandboxes` and the chat's
 agent has live CMA authority (NyxBot when the `cma` catalog service is available;
@@ -1536,6 +1545,30 @@ exclusions. Inbound media and rollback completion gates remain defined in
 [Assistant uploads](10-uploads.md#channel-rollout-and-rollback).
 
 ## Task completion and knowledge retrieval
+
+NyxBot's owner instructions include a short map of native operations by area. The initial
+tool list can be partial. Call visible tools directly. Other known
+`nyxid__` operations can run through
+`nyx__call_tool` with its full name and JSON arguments. Look up missing
+schemas and unfamiliar operations before declining a request. A complete
+roster without a match settles a private lookup. Do not search the web
+for that item. Carry out requested work, verify the result, report what
+happened and stop. Send a link only for requested navigation or the exact
+step that requires the person. A link and a pending card never prove completion.
+The map grants no access. Orchestrator threads with owner authority retain
+the map, schedules, connections and setup guidance across chat, channel,
+phone and private voice tasks. Guests, guest model setup, shared threads,
+collaboration and controlled invocations omit the map. Specialists keep
+their own instructions. The [external call adapters](../NYXBOT_SERVICE_ADAPTERS.md)
+admit guest turns on specialists. Caller ID grants no owner authority.
+
+[Voice tasks](11-voice.md#quick-path) can use existing grants and automatic
+permissions. They cannot initiate approval requests, list private action
+cards or recover saved files through `nyx__artifact_delivery`.
+
+`task_status` reports chat execution evidence. It cannot list workspace items
+or blockers. State that gap without inferring workspace state from chat,
+notifications or approvals.
 
 Both NyxBot and specialist base instructions favor the shortest sufficient
 authorized path to a completed answer. Reuse available tool schemas and current
@@ -2137,6 +2170,10 @@ requests upstream cancellation; a revoked credential settles as
 next-send and shutdown recovery described above.
 
 ## Session instructions and per-turn context
+
+The local 6 KiB cost guard covers the stable owner role and scheduling
+instructions including their separator. Additional context and the durable
+recap have separate budgets.
 
 The deployed NyxAgent passes `instructions` to Codex as `developerInstructions`.
 Codex exposes those instructions in the initial session context, but does not
@@ -3361,8 +3398,7 @@ starts, through the existing hosted connect flow (see `NYXBOT_FIRST_RUN.md`).
 The server returns only currently connectable catalog options, and reuses a
 verified existing connection instead of asking to add another one. With neither
 an existing connection nor a connectable provider, clients start the original
-suggestion prompt so NyxBot can guide setup. No assistant
-instruction or approval format changes; the 4 KiB base-prompt bound is unchanged.
+suggestion prompt so NyxBot can guide setup.
 
 First-party turn requests may send `Accept-Language`, a bounded language tag.
 Web reads the active UI locale from the shared i18next instance, including live

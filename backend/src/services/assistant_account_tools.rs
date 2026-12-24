@@ -199,7 +199,9 @@ fn description(name: &str) -> String {
         return super::assistant_cma_tools::description(name);
     }
     let purpose = match name {
-        "list_agent_keys" => "List agent keys without secrets.",
+        "list_agent_keys" => {
+            "List the owner's active agent keys without secrets. Excludes managed chat keys. Use the returned IDs for key settings and bindings."
+        }
         "get_agent_key" => "Inspect an agent key's permissions and settings.",
         "update_agent_key" => {
             "Update agent key permissions, bindings scope and non-secret \
@@ -223,7 +225,7 @@ fn description(name: &str) -> String {
             "Inspect an authorized bot's credential source/connection ID, read-only health, authenticated receive/outbound timestamps and recovery recommendation. Does not Verify, Resubscribe or send. Use channel_setup_guide for the built-in procedure; historical traffic does not prove current automatic replies."
         }
         "update_channel_bot" => {
-            "Update a channel bot label or public app id. Enter credentials in the UI."
+            "Update a channel bot label or public app ID directly. Only the owner can enter credentials during secure setup."
         }
         "delete_channel_bot" => "Delete a channel bot and its routes.",
         "list_channel_routes" => {
@@ -244,13 +246,12 @@ fn description(name: &str) -> String {
         "list_approval_configs" => "List per-service approval settings.",
         "set_approval_mode" => "Set a connected service's approval requirement and mode.",
         "list_pending_approvals" => {
-            "Read pending approvals. Decisions must be made in the NyxID UI."
+            "Check pending service requests and, in private owner chat with NyxBot, the owner's pending action card count. Report both scopes. Only the person can decide."
         }
         _ => "Unknown account tool.",
     };
     format!(
-        "{purpose} {} Key creation/rotation, credentials, approval decisions, org \
-                administration and billing are available only in the UI.",
+        "{purpose} {}",
         if destructive(name) {
             "Destructive: NyxID shows the user a single-use confirmation card unless their \
             access mode is Full access; retry with its acknowledgement_id."
@@ -697,7 +698,9 @@ fn error_result_inner(
         | AppError::ApprovalUnsupported
         | AppError::MachineFileNotFound
         | AppError::SecureBrowserScreenshotRefused => body.message.as_str(),
-        _ => "The account operation could not be completed. Review it in the NyxID UI.",
+        _ => {
+            "The account operation could not be confirmed. Check the current state with a permitted read before reporting the result. Do not repeat an uncertain change."
+        }
     };
     ToolResult {
         permission_request: None,
@@ -1216,7 +1219,7 @@ impl AccountTools<'_> {
             }
             "list_nodes" | "delete_node" => Box::pin(self.dispatch_nodes(chat, auth, name, args)),
             "list_approval_configs" | "set_approval_mode" | "list_pending_approvals" => {
-                Box::pin(self.dispatch_approvals(user, auth, name, args))
+                Box::pin(self.dispatch_approvals(chat, auth, name, args))
             }
             _ => Box::pin(async { Err(AppError::NotFound("Account tool not found".into())) }),
         }
@@ -1228,6 +1231,7 @@ impl AccountTools<'_> {
                 key_service::list_api_keys(self.db, user)
                     .await?
                     .iter()
+                    .filter(|key| key.platform.as_deref() != Some(ASSISTANT_PLATFORM))
                     .map(key_view)
                     .collect(),
             )),
@@ -1674,11 +1678,12 @@ impl AccountTools<'_> {
 
     async fn dispatch_approvals(
         &self,
-        user: &str,
+        chat: &acks::ChatAuthority,
         auth: &AuthUser,
         name: &str,
         args: &Value,
     ) -> AppResult<Value> {
+        let user = chat.user_id.as_str();
         match name {
             "list_approval_configs" => {
                 let rows = approval_service::list_service_approval_configs(self.db, user).await?;
@@ -1727,14 +1732,51 @@ impl AccountTools<'_> {
                 let (rows, total) =
                     approval_service::list_requests(self.db, user, &[], &["pending"], 1, 100)
                         .await?;
-                Ok(
-                    json!({"total": total, "items": rows.iter().map(|row| json!({"id": row.id,
+                let mut result = json!({"total": total, "items": rows.iter().map(|row| json!({"id": row.id,
                     "service_id": row.service_id, "service_name": short(&row.service_name),
-                    "status": row.status, "created_at": row.created_at.to_rfc3339()})).collect::<Vec<_>>()}),
-                )
+                    "status": row.status, "created_at": row.created_at.to_rfc3339()})).collect::<Vec<_>>()});
+                result["action_cards"] = Box::pin(self.pending_cards(chat)).await?;
+                Ok(result)
             }
             _ => Err(AppError::NotFound("Account tool not found".into())),
         }
+    }
+
+    async fn pending_cards(&self, chat: &acks::ChatAuthority) -> AppResult<Value> {
+        use super::{assistant_action_cards as cards, assistant_nyxagent as engine};
+        use crate::models::assistant_conversation::TurnOrigin;
+
+        let excluded = || json!({"included":false,"note":"Only service requests were checked. The owner can check action cards in a private NyxBot chat with list_pending_approvals."});
+        if !chat.is_orchestrator()
+            || chat.guest
+            || chat.guild.is_some()
+            || chat.invocation_controlled
+        {
+            return Ok(excluded());
+        }
+        let thread = engine::get(self.db, &chat.user_id, &chat.conversation_id).await?;
+        if thread.guest_turn
+            || thread.channel.is_some()
+            || thread.group_id.is_some()
+            || thread.collaboration.is_some()
+            || thread.platform_thread.is_some()
+            || thread.credential_api_key_id != chat.api_key_id
+            || engine::live_turn(&thread, chrono::Utc::now()).is_none_or(|turn| {
+                turn.stop_requested
+                    || turn.origin != TurnOrigin::User
+                    || turn.voice_request_id.is_some()
+                    || Some(&turn.turn_id) != chat.turn_id.as_ref()
+            })
+        {
+            return Ok(excluded());
+        }
+        let (pending, next) =
+            cards::list(self.db, &chat.user_id, cards::Tab::Pending, 100, None).await?;
+        Ok(
+            json!({"included":true, "count":pending.len(), "truncated":next.is_some(),
+            "earliest_expiry":pending.first().map(|card| card.expires_at.to_rfc3339()),
+            "note":"total and items cover service requests only. Report action cards separately. A truncated count is a lower bound, even when zero. Decisions belong to the owner."}),
+        )
     }
 }
 
