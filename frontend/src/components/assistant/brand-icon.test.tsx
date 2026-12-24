@@ -75,6 +75,14 @@ describe("brand marks", () => {
     expect(container.querySelector('[data-slug="llm-openai"]')).toBeInTheDocument();
   });
 
+  it.each([
+    "llm-cohere", "api-dialpad", "api-posthog", "api-posthog-eu", "api-sentry",
+    "api-lark", "api-lark-bot", "api-feishu", "api-feishu-bot", "lark", "feishu-bot",
+  ])("puts %s on a white plate at night", (slug) => {
+    const { container } = render(<BrandIcon slug={slug} />);
+    expect(container.querySelector("img")).toHaveClass("dark:bg-white", "dark:p-0.5");
+  });
+
   it("changes only black, white and dark-detailed marks at night", () => {
     const { container, rerender } = render(<BrandIcon slug="api-github" />);
     const mark = () => container.querySelector("img");
