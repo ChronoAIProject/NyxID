@@ -1,9 +1,10 @@
-import { useState } from "react";
+import { useEffect, useEffectEvent, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { zodResolver } from "@hookform/resolvers/zod";
 import { z } from "zod";
 import { ErrorBanner } from "@/components/shared/error-banner";
-import { DialogHeader, DialogTitle, DialogDescription } from "@/components/ui/dialog";
+import { Button } from "@/components/ui/button";
+import { DialogFooter, DialogHeader, DialogTitle, DialogDescription } from "@/components/ui/dialog";
 import { Form, FormControl, FormField, FormItem, FormLabel, FormMessage, useAppForm } from "@/components/ui/form";
 import { GroupedDialog, GroupedDialogContent } from "@/components/ui/grouped-dialog";
 import { GroupedFormActions, GroupedFormScope, GroupedFormBar } from "@/components/ui/grouped-form";
@@ -37,7 +38,13 @@ const draft = z.object({ enabled: z.boolean(), workspace_id: z.string().trim(), 
   });
 type Draft = z.infer<typeof draft>;
 
-type Target = { id: string; name: string; close: () => void };
+type Target = {
+  id: string;
+  name: string;
+  places: Membership[];
+  refresh: () => Promise<{ isError: boolean }>;
+  close: () => void;
+};
 
 export function GuildAgentDialog({ agent, target }: { readonly agent: AssistantAgent; readonly target?: Target }) {
   useUiTranslation();
@@ -50,12 +57,32 @@ export function GuildAgentDialog({ agent, target }: { readonly agent: AssistantA
   const queryKey = ["guild-sharing", owner, revision, agent.id];
   const endpoint = `/assistant/nyxagent/agents/${encodeURIComponent(agent.id)}/guild`;
   const query = useQuery({
-    queryKey, enabled: available && !!owner && open, retry: false,
-    queryFn: async () => selection.parse(await assistantJson(endpoint)),
+    queryKey, enabled: available && !!owner && open && (!target || picker), retry: false,
+    ...(target && { refetchOnMount: "always" as const, gcTime: 0 }),
+    queryFn: async ({ signal }) => selection.parse(await assistantJson(endpoint, target && owner
+      ? { signal, authorityGuard: guard({ user: owner, revision }), reportErrors: false } : undefined)),
+    // A 202 records consent. Only the local registration worker can confirm publication.
+    refetchInterval: ({ state }) => {
+      if (!target || state.error) return false;
+      switch (state.data?.status) {
+        case "pending": case "archiving": return state.dataUpdateCount < 6 ? 1000 : 5000;
+        case "retrying": return 15000;
+        default: return false;
+      }
+    },
   });
   const save = useMutation({
+    retry: false,
     mutationFn: async (values: Draft) => {
       const authorityGuard = picker && owner ? guard({ user: owner, revision }) : undefined;
+      if (target && !values.enabled) {
+        // DELETE is per agent. Don't withdraw a different workspace's share
+        // if the owner changed it elsewhere while the confirmation was open.
+        const latest = await query.refetch({ throwOnError: true });
+        if (!latest.data?.enabled || latest.data.workspace_id !== values.workspace_id) {
+          throw new Error("Sharing changed");
+        }
+      }
       if (picker && values.enabled && !query.data?.enabled && !target) {
         // Enter an open organization workspace as this person before the
         // registration worker verifies their membership independently.
@@ -69,29 +96,52 @@ export function GuildAgentDialog({ agent, target }: { readonly agent: AssistantA
       } : { method: "DELETE", authorityGuard });
     },
     onSuccess: () => client.invalidateQueries({ queryKey }),
+    onError: (error) => {
+      if (target && error instanceof ApiError && error.status === 409) void query.refetch();
+    },
   });
   if (!available || !owner) return null;
+  if (target) {
+    const current = query.data;
+    if (query.isError || !current || !query.isFetchedAfterMount) return <DialogHeader>
+      <DialogTitle tabIndex={-1} ref={focusTitle}>{translateUi("Workspace sharing")}</DialogTitle>
+      <DialogDescription role={query.isError ? "alert" : "status"}>{query.isError
+        ? translateUi("Could not load workspace sharing settings. Try again.")
+        : translateUi("Loading sharing settings…")}</DialogDescription>
+      {query.isError && <Button onClick={() => void query.refetch()}>{translateUi("Retry")}</Button>}
+    </DialogHeader>;
+    if (save.isSuccess) {
+      const saved = save.variables;
+      const confirmed = saved.enabled
+        ? current.enabled && current.workspace_id === target.id && current.status === "active"
+          && (agent.kind === "nyxbot" || current.tools === saved.tools)
+        : !current.enabled && !current.workspace_id && current.status === "archived" && saved.workspace_id === target.id;
+      if (confirmed) return <RefreshAgents refresh={target.refresh} close={target.close} />;
+    }
+    return <WorkspaceConsent key={JSON.stringify([current.enabled, current.workspace_id, current.tools])}
+      target={target} agent={agent} choice={current} pending={save.isPending}
+      submit={save.mutate} error={save.error} resetError={save.reset} />;
+  }
   const title = translateUi("Workspace sharing");
   return <>
-    {!target && <GroupedList title={translateUi("Workspaces")}>
+    <GroupedList title={translateUi("Workspaces")}>
       <GroupedDisclosure search={{ id: "guild-sharing", title, breadcrumb: translateUi("Overview") }}
         onClick={() => setOpen(true)}>{title}</GroupedDisclosure>
-    </GroupedList>}
+    </GroupedList>
     <GroupedDialog open={open} onOpenChange={(next) => {
       if (save.isPending) return;
       setOpen(next);
-      if (!next) target?.close();
     }}>
       <GroupedDialogContent className="max-h-[85vh] overflow-y-auto bg-background">
         <DialogHeader>
           <DialogTitle>{title}</DialogTitle>
-          <DialogDescription>{translateUi("Only you and your agents can assign work to this agent. You pay for its runs. The workspace keeps work history after you stop sharing.")}</DialogDescription>
+          <DialogDescription>{sharingSummary()}</DialogDescription>
         </DialogHeader>
         <GroupedFormScope>
           {query.isPending && <p role="status">{translateUi("Loading sharing settings…")}</p>}
           {query.error && <ErrorBanner message={translateUi("Could not load workspace sharing settings. Try again.")} />}
           {query.data && !query.error && <ChoiceWithDirectory
-            session={picker ? { user: owner, revision } : undefined} target={target}
+            session={picker ? { user: owner, revision } : undefined}
             key={JSON.stringify([query.data.enabled, query.data.workspace_id, query.data.tools])}
             agent={agent} choice={query.data} pending={save.isPending} submit={save.mutateAsync} />}
           {save.error && <ErrorBanner message={
@@ -115,9 +165,8 @@ type ChoiceProps = {
   readonly submit: (values: Draft) => Promise<Response>;
 };
 
-function ChoiceWithDirectory({ session, target, ...props }: ChoiceProps & { session?: Session; target?: Target }) {
+function ChoiceWithDirectory({ session, ...props }: ChoiceProps & { session?: Session }) {
   if (!session) return <GuildChoice {...props} />;
-  if (target) return <GuildChoice {...props} places={[target]} fixed />;
   return <DirectoryChoice {...props} session={session} />;
 }
 
@@ -137,41 +186,25 @@ function placeLabel(place: Membership, names: Record<string,string>) {
   return `${place.name} · ${owner}`;
 }
 
-function GuildChoice({ agent, choice, pending, submit, places, fixed }: ChoiceProps & {
-  places?: {id: string; name: string}[]; fixed?: boolean;
+function GuildChoice({ agent, choice, pending, submit, places }: ChoiceProps & {
+  places?: {id: string; name: string}[];
 }) {
   useUiTranslation();
   const form = useAppForm<Draft>({
     mode: "onChange", resolver: zodResolver(draft),
-    defaultValues: { enabled: choice.enabled, workspace_id: choice.workspace_id ?? (fixed ? places?.[0]?.id : "") ?? "", tools: choice.tools },
+    defaultValues: { enabled: choice.enabled, workspace_id: choice.workspace_id ?? "", tools: choice.tools },
   });
   const active = form.watch("enabled");
   const selected = form.watch("workspace_id");
   const missing = !!places && !places.some((p) => p.id === selected);
-  const different = fixed && choice.workspace_id && choice.workspace_id !== places?.[0]?.id;
   const saving = form.handleSubmit(async (values) => {
     if (values.enabled && missing) return;
     try { await submit(values); } catch { /* Keep the draft and show the mutation error. */ }
   });
-  const statuses = {
-    archived: translateUi("Sharing is off."),
-    archiving: translateUi("Sharing is off. The workspace is archiving the agent."),
-    active: translateUi("Shared with the workspace."),
-    disabled: translateUi("This agent is disabled in the workspace."),
-    paused: translateUi("Workspace sharing is paused."),
-    blocked: translateUi("The workspace or membership is unavailable."),
-    pending: translateUi("Updating workspace sharing…"),
-    retrying: translateUi("The workspace hasn’t confirmed the change. NyxID will retry."),
-  };
-  const labels = {
-    off: translateUi("Receive work only"),
-    read: translateUi("Read work and agents"),
-    read_and_create: translateUi("Read and create work"),
-  };
+  const labels = toolLabels();
   return <Form {...form}>
     <form className="space-y-3" onSubmit={saving} noValidate>
-      {different && <p role="status">{translateUi("This agent is shared elsewhere. Stop sharing there before choosing another workspace.")}</p>}
-      <GroupedList footer={<span role="status">{statuses[choice.status]}</span>}>
+      <GroupedList footer={<span role="status">{sharingStatus(choice.status)}</span>}>
         <GroupedRow asChild>
           <Label className="flex items-center justify-between gap-3">
             {translateUi("Share with a workspace")}
@@ -183,7 +216,7 @@ function GuildChoice({ agent, choice, pending, submit, places, fixed }: ChoicePr
           <GroupedRow asChild className="grouped-field">
             <FormItem>
               <FormLabel>{places ? translateUi("Workspace") : translateUi("Workspace ID")}</FormLabel>
-              <FormControl>{places ? <NativeSelect {...field} disabled={fixed || choice.enabled || pending}>
+              <FormControl>{places ? <NativeSelect {...field} disabled={choice.enabled || pending}>
                 {!choice.enabled && <option value="">{translateUi("Choose a workspace")}</option>}
                 {missing && choice.enabled && <option value={selected}>{translateUi("Current workspace")}</option>}
                 {places.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
@@ -214,4 +247,153 @@ function GuildChoice({ agent, choice, pending, submit, places, fixed }: ChoicePr
         ])} />
     </form>
   </Form>;
+}
+
+function sharingSummary() {
+  return translateUi("Only you and your agents can assign work to this agent. You pay for its runs. The workspace keeps work history after you stop sharing.");
+}
+
+function sharingStatus(status: ChoiceProps["choice"]["status"]) {
+  const statuses = {
+    archived: translateUi("Sharing is off."),
+    archiving: translateUi("Sharing is off. The workspace is archiving the agent."),
+    active: translateUi("Shared with the workspace."),
+    disabled: translateUi("This agent is disabled in the workspace."),
+    paused: translateUi("Workspace sharing is paused."),
+    blocked: translateUi("The workspace or membership is unavailable."),
+    pending: translateUi("Updating workspace sharing…"),
+    retrying: translateUi("The workspace hasn’t confirmed the change. NyxID will retry."),
+  };
+  return statuses[status];
+}
+
+function toolLabels() {
+  return {
+    off: translateUi("Receive work only"),
+    read: translateUi("Read work and agents"),
+    read_and_create: translateUi("Read and create work"),
+  };
+}
+
+// Refresh the live board before returning focus. Retrying this read must
+// never repeat the owner’s consent or withdrawal.
+function RefreshAgents({ refresh, close }: Pick<Target, "refresh" | "close">) {
+  const [failed, setFailed] = useState(false);
+  const finish = useEffectEvent(close);
+  useEffect(() => {
+    if (failed) return;
+    let active = true;
+    void refresh().then((result) => {
+      if (!active) return;
+      if (result.isError) setFailed(true);
+      else finish();
+    });
+    return () => { active = false; };
+  }, [refresh, failed]);
+  return <DialogHeader>
+    <DialogTitle tabIndex={-1} ref={focusTitle}>{translateUi("Workspace sharing")}</DialogTitle>
+    <DialogDescription role={failed ? "alert" : "status"}>{failed
+      ? translateUi("Sharing settings saved. Couldn’t refresh the agent list.")
+      : translateUi("Updating workspace sharing…")}</DialogDescription>
+    {failed && <Button onClick={() => setFailed(false)}>{translateUi("Retry")}</Button>}
+  </DialogHeader>;
+}
+
+function WorkspaceConsent({ target, agent, choice, pending, submit, error, resetError }: Omit<ChoiceProps, "submit"> & {
+  submit: (values: Draft) => void;
+  target: Target;
+  error: Error | null;
+  resetError: () => void;
+}) {
+  const { t } = useUiTranslation();
+  const [confirming, setConfirming] = useState(false);
+  const name = agent.display_name || agent.name;
+  const other = choice.workspace_id && choice.workspace_id !== target.id ? choice.workspace_id : null;
+  const workspace = other ? target.places.find((p) => p.id === other)?.name || other : target.name;
+  const stopping = !choice.enabled && (choice.workspace_id !== null || choice.status !== "archived");
+  const creating = !choice.enabled && !stopping;
+  const specialist = agent.kind === "specialist";
+  const form = useAppForm<Draft>({
+    resolver: zodResolver(draft),
+    defaultValues: { enabled: true, workspace_id: target.id, tools: creating ? "off" : choice.tools },
+  });
+  const title = confirming ? t("Stop sharing {{agent}} with {{workspace}}?", { agent: name, workspace })
+    : creating ? t("Share {{agent}} with {{workspace}}", { agent: name, workspace })
+    : t("{{agent}} in {{workspace}}", { agent: name, workspace });
+  const editable = !stopping && !other && !confirming;
+  const canSave = editable && !pending && (creating || (specialist && form.formState.isDirty));
+  const save = form.handleSubmit((values) => {
+    if (canSave) submit(values);
+  });
+  const stop = () => {
+    if (pending || !choice.enabled || !choice.workspace_id) return;
+    if (!confirming) {
+      resetError();
+      setConfirming(true);
+      return;
+    }
+    submit({ enabled: false, workspace_id: choice.workspace_id, tools: "off" });
+  };
+  const labels = toolLabels();
+  return <>
+    <DialogHeader>
+      <DialogTitle className="pr-8" tabIndex={-1} key={title} ref={focusTitle}>{title}</DialogTitle>
+      <DialogDescription role={stopping ? "status" : undefined}>{confirming
+        ? t("The agent will stop taking work there. The workspace keeps its work history.")
+        : other && !stopping
+          ? t("Stop sharing with this workspace before sharing with {{workspace}}.", { workspace: target.name })
+          : stopping ? sharingStatus(choice.status)
+          : sharingSummary()}</DialogDescription>
+    </DialogHeader>
+    <form onSubmit={(event) => void save(event)} className="space-y-4">
+      {!confirming && !creating && !pending && !stopping && <p role="status" className="type-body">{sharingStatus(choice.status)}</p>}
+      {editable && <>
+        {specialist && <Label className="block space-y-2">
+          <span>{t("Workspace tools")}</span>
+          <NativeSelect {...form.register("tools")} disabled={pending}>
+            {tools.options.map((value) => <option key={value} value={value}>{labels[value]}</option>)}
+          </NativeSelect>
+        </Label>}
+        <div className="space-y-3 type-secondary text-text-secondary">
+          <section>
+            <h3 className="type-secondary-emphasis text-foreground">{t("What members see")}</h3>
+            <p>{t("Members see {{name}}, its agent ID, your membership and “Personal NyxID agent”. Renames sync automatically. The memory reference gives no access to your chats or notes.", { name: agent.name })}</p>
+          </section>
+          <section>
+            <h3 className="type-secondary-emphasis text-foreground">{t("When agents can create work")}</h3>
+            <p>{t("NyxBot and specialists with read and create access can skip the confirmation card only for child work under their current item, assigned to your own agents. Depth, count and budget limits apply.")}</p>
+            <p className="mt-1">{t("Ask every time still requires a card. A workspace run that needs one fails and tells you why. Other confirmation rules stay the same.")}</p>
+          </section>
+        </div>
+      </>}
+      {pending && <p role="status" className="type-secondary">{t("Updating workspace sharing…")}</p>}
+      {error && <p role="alert" className="type-secondary text-destructive">{shareError(error)}</p>}
+      <DialogFooter>
+        {confirming ? <Button type="button" variant="ghost" disabled={pending}
+          onClick={() => { resetError(); setConfirming(false); }}>{t("Cancel")}</Button>
+          : creating && <Button type="button" variant="ghost" disabled={pending} onClick={target.close}>{t("Cancel")}</Button>}
+        {choice.enabled && <Button type="button" variant={confirming ? "destructive" : "outline"}
+          disabled={pending} isLoading={confirming && pending} onClick={stop}>{t("Stop sharing")}</Button>}
+        {editable && (creating || specialist) &&
+          <Button type="submit" variant="primary" isLoading={pending} disabled={!canSave}>
+            {creating ? t("Share") : t("Save")}
+          </Button>}
+        {stopping && <Button type="button" variant="ghost" onClick={target.close}>{t("Close")}</Button>}
+      </DialogFooter>
+    </form>
+  </>;
+}
+
+function focusTitle(node: HTMLHeadingElement | null) {
+  node?.focus();
+}
+
+function shareError(error: Error) {
+  if (error instanceof ApiError) {
+    if (error.status === 400) return translateUi("Ask a workspace administrator to check your access and the agent permissions.");
+    if (error.status === 409) return translateUi("Could not confirm workspace sharing. Check the current status and try again.");
+    if (error.status === 404) return translateUi("Agent sharing is unavailable in this workspace.");
+    if (error.status === 403) return translateUi("You don’t have access to this workspace or action.");
+  }
+  return translateUi("Could not save workspace sharing settings. Try again.");
 }
