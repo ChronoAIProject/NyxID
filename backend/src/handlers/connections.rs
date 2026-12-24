@@ -381,12 +381,13 @@ mod tests {
                 }),
             )
         };
-        connect().await.unwrap();
+        let Json(connected) = connect().await.unwrap();
+        assert_eq!(connected.service_id, "milestone-fixture");
         assert!(matches!(
             connect().await,
             Err(crate::errors::AppError::Conflict(_))
         ));
-        update_connection_credential(
+        let Json(updated) = update_connection_credential(
             State(state.clone()),
             test_auth_user(&owner),
             Path("milestone-fixture".into()),
@@ -397,6 +398,7 @@ mod tests {
         )
         .await
         .unwrap();
+        assert_eq!(updated.message, "Credential updated");
         assert_eq!(
             state
                 .jobs
@@ -404,13 +406,14 @@ mod tests {
                 .milestone_count(Milestone::ServiceConnected),
             1
         );
-        disconnect_service(
+        let Json(disconnected) = disconnect_service(
             State(state.clone()),
             test_auth_user(&owner),
             Path("milestone-fixture".into()),
         )
         .await
         .unwrap();
+        assert_eq!(disconnected.message, "Disconnected from service");
         assert_eq!(
             state
                 .jobs

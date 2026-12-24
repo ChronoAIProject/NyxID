@@ -282,7 +282,7 @@ tests:
               stage: rejected
             exp_annotations:
               summary: "NyxID rejects typed pageviews and admits none"
-  - name: low volume sustained absence with prior enabled evidence and recovery
+  - name: low volume absence persists through failed dispatches and clears after acceptance
     interval: 1m
     input_series:
       - series: 'nyxid_analytics_enabled{job="low",instance="online"}'
@@ -292,7 +292,11 @@ tests:
       - series: 'nyxid_analytics_pipeline_total{job="low",instance="online",stream="custom",stage="accepted"}'
         values: '0x1349 1x525'
       - series: 'nyxid_analytics_pipeline_total{job="low",instance="online",stream="pageview",stage="dispatch"}'
-        values: '0x1619 1x255'
+        values: '0x1509 1x19 2x89 3x255'
+      - series: 'nyxid_analytics_pipeline_total{job="low",instance="online",stream="pageview",stage="http_failed"}'
+        values: '0x1509 1x365'
+      - series: 'nyxid_analytics_pipeline_total{job="low",instance="online",stream="pageview",stage="transport_uncertain"}'
+        values: '0x1529 1x345'
       - series: 'nyxid_analytics_pipeline_total{job="low",instance="online",stream="pageview",stage="accepted"}'
         values: '0x1619 1x255'
     alert_rule_test:
@@ -311,8 +315,18 @@ tests:
               stream: pageview
               stage: eligible_preference
             exp_annotations:
-              summary: "NyxID eligible browser traffic and custom delivery with no pageview dispatch in 24 hours"
-      - eval_time: 27h
+              summary: "NyxID eligible browser traffic and custom delivery with no pageview HTTP acceptance in 24 hours"
+      - eval_time: 26h
+        alertname: NyxIDPageviewsAbsent24h
+        exp_alerts:
+          - exp_labels:
+              job: low
+              severity: info
+              stream: pageview
+              stage: eligible_preference
+            exp_annotations:
+              summary: "NyxID eligible browser traffic and custom delivery with no pageview HTTP acceptance in 24 hours"
+      - eval_time: 27h1m
         alertname: NyxIDPageviewsAbsent24h
         exp_alerts: []
   - name: low volume alert ignores quiet disabled missing and newly enabled scrape series

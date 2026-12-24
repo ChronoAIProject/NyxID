@@ -18,8 +18,9 @@ signals and default alert thresholds are in
 [the telemetry contract](../docs/TELEMETRY.md#operational-analytics-monitoring).
 The rules cover sustained failure. Inspect actual volume and rollout windows
 before paging on them. `NyxIDPageviewsAbsent24h` is informational for low-volume deployments.
-It requires positive eligible reads and custom delivery with no pageview
-dispatch or acceptance in the prior 24 hours and stays pending for 30 minutes.
+It requires positive eligible reads and custom delivery with no pageview HTTP
+acceptance in the prior 24 hours and stays pending for 30 minutes. Failed
+dispatches leave the alert active. A pageview HTTP 2xx clears it.
 A previously enabled deployment and an enabled deployment now must both be
 observable. This signal can also reflect eligible browsers staying on open
 pages. A local synthetic consented account and loopback receiver can verify
