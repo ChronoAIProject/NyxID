@@ -10455,7 +10455,7 @@ Responses are private and uncached.
 | Method and suffix | Request and result |
 |---|---|
 | GET `/inventory` | The same agents, services with operations, skills, machines, models and organizations as the inspect tool. |
-| GET `?conversation_id=…` | `proposals` lists up to 50 newest unexpired references with proposal_id, conversation_id, turn_id, version, digest, status and expires_at. |
+| GET `?conversation_id=…` | `proposals` lists up to 50 newest unexpired references with proposal_id, conversation_id, turn_id, version, digest, status and expires_at. Optional `sharing` is this chat’s current private sharing draft (id, agent_id, agent_name, nullable workspace_id and description, optional show_skills and show_model, generation, expires_at). It grants nothing. |
 | GET `/{id}` | Current card. Optional `?version=…` selects an immutable earlier version. |
 | POST `/{id}/edit` | Supply version, digest, complete plan and optional daily_starts (1–100000, initially 30). Returns the revised card. |
 | POST `/{id}/confirm` | Supply version, digest and agent_ref. Confirms access for that row. |
@@ -10476,8 +10476,10 @@ steps need human review and are excluded from retries. Stop preserves
 completed work and reports any uncertain dispatch. It removes the job from
 pending, revokes its lease and retains the result for seven days. Repeating
 Stop with the same decision is safe. A stopped job cannot resume.
-Connected rows can omit id
-when waiting for a key request. A live selected key has a runner note.
+A reviewed personal agent can include `sharing` with its job as the public
+`description` and both `show_model` and `show_skills` false. Create uses
+that exact description. A version with no such choice keeps the fixed
+description. Connected rows can omit id when waiting for a key request. A live selected key has a runner note.
 
 The plan is at most 64 KiB and contains name, key_prefix, optional
 organization_id, goal, coordinator, agents and departments. An agent has
@@ -10541,6 +10543,18 @@ or JSON `null` for any invalid or unmatched pair. The limit is 30 checks
 per person per minute (HTTP 429). OAuth clients cannot call this or any
 other NyxAgent endpoint.
 
+### Open one agent's settings from another product
+
+Send the owner to `/assistant/workspaces/agent?agent=<id>&tab=skills`.
+Use the NyxID agent ID (the runtime's external ID). The optional tab
+accepts `overview` (default) or `skills`. Sign-in preserves this local
+address. Only the signed-in owner's live personal agents open. The
+[sharing address](#open-the-sharing-choice-from-another-product) rules for
+`client_id` and `return_to` apply unchanged, including on an unavailable
+agent. The person closes Agent details and chooses **Back** to visit the
+exact registered address. No referrer, result parameters, settings,
+authorization or OAuth scope go to the product.
+
 ### Personal agent choice
 
 `/api/v1/assistant/nyxagent/agents/{id}/guild` requires a first-party
@@ -10551,9 +10565,15 @@ directory disclosure, authority, billing and the standing child-work approval.
 
 | Method | Request and result |
 | --- | --- |
-| GET | Returns 200 with `enabled` (the owner's choice), nullable `workspace_id`, `tools` and `status`. The initial choice is off. |
-| PUT | Requires a valid `workspace_id`. A specialist accepts optional `tools` of `off` (default), `read` or `read_and_create`. Omit it for NyxBot. No other fields are accepted. Returns 202 after recording the choice and scheduling registration. |
+| GET | Returns 200 with `enabled` (the owner's choice), nullable `workspace_id`, `tools`, `status`, `generation` (zero before first consent), nullable `description`, `show_skills`, `show_model`, `can_describe` and `can_show_details`. The initial choice is off. |
+| PUT | Requires a valid `workspace_id`. A specialist accepts optional `tools` of `off` (default), `read` or `read_and_create`. Omit it for NyxBot. When `can_describe`, optionally include `description` (plain text, up to 2,000 characters, blank clears, 400 for invalid text or detected credentials) and `generation` (409 on mismatch). Only send `show_skills` and `show_model` when `can_show_details`. Omission preserves the same share’s disclosure choices. No other fields are accepted. Returns 202 after recording the choice and scheduling registration. |
 | DELETE | Revokes the choice and schedules archive if necessary. Returns 204 even on repetition. GET and DELETE remain available when new sharing is unavailable. |
+
+Both visibility choices start off. When permitted, agents expose a display
+label in `model` and enabled skill names as `skills: [{name}]`. A run's
+optional `model` sits beside `usage`. Removing permission clears the agent
+listing's corresponding field and stops new disclosures. Already reported
+run labels can remain in history.
 
 PUT requires configuration, personal feature access and fleet readiness.
 A missing gate returns 404. An ineligible workspace returns 400. Verification

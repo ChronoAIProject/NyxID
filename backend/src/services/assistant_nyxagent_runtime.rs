@@ -2783,6 +2783,16 @@ async fn execute_turn_inner(
     let mut guidance = guidance.to_owned();
     if Box::pin(super::assistant_workspaces::setup::guidance(state, row)).await {
         guidance.push_str(super::assistant_workspaces::setup::GUIDANCE);
+        if state.guild.is_some()
+            && Box::pin(super::guild::registration::can_draft(
+                &state.db,
+                &row.user_id,
+            ))
+            .await
+            .unwrap_or(false)
+        {
+            guidance.push_str(super::assistant_workspaces::setup::SHARING_GUIDANCE);
+        }
     }
     if !row.is_subagent()
         && !row.guest_turn

@@ -290,11 +290,13 @@ it.each(["/dashboard", "/dashboard?explicit=1"])(
   },
 );
 
-it("keeps the local sharing address through sign-in and never follows the nested return URL", async () => {
-  const workspace = "wsp_00000000000000000000000000";
+it.each([
+  ["/assistant/workspaces/share", {workspace:"wsp_00000000000000000000000000"}],
+  ["/assistant/workspaces/agent", {agent:"66973522-e335-4028-98a3-ebeb9f9ee537",tab:"skills"}],
+] as const)("keeps the local %s address through sign-in and never follows the nested return URL", async (route, selection) => {
   const return_to = "https://studio.example:8443/back?next=%2Fjobs&tab=a+b";
-  const params = { workspace, client_id: "studio", return_to };
-  const path = "/assistant/workspaces/share?" + new URLSearchParams(params);
+  const params = { ...selection, client_id: "studio", return_to };
+  const path = route + "?" + new URLSearchParams(params);
   const assign = vi.spyOn(window.location, "assign").mockImplementation(() => undefined);
   useAuthStore.setState({ user: null, isAuthenticated: false, isLoading: false });
   const signedOut = await open(path);
@@ -320,11 +322,11 @@ it("keeps the local sharing address through sign-in and never follows the nested
     init: expect.objectContaining({ method: "POST", body: JSON.stringify({ client_id: "studio", return_to }) }),
   }));
   expect(assign).not.toHaveBeenCalled();
-  const validate = appRouter.routesByPath["/assistant/workspaces/share"].options.validateSearch;
+  const validate = appRouter.routesByPath[route].options.validateSearch;
   expect(validate).toBeTypeOf("function");
   if (typeof validate === "function") {
-    expect(validate({ ...params, agent: "own", consent: true, tools: "read_and_create" })).toEqual(params);
-    expect(validate({ workspace, return_to: [return_to, "https://other.example"] })).toEqual({ workspace });
+    expect(validate({ agent: "own", ...params, consent: true, tools: "read_and_create", model: "new", description: "bad" })).toEqual(params);
+    expect(validate({ ...selection, return_to: [return_to, "https://other.example"] })).toEqual(selection);
   }
 });
 

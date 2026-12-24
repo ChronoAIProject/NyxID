@@ -47,6 +47,7 @@ export const inventory = resources.extend({
 const resolved = availability.extend({
   ref, kind, name: id, job: id, id: id.nullable(), existing: access, added: access,
   assigners: z.array(ref), payer: id,
+  sharing: z.object({ description: z.string(), show_model: z.boolean(), show_skills: z.boolean() }).optional(),
 });
 const progress = z.object({
   status: z.enum(["running","paused","complete","stopped"]), start_goal: z.boolean(),
@@ -62,7 +63,13 @@ const reference = z.object({
   proposal_id: z.uuid(), conversation_id: id, turn_id: id, version, digest: id,
   status: z.enum(["draft", "approved"]), expires_at: z.iso.datetime({ offset: true }),
 });
-export const proposalList = z.object({ proposals: z.array(reference) });
+const sharing = z.object({
+  id: z.uuid(), agent_id: z.uuid(), agent_name: id, workspace_id: id.nullable(), description: z.string().nullable(),
+  show_skills: z.boolean().optional(), show_model: z.boolean().optional(),
+  generation: z.number().int().nonnegative(), expires_at: z.iso.datetime({ offset: true }),
+});
+export type Sharing = z.infer<typeof sharing>;
+export const proposalList = z.object({ proposals: z.array(reference), sharing: sharing.optional() });
 export const proposal = reference.extend({
   needs_review: z.boolean().optional(), changed_agents: z.array(ref).optional(),
   refresh_required: z.boolean().optional(), create_ready: z.boolean().optional(), daily_starts: z.number().int().positive().optional(),

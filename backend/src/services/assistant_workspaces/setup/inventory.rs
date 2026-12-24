@@ -672,8 +672,14 @@ async fn resolve_inner(
         > inv.remaining;
     let mut agents = vec![];
     let mut revisions = vec![];
+    let describe = security_readiness_service::require_serving(
+        &state.db,
+        crate::services::guild::CARD_READINESS,
+    )
+    .await
+    .is_ok();
     for index in 0..plan.agents.len() {
-        let (resolved, revision) = match Box::pin(resolve_agent(
+        let (mut resolved, revision) = match Box::pin(resolve_agent(
             &state.db, &inv, &owner, plan, index, over_limit,
         ))
         .await
@@ -686,6 +692,17 @@ async fn resolve_inner(
             }
             Err(e) => return Err(e),
         };
+        let agent = &plan.agents[index];
+        if describe
+            && !resolved.is_null()
+            && matches!(
+                agent.kind,
+                Kind::Nyxbot | Kind::NewSpecialist | Kind::Specialist
+            )
+        {
+            resolved["sharing"] =
+                json!({"description":agent.job,"show_skills":false,"show_model":false});
+        }
         agents.push(resolved);
         revisions.push(revision);
     }

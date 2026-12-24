@@ -3556,6 +3556,7 @@ async fn begin_owner_turn_with_handoff(
             return Err(AppError::NotFound("Queued group request not found".into()));
         }
     }
+    let mut share_model = false;
     if let Some(claim) = worker {
         if start.origin != TurnOrigin::Trigger
             || start.trigger.is_some()
@@ -3570,7 +3571,7 @@ async fn begin_owner_turn_with_handoff(
         {
             return Err(AppError::AssistantTurnRequired);
         }
-        Box::pin(super::guild::worker::admit(
+        share_model = Box::pin(super::guild::worker::admit(
             db,
             session,
             user_id,
@@ -4956,10 +4957,25 @@ async fn begin_owner_turn_with_handoff(
         .await?;
     }
     row.updated_at = now;
+    let automatic_choice = share_model
+        && row
+            .model_choice
+            .as_deref()
+            .is_some_and(super::assistant_model_policy::automatic);
     Box::pin(super::assistant_model_policy::bind_turn(
         db, session, &mut row, start, metadata,
     ))
     .await?;
+    if share_model && let Some(claim) = worker {
+        Box::pin(super::guild::worker::bind_model(
+            db,
+            session,
+            &row,
+            claim,
+            automatic_choice,
+        ))
+        .await?;
+    }
     Box::pin(super::assistant_service_execution::bind_owner_selection(
         db, session, &row, start, &text,
     ))

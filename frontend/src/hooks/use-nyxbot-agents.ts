@@ -87,11 +87,12 @@ export function useNyxBotAgents(enabled = true, options: { readonly refetchOnMou
 }
 
 /** One agent with its memory and threads. */
-export function useNyxBotAgent(agentId: string | undefined, enabled = true) {
+export function useNyxBotAgent(agentId: string | undefined, enabled = true, options: { readonly refetchOnMount?: "always" } = {}) {
   const userId = useAuthStore((state) => state.user?.id);
   return useQuery({
     queryKey: nyxBotQueryKeys.agent(userId, agentId),
     queryFn: () => nyxBotApi.agent(agentId!),
+    ...options,
     enabled: enabled && Boolean(userId && agentId),
     retry: false,
   });

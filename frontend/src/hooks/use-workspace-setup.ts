@@ -75,7 +75,7 @@ export function useProposals(scope: Scope) {
     queryFn: async ({ signal }) => {
       const data = proposalList.safeParse(await request(scope, "?conversation_id=" + encodeURIComponent(scope.conversation), signal));
       if (!data.success || data.data.proposals.some(p => p.conversation_id !== scope.conversation)) throw new Error("unavailable");
-      return data.data.proposals;
+      return data.data;
     },
   });
 }
@@ -148,9 +148,12 @@ export function useProposalChange(scope: Scope, card: Proposal) {
       guard(scope);
       client.setQueryData<Proposal>(detail, current =>
         current && current.confirmed_agents.length > next.confirmed_agents.length ? current : next);
-      client.setQueryData<Reference[]>(index, rows => rows?.map(row =>
-        row.proposal_id === next.proposal_id && row.version <= next.version && row.status !== "approved"
-          ? { ...row, version: next.version, status: next.status, digest: next.digest, expires_at: next.expires_at, creating: next.creating } : row));
+      client.setQueryData<ReturnType<typeof proposalList.parse>>(index, data => data && ({
+        ...data,
+        proposals: data.proposals.map(row =>
+          row.proposal_id === next.proposal_id && row.version <= next.version && row.status !== "approved"
+            ? { ...row, version: next.version, status: next.status, digest: next.digest, expires_at: next.expires_at, creating: next.creating } : row),
+      }));
       if (next.progress) {
         client.setQueryData<Reference[]>(pending, rows => rows?.flatMap(row => {
           if (row.proposal_id !== next.proposal_id) return [row];

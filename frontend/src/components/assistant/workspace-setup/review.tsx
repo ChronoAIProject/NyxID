@@ -95,7 +95,9 @@ export function Review({ owner, card, agent, submit, edit, pending, error }: {
       <Avatar agent={{ id: agent.ref, name: agent.name, kind: agent.kind === "nyxbot" ? "nyxbot" : "specialist" }} />
       <span>{agent.name}<span className="block type-secondary text-muted-foreground">{kindName(agent.kind)}</span></span>
     </SheetTitle>
-    <p className="my-3 type-body">{agent.job}</p>
+    {agent.sharing && <h3 className="mt-3 type-secondary-emphasis">{t("Workspace description")}</h3>}
+    <p className="my-3 whitespace-pre-wrap type-body">{agent.sharing?.description ?? agent.job}</p>
+    {agent.sharing && <p className="type-secondary text-muted-foreground">{t("Workspace members will see this description. The model and skill names stay private.")}</p>}
     {agent.kind === "connected" && agent.ready && <p className="type-secondary">{t("Starts when its runner is connected")}</p>}
     {!agent.ready && <Blocked agent={agent} />}
     {(agent.id || agent.existing.all_nodes || agent.existing.all_services) && <>

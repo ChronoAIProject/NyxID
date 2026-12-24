@@ -43,7 +43,9 @@ pub(crate) use store::ensure_indexes;
 pub(super) use store::live;
 use store::{change, defer, end, jobs};
 use tokio::sync::broadcast;
-pub(crate) use turn::{admit, authorize, check_turn, confirmation, response_started, settled};
+pub(crate) use turn::{
+    admit, authorize, bind_model, check_turn, confirmation, response_started, settled,
+};
 pub(super) use turn::{latch, lost};
 
 #[async_trait::async_trait]

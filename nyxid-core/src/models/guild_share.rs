@@ -41,12 +41,18 @@ pub struct Share {
     pub desired: bool,
     #[serde(default)]
     pub tools: Tools,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub show_skills: bool,
+    #[serde(default)]
+    pub show_model: bool,
     pub generation: i64,
     #[serde(default)]
     pub sync_revision: i64,
     #[serde(default)]
     pub observed_generation: Option<i64>,
-    /// Last eligible handle, for local repair after a missed rename.
+    /// Digest of the disclosed directory fields, for missed updates.
     #[serde(default)]
     pub handle_hash: Option<String>,
     pub status: Status,

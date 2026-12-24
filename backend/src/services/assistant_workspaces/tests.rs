@@ -2044,3 +2044,43 @@ async fn share_return_rejects_oauth_and_limits_the_person_across_clients() {
         Err(operations::Error::Refused)
     ));
 }
+
+#[tokio::test]
+async fn agent_list_projects_public_description_without_private_metadata() {
+    let server = MockServer::start().await;
+    let (state, auth) = fixture(&format!("{}/api", server.uri())).await;
+    let person = Person::authenticated(&auth).unwrap();
+    let mut public = json!({"id":AGENT,"name":"NyxBot","description":"Reviews <scripts>","owner":{"type":"member","id":MEMBER},
+        "runtime_id":"rtm_00000000000000000000000000","access":"owner","state":"active","enabled":true});
+    public["model"] = json!("Default model");
+    public["skills"] = json!([{"name":"Notes"}]);
+    let mut row = public.clone();
+    row["skills"][0]["uri"] = json!("private");
+    row["skills"][0]["version"] = json!("private");
+    row["external_id"] = json!("private");
+    row["instructions"] = json!("private");
+    row["extensions"] = json!({"private":true});
+    Mock::given(method("GET"))
+        .and(path(format!("/api/v1/workspaces/{WS}/agents")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"items":[row]})))
+        .mount(&server)
+        .await;
+    let query = serde_json::from_value(json!({"workspace":WS,"view":"agents"})).unwrap();
+    let result = operations::read(&state, person, query).await.unwrap();
+    assert_eq!(result["items"][0], public);
+    let run = json!({"id":"run_00000000000000000000000001","state":"submitted",
+        "holder":{"type":"agent","id":AGENT},"model":"Chosen at admission",
+        "started_at":"2026-12-24T00:00:00Z","spend_reporter":"private","usage":{"model":"private"}});
+    Mock::given(method("GET"))
+        .and(path(format!(
+            "/api/v1/workspaces/{WS}/work-items/{ITEM}/runs"
+        )))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"items":[run]})))
+        .mount(&server)
+        .await;
+    let query = serde_json::from_value(json!({"workspace":WS,"view":"runs","item":ITEM})).unwrap();
+    let result = operations::read(&state, person, query).await.unwrap();
+    assert_eq!(result["items"][0]["model"], "Chosen at admission");
+    assert!(!result.to_string().contains("private"));
+    state.db.drop().await.unwrap();
+}

@@ -34,7 +34,10 @@ export const DOCS_TABS: readonly DocTab[] = [
     groups: [
       {
         group: "Get Started",
-        pages: [{ slug: "nyxbot/getting-started/first-chat", title: "Your first NyxBot chat" }],
+        pages: [
+          { slug: "nyxbot/getting-started/first-chat", title: "Your first NyxBot chat" },
+          { slug: "nyxbot/getting-started/workspaces", title: "Workspaces" },
+        ],
       },
     ],
   },

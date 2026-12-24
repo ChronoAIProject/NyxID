@@ -106,6 +106,7 @@ fn workspace_setup_closed_shape_tree_modes_and_bounds() {
         ("/departments/0/agents", json!(["writer"])),
         ("/departments/0/lead", json!("missing")),
         ("/coordinator", json!("person")),
+        ("/agents/0/job", json!("api_key=private")),
         ("/key_prefix", json!("bad")),
         ("/goal", json!("a".repeat(65537))),
         ("/agents", json!(vec![valid["agents"][0].clone(); 33])),
@@ -222,6 +223,14 @@ async fn workspace_setup_exact_decisions_are_private_and_never_apply() {
     .unwrap();
     assert_eq!(list["proposals"][0]["proposal_id"], id);
     let card = human(state, person, id, Request::Read(None)).await.unwrap();
+    assert_eq!(
+        card["agents"][0]["sharing"]["description"],
+        "Coordinate launch"
+    );
+    assert_eq!(
+        card["agents"][1]["sharing"],
+        json!({"description":"Write copy","show_skills":false,"show_model":false})
+    );
     assert_eq!(card["agents"][1]["mode"], "nyxmode");
     assert_eq!(card["agents"][1]["assigners"], json!(["chief"]));
     assert_eq!(card["agents"][0]["name"], "NyxBot");
@@ -1232,5 +1241,88 @@ async fn workspace_setup_human_edit_returns_the_tool_issue_at_the_selected_field
             .await
             .unwrap(),
         (expected, true)
+    );
+}
+
+#[tokio::test]
+async fn workspace_sharing_draft_is_private_replaceable_and_never_consent() {
+    let (f, person) = fixture().await;
+    let state = &f.state;
+    let request = |description: &str| {
+        json!({
+            "agent_id":f.chat.agent_id,"description":description,
+            "show_skills":true,"show_model":false
+        })
+    };
+    let list = || Request::List(f.chat.conversation_id.clone());
+    for description in ["First draft", "Public role"] {
+        let (response, error) = Box::pin(crate::handlers::assistant_team::execute_tool(
+            state,
+            &f.chat,
+            "nyxid__draft_workspace_share",
+            &request(description),
+        ))
+        .await;
+        assert!(!error, "{}", response["error"]);
+        assert_eq!(response["owner_review_required"], true);
+        assert!(!response.to_string().contains(description));
+        let cards = human(state, person, "", list()).await.unwrap();
+        assert_eq!(cards["proposals"], json!([]));
+        assert_eq!(cards["sharing"]["description"], description);
+        assert_eq!(cards["sharing"]["show_skills"], true);
+        assert_eq!(cards["sharing"]["show_model"], false);
+        assert_eq!(cards["sharing"]["id"], response["draft_id"]);
+        assert_eq!(cards["sharing"]["generation"], 0);
+        assert!(
+            store::current(&state.db, &f.owner, response["draft_id"].as_str().unwrap())
+                .await
+                .is_err()
+        );
+    }
+    let rows = state.db.collection::<Document>(COLLECTION_NAME);
+    assert_eq!(rows.count_documents(doc! {}).await.unwrap(), 1);
+    let row = rows.find_one(doc! {}).await.unwrap().unwrap();
+    assert!(row.contains_key("sealed") && !row.contains_key("description"));
+    assert_eq!(
+        state
+            .db
+            .collection::<Document>(crate::models::guild_share::COLLECTION_NAME)
+            .count_documents(doc! {})
+            .await
+            .unwrap(),
+        0
+    );
+    assert!(
+        human(state, person, "", Request::List(Uuid::new_v4().to_string()))
+            .await
+            .unwrap()
+            .get("sharing")
+            .is_none()
+    );
+    for bad in [
+        json!({"agent_id":"other","description":"text"}),
+        json!({"agent_id":f.chat.agent_id,"show_model":"yes"}),
+        json!({"agent_id":f.chat.agent_id,"description":"text","tools":"read_and_create"}),
+        request(&"a".repeat(2001)),
+        request("api_key=private"),
+    ] {
+        assert!(
+            propose(state, &f.chat, "draft_workspace_share", &bad)
+                .await
+                .is_err()
+        );
+    }
+    flag(&f, flags::ASSISTANT_GUILD_FLAG_KEY, false).await;
+    assert!(
+        propose(state, &f.chat, "draft_workspace_share", &request("private"))
+            .await
+            .is_err()
+    );
+    assert!(
+        human(state, person, "", list())
+            .await
+            .unwrap()
+            .get("sharing")
+            .is_none()
     );
 }

@@ -121,6 +121,7 @@ async fn personal_first_party_only_and_no_implicit_consent() {
 struct Stub {
     worker: Arc<guild::worker::tests::Remote>,
     owner: String,
+    second: Mutex<Option<String>>,
     principal: String,
     runtime: String,
     puts: Mutex<Vec<Value>>,
@@ -169,26 +170,41 @@ async fn respond(State(stub): State<Arc<Stub>>, req: Request) -> Json<Value> {
             if !next {
                 return Json(json!({"items":[],"next_cursor":"next"}));
             }
-            json!({"items":[{"id":member,"revision":1,"subject":stub.owner,"display_name":"Test",
-                "role":"member","active":stub.active.load(Ordering::SeqCst),"created_at":now}]})
+            let mut items = vec![
+                json!({"id":member,"revision":1,"subject":stub.owner,"display_name":"Test",
+                "role":"member","active":stub.active.load(Ordering::SeqCst),"created_at":now}),
+            ];
+            if let Some(subject) = stub.second.lock().unwrap().as_deref() {
+                items.push(json!({"id":format!("mem_{:026}",2),"revision":1,"subject":subject,"display_name":"Second","role":"member","active":true,"created_at":now}));
+            }
+            json!({"items":items})
         } else {
             assert_eq!(req.method(), "PUT");
             let external = path
                 .strip_prefix(&format!("/v1/workspaces/{wsp}/runtimes/{runtime}/agents/"))
                 .unwrap();
-            let body: Value =
-                serde_json::from_slice(&axum::body::to_bytes(req.into_body(), 4096).await.unwrap())
-                    .unwrap();
+            let body: Value = serde_json::from_slice(
+                &axum::body::to_bytes(req.into_body(), 64 * 1024)
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
             stub.puts.lock().unwrap().push(body.clone());
             if stub.hold.swap(false, Ordering::SeqCst) {
                 stub.started.notify_one();
                 stub.resume.notified().await;
             }
-            json!({"id":format!("agt_{:026}",1),"revision":1,"runtime_id":runtime,
+            let index = if body["owner"]["id"] == stub.owner {
+                1
+            } else {
+                2
+            };
+            let member = format!("mem_{index:026}");
+            json!({"id":format!("agt_{index:026}"),"revision":1,"runtime_id":runtime,
                 "external_id":if stub.wrong_identity.load(Ordering::SeqCst) {"other"} else {external},
                 "name":body["name"],"description":body["description"],"owner":{"type":"member","id":member},
                 "access":"owner","state":body["state"],"enabled":stub.enabled.load(Ordering::SeqCst),
-                "max_concurrent_runs":1,"active_runs":0,"capabilities":[],"skills":[],"created_at":now,"updated_at":now})
+                "max_concurrent_runs":1,"active_runs":0,"capabilities":[],"model":body["model"],"skills":body["skills"],"created_at":now,"updated_at":now})
         }
     };
     Json(result)
@@ -268,8 +284,21 @@ async fn fleet_support_does_not_replace_local_configuration_or_consent() {
     let db = &configured.db;
     let auth = test_auth_user(&owner);
     readiness::ready_test_replica(db).await;
-    readiness::overlapping_test_replica(db).await;
+    let older = readiness::overlapping_test_replica(db).await;
+    readiness::remove_test_replica_capability(db, &older, guild::CARD_READINESS).await;
     assert!(registration::enabled(db, &owner).await.unwrap());
+    assert!(
+        !registration::get(db, &auth, &agent.id)
+            .await
+            .unwrap()
+            .can_describe
+    );
+    let edit =
+        serde_json::from_value(json!({"workspace_id":workspace(),"description":"Role"})).unwrap();
+    assert!(matches!(
+        registration::update(&configured, &auth, &agent.id, Some(edit)).await,
+        Err(AppError::Conflict(_))
+    ));
     assert!(matches!(
         registration::update(&offline, &auth, &agent.id, Some(choice())).await,
         Err(AppError::NotFound(_))
@@ -283,6 +312,28 @@ async fn fleet_support_does_not_replace_local_configuration_or_consent() {
     assert!(one(&configured, &stub.runtime).await.unwrap());
     let shared = registration::get(db, &auth, &agent.id).await.unwrap();
     assert!(shared.enabled && shared.status == Status::Active);
+    assert!(!shared.can_show_details);
+    // An earlier decision remains stored if an older reader rejoins.
+    db.collection::<Share>(COLLECTION_NAME)
+        .update_one(
+            doc! {"agent_id":&agent.id},
+            doc! {"$set":{"show_model":true,"show_skills":true}},
+        )
+        .await
+        .unwrap();
+    db.collection::<AssistantAgent>(assistant_agent::COLLECTION_NAME)
+        .update_one(
+            doc! {"_id":&agent.id},
+            doc! {"$set":{"skills":[{"name":"Design","source":"ornn",
+            "skill_id":"private","sha256":"private","version":"1"}]}},
+        )
+        .await
+        .unwrap();
+    replay(db, &stub.runtime).await.unwrap();
+    assert!(one(&configured, &stub.runtime).await.unwrap());
+    let body = stub.puts.lock().unwrap().last().unwrap().clone();
+    assert!(body.get("model").is_none());
+    assert_eq!(body["skills"], json!([]));
     server.abort();
     readiness::stop_test_replica(db).await;
     db.drop().await.unwrap();
@@ -397,7 +448,16 @@ async fn held_publish() {
     {
         let puts = stub.puts.lock().unwrap();
         assert_eq!(puts.len(), 2);
-        assert_eq!(puts[0]["state"], "active");
+        let resource = &puts[0]["resources"][0]["uri"];
+        assert_eq!(
+            puts[0],
+            json!({"name":"NyxBot","description":"Personal NyxID agent",
+            "owner":{"type":"person","id":owner},"access":"owner","state":"active",
+            "max_concurrent_runs":1,"capabilities":[],"skills":[],"extensions":{},
+            "resources":[{"kind":"memory","name":"Memory","uri":resource}]})
+        );
+        assert_eq!(puts[1]["description"], "");
+        assert_eq!(puts[1]["skills"], json!([]));
         assert_eq!(puts[0]["access"], "owner");
         assert_eq!(puts[0]["owner"]["id"], owner);
         assert_eq!(puts[0]["max_concurrent_runs"], 1);
@@ -474,6 +534,15 @@ async fn restart_rechecks_remote_switch_and_retirement_revokes_the_specialist() 
                     .iter()
                     .any(|body| body.to_string().contains("private"))
             );
+            db.collection::<AssistantAgent>(assistant_agent::COLLECTION_NAME)
+                .update_one(
+                    doc! {"_id":&agent.id},
+                    doc! {"$set":{"model":"nyxagent/private"},"$inc":{"skills_revision":1}},
+                )
+                .await
+                .unwrap();
+            agent_changed(db, &agent.id).await.unwrap();
+            assert!(!one(&state, runtime).await.unwrap());
             // No listener is running. Recover a missed rename locally.
             db.collection::<AssistantAgent>(assistant_agent::COLLECTION_NAME)
                 .update_one(doc! {"_id":id}, doc! {"$set":{"name":"writer"}})
@@ -658,5 +727,196 @@ async fn eligibility_reads_each_collection_once_per_bounded_page() {
             .collect::<Vec<_>>(),
         ["0001", "0002", "0003"]
     );
+    db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn personal_descriptions_are_separate_versioned_and_withdrawable() {
+    registration::TEST_READY
+        .scope((), async {
+            let (mut state, owner, agent) = setup().await;
+            let (stub, server) = serve(&mut state, &owner).await;
+            let db = &state.db;
+            let other = Uuid::new_v4().to_string();
+            *stub.second.lock().unwrap() = Some(other.clone());
+            db.collection::<user::User>(user::COLLECTION_NAME)
+                .insert_one(test_user(&other, UserType::Person))
+                .await
+                .unwrap();
+            let second = team::ensure_nyxbot(db, &other).await.unwrap();
+            let auth = test_auth_user(&owner);
+            let first = registration::get(db, &auth, &agent.id).await.unwrap();
+            assert!(
+                first.can_describe
+                    && !first.show_skills
+                    && !first.show_model
+                    && first.description.is_none()
+            );
+            let edit = |s: &str, g: i64| {
+                serde_json::from_value(
+                    json!({"workspace_id":workspace(),"description":s,"generation":g}),
+                )
+                .unwrap()
+            };
+            assert!(matches!(
+                registration::update(&state, &auth, &agent.id, Some(edit(&"文".repeat(2001), 0)))
+                    .await,
+                Err(AppError::BadRequest(_))
+            ));
+            for (user, id, description) in [
+                (&owner, &agent.id, "Reviews <scripts>"),
+                (&other, &second.id, "Checks quotes"),
+            ] {
+                registration::update(
+                    &state,
+                    &test_auth_user(user),
+                    id,
+                    Some(edit(description, 0)),
+                )
+                .await
+                .unwrap();
+                assert!(one(&state, &stub.runtime).await.unwrap());
+                let put = stub.puts.lock().unwrap().last().unwrap().clone();
+                assert_eq!(put["description"], description);
+                assert_eq!(put["name"], "NyxBot");
+                assert_eq!(put["owner"]["id"], *user);
+            }
+            assert!(matches!(
+                registration::update(&state, &auth, &agent.id, Some(edit("stale", 0))).await,
+                Err(AppError::Conflict(_))
+            ));
+            registration::update(&state, &auth, &agent.id, Some(choice()))
+                .await
+                .unwrap();
+            let saved = registration::get(db, &auth, &agent.id).await.unwrap();
+            assert_eq!(saved.generation, 2);
+            assert_eq!(saved.description.as_deref(), Some("Reviews <scripts>"));
+            registration::update(&state, &auth, &agent.id, Some(edit("  ", 2)))
+                .await
+                .unwrap();
+            assert!(one(&state, &stub.runtime).await.unwrap());
+            assert_eq!(
+                stub.puts.lock().unwrap().last().unwrap()["description"],
+                "Personal NyxID agent"
+            );
+            registration::update(&state, &auth, &agent.id, Some(edit(&"文".repeat(2000), 3)))
+                .await
+                .unwrap();
+            registration::update(&state, &auth, &agent.id, None)
+                .await
+                .unwrap();
+            assert!(one(&state, &stub.runtime).await.unwrap());
+            assert!(
+                registration::current(db, &owner, &agent.id)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .description
+                    .is_none()
+            );
+            assert_eq!(
+                registration::current(db, &other, &second.id)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .description
+                    .as_deref(),
+                Some("Checks quotes")
+            );
+            assert_eq!(
+                db.collection::<bson::Document>("security_effect_intents")
+                    .count_documents(doc! {"event.event_data.description":{"$exists":true}})
+                    .await
+                    .unwrap(),
+                0
+            );
+            server.abort();
+            db.drop().await.unwrap();
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn consent_publishes_only_enabled_names_and_replaces_removed_fields() {
+    registration::TEST_READY
+        .scope((), check_publication())
+        .await;
+}
+
+async fn check_publication() {
+    let (mut state, owner, agent) = setup().await;
+    let (stub, server) = serve(&mut state, &owner).await;
+    let db = &state.db;
+    let auth = test_auth_user(&owner);
+    let agents = db.collection::<bson::Document>(assistant_agent::COLLECTION_NAME);
+    let pin = |name: &str, disabled: bool| {
+        doc! {
+            "source":"ornn", "skill_id":"private", "version":"private", "sha256":"private",
+            "name":name, "disabled":disabled
+        }
+    };
+    agents
+        .update_one(
+            doc! {"_id":&agent.id},
+            doc! {"$set":{
+                "skills":[pin("Reviews",false),pin("Hidden",true)],"persona":"private"
+            }},
+        )
+        .await
+        .unwrap();
+    let edit = |generation: i64, show: bool| {
+        serde_json::from_value(json!({
+            "workspace_id":workspace(), "generation":generation, "show_skills":show, "show_model":show
+        })).unwrap()
+    };
+    registration::update(&state, &auth, &agent.id, Some(edit(0, true)))
+        .await
+        .unwrap();
+    assert!(one(&state, &stub.runtime).await.unwrap());
+    let saved = registration::get(db, &auth, &agent.id).await.unwrap();
+    assert!(saved.can_show_details && saved.show_model && saved.show_skills);
+    assert!(saved.status == Status::Active);
+    let last = || stub.puts.lock().unwrap().last().unwrap().clone();
+    assert_eq!(last()["model"], "Default model");
+    assert_eq!(last()["skills"], json!([{"name":"Reviews"}]));
+    assert!(!last().to_string().contains("private"));
+
+    agents
+        .update_one(
+            doc! {"_id":&agent.id},
+            doc! {"$set":{
+                "model_choice":"nyxagent/fast-model", "model":"nyxagent/fast-model"
+            }},
+        )
+        .await
+        .unwrap();
+    agent_changed(db, &agent.id).await.unwrap();
+    assert!(one(&state, &stub.runtime).await.unwrap());
+    assert_eq!(last()["model"], "Fast model");
+
+    agents
+        .update_one(
+            doc! {"_id":&agent.id},
+            doc! {"$set":{
+                "skills":[pin("Outline",false),pin("Reviews",true)]
+            }},
+        )
+        .await
+        .unwrap();
+    check_local(db, &stub.runtime).await.unwrap();
+    assert!(one(&state, &stub.runtime).await.unwrap());
+    assert_eq!(last()["skills"], json!([{"name":"Outline"}]));
+    assert_eq!(last()["model"], "Fast model");
+
+    registration::update(&state, &auth, &agent.id, Some(edit(1, false)))
+        .await
+        .unwrap();
+    assert!(one(&state, &stub.runtime).await.unwrap());
+    assert_eq!(last()["state"], "active");
+    assert_eq!(last()["skills"], json!([]));
+    assert!(last().get("model").is_none());
+    let saved = registration::get(db, &auth, &agent.id).await.unwrap();
+    assert!(!saved.show_model && !saved.show_skills);
+    server.abort();
     db.drop().await.unwrap();
 }

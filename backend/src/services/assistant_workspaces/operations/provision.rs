@@ -262,6 +262,7 @@ async fn connected(
             .json(&PutAgent {
                 name: personal.name.clone(),
                 description: w.plan.agents[i].job.clone(),
+                model: None,
                 owner: NewAgentOwner::Person(w.head.user_id.clone()),
                 access: Some(AgentAccess::Owner),
                 state: Some(AgentState::Active),

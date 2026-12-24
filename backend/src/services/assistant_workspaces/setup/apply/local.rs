@@ -292,6 +292,8 @@ pub(super) async fn execute(w: &Work<'_>, ticket: &Ticket, s: &Step) -> Result<O
             WorkspaceId::try_from(ws.to_string()).map_err(|_| Error::Changed)?,
             ticket,
             previous,
+            // An older approved plan did not review a public description.
+            w.payload["resolved"]["agents"][i]["sharing"]["description"].as_str(),
         ))
         .await?;
         return Ok(None);

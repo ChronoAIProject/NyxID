@@ -12,7 +12,7 @@ pub(crate) async fn admit(
     claim: &ClaimInput,
     thread: &str,
     turn: &str,
-) -> AppResult<()> {
+) -> AppResult<bool> {
     let m = &claim.marker;
     let mut filter = store::live(&m.run_id, m.worker_epoch, m.share_generation);
     filter.extend(doc! {"agent_id":agent,"user_id":owner});
@@ -49,9 +49,7 @@ pub(crate) async fn admit(
         .session(&mut *tx)
         .await?
         .ok_or_else(invalid)?;
-    if store::share(db, &row).await?.is_none() {
-        return Err(invalid());
-    }
+    let share = store::share(db, &row).await?.ok_or_else(invalid)?;
     // Serialize against withdrawal and a connection change, including
     // one which races the external directory check.
     if db
@@ -66,6 +64,40 @@ pub(crate) async fn admit(
         != 1
     {
         return Err(invalid());
+    }
+    Ok(m.round == 0 && share.show_model)
+}
+
+// Still inside first admission, after policy has resolved the turn. A
+// displaced selection ran on Auto, so never expose its fallback route.
+pub(crate) async fn bind_model(
+    db: &Database,
+    tx: &mut ClientSession,
+    conversation: &AssistantConversation,
+    claim: &ClaimInput,
+    automatic: bool,
+) -> AppResult<()> {
+    let choice = if automatic
+        || conversation
+            .model_choice
+            .as_deref()
+            .is_some_and(|id| id != conversation.model)
+    {
+        crate::services::assistant_model_policy::AUTO
+    } else {
+        conversation.model.as_str()
+    };
+    if let Some(label) =
+        super::super::card::model(db, &conversation.user_id, &conversation.model, Some(choice))
+            .await
+    {
+        jobs(db)
+            .update_one(
+                doc! {"_id":&claim.marker.run_id},
+                doc! {"$set":{"model_label":label}},
+            )
+            .session(tx)
+            .await?;
     }
     Ok(())
 }

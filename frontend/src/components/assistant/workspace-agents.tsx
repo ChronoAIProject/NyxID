@@ -5,6 +5,7 @@ import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } f
 import { OverlayLayer } from "@/components/ui/overlay-layer";
 import { useOverlayLayer } from "@/lib/overlay-layer";
 import { restorePanelFocus } from "@/lib/assistant/panel-focus";
+import type { Sharing } from "@/schemas/workspace-setup";
 import { GuildAgentDialog } from "./guild-agent-dialog";
 import { useFeature } from "@/hooks/use-feature-flag";
 import { accountKey, guard, type useWorkspaceChange, type Board } from "@/hooks/use-assistant-workspaces";
@@ -82,9 +83,10 @@ export function WorkspaceShareActions({ board, places, returnLink, more, ...prop
 
 // A live update can replace the empty board or the assignment picker while
 // registration is pending. Keep the dialog mounted independently of either trigger.
-export function WorkspaceAgentPicker({ board, workspace, places, refresh, opener, close, returnLink }: {
+export function WorkspaceAgentPicker({ board, workspace, places, refresh, opener, close, returnLink, suggestion }: {
   board: Board;
-  workspace: Props["workspace"];
+  workspace: Pick<Props["workspace"], "id" | "name">;
+  suggestion?: Sharing;
   places: schema.Membership[];
   refresh?: () => Promise<{ isError: boolean }>;
   opener?: HTMLButtonElement;
@@ -99,12 +101,14 @@ export function WorkspaceAgentPicker({ board, workspace, places, refresh, opener
   const own = useQuery({
     queryKey: [...accountKey(board), "personal-agents"],
     queryFn: () => nyxBotApi.agents(false, guard(board)),
-    enabled: enabled && engine, retry: false, gcTime: 0,
+    enabled: enabled && engine, retry: false, gcTime: 0, refetchOnMount: "always",
     refetchOnWindowFocus: false, refetchOnReconnect: false,
   });
   const candidates = own.data?.agents.filter((agent) =>
     agent.status !== "destroyed" && !agent.share_role && agent.owner_kind !== "org" &&
     (!agent.owner_id || agent.owner_id === board.user));
+  const chosen = suggestion ? own.isFetchedAfterMount && own.isSuccess &&
+    candidates?.find(a => a.id === suggestion.agent_id && a.owner_id === board.user) : selected;
   return <OverlayLayer layer={layer}>
     <Dialog open={enabled && engine} onOpenChange={(next) => { if (!next) close(); }}>
       <DialogContent className="bg-popover [overflow-wrap:anywhere]" onOpenAutoFocus={(event) => {
@@ -119,8 +123,11 @@ export function WorkspaceAgentPicker({ board, workspace, places, refresh, opener
           ?? document.querySelector<HTMLElement>("[data-workspace-share]");
         restorePanelFocus(opener?.isConnected ? opener : fallback);
       }}>
-        {selected ? <GuildAgentDialog agent={selected}
-          target={{ id: workspace.id, name: workspace.name, places, refresh, close }} /> : <>
+        {chosen ? <GuildAgentDialog agent={chosen}
+          target={{ id: workspace.id, name: workspace.name, places, refresh, close, suggestion }} /> : suggestion ? <DialogHeader>
+            <DialogTitle ref={title} tabIndex={-1}>{t("Workspace sharing")}</DialogTitle>
+            <DialogDescription>{own.isPending ? t("Loading…") : t("This agent is not available to you.")}</DialogDescription>
+          </DialogHeader> : <>
           <DialogHeader>
             <DialogTitle ref={title} tabIndex={-1} className="pr-8 outline-none">{t("Share my agent")}</DialogTitle>
             <DialogDescription>{t("Choose your NyxBot or a personal specialist for {{workspace}}. You pay for its runs.", { workspace: workspace.name })}</DialogDescription>

@@ -186,7 +186,9 @@ fn matches_subject(body: &EventBody, subject: &str) -> bool {
         MemberUpdated(e) => e.change.id.as_str(),
         AgentUpdated(e) => e.change.id.as_str(),
         ConnectionUpdated(e) => e.runtime_id.as_str(),
-        WorkItemCreated(e) | WorkItemOverdue(e) => e.work_item.id.as_str(),
+        WorkItemCreated(e) | WorkItemOverdue(e) | WorkItemUnclaimed(e) | WorkItemUnrouted(e) => {
+            e.work_item.id.as_str()
+        }
         WorkItemUpdated(e) => e.work_item.id.as_str(),
         WorkItemOffered(e) => e.work_item.id.as_str(),
         WorkItemMoved(e) => e.work_item.id.as_str(),

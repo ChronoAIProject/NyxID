@@ -464,3 +464,26 @@ async fn only_new_signed_directory_events_invalidate_the_runtime_binding() {
     );
     db.drop().await.unwrap();
 }
+
+#[tokio::test]
+async fn unclaimed_and_unrouted_notices_require_the_exact_item_and_never_offer_work() {
+    let (db, app) = setup().await;
+    for (n, kind) in [(1, "work_item.unclaimed"), (2, "work_item.unrouted")] {
+        let mut notice = event(n);
+        notice["type"] = json!(kind);
+        notice["dataschema"] = json!(format!("{SCHEMA_BASE}/{kind}.json"));
+        notice["data"] = json!({"work_item":notice["data"]["work_item"]});
+        let mut wrong = notice.clone();
+        wrong["subject"] = event(3)["subject"].take();
+        check(&app, batch(&[wrong]), StatusCode::BAD_REQUEST).await;
+        check(&app, batch(&[notice]), StatusCode::ACCEPTED).await;
+        let receipt = db
+            .collection::<Document>(COLLECTION_NAME)
+            .find_one(doc! {"event_type":kind})
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!receipt.contains_key("route"));
+    }
+    db.drop().await.unwrap();
+}

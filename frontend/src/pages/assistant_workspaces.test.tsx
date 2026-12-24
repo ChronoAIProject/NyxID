@@ -6,15 +6,20 @@ import type { ReactNode } from "react";
 import { getAssistantIdentityRevision } from "@/lib/assistant/identity";
 import { useAuthStore } from "@/stores/auth-store";
 import { captureWorkspaceInvite, clearWorkspaceInvite, workspaceLink } from "@/lib/workspace-invite";
-import { WorkspaceSharePage, WorkspacesPage } from "./assistant_workspaces";
+import { WorkspaceAgentPage, WorkspaceSharePage, WorkspacesPage } from "./assistant_workspaces";
 
-const location = vi.hoisted(() => ({ workspace: "", item: "" } as { client_id?: string; return_to?: string; workspace?: string; item?: string; map?: "team" | "work"; tree?: true; activity?: 1 }));
+const location = vi.hoisted(() => ({ workspace: "", item: "" } as { agent?: string; tab?: string; client_id?: string; return_to?: string; workspace?: string; item?: string; map?: "team" | "work"; tree?: true; activity?: 1 }));
 vi.mock("@tanstack/react-router", async (load) => ({
   ...await load<typeof import("@tanstack/react-router")>(),
   useSearch: () => location,
   useNavigate: () => vi.fn(),
   Link: ({ children, to, search, "aria-label": label }: { children: ReactNode; to: string; search?: Record<string, string>; "aria-label"?: string }) =>
     <a aria-label={label} href={to + "?" + new URLSearchParams(search)}>{children}</a>,
+}));
+
+vi.mock("@/components/assistant/nyxbot-agent-details", () => ({
+  AgentDetailsSheet: ({ open, agents, tab, onOpenChange }: { open: boolean; agents: { name: string }[]; tab: string; onOpenChange: (open: boolean) => void }) =>
+    open ? <div role="dialog">{agents[0]?.name} · {tab}<button onClick={() => onOpenChange(false)}>Close</button></div> : null,
 }));
 
 const workspace = "wsp_00000000000000000000000000";
@@ -77,6 +82,8 @@ function event(name: string, data = "none") {
 beforeEach(() => {
   location.workspace = workspace;
   delete location.item;
+  delete location.agent;
+  delete location.tab;
   delete location.client_id;
   delete location.return_to;
   delete location.map;
@@ -648,7 +655,7 @@ it("only offers the current person's live agents for sharing", async () => {
   expect(screen.getByText(/You pay for its runs/)).toBeVisible();
 });
 
-type Share = { enabled: boolean; workspace_id: string | null; tools: string; status: string };
+type Share = { description?: string; generation?: number; can_describe?: boolean; enabled: boolean; workspace_id: string | null; tools: string; status: string };
 const unshared: Share = { enabled: false, workspace_id: null, tools: "off", status: "archived" };
 const shared: Share = { enabled: true, workspace_id: workspace, tools: "off", status: "active" };
 const elsewhere = workspace.slice(0, -1) + "2";
@@ -1707,4 +1714,85 @@ it("never interprets an unknown event as markup or links a workspace-only change
   expect(await screen.findByText("Workspace updated")).toBeVisible();
   expect(screen.queryByText(/future.event/)).toBeNull();
   expect(screen.getByText("Changed access for Editor").closest("a")).toBeNull();
+});
+
+it("lets the owner edit NyxBot's workspace description without changing tools or sending a profile", async () => {
+  const state = sharing({ ...shared, description: "Original", generation: 4, can_describe: true, tools: "read_and_create" }, true);
+  const { user } = await pickAgent(true);
+  const text = await screen.findByLabelText("Workspace description");
+  expect(text).toHaveValue("Original");
+  const save = screen.getByRole("button", { name: "Save" });
+  expect(save).toBeDisabled();
+  await user.clear(text);
+  await user.type(text, "  Reviews <scripts>  ");
+  await user.click(save);
+  await waitFor(() => expect(state.writes).toEqual([["PUT", { workspace_id: workspace, generation: 4, description: "Reviews <scripts>" }]]));
+  expect(screen.getByRole("dialog")).toBeVisible();
+});
+
+const ownAgent = "66973522-e335-4028-98a3-ebeb9f9ee537";
+
+function settings(tab: string | undefined, fields: Record<string, string | undefined> = {}) {
+  login("first", true, true);
+  Object.assign(location, { agent: ownAgent, tab, client_id: "studio", return_to: address });
+  globalThis.__nyxidAssistantHttpMock = ({ endpoint, init }) => {
+    seen.push(endpoint);
+    if (endpoint.endsWith("/share-return")) return Response.json(registered);
+    if (endpoint.endsWith("/agents/" + ownAgent) && init.method === "GET") return Response.json({
+      agent: { id: ownAgent, name: "Agent name", kind: "specialist", owner_id: "first", owner_kind: "person", status: "idle",
+        created_at: "2026-10-26T00:00:00Z", last_active_at: "2026-10-26T00:00:00Z", ...fields },
+    });
+    return new Response(null, { status: 403 });
+  };
+  render(<QueryClientProvider client={client}><WorkspaceAgentPage /></QueryClientProvider>);
+}
+
+it.each([undefined, "overview", "skills"])("opens only the requested personal agent tab %s and keeps Back after closing", async tab => {
+  settings(tab);
+  expect(await screen.findByRole("dialog")).toHaveTextContent("Agent name · " + (tab ?? "overview"));
+  await userEvent.click(screen.getByRole("button", { name: "Close" }));
+  expect(screen.queryByRole("dialog")).toBeNull();
+  await checkBack();
+  expect(seen.some(s => s.includes("/guild"))).toBe(false);
+});
+
+it.each([{ owner_id: "other" }, { owner_kind: "org" }, { share_role: "manager" }, { status: "destroyed" }, { id: "wrong" }])(
+  "never opens an inaccessible agent %j but preserves the registered return", async fields => {
+    settings("skills", fields);
+    expect(await screen.findByRole("alert")).toHaveTextContent("This agent is not available to you.");
+    expect(screen.queryByText(/Agent name/)).toBeNull();
+    await checkBack();
+  },
+);
+
+it("rejects unrelated settings tabs without looking up an agent", async () => {
+  settings("grants");
+  await checkBack();
+  expect(seen.every(s => s.endsWith("/share-return"))).toBe(true);
+});
+
+it("shows the workspace description as text for agents with identical handles", async () => {
+  const read = globalThis.__nyxidAssistantHttpMock!;
+  globalThis.__nyxidAssistantHttpMock = args => args.endpoint.includes("view=agents")
+    ? Response.json({ items: [
+        { ...agent, name: "NyxBot", description: "Reviews <scripts>", model: "Default model",
+          skills: [{ name: "<em>Notes</em>", uri: "private" }] },
+        { ...pixel, name: "NyxBot", description: "Approves releases" },
+      ] }) : read(args);
+  show();
+  expect(await screen.findByText("Reviews <scripts>")).toBeVisible();
+  expect(screen.getByText("Approves releases")).toBeVisible();
+  expect(screen.getByText("Default model")).toBeVisible();
+  expect(screen.getByText("<em>Notes</em>")).toBeVisible();
+  expect(screen.queryByText(/private/)).toBeNull();
+});
+
+it("reads the run’s own model independently of the current agent", async () => {
+  location.item = item;
+  const read = globalThis.__nyxidAssistantHttpMock!;
+  globalThis.__nyxidAssistantHttpMock = args => args.endpoint.includes("view=runs")
+    ? Response.json({ items: [{ id: "run_00000000000000000000000001", state: "submitted", holder: editor,
+        started_at: "2026-12-24T00:00:00Z", model: "Chosen <model>" }] }) : read(args);
+  show();
+  expect(await screen.findByText("Chosen <model>")).toBeVisible();
 });
