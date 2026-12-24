@@ -6,6 +6,16 @@ fn now() -> DateTime<Utc> {
     Utc.with_ymd_and_hms(2026, 12, 24, 12, 0, 0).unwrap()
 }
 
+// The test database keeps no snapshot history, which the report reads from.
+async fn report_with_history(db: &Database) -> AppResult<Response> {
+    let mut result = None;
+    crate::services::encrypted_record_census::tests::with_history(db, 120, async {
+        result = Some(report(db, now()).await);
+    })
+    .await;
+    result.expect("the report ran")
+}
+
 #[test]
 fn fixed_week_and_complete_follow_up_stay_within_raw_retention() {
     let (start, end) = window(now());
@@ -282,7 +292,7 @@ async fn usage_and_purchase_cohorts_are_disjoint_bounded_and_privacy_suppressed(
     );
     println!("cohort explain used owner_id_1_created_at_-1, ledger documents examined={scanned}");
     let _serial = COHORT_TESTS.lock().await;
-    let result = report(&db, now()).await.unwrap();
+    let result = report_with_history(&db).await.unwrap();
     assert_eq!(result.cells.len(), 10);
     assert!(result.cells.iter().all(|cell| cell.owners >= MIN_CELL_SIZE));
     let find = |kind: &str, funding: &str, purchase: &str| {
@@ -374,7 +384,7 @@ async fn cohort_report_rejects_more_than_the_owner_limit() {
         .unwrap();
     let _serial = COHORT_TESTS.lock().await;
     assert!(matches!(
-        report(&db, now()).await,
+        report_with_history(&db).await,
         Err(AppError::Conflict(_))
     ));
 }
