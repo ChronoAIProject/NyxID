@@ -42,8 +42,8 @@ type Target = {
   id: string;
   name: string;
   places: Membership[];
-  refresh: () => Promise<{ isError: boolean }>;
-  close: () => void;
+  refresh?: () => Promise<{ isError: boolean }>;
+  close: (saved?: boolean) => void;
 };
 
 export function GuildAgentDialog({ agent, target }: { readonly agent: AssistantAgent; readonly target?: Target }) {
@@ -283,10 +283,14 @@ function RefreshAgents({ refresh, close }: Pick<Target, "refresh" | "close">) {
   useEffect(() => {
     if (failed) return;
     let active = true;
+    if (!refresh) {
+      finish(true);
+      return;
+    }
     void refresh().then((result) => {
       if (!active) return;
       if (result.isError) setFailed(true);
-      else finish();
+      else finish(true);
     });
     return () => { active = false; };
   }, [refresh, failed]);
@@ -371,14 +375,14 @@ function WorkspaceConsent({ target, agent, choice, pending, submit, error, reset
       <DialogFooter>
         {confirming ? <Button type="button" variant="ghost" disabled={pending}
           onClick={() => { resetError(); setConfirming(false); }}>{t("Cancel")}</Button>
-          : creating && <Button type="button" variant="ghost" disabled={pending} onClick={target.close}>{t("Cancel")}</Button>}
+          : creating && <Button type="button" variant="ghost" disabled={pending} onClick={() => target.close()}>{t("Cancel")}</Button>}
         {choice.enabled && <Button type="button" variant={confirming ? "destructive" : "outline"}
           disabled={pending} isLoading={confirming && pending} onClick={stop}>{t("Stop sharing")}</Button>}
         {editable && (creating || specialist) &&
           <Button type="submit" variant="primary" isLoading={pending} disabled={!canSave}>
             {creating ? t("Share") : t("Save")}
           </Button>}
-        {stopping && <Button type="button" variant="ghost" onClick={target.close}>{t("Close")}</Button>}
+        {stopping && <Button type="button" variant="ghost" onClick={() => target.close()}>{t("Close")}</Button>}
       </DialogFooter>
     </form>
   </>;

@@ -286,6 +286,14 @@ admission. Only the W19 events below permit a continuation.
 
 ## Personal sharing and consent
 
+The [sharing address](../API.md#open-the-sharing-choice-from-another-product)
+conveys no authority. The return check requires a live first-party person
+but is independent of workspace configuration, membership and personal
+flags. It reads only the local client registration. The OAuth redirect
+policy applies, with an additional exact string match even for public
+clients and loopback ports. It mints no token and contacts no destination.
+Older replicas without the read leave sharing usable without a return link.
+
 Only a first-party person may share their own NyxBot or live personal
 specialist with one workspace. Sharing starts off. The registration uses
 `access=owner`. The assigned agent's owner pays. A shared NyxBot can list
