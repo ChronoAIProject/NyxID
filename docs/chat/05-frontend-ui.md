@@ -979,6 +979,14 @@ offer individual agents only. Historical assignments to people stay readable.
 
 ### Assigning work and inviting people
 
+The [sharing address](../API.md#open-the-sharing-choice-from-another-product)
+opens **Share my agent** after sign-in and the usual access and connection
+checks. It never preselects an agent or tool level. Closing the dialog
+leaves the choice available to reopen. The optional return link uses
+only the server-verified address and shows its host separately from
+the untrusted application name. It remains available when personal sharing
+is disabled or the workspace cannot be opened.
+
 Create, assign, routing and decision dialogs share the workspace agent
 picker. It shows the payer before submission and loads additional pages
 on request. Agent settings use the same directory as the page for personal

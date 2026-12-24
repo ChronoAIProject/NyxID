@@ -25,6 +25,7 @@ export const workspace = z.object({
   limits,
   nyxid_runtime: id("rtm").nullish(), spend_unit: z.string().nullish(),
   id: workspaceId, name: z.string(), owner: actor, state: z.string(), revision: z.number().int().positive(), organization_access: access.nullish(),
+  created_at: z.iso.datetime({ offset: true }).nullish(),
 });
 export const agent = z.object({
   id: id("agt"), name: z.string(), runtime_id: id("rtm"), owner: actor,

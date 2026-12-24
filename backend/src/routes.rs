@@ -3460,6 +3460,11 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
                 .layer(axum::extract::DefaultBodyLimit::max(96 * 1024)),
         )
         .route(
+            "/nyxagent/workspaces/share-return",
+            post(handlers::assistant_workspaces::share_return)
+                .layer(DefaultBodyLimit::max(16 * 1024)),
+        )
+        .route(
             "/nyxagent/workspaces/proposals",
             get(handlers::assistant_workspaces::proposals),
         )

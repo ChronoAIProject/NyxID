@@ -1061,7 +1061,7 @@ async fn proxy_request_unthrottled(
             // happens after service resolution. See docs/TELEMETRY.md §5.1.
             let diagnostic =
                 super::invocation_diagnostics::HttpInvocation::start(state, &mut request);
-            let started_at = std::time::Instant::now();
+            let started_at = crate::mw::request_trace::start_exchange();
             let method = request.method().clone();
             request
                 .extensions_mut()
@@ -1464,7 +1464,9 @@ async fn proxy_request_by_slug_unthrottled(
             let started_at = request
                 .extensions()
                 .get::<ProxyExchangeStartedAt>()
-                .map_or_else(std::time::Instant::now, |started| started.0);
+                .map_or_else(crate::mw::request_trace::start_exchange, |started| {
+                    started.0
+                });
             let method = request.method().clone();
             request
                 .extensions_mut()
@@ -3796,7 +3798,7 @@ async fn resolve_proxy_execution_inner(
         .extensions()
         .get::<ProxyExchangeStartedAt>()
         .map(|started| started.0)
-        .unwrap_or_else(std::time::Instant::now);
+        .unwrap_or_else(crate::mw::request_trace::start_exchange);
     let downstream_cancellation = request_cancellation(request);
     let billing_egress_permit = enforce_proxy_billing_classification(request)?;
     let require_identity_assertion = request
@@ -8471,6 +8473,7 @@ async fn execute_resolved_proxy_inner<'a>(
             }
             mark_pool_attempt_dispatched(pool_dispatch_state.as_ref());
             destination_audit.dispatch();
+            let admission_usage = crate::mw::request_trace::admission_usage();
             let target_admission = ProxyTimings::snapshot(elapsed_ms(exchange_started_at));
             let downstream_started_at = std::time::Instant::now();
             let egress_guard = HttpEgressGuard::with_skill_read(
@@ -8868,7 +8871,7 @@ async fn execute_resolved_proxy_inner<'a>(
                 metrics
                     .model_admission
                     .observe(downstream_started_at.duration_since(exchange_started_at));
-                crate::mw::request_trace::observe_model_admission(metrics);
+                crate::mw::request_trace::observe_model_admission(&state.jobs, admission_usage);
             }
 
             let mut response_builder = Response::builder().status(status);

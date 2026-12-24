@@ -904,6 +904,18 @@ const assistantWorkspacesRoute = createRoute({
   component: () => <AssistantPage view="workspaces" />,
 });
 
+const assistantWorkspaceShareRoute = createRoute({
+  path: "/assistant/workspaces/share",
+  getParentRoute: () => assistantLayout,
+  beforeLoad: standaloneAuthBeforeLoad,
+  validateSearch: withAccountPanelSearch((search) => ({
+    ...(typeof search.workspace === "string" ? { workspace: search.workspace } : {}),
+    ...(typeof search.client_id === "string" ? { client_id: search.client_id } : {}),
+    ...(typeof search.return_to === "string" ? { return_to: search.return_to } : {}),
+  })),
+  component: () => <AssistantPage view="workspace-share" />,
+});
+
 const assistantMachinesRoute = createRoute({
   path: "/assistant/machines",
   onError: (error) => captureUnexpectedNyxbotError(error, "/assistant/machines"),
@@ -1542,6 +1554,7 @@ const routeTree = rootRoute.addChildren([
     assistantAutomationsRoute,
     assistantMachinesRoute,
     assistantWorkspacesRoute,
+    assistantWorkspaceShareRoute,
     assistantSandboxesRoute,
     assistantSandboxDetailRoute,
     assistantCmaAgentRoute,

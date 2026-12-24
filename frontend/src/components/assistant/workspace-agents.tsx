@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useRef, useState, type ReactNode } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
@@ -25,6 +25,13 @@ type Props = {
   empty: boolean;
 };
 
+function sharingStatus(workspace: Props["workspace"], connections: Props["connections"]) {
+  const connection = connections.find((c) => c.runtime_id === workspace.nyxid_runtime);
+  const ready = workspace.spend_unit === "credit" && connection && ["healthy","retrying"].includes(connection.delivery_state) &&
+    ["agents_manage","work_perform","work_create"].every((scope) => connection.scopes.includes(scope));
+  return { connection, ready };
+}
+
 export function PersonalWorkspaceAgents({ onShare, workspace, manage, connections, complete, connect, empty }: Props) {
   const enabled = useFeature(FEATURE_FLAG.ASSISTANT_GUILD);
   const engine = useFeature(FEATURE_FLAG.NYXAGENT_ENGINE);
@@ -33,9 +40,7 @@ export function PersonalWorkspaceAgents({ onShare, workspace, manage, connection
   if (disabled) return empty || connect.isError ? <p className="type-secondary text-text-secondary">
     {t("Agent sharing isn’t enabled for your account. Ask a NyxID administrator to enable it.")}
   </p> : null;
-  const connection = connections.find((c) => c.runtime_id === workspace.nyxid_runtime);
-  const ready = connection && ["healthy","retrying"].includes(connection.delivery_state) &&
-    ["agents_manage","work_perform","work_create"].every((scope) => connection.scopes.includes(scope));
+  const { connection, ready } = sharingStatus(workspace, connections);
   const reason = !workspace.nyxid_runtime ? t("Agent sharing is unavailable in this workspace.")
     : workspace.spend_unit !== "credit" ? t("This workspace does not use credits.")
     : !connection && !complete ? t("Load the remaining connections to check sharing.")
@@ -45,7 +50,7 @@ export function PersonalWorkspaceAgents({ onShare, workspace, manage, connection
     return <TurnOnAgents connect={connect} name={workspace.name} />;
   }
   return <div className="mb-3 space-y-2">
-    {ready && workspace.spend_unit === "credit"
+    {ready
       ? <>
         {empty && <p className="type-secondary text-text-secondary">{t("Share your NyxBot or a personal specialist to give it work here.")}</p>}
         <Button data-workspace-share="" aria-haspopup="dialog" size="sm" onClick={(event) => onShare(event.currentTarget)}>{t("Share my agent")}</Button>
@@ -54,17 +59,40 @@ export function PersonalWorkspaceAgents({ onShare, workspace, manage, connection
   </div>;
 }
 
+// The sharing address opens the same picker without a button press. Keep the
+// return link in the active surface, including the full-screen phone dialog.
+export function WorkspaceShareActions({ board, places, returnLink, more, ...props }: Omit<Props, "empty" | "onShare"> & {
+  board: Board;
+  places: schema.Membership[];
+  returnLink: ReactNode;
+  more: ReactNode;
+}) {
+  const [dialog, setDialog] = useState<"open" | "closed" | "saved">("open");
+  const { connection, ready } = sharingStatus(props.workspace, props.connections);
+  return <>
+    {dialog === "saved" && <p role="status">{t("Sharing settings saved.")}</p>}
+    <PersonalWorkspaceAgents {...props} empty={dialog !== "saved"} onShare={() => setDialog("open")} />
+    {!connection && more}
+    {dialog === "open" && ready
+      ? <WorkspaceAgentPicker board={board} workspace={props.workspace} places={places}
+          close={(saved) => setDialog(saved ? "saved" : "closed")} returnLink={returnLink} />
+      : returnLink}
+  </>;
+}
+
 // A live update can replace the empty board or the assignment picker while
 // registration is pending. Keep the dialog mounted independently of either trigger.
-export function WorkspaceAgentPicker({ board, workspace, places, refresh, opener, close }: {
+export function WorkspaceAgentPicker({ board, workspace, places, refresh, opener, close, returnLink }: {
   board: Board;
   workspace: Props["workspace"];
   places: schema.Membership[];
-  refresh: () => Promise<{ isError: boolean }>;
-  opener: HTMLButtonElement;
-  close: () => void;
+  refresh?: () => Promise<{ isError: boolean }>;
+  opener?: HTMLButtonElement;
+  close: (saved?: boolean) => void;
+  returnLink?: ReactNode;
 }) {
   const layer = useOverlayLayer();
+  const title = useRef<HTMLHeadingElement>(null);
   const enabled = useFeature(FEATURE_FLAG.ASSISTANT_GUILD);
   const engine = useFeature(FEATURE_FLAG.NYXAGENT_ENGINE);
   const [selected, setSelected] = useState<AssistantAgent>();
@@ -79,22 +107,28 @@ export function WorkspaceAgentPicker({ board, workspace, places, refresh, opener
     (!agent.owner_id || agent.owner_id === board.user));
   return <OverlayLayer layer={layer}>
     <Dialog open={enabled && engine} onOpenChange={(next) => { if (!next) close(); }}>
-      <DialogContent className="[overflow-wrap:anywhere]" onCloseAutoFocus={(event) => {
+      <DialogContent className="bg-popover [overflow-wrap:anywhere]" onOpenAutoFocus={(event) => {
+        // Never give the outbound link initial focus while agents are loading.
+        if (!opener) {
+          event.preventDefault();
+          title.current?.focus();
+        }
+      }} onCloseAutoFocus={(event) => {
         event.preventDefault();
         const fallback = document.querySelector<HTMLElement>('[role="dialog"] select[name="assignee"]')
           ?? document.querySelector<HTMLElement>("[data-workspace-share]");
-        restorePanelFocus(opener.isConnected ? opener : fallback);
+        restorePanelFocus(opener?.isConnected ? opener : fallback);
       }}>
         {selected ? <GuildAgentDialog agent={selected}
           target={{ id: workspace.id, name: workspace.name, places, refresh, close }} /> : <>
           <DialogHeader>
-            <DialogTitle className="pr-8">{t("Share my agent")}</DialogTitle>
+            <DialogTitle ref={title} tabIndex={-1} className="pr-8 outline-none">{t("Share my agent")}</DialogTitle>
             <DialogDescription>{t("Choose your NyxBot or a personal specialist for {{workspace}}. You pay for its runs.", { workspace: workspace.name })}</DialogDescription>
           </DialogHeader>
           {own.isPending && <p role="status">{t("Loading…")}</p>}
           {own.isError && <Button onClick={() => void own.refetch()}>{t("Retry")}</Button>}
           {own.isSuccess && !candidates?.length && <p>{t("No personal agents available.")}</p>}
-          <div className="max-h-[55dvh] overflow-y-auto">
+          <div className="max-h-[55dvh] overflow-y-auto [&>button:last-child]:border-b-0">
             {candidates?.map((agent) => <button key={agent.id} type="button"
               className="flex w-full items-center justify-between gap-3 border-b border-hairline px-2 py-3 text-left hover:bg-overlay"
               onClick={() => setSelected(agent)}>
@@ -103,6 +137,7 @@ export function WorkspaceAgentPicker({ board, workspace, places, refresh, opener
             </button>)}
           </div>
         </>}
+        {returnLink}
       </DialogContent>
     </Dialog>
   </OverlayLayer>;

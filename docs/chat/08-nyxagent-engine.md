@@ -36,6 +36,8 @@ rate limiting and credential decryption, including reloads during revalidation.
 `funding_transaction_ms` measures the transaction within billing admission.
 Skipped phases report zero. The final send guards run in the downstream interval.
 Streaming responses retain the timing snapshot through termination.
+The [private metrics contract](../SERVICE_MONITORING.md#listener-and-metric-contract)
+defines MongoDB command counts and cumulative client time for these phases.
 
 For an LT-08 timing sample, set `NYXID_LIVE_TOKEN` to a dedicated first-party
 QA access token in the environment. Each invocation posts one arithmetic turn,

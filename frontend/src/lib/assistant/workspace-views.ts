@@ -50,6 +50,7 @@ export const MachinePairPage = modules.setup.view((m) => m.MachinePairPage);
 // This page is personal and default-off. Warm its code on navigation intent only.
 const workspaces = workspaceModule(() => import("@/pages/assistant_workspaces"));
 export const WorkspacesPage = workspaces.view((m) => m.WorkspacesPage);
+export const WorkspaceSharePage = workspaces.view((m) => m.WorkspaceSharePage);
 
 export function workspaceLinkEvents(view: keyof typeof modules | "workspaces") {
   const { prefetch } = view === "workspaces" ? workspaces : modules[view];
