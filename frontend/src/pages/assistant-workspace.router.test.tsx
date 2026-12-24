@@ -158,11 +158,8 @@ vi.mock("@/components/assistant/assistant-engine-sidebar", async () => {
   const { AssistantSidebar } =
     await import("@/components/assistant/assistant-sidebar");
   return {
-    AssistantEngineSidebar: ({
-      engine,
-      ...props
-    }: ComponentProps<typeof AssistantSidebar> & { engine: string }) => (
-      <div data-testid={`sidebar-${engine}`}>
+    AssistantEngineSidebar: (props: ComponentProps<typeof AssistantSidebar>) => (
+      <div data-testid={`sidebar-${userHasFeature(useAuthStore.getState().user, FEATURE_FLAG.NYXAGENT_ENGINE) ? "nyxagent" : "direct"}`}>
         <AssistantSidebar {...props} />
       </div>
     ),
