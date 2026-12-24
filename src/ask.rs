@@ -18,6 +18,8 @@ const NOBODY: &str = "00000000-0000-0000-0000-000000000000";
 pub struct LiveToken {
     /// The person or service account.
     pub subject: String,
+    /// The person's name now, if they let your client have the scope `profile`.
+    pub name: Option<String>,
     /// Their roles in NyxID.
     pub roles: Vec<String>,
     /// Their permissions in NyxID.
@@ -113,6 +115,7 @@ pub struct Membership {
 struct Introspection {
     active: bool,
     sub: Option<String>,
+    name: Option<String>,
     token_type: Option<String>,
     scope: Option<String>,
     roles: Option<Vec<String>>,
@@ -151,6 +154,7 @@ impl NyxId {
         }
         Ok(LiveToken {
             subject: token.subject.clone(),
+            name: said.name.filter(|name| !name.trim().is_empty()),
             roles: said.roles.unwrap_or_default(),
             permissions: said.permissions.unwrap_or_default(),
         })
