@@ -55,11 +55,12 @@ async function expectPendingFocus(page: Page, control: Locator, writes: string[]
   await expect.poll(() => writes.length).toBe(count);
 }
 
-async function stubHome(page: Page, { initiallyHidden = false, failShowOnce = false, holdWrite, firstRun = false }: {
+async function stubHome(page: Page, { initiallyHidden = false, failShowOnce = false, holdWrite, firstRun = false, titles = ["Research a topic"] }: {
   initiallyHidden?: boolean;
   failShowOnce?: boolean;
   holdWrite?: Promise<void>;
   firstRun?: boolean;
+  titles?: readonly string[];
 } = {}) {
   // Test mode installs an in-memory assistant transport even without ?mock=1.
   // Keep these checks on the real HTTP client and page.route boundary instead.
@@ -75,9 +76,9 @@ async function stubHome(page: Page, { initiallyHidden = false, failShowOnce = fa
     id: "sample_meeting_notes", title: "Turn sample notes into a to-do list", icon: "file-text", connect: false,
     description: "Try it with a sample meeting note. No apps to connect.",
     prompt: "Turn this sample meeting note into a to-do list here in chat. Include who is responsible and when each task is due. Maya will send the draft by Thursday. Leo will review it by Friday. We still need someone to book a room.",
-  }] : [
-    { id: "research", title: "Research a topic", description: "Learn about something new", prompt: "Research a topic", icon: "search" },
-  ];
+  }] : titles.map((title, index) => (
+    { id: index ? `suggestion-${index}` : "research", title, description: "Learn about something new", prompt: title, icon: "search" }
+  ));
   let hidden = initiallyHidden;
   await page.route("**/api/**", route => {
     const path = new URL(route.request().url()).pathname.replace("/api/v1", "");
@@ -97,6 +98,7 @@ async function stubHome(page: Page, { initiallyHidden = false, failShowOnce = fa
       "/assistant/nyxagent/platform-models": { models: [], has_more: false, next_after: null },
       "/assistant/nyxagent/machines": [],
       "/assistant/nyxagent/cma-sessions": { sessions: [] },
+      "/assistant/nyxagent/action-cards": { cards: [], next_cursor: null },
       "/approvals/requests": { requests: [], total: 0 },
       "/triggers": { triggers: [] },
       "/platform-personal-bindings": { bindings: [], next_before_id: null },
@@ -237,6 +239,59 @@ for (const width of [1440, 390])
         expect(errors).toEqual([]);
       });
     }
+
+test("suggestions that do not fit page with arrows beside the row, never over Hide", async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 900 });
+  await page.addInitScript(() => {
+    localStorage.setItem("nyxid.language", "en");
+    localStorage.setItem("nyxid.theme", JSON.stringify({ version: 2, state: { mode: "light", motion: "reduce" } }));
+  });
+  const titles = ["Research a topic", "Plan my week", "Draft an email"];
+  const fixture = await stubHome(page, { titles });
+  await page.goto("/assistant", { waitUntil: "domcontentloaded" });
+  const row = page.getByRole("list", { name: "Suggested next steps" });
+  const chip = (title: string) => row.getByRole("button", { name: title, exact: true });
+  const previous = page.getByRole("button", { name: "Previous suggestions", exact: true });
+  const more = page.getByRole("button", { name: "More suggestions", exact: true });
+  const hide = page.getByRole("button", { name: "Hide", exact: true });
+
+  // Only the edge that hides chips fades, and the arrow toward it works.
+  await expect(row).toHaveAttribute("data-scroll-edges", "right");
+  await expect(previous).toHaveAttribute("aria-disabled", "true");
+  await expect(more).toHaveAttribute("aria-disabled", "false");
+  const boxes = await Promise.all([row, previous, more, hide].map(control => control.boundingBox()));
+  for (let index = 1; index < boxes.length; index++)
+    expect(boxes[index - 1]!.x + boxes[index - 1]!.width).toBeLessThanOrEqual(boxes[index]!.x + 0.5);
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+
+  // The end of the row is reachable, and the arrow there keeps focus.
+  await more.focus();
+  await page.keyboard.press("Enter");
+  await expect.poll(() => row.evaluate(element => element.scrollLeft)).toBeGreaterThan(0);
+  await expect(previous).toHaveAttribute("aria-disabled", "false");
+  // One press may already reach the end; there, more presses do nothing.
+  for (let press = 0; press < titles.length; press++) await page.keyboard.press("Enter");
+  await expect(more).toHaveAttribute("aria-disabled", "true");
+  await expect(more).toBeFocused();
+  await expect(row).toHaveAttribute("data-scroll-edges", "left");
+  await expect(chip("Draft an email")).toBeInViewport({ ratio: 0.99 });
+
+  // Tab alone brings a hidden chip back into view.
+  await previous.focus();
+  for (const title of [...titles].reverse()) {
+    await page.keyboard.press("Shift+Tab");
+    await expect(chip(title)).toBeFocused();
+    await expect(chip(title)).toBeInViewport({ ratio: 0.99 });
+  }
+
+  // With room for every chip there is nothing to page through or fade.
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await expect(more).toHaveCount(0);
+  await expect(previous).toHaveCount(0);
+  await expect(row).toHaveAttribute("data-scroll-edges", "");
+  await expect(hide).toBeVisible();
+  expect(fixture.unexpected).toEqual([]);
+});
 
 test("failed Show keeps focus and retries once (390, dark, en)", async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 900 });
