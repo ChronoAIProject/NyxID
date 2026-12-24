@@ -25,7 +25,7 @@ pub(super) struct Effect {
     pub refresh: bool,
     pub route: Option<Route>,
     offer: Option<(i64, String, Vec<String>)>,
-    pub escalate: bool,
+    pub ask: Option<guild_client::contract::event::AskChanged>,
     invalidate_wait: bool,
     keep_holder: Option<(String, String)>,
 }
@@ -104,8 +104,7 @@ impl Effect {
                 ..Default::default()
             }),
             AskCreated(e) | AskAnswered(e) | AskEscalated(e) | AskCanceled(e) => {
-                effect.escalate = matches!(body, AskCreated(_) | AskEscalated(_))
-                    && matches!(e.to, Party::Agent(_));
+                effect.ask = Some(e.clone());
                 e.work_item_id.as_ref().map(|item| Route {
                     item: item.to_string(),
                     ask: Some(e.id.to_string()),
@@ -124,6 +123,12 @@ impl Effect {
         tx: &mut ClientSession,
         row: &Receipt,
     ) -> AppResult<()> {
+        if let Some(ask) = &self.ask {
+            super::asks::project(db, tx, row, ask).await?;
+            if matches!(ask.to, Party::Agent(_)) {
+                return Ok(());
+            }
+        }
         let Some(route) = &row.route else {
             return Ok(());
         };

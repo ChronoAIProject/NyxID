@@ -2688,6 +2688,14 @@ catalog service with model-list support and platform credentials (never
 `llm-nyx`), and a nonempty model ID of at most 256 bytes without whitespace or
 control characters. Settings audit contains actor/change metadata only.
 
+[Workspace answers](14-guild.md#answering-workspace-asks) use only this
+configured platform route. Each admitted private turn makes at most one
+generation request, without personal fallback, tools or chat state. Its
+persisted ID identifies the answering owner's metered generation and
+associated model discovery. Apply the workspace input bound for the ask
+kind before dispatch. Missing access or an unavailable model passes
+the question on.
+
 Titles and learning use the configured service's catalog platform route, with
 live platform-key grants checked before decryption on every call. A personal
 connection cannot override this route. Its model list is checked live, even

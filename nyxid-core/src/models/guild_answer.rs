@@ -1,0 +1,39 @@
+//! Personal answer to one addressed revision. No prompt or conversation key.
+use bson::{Binary, DateTime};
+use serde::{Deserialize, Serialize};
+
+pub const COLLECTION_NAME: &str = "guild_answers";
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Job {
+    #[serde(rename = "_id")]
+    pub id: String,
+    pub user_id: String,
+    pub agent_id: String,
+    pub runtime_id: String,
+    pub workspace_id: String,
+    pub remote_id: String,
+    pub generation: i64,
+    pub ask: String,
+    pub revision: i64,
+    pub sequence: i64,
+    pub created_at: DateTime,
+    pub phase: String,
+    pub epoch: i64,
+    #[serde(default)]
+    pub slot_wait: bool,
+    #[serde(default)]
+    pub admitted_epoch: Option<i64>,
+    #[serde(default)]
+    pub item: Option<String>,
+    #[serde(default)]
+    pub root: Option<String>,
+    #[serde(default)]
+    pub deadline: Option<DateTime>,
+    #[serde(default)]
+    pub turns: Vec<String>,
+    #[serde(default)]
+    pub starts: Vec<DateTime>,
+    #[serde(default)]
+    pub sealed: Option<Binary>,
+}

@@ -46,6 +46,7 @@ use store::{change, defer, end, jobs};
 use tokio::sync::broadcast;
 pub(super) use turn::lost;
 pub(crate) use turn::{admit, authorize, bind_model, check_turn, response_started, settled};
+pub(super) use usage::answer_usage;
 
 #[async_trait::async_trait]
 pub(crate) trait Engine: Send + Sync {
@@ -92,6 +93,9 @@ async fn listen(db: &Database, wake: &Wake) -> AppResult<()> {
     let mut stream=db.watch().pipeline([
         doc!{"$match":{"$or":[
             {"ns.coll":guild_event::COLLECTION_NAME,"operationType":"insert","fullDocument.route":{"$exists":true}},
+            {"ns.coll":crate::models::guild_answer::COLLECTION_NAME,"operationType":"insert"},
+            {"ns.coll":crate::models::guild_answer::COLLECTION_NAME,"updateDescription.updatedFields.phase":{"$in":["sending","ended"]}},
+            {"ns.coll":crate::models::guild_answer::COLLECTION_NAME,"updateDescription.updatedFields.slot_wait":false},
             {"ns.coll":COLLECTION_NAME,"operationType":"insert"},
             {"ns.coll":crate::models::guild_link::COLLECTION_NAME,"operationType":"insert"},
             {"ns.coll":crate::models::guild_link::COLLECTION_NAME,"updateDescription.updatedFields.terminal":true},
@@ -118,6 +122,7 @@ pub(super) fn spawn(state: AppState, engine: Arc<dyn Engine>) {
     let runtime = config.runtime_id.clone();
     let db = transaction_service::durable_database(&state.db);
     let wake = config.wake.clone();
+    super::asks::spawn(state.clone(), runtime.clone(), wake.subscribe());
     let listener = wake.clone();
     // Keep the cross-replica change stream alive until the last admitted
     // worker exits, including while the local HTTP listener is draining.

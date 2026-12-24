@@ -246,6 +246,7 @@ Every declared registry export view has one subsection; a source collection may 
 | `assistant` | `assistant_voice_requests` | `user_id`, `conversation_id`, `state`, `created_at`, `expires_at` |
 | `assistant` | `async_service_operation_artifacts` | `user_id`, `filename`, `content_type`, `size`, `created_at`, `expires_at` |
 | `assistant` | `authored_group_messages` | `group_id`, `role`, `text`, `created_at` |
+| `assistant` | `guild_answers` | `user_id`, `agent_id`, `workspace_id`, `item`, `ask`, `revision`, `phase`, `created_at` |
 | `assistant` | `guild_links` | `user_id`, `agent_id`, `workspace_id`, `item`, `phase`, `conversation_id`, `turn_id`, `created_at` |
 | `assistant` | `guild_runs` | `user_id`, `agent_id`, `workspace_id`, `item`, `phase`, `reason`, `conversation_id`, `turn_id`, `created_at`, `admitted_at`, `model_label` |
 | `assistant` | `guild_shares` | `user_id`, `agent_id`, `workspace_id`, `desired`, `tools`, `description`, `show_skills`, `show_model`, `status`, `created_at`, `updated_at` |

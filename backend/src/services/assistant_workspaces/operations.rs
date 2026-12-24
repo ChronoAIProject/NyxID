@@ -513,6 +513,10 @@ struct Question {
     to: Party,
     state: AskState,
     body: AskBody,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pass_reason: Option<guild_client::contract::ask::PassReason>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    escalated_from: Option<Party>,
     answer: Option<Answer>,
 }
 

@@ -1,3 +1,4 @@
+mod asks;
 mod card;
 mod config;
 mod directory;
@@ -23,6 +24,7 @@ pub(crate) async fn publish_one(state: &crate::AppState) -> crate::errors::AppRe
 }
 
 pub(crate) async fn ensure_indexes(db: &mongodb::Database) -> mongodb::error::Result<()> {
+    asks::ensure_indexes(db).await?;
     requester::ensure_indexes(db).await?;
     receipts::ensure_indexes(db).await?;
     worker::ensure_indexes(db).await?;
@@ -48,6 +50,7 @@ pub(crate) enum Start {
 
 pub const CARD_READINESS: &str = "assistant:workspace-agent-card-v1";
 pub const READINESS: &str = "assistant:guild-v1";
+pub const ANSWERS_READINESS: &str = "assistant:guild-answers-v1";
 pub const MODES_READINESS: &str = "assistant:guild-modes-v1";
 pub const RECOVERY_READINESS: &str = "assistant:guild-recovery-v1";
 

@@ -9,7 +9,7 @@ const named = z.object({
   id: id("agt"), name: z.string(),
   chat: z.object({ agent: z.string().min(1), kind: z.enum(["nyxbot", "specialist"]) }).nullish(),
 });
-const ask = z.object({ kind: z.string(), to: actor });
+const ask = z.object({ kind: z.string(), to: actor, pass_reason: z.string().nullish() });
 export const wait = ask.extend({ item: itemId });
 const work = z.object({ id: itemId, key: z.string(), title: z.string(), root_id: itemId });
 const agent = named.extend({

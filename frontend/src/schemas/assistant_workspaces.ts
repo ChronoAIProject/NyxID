@@ -74,7 +74,7 @@ export const run = z.object({
 export const message = z.object({ id: id("gdn"), from: actor, text: z.string(), created_at: z.string() });
 export const comment = z.object({ id: id("cmt"), author: actor, text: z.string(), created_at: z.string() });
 export const question = z.object({
-  id: id("ask"), from: actor, to: actor, state: z.string(),
+  id: id("ask"), from: actor, to: actor, state: z.string(), pass_reason: z.string().nullish(), escalated_from: actor.nullish(),
   body: z.object({
     kind: z.string(), text: z.string().optional(), choices: z.array(z.string()).optional(),
     options: z.array(z.string()).optional(), unclaimed: z.boolean().optional(),

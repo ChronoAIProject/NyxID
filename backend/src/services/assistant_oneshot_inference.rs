@@ -88,6 +88,7 @@ pub(crate) enum TextCaller {
     Title,
     Learning,
     Voice,
+    Workspace,
 }
 impl TextCaller {
     fn as_str(self) -> &'static str {
@@ -95,6 +96,7 @@ impl TextCaller {
             Self::Title => "title",
             Self::Learning => "learning",
             Self::Voice => "voice",
+            Self::Workspace => "workspace",
         }
     }
 }
@@ -189,7 +191,7 @@ pub(crate) async fn one_shot_text(
     }
     match tokio::time::timeout(
         limits.timeout.min(Duration::from_secs(15)),
-        Box::pin(infer(state, actor, prompt, input, limits)),
+        Box::pin(infer(state, actor, prompt, input, limits, None)),
     )
     .await
     {
@@ -346,12 +348,70 @@ async fn resolve(state: &AppState, actor: &str, service: &DownstreamService) -> 
     })
 }
 
+// A private workspace decision uses the catalog utility model, never a
+// personal service credential. One persisted ID identifies the generation
+// in the owner's meter even after loss of the answering replica.
+struct Generation<'a> {
+    id: &'a str,
+    no_credit: std::sync::atomic::AtomicBool,
+    retry_discovery: std::sync::atomic::AtomicBool,
+    second_lookup: bool,
+}
+pub(crate) async fn workspace_text(
+    state: &AppState,
+    actor: &str,
+    turn: &str,
+    prompt: &str,
+    input: &str,
+    max_input_chars: usize,
+) -> AppResult<Option<String>> {
+    let mut generation = Generation {
+        id: turn,
+        retry_discovery: false.into(),
+        second_lookup: false,
+        no_credit: false.into(),
+    };
+    let limits = TextLimits {
+        caller: TextCaller::Workspace,
+        max_input_chars,
+        max_output_chars: 6000,
+        max_output_tokens: 1024,
+        timeout: std::time::Duration::from_secs(60),
+    };
+    if input.chars().count() > limits.max_input_chars || prompt.chars().count() > 4000 {
+        return Ok(None);
+    }
+    loop {
+        let reply = Box::pin(infer(
+            state,
+            actor,
+            prompt,
+            input,
+            limits,
+            Some(&generation),
+        ))
+        .await?;
+        use std::sync::atomic::Ordering;
+        if generation.no_credit.load(Ordering::Relaxed) {
+            return Err(crate::errors::AppError::InsufficientCredits);
+        }
+        // Retry discovery once within the same turn, before generation.
+        // Never repeat a dispatched generation under a new meter ID.
+        if generation.second_lookup || !generation.retry_discovery.load(Ordering::Relaxed) {
+            return Ok(reply);
+        }
+        generation.second_lookup = true;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+}
+
 async fn infer(
     state: &AppState,
     actor: &str,
     prompt: &str,
     input: &str,
     limits: TextLimits,
+    generation: Option<&Generation<'_>>,
 ) -> AppResult<Option<String>> {
     use crate::models::user::{User, UserType};
     let Some(person) = state
@@ -411,10 +471,14 @@ async fn infer(
                 input,
                 limits,
                 &mut attempts,
+                generation,
             )
             .await
             .ok());
         }
+    }
+    if generation.is_some() {
+        return Ok(None);
     }
     // Absent/cleared config retains the legacy service-selection path. An
     // unavailable configured platform service is excluded even if personal BYOK exists.
@@ -461,6 +525,7 @@ async fn infer(
             input,
             limits,
             &mut attempts,
+            None,
         )
         .await
         {
@@ -483,6 +548,7 @@ async fn infer_route(
     input: &str,
     limits: TextLimits,
     attempts: &mut usize,
+    generation: Option<&Generation<'_>>,
 ) -> Result<String, bool> {
     let mut attempt = Attempt {
         service: &service.slug,
@@ -522,12 +588,18 @@ async fn infer_route(
     } else {
         let response = tokio::time::timeout(
             Duration::from_secs(3),
-            Box::pin(request(state, actor, service, route, "models", None, None)),
+            Box::pin(request(
+                state, actor, service, route, "models", None, None, generation,
+            )),
         )
         .await;
         let value = match response {
             Ok(Ok(value)) => value,
             _ => {
+                if let Some(g) = generation {
+                    g.retry_discovery
+                        .store(true, std::sync::atomic::Ordering::Relaxed);
+                }
                 attempt.refuse("models_unavailable");
                 return Err(true);
             }
@@ -592,13 +664,14 @@ async fn infer_route(
             path,
             Some(body),
             Some(&model),
+            generation,
         ))
         .await;
         let value = match result {
             Ok(value) => value,
             Err(failure) => {
                 attempt.refuse(&failure.stage);
-                if failure.retryable {
+                if failure.retryable && generation.is_none() {
                     continue;
                 }
                 return Err(false);
@@ -939,6 +1012,7 @@ async fn request(
     path: &str,
     body: Option<Value>,
     model: Option<&str>,
+    generation: Option<&Generation<'_>>,
 ) -> Result<Value, RequestFailure> {
     let lease =
         super::service_concurrency_service::acquire(&state.db, &route.target.service, actor)
@@ -952,7 +1026,7 @@ async fn request(
                 })
             })?;
     let execution = Box::pin(request_inner(
-        state, actor, service, route, path, body, model,
+        state, actor, service, route, path, body, model, generation,
     ));
     match lease {
         Some(lease) => tokio::select! {
@@ -973,6 +1047,7 @@ async fn request_inner(
     path: &str,
     body: Option<Value>,
     model: Option<&str>,
+    generation: Option<&Generation<'_>>,
 ) -> Result<Value, RequestFailure> {
     let body = body
         .and_then(|body| serde_json::to_vec(&body).ok())
@@ -988,7 +1063,18 @@ async fn request_inner(
         .map_err(|_| RequestFailure::terminal("dispatch_unavailable"))?;
     let ctx = billing::BillingRouteContext::new(
         billing::BillingIngress::LlmProvider,
-        uuid::Uuid::new_v4().to_string(),
+        generation.map_or_else(
+            || uuid::Uuid::new_v4().to_string(),
+            |g| {
+                if body.is_some() {
+                    g.id.to_owned()
+                } else if g.second_lookup {
+                    format!("retry-models-{}", g.id)
+                } else {
+                    format!("models-{}", g.id)
+                }
+            },
+        ),
         owner.owner_id,
         actor.to_owned(),
         None,
@@ -1019,9 +1105,15 @@ async fn request_inner(
     let ctx = ctx
         .with_operation(operation.as_deref())
         .with_request_body(body.as_deref());
-    let metered = Box::pin(state.billing.open(&ctx))
-        .await
-        .map_err(|_| RequestFailure::terminal("dispatch_unavailable"))?;
+    let metered = Box::pin(state.billing.open(&ctx)).await.map_err(|e| {
+        if let Some(g) = generation
+            && matches!(e, crate::errors::AppError::InsufficientCredits)
+        {
+            g.no_credit
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        RequestFailure::terminal("dispatch_unavailable")
+    })?;
     let mut guard = MeterGuard {
         billing: state.billing.clone(),
         metered,

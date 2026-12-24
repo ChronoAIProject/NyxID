@@ -421,6 +421,11 @@ const REGISTRY: &[Entry] = &[
         adapter: Adapter::GuildRun,
         fields: &["sealed"],
     },
+    Entry {
+        collection: "guild_answers",
+        adapter: Adapter::GuildRun,
+        fields: &["sealed"],
+    },
 ];
 
 /// Safe control-plane report: no database cursors, record IDs, ciphertext,
@@ -636,6 +641,13 @@ pub async fn status(db: &Database, keys: &EncryptionKeys) -> AppResult<Option<Re
             &row,
             REGISTRY
                 .iter()
+                .map(|entry| (entry.collection, entry.fields)),
+        )?,
+        Some("c44c16ce7179ec2113b60aad1c9fa5021e2fff4913688fcf60253c8fe69a90c7") => project_labels(
+            &row,
+            REGISTRY
+                .iter()
+                .take_while(|entry| entry.collection != "guild_answers")
                 .map(|entry| (entry.collection, entry.fields)),
         )?,
         Some("3741fce98ee0a2fda7230ad9f58c6a07dbed17194f2494ec533eec1eb1ea645b") => project_labels(

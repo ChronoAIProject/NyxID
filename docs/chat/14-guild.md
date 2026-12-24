@@ -9,7 +9,7 @@ tools are separate from the tools available during a workspace assignment.
 ## Availability
 
 The server pins the workspace client and contract to
-`51f5940e8081d5020005731817a9e63a74e6f6d4`. The receiver and all
+`e039b8bea290f30a7efef439cca03f0a78a71aae`. The receiver and all
 workspace readers must support the [disclosure fields](#personal-sharing-and-consent)
 before deployment. A draft version alone does not identify this change.
 
@@ -127,13 +127,15 @@ The Map uses the same person token and bounded response reader. The
 `team` view calls `getTeam` once per page. Departments precede agents.
 The appointed coordinator and leads are agent IDs. Active work and
 open ask counts can be absent. A `waits` page summarizes open item asks
-from `listAsks` by recipient, kind and item only. It supplies the waiting
-person or reviewer for the board without a lookup per agent.
+from `listAsks` by recipient, kind, item and any confirmed reason for passing
+it on. It supplies the waiting person or reviewer without a lookup per agent.
 
 The `work_tree` view takes an item in the workspace and calls `getWorkTree`
 once per page. It returns the goal ID, parent and blocker links, assignment,
 last holder, open ask recipients, handoff counts, named agents and visible
-outside blockers. An outside ID alone conveys no right to open its details.
+outside blockers. Show the reason for passing on a question only when
+the tree page includes `pass_reason`. Never infer it from earlier receipts.
+An outside ID alone conveys no right to open its details.
 Pages carry the initial position, continuation cursor, partial flag and
 any omitted item count. A short or empty page can have a continuation.
 
@@ -315,11 +317,71 @@ events can invalidate registrations in the receipt transaction. Replays
 cannot trigger another refresh. Offers project eligible candidates in the
 same transaction. A matching revoked or expired run loses authority even
 if a newer item revision exists. Earlier receipts without routing fields
-remain inert. Agent asks are recorded and generate a content-free warning.
-An ask for the coordinator can have no work item. Its subject is the ask
-ID and the receipt has no item route. A routing answer may name a department.
-Routing and review asks stay open for normal workspace escalation. No answer
-or claim is made on behalf of a person.
+remain inert. The ask ID also covers coordinator questions without an item
+route. A question addressed to an agent goes to the answer worker. Only
+questions for the originator enter requester delivery.
+
+## Answering workspace asks
+
+A signed event projects one personal `guild_answers` row per runtime, workspace,
+ask and revision. Push wakes a separate processor. A local sweep recovers
+missed wakes. Never poll the workspace for asks. Require serving readiness
+for `assistant:guild-answers-v1`, contextual encryption, a live personal
+share, owner, flags and exact agent binding. Recheck the addressed open
+revision before admission and publication. Later events revoke older work.
+An expiring database lease fences every transition. Only a lost lease can
+admit a second tool-free attempt, at most two per revision. Persist the
+answer or escalation and cumulative usage in an encrypted envelope before
+sending. Both `answerAsk` and `passAsk` require the exact revision in
+`If-Match` and a stable key per operation. Retry transient reads and writes
+within the deadline. An uncertain write reuses the encrypted payload and key.
+A revision mismatch requires a fresh read. The old revision never transfers
+its usage or answer to a new one. Discard the envelope on closure and expire
+finished records after 90 days. Upgrade the service to enforce conditional
+answers before enabling the worker. If an older service lacks `passAsk`,
+leave its escalation timer in charge.
+
+Each owner has one answer slot independent of work runs. When busy, put
+the question back in the database queue, release its lease and wake the
+oldest ready question as soon as the turn leaves `running`, including
+while its saved answer is being sent. A short local retry repairs missed
+wakes. Pass on a still-blocked question when only the 60-second answer
+budget and five-second safety margin remain. Each answer turn has at
+most 60 seconds within the service deadline.
+
+Count model starts per owner separately from work starts, under the same
+owner fence. Allow 60 per UTC hour, 600 per UTC day and 64 per workspace
+root. Wait for an hourly or daily reset only if it precedes the deadline.
+A direct answer consumes no model start. The answering agent's owner pays.
+Report cumulative spend rounded up once, leaving spend to a designated
+external reporter when present.
+
+Treat all supplied text as data. Offer only active eligible agents, own
+department first, checking the giver, originator and independent reviewers.
+Routing and questions have 16,000 input characters each. Shorten option
+descriptions to 300 characters and include up to 12 capability and skill
+names combined. If necessary, remove options from the end and mark the
+list incomplete. Mark any shortened goal. Only shown indices are valid.
+Accept a single JSON object, optionally in one code fence. Ignore extra
+fields and validate every selection, verdict and outgoing text.
+Only a coordinator routing unassigned work can name a department. If the
+lead alone qualifies, answer directly without a model. Self-assignment
+returns through the ordinary offer and claim. Answering needs no card in
+any mode. Each [private turn](08-nyxagent-engine.md) uses the platform
+utility model and the published agent role, without personal connections,
+chat keys, tools or memory. Never answer a person's decision. Read worker questions
+in their item's context and coordinator questions from visible workspace facts.
+
+A review uses the exact submitted run, goal, criteria, result and evidence.
+Include the summary, structured output and artifact metadata for that run.
+Never open an artifact URL. If the artifact list is incomplete or the
+whole input exceeds 48,000 characters, pass on with `cannot_judge` before
+admission, without spending or returning a verdict. If the agent cannot
+judge, needs authorization, is stopped, lacks credit or a model,
+or runs out of time or capacity, pass the ask on with a bounded reason.
+The service chooses the next independent recipient or cancels the ask.
+Show who passed it on, the confirmed recipient and the reason. Canceled
+questions still explain the reason. Treat unknown codes as “could not answer”.
 
 ## Stored markers
 

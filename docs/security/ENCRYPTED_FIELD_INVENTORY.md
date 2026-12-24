@@ -16,7 +16,7 @@ must retain their established dimensions during rewrap.
 
 ## Registered fields
 
-The registry has 55 entries for 53 collections, with 55 implemented adapters
+The registry has 56 entries for 54 collections, with 56 implemented adapters
 and 0 Pending entries. Each row lists the exact BSON paths for one adapter.
 A collection may use separate adapters for different fields.
 
@@ -77,13 +77,14 @@ A collection may use separate adapters for different fields.
 | `guild_runs` | `sealed` | [Workspace assignments](../chat/14-guild.md#worker-leases-and-input) | Implemented |
 | `guild_links` | `sealed` | [Workspace requests](../chat/14-guild.md#work-and-return-routing) | Implemented |
 | `workspace_proposals` | `sealed` | [Workspace proposals](../chat/14-guild.md#workspace-setup-in-chat) | Implemented |
+| `guild_answers` | `sealed` | [Workspace answers](../chat/14-guild.md#answering-workspace-asks) | Implemented |
 
-The workspace worker binds each envelope to the row, owner, share generation and briefing or finish purpose. The worker clears it on consumption or termination.
+The workspace worker binds each envelope to the row, owner, share generation and briefing, finish or answer purpose. The worker clears it on consumption or termination.
 
 The shared `guild_events` [receipts](../chat/14-guild.md#signed-event-receipts)
 have no encrypted fields. They retain no webhook bodies, signatures, signing
 keys, actor IDs, raw creator references or message content. Routing may
-include digests of the opaque creator reference and recipient. Personal
+include a bounded pass reason and digests of the opaque creator reference and recipient. Personal
 `guild_shares` stores identifiers, consent (including the public workspace description), sync state (including a disclosure
 digest) and timestamps only.
 It contains no encrypted fields or service account credentials.

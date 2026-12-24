@@ -112,6 +112,7 @@ async fn prior_completed_jobs_reconcile_combined_inventory_once() {
         "assistant_group_tasks",
         "zoho_lark_transfers",
         crate::models::workspace_proposal::COLLECTION_NAME,
+        crate::models::guild_answer::COLLECTION_NAME,
         crate::models::guild_link::COLLECTION_NAME,
         crate::models::guild_run::COLLECTION_NAME,
         crate::models::guild_share::COLLECTION_NAME,

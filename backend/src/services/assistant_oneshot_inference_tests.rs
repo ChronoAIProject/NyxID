@@ -1393,3 +1393,45 @@ async fn assistant_oneshot_available_utility_model_list_failure_does_not_escape_
     assert_eq!(mock.received_requests().await.unwrap().len(), 1);
     assert!(other.received_requests().await.unwrap().is_empty());
 }
+
+#[tokio::test]
+async fn workspace_generation_charges_owner_with_private_meter_ids_and_no_tools() {
+    let (mut state, service, mock) = utility_fixture().await;
+    binding(&state, &service, ACTOR, "user").await;
+    billed(&mut state, &service).await;
+    utility_completion(&mock).await;
+    let id = uuid::Uuid::new_v4().to_string();
+    let result = Box::pin(workspace_text(
+        &state,
+        ACTOR,
+        &id,
+        "Review",
+        &"x".repeat(21_000),
+        48_000,
+    ))
+    .await
+    .unwrap();
+    assert!(result.is_some());
+    let requests = mock.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 2);
+    assert!(
+        requests
+            .iter()
+            .all(|r| r.headers["authorization"] == format!("Bearer {PLATFORM}"))
+    );
+    let body: Value = requests[1].body_json().unwrap();
+    assert!(body.get("tools").is_none() && body.get("previous_response_id").is_none());
+    let rows = crate::services::channel_x_tests::billing::settled(&state).await;
+    assert_eq!(rows.len(), 2);
+    for row in rows {
+        assert_eq!(row.billing_owner_id, ACTOR);
+        assert_eq!(
+            row.billing_request_id,
+            if row.metric == BillingMetric::Tokens {
+                id.clone()
+            } else {
+                format!("models-{id}")
+            }
+        );
+    }
+}

@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use bson::{Document, doc};
 use futures::TryStreamExt;
 use guild_client::contract::{
+    ask::PassReason,
     common::Page,
     event::AskKind,
     ids::{AgentId, RuntimeId, WorkspaceId},
@@ -24,6 +25,8 @@ pub(super) fn check_page(len: usize, next: Option<&str>, after: Option<&str>) ->
 
 #[derive(Deserialize)]
 struct OpenAsk {
+    #[serde(default)]
+    pass_reason: Option<PassReason>,
     work_item_id: Option<super::WorkItemId>,
     to: super::Party,
     state: AskState,
@@ -44,7 +47,11 @@ pub(super) fn waits(bytes: &[u8], after: Option<&str>) -> Result<Value> {
         .filter(|a| a.state == AskState::Open)
         .filter_map(|a| {
             let item = a.work_item_id.as_ref()?;
-            Some(json!({"item":item, "to":a.to, "kind":a.body.kind}))
+            let mut row = json!({"item":item, "to":a.to, "kind":a.body.kind});
+            if let Some(reason) = a.pass_reason {
+                row["pass_reason"] = json!(reason);
+            }
+            Some(row)
         })
         .collect();
     Ok(json!({"items":rows, "next_cursor":page.next_cursor, "as_of":page.as_of}))
@@ -142,7 +149,13 @@ pub(super) async fn snapshot(
             .map(|a| json!({"id":a.id,"name":a.name,"chat":chats.get(a.id.as_str())}))
             .collect();
         let items:Vec<_> = page.items.iter().map(|i| {
-            let asks:Vec<_> = i.asks.iter().map(|a|json!({"kind":a.kind,"to":a.to})).collect();
+            let asks:Vec<_> = i.asks.iter().map(|a| {
+                let mut ask = json!({"kind":a.kind,"to":a.to});
+                if let Some(reason) = a.pass_reason {
+                    ask["pass_reason"] = json!(reason);
+                }
+                ask
+            }).collect();
             json!({"id":i.id,"title":i.title,"key":i.key,"parent_id":i.parent_id,
                 "assignee":i.assignee,"department_id":i.department_id,"status":i.status,"holds":i.holds,
                 "holder":i.last_run.as_ref().map(|r|&r.holder),"blocked_by":i.blocked_by,

@@ -87,7 +87,7 @@ pub(in crate::services::guild) async fn signal(
             _ => "update",
         },
         "work_item.updated" => "update",
-        "ask.created" if r.ask.is_some() => "question",
+        "ask.created" | "ask.escalated" if r.ask.is_some() => "question",
         _ => return Ok(()),
     };
     let mut query = doc! {"runtime_id":&id.runtime_id,"workspace_id":&id.workspace_id,"phase":{"$in":["creating","linked"]}};

@@ -1931,6 +1931,14 @@ pub static ENTRIES: &[Entry] = &[
         why: "workspace_proposals holds private workspace setup decisions. Export source and version metadata without plan text, ciphertext or digests.",
     },
     Entry {
+        collection: "guild_answers",
+        owner: OwnerSelector::Fields(&["user_id"]),
+        erasure: Erasure::LocalInventory,
+        export: Export::Section("assistant"),
+        export_selector: ExportSelector::Person("user_id"),
+        why: "guild_answers records a personal agent's workspace decisions. Export the ask reference and status without lease, billing or reply material.",
+    },
+    Entry {
         collection: "guild_links",
         owner: OwnerSelector::Fields(&["user_id"]),
         erasure: Erasure::LocalInventory,
