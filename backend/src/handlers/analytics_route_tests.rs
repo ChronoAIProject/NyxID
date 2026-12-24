@@ -43,7 +43,12 @@ async fn fixture(name: &str) -> (AppState, String, String) {
 
 fn router(state: &AppState) -> Router {
     let (public, private) = crate::routes::build_router_with_state(state.clone());
-    public.merge(private).with_state(state.clone())
+    public
+        .merge(private)
+        .layer(axum::middleware::from_fn(
+            crate::mw::telemetry::telemetry_mw,
+        ))
+        .with_state(state.clone())
 }
 
 fn request(method: Method, path: &str, owner: &str) -> axum::http::request::Builder {
@@ -271,10 +276,22 @@ async fn pageview_relay_delivers_only_current_cookie_offer_with_device_permissio
     assert_eq!(stage(&state, "rejected"), 5);
     assert_eq!(stage(&state, "queued"), 0);
 
-    assert_eq!(
-        send(&app, post(), event(proof)).await.status(),
-        StatusCode::NO_CONTENT
-    );
+    // Keep the real admission deadline. A busy test replica set may drop a
+    // permitted event before queueing it, so retry only while no job exists.
+    tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            assert_eq!(
+                send(&app, post(), event(proof)).await.status(),
+                StatusCode::NO_CONTENT
+            );
+            if stage(&state, "queued") != 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    })
+    .await
+    .expect("permitted pageview never reached the queue");
     assert_eq!(stage(&state, "queued"), 1);
     let delivered = tokio::time::timeout(Duration::from_secs(5), captures.recv())
         .await

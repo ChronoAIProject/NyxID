@@ -81,10 +81,28 @@ async fn usage_and_purchase_cohorts_are_disjoint_bounded_and_privacy_suppressed(
                 "layer":"platform","forwarded":true,"quantity":4,"metric":"requests",
             };
             if kind == "guest" {
-                first.insert("org_channel_guest", doc! {"fixture": true});
+                first.insert(
+                    "org_channel_guest",
+                    bson::to_document(&crate::models::org_channel::GuestUsage {
+                        channel_id: format!("channel-{i}"),
+                        sender_hash: format!("guest-{i}"),
+                    })
+                    .unwrap(),
+                );
             }
             if kind == "incomplete_pool" {
-                first.insert("pool_attempt", doc! {"completion_cause":"incomplete"});
+                first.insert(
+                    "pool_attempt",
+                    bson::to_document(&usage_meter::PoolAttemptAccounting {
+                        pool_id: format!("pool-{i}"),
+                        member_id: format!("pool-member-{i}"),
+                        attempt: 1,
+                        lease_until: start + Duration::days(1),
+                        outcome: Some(usage_meter::PoolAttemptOutcome::Reported),
+                        completion_cause: Some(usage_meter::PoolCompletionCause::UpstreamTimeout),
+                    })
+                    .unwrap(),
+                );
             }
             if matches!(
                 kind,
@@ -188,6 +206,7 @@ async fn usage_and_purchase_cohorts_are_disjoint_bounded_and_privacy_suppressed(
     // Same owner/date index already shipped by db/schema.rs. Verify the
     // correlated lookup uses it instead of scanning unrelated settlement rows.
     let ledger_rows = db.collection::<Document>(billing_ledger::COLLECTION_NAME);
+    let related_ledger_rows = ledger_rows.count_documents(doc! {}).await.unwrap();
     db.collection::<Document>(usage_meter::COLLECTION_NAME)
         .create_index(
             mongodb::IndexModel::builder()
@@ -205,7 +224,7 @@ async fn usage_and_purchase_cohorts_are_disjoint_bounded_and_privacy_suppressed(
         .await
         .unwrap();
     ledger_rows
-        .insert_many((0..400).map(|i| {
+        .insert_many((0..1_000).map(|i| {
             doc! {
                 "owner_id":format!("unrelated-{i}"), "event_type":"accounting_v2",
                 "movement":"usage_settled", "created_at":date(3),
@@ -258,7 +277,7 @@ async fn usage_and_purchase_cohorts_are_disjoint_bounded_and_privacy_suppressed(
     );
     let scanned = ledger_lookup.get_i64("totalDocsExamined").unwrap();
     assert!(
-        scanned < 400,
+        scanned <= i64::try_from(related_ledger_rows).unwrap(),
         "ledger lookups must not scan unrelated settlements: {scanned}"
     );
     println!("cohort explain used owner_id_1_created_at_-1, ledger documents examined={scanned}");

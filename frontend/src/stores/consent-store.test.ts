@@ -101,6 +101,45 @@ describe("pending web pageview withdrawal", () => {
     });
   });
 
+  it("does not invent a withdrawal when storage is unreadable", async () => {
+    const store = await loadFreshStore();
+    const blocked = () => { throw new Error("unreadable"); };
+    store.getState().bindAccount("pageview-readable");
+    store.getState().setConsent(true);
+    const tab = vi.spyOn(sessionStorage, "getItem").mockImplementation(blocked);
+    try {
+      store.getState().bindAccount("pageview-readable");
+      expect(store.getState()).toMatchObject({ pendingWebPageviewChoice: null, enabled: true });
+      const local = vi.spyOn(localStorage, "getItem").mockImplementation(blocked);
+      try {
+        store.getState().bindAccount("pageview-readable");
+        expect(store.getState()).toMatchObject({ pendingWebPageviewChoice: null, enabled: false });
+      } finally { local.mockRestore(); }
+    } finally { tab.mockRestore(); }
+  });
+
+  it("clears a shared persistent denial only after observing removal on disk", async () => {
+    const store = await loadFreshStore();
+    const key = "nyxid.web_pageviews_off.pageview-retry-tab";
+    store.getState().bindAccount("pageview-retry-tab");
+    store.getState().setConsent(true);
+    store.getState().setPendingWebPageviewChoice(false);
+    window.dispatchEvent(new StorageEvent("storage", { key, newValue: null }));
+    expect(store.getState().pendingWebPageviewChoice).toBe(false);
+    const original = localStorage.getItem.bind(localStorage);
+    const blocked = vi.spyOn(localStorage, "getItem").mockImplementation((item) => {
+      if (item === key) throw new Error("unreadable");
+      return original(item);
+    });
+    localStorage.removeItem(key);
+    try {
+      window.dispatchEvent(new StorageEvent("storage", { key, newValue: null }));
+      expect(store.getState().pendingWebPageviewChoice).toBe(false);
+    } finally { blocked.mockRestore(); }
+    window.dispatchEvent(new StorageEvent("storage", { key, newValue: null }));
+    expect(store.getState()).toMatchObject({ pendingWebPageviewChoice: null, enabled: true });
+  });
+
   it("falls back to tab storage across reload when local storage rejects the denial", async () => {
     const store = await loadFreshStore();
     store.getState().bindAccount("pageview-storage");
@@ -128,6 +167,8 @@ describe("pending web pageview withdrawal", () => {
       store.getState().setPendingWebPageviewChoice(false);
       store.getState().bindAccount("pageview-no-storage");
       expect(store.getState()).toMatchObject({ pendingWebPageviewChoice: false, enabled: true });
+      window.dispatchEvent(new StorageEvent("storage", { key: "nyxid.web_pageviews_off.pageview-no-storage", newValue: null }));
+      expect(store.getState().pendingWebPageviewChoice).toBe(false);
     } finally {
       tab.mockRestore();
       local.mockRestore();

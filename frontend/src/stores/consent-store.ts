@@ -12,22 +12,25 @@ const OFF: Choice = { enabled: false, asked: false, policy: undefined, epoch: un
 const failedDenials = new Map<string, Choice>();
 const persistenceFailures = new Set<string>();
 const pendingPageviewChoices = new Map<string, boolean>();
+const observedLocalDenials = new Set<string>();
+const observedTabDenials = new Set<string>();
 export const consentStorageKey = (accountId: string) => `nyxid.telemetry_consent.v3.${encodeURIComponent(accountId)}`;
 const pageviewDenialKey = (accountId: string) => `nyxid.web_pageviews_off.${encodeURIComponent(accountId)}`;
+
+function readPageviewDenial(key: string, storage: () => Storage, observed: Set<string>): boolean {
+  try {
+    if (storage().getItem(key) !== null) observed.add(key);
+    else observed.delete(key);
+  } catch { /* An unreadable store neither creates nor clears a known denial. */ }
+  return observed.has(key);
+}
 
 /** This record can only narrow permission for this account on this browser. */
 export function hasWebPageviewDenial(accountId: string): boolean {
   const key = pageviewDenialKey(accountId);
-  try {
-    if (localStorage.getItem(key) !== null) return true;
-  } catch {
-    return true;
-  }
-  try {
-    return sessionStorage.getItem(key) !== null;
-  } catch {
-    return true;
-  }
+  const local = readPageviewDenial(key, () => localStorage, observedLocalDenials);
+  const tab = readPageviewDenial(key, () => sessionStorage, observedTabDenials);
+  return local || tab;
 }
 
 function pendingPageviewChoice(accountId: string | null): boolean | null {
@@ -35,19 +38,31 @@ function pendingPageviewChoice(accountId: string | null): boolean | null {
   return hasWebPageviewDenial(accountId) ? false : pendingPageviewChoices.get(accountId) ?? null;
 }
 
-function writePageviewDenial(accountId: string) {
+function writePageviewDenial(accountId: string): boolean {
   const key = pageviewDenialKey(accountId);
   try {
     localStorage.setItem(key, 'off');
+    observedLocalDenials.add(key);
+    return true;
   } catch {
-    try { sessionStorage.setItem(key, 'off'); } catch { /* The in-memory denial still applies. */ }
+    try {
+      sessionStorage.setItem(key, 'off');
+      observedTabDenials.add(key);
+      return true;
+    } catch { return false; }
   }
 }
 
 function removePageviewDenial(accountId: string) {
   const key = pageviewDenialKey(accountId);
-  try { localStorage.removeItem(key); } catch { /* Keep the restriction if cleanup fails. */ }
-  try { sessionStorage.removeItem(key); } catch { /* Keep the restriction if cleanup fails. */ }
+  try {
+    localStorage.removeItem(key);
+    observedLocalDenials.delete(key);
+  } catch { /* Keep the restriction if cleanup fails. */ }
+  try {
+    sessionStorage.removeItem(key);
+    observedTabDenials.delete(key);
+  } catch { /* Keep the restriction if cleanup fails. */ }
 }
 function readChoice(accountId: string | null): Choice {
   if (!accountId) return OFF;
@@ -87,9 +102,12 @@ export const useConsentStore = create<ConsentState>((set, get) => ({
     if (choice === null) {
       if (get().pendingWebPageviewChoice === false) removePageviewDenial(accountId);
       pendingPageviewChoices.delete(accountId);
+    } else if (choice === false && writePageviewDenial(accountId)) {
+      // Follow the saved marker so another tab's confirmed withdrawal can
+      // clear it. Keep a memory entry only if neither store accepted it.
+      pendingPageviewChoices.delete(accountId);
     } else {
       pendingPageviewChoices.set(accountId, choice);
-      if (!choice) writePageviewDenial(accountId);
     }
     set({ pendingWebPageviewChoice: pendingPageviewChoice(accountId), webPageviewGeneration: webPageviewGeneration + 1 });
   },
