@@ -1149,3 +1149,69 @@ async fn delegation_fingerprint_mismatch_is_definitive_and_positive_reads_are_op
 }
 
 pub(super) mod catalog_issuance;
+
+/// Products sign a person out when a token is inactive, so a failed read must not say so.
+#[tokio::test]
+async fn introspection_does_not_call_a_token_inactive_when_a_read_failed() {
+    let f = Fixture::new().await;
+    let db = &f.state.db;
+    let ask = async |token: &str| {
+        let request = serde_json::from_value(serde_json::json!({
+            "client_id": f.client, "client_secret": "fixture-client-secret", "token": token,
+        }))
+        .unwrap();
+        let state = axum::extract::State(f.state.clone());
+        let response =
+            crate::handlers::oauth::introspect(state, axum_extra::extract::Form(request)).await;
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let answer: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        (status, answer["active"].as_bool(), answer["error"].clone())
+    };
+    let no = (StatusCode::OK, Some(false), serde_json::Value::Null);
+    let unanswered = (
+        StatusCode::SERVICE_UNAVAILABLE,
+        None,
+        serde_json::json!("oauth_authority_unavailable"),
+    );
+    // A row without its fields cannot be read, which looks like any other failed read.
+    let break_row = async |collection: &str, id: &str| {
+        let rows = db.collection::<bson::Document>(collection);
+        rows.insert_one(doc! {"_id": id}).await.unwrap();
+    };
+
+    let person = f.oauth_token(&f.client, &f.grant().await);
+    assert_eq!(ask(&person).await.1, Some(true));
+    break_row(crate::models::role::COLLECTION_NAME, "broken").await;
+    db.collection::<User>(crate::models::user::COLLECTION_NAME)
+        .update_one(
+            doc! {"_id": f.user.to_string()},
+            doc! {"$set": {"role_ids": ["broken"]}},
+        )
+        .await
+        .unwrap();
+    assert_eq!(ask(&person).await, unanswered);
+
+    let id = Uuid::new_v4().to_string();
+    let (account, _) = jwt::generate_service_account_token(
+        &f.state.jwt_keys,
+        &f.state.config,
+        &id,
+        "proxy",
+        300,
+        0,
+    )
+    .unwrap();
+    assert_eq!(ask(&account).await, no);
+    break_row(crate::models::service_account::COLLECTION_NAME, &id).await;
+    assert_eq!(ask(&account).await, unanswered);
+
+    let binding = format!("bnd_{}", "a".repeat(43));
+    assert_eq!(ask(&binding).await, no);
+    let hash = crate::models::oauth_broker_binding::hash_binding_id(&binding);
+    break_row(crate::models::oauth_broker_binding::COLLECTION_NAME, &hash).await;
+    assert_eq!(ask(&binding).await, unanswered);
+    db.drop().await.unwrap();
+}

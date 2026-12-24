@@ -5348,7 +5348,9 @@ Token introspection endpoint per [RFC 7662](https://tools.ietf.org/html/rfc7662)
 }
 ```
 
-The endpoint always returns 200. Invalid tokens, expired tokens, revoked tokens, and requests with invalid client credentials all return `{"active": false}`.
+Invalid tokens, expired tokens, revoked tokens, and requests with invalid client credentials all return 200 with `{"active": false}`.
+
+**Response (503) -- No answer:** NyxID could not read what it needs, usually with error 12900 (`oauth_authority_unavailable`). This says nothing about the token. Keep the session and ask again.
 
 **Example:**
 

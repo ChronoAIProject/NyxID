@@ -626,6 +626,7 @@ Both the introspection (`POST /oauth/introspect`) and revocation (`POST /oauth/r
 - The response includes RBAC claims (`roles`, `groups`, `permissions`) only when the token was issued with those scopes
 - The `username` field (user email) is fetched from the database, not from the token, ensuring it reflects the current state
 - Revoked refresh tokens return `{"active": false}` (checked against the database)
+- A failed read returns 503, never `{"active": false}`, because a receiver ends the session on an inactive token
 
 ### Revocation Limitations
 
