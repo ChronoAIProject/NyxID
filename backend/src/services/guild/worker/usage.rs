@@ -112,12 +112,52 @@ async fn evidence(
     row: &Run,
     turns: &[Document],
 ) -> AppResult<(Option<Usage>, bool)> {
+    let filter = doc! {
+        "billing_owner_id":&row.user_id,"turn_usage.agent_id":&row.agent_id,
+        "$or":turns.to_vec()
+    };
+    totals(db, filter, row.external_spend_reporter, &row.earlier_usage).await
+}
+
+pub(in crate::services::guild) async fn answer_usage(
+    db: &Database,
+    row: &crate::models::guild_answer::Job,
+    external: bool,
+) -> AppResult<Option<Usage>> {
+    if row.turns.is_empty() {
+        return Ok(None);
+    }
+    let until = tokio::time::Instant::now() + limits::METER_GRACE;
+    loop {
+        let ids: Vec<_> = row
+            .turns
+            .iter()
+            .flat_map(|id| {
+                [
+                    id.clone(),
+                    format!("models-{id}"),
+                    format!("retry-models-{id}"),
+                ]
+            })
+            .collect();
+        let filter = doc! {"billing_owner_id":&row.user_id,"billing_request_id":{"$in":ids}};
+        let (usage, pending) = totals(db, filter, external, &[]).await?;
+        if !pending || tokio::time::Instant::now() >= until {
+            return Ok(usage);
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+}
+
+async fn totals(
+    db: &Database,
+    filter: Document,
+    external: bool,
+    earlier: &[EarlierUsage],
+) -> AppResult<(Option<Usage>, bool)> {
     let mut rows = db
         .collection::<UsageMeterRow>(usage_meter::COLLECTION_NAME)
-        .find(doc! {
-            "billing_owner_id":&row.user_id,"turn_usage.agent_id":&row.agent_id,
-            "$or":turns.to_vec()
-        })
+        .find(filter)
         .await?;
     let mut spend = 0_i128;
     let mut tokens = std::collections::HashSet::new();
@@ -153,10 +193,10 @@ async fn evidence(
                 .ok_or_else(invalid)?;
         }
     }
-    if !row.external_spend_reporter {
+    if !external {
         usage.spend_micros = micros(spend)?;
     }
-    for previous in &row.earlier_usage {
+    for previous in earlier {
         usage.spend_micros = usage.spend_micros.saturating_sub(previous.spend_micros);
         usage.input_tokens = usage.input_tokens.saturating_sub(previous.input_tokens);
         usage.output_tokens = usage.output_tokens.saturating_sub(previous.output_tokens);

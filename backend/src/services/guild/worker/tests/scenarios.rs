@@ -23,7 +23,11 @@ async fn drive_once(state: &AppState, row: Run, driver: &Driver) {
     .unwrap();
 }
 
-pub(super) async fn complete_offer(state: &AppState, driver: &Driver, drain: bool) {
+pub(in crate::services::guild) async fn complete_offer(
+    state: &AppState,
+    driver: &Driver,
+    drain: bool,
+) {
     let offer = acquire(state).await;
     let db = &state.db;
     let complete = async {

@@ -2327,6 +2327,29 @@
       }
     }
   ],
+  "guild_answers": [
+    {
+      "_id": "fixture-value",
+      "user_id": "fixture-value",
+      "agent_id": "fixture-value",
+      "runtime_id": "fixture-value",
+      "workspace_id": "fixture-value",
+      "remote_id": "fixture-value",
+      "generation": 1,
+      "ask": "fixture-value",
+      "revision": 1,
+      "sequence": 1,
+      "created_at": {
+        "$date": {
+          "$numberLong": "1700000000000"
+        }
+      },
+      "phase": "ended",
+      "epoch": 1,
+      "item": "fixture-value",
+      "root": "fixture-value"
+    }
+  ],
   "guild_links": [
     {
       "_id": "fixture-value",

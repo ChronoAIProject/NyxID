@@ -15,10 +15,7 @@ pub(super) async fn question(a: &Access, w: &WorkItem, id: &AskId) -> AppResult<
     if ask.id != *id || ask.work_item_id.as_ref() != Some(&w.id) {
         return Err(invalid());
     }
-    if ask.state != AskState::Open
-        || !(ask.to == Party::Agent(a.creator.clone())
-            || ask.to == Party::Member(w.originator.clone()))
-    {
+    if ask.state != AskState::Open || ask.to != Party::Member(w.originator.clone()) {
         return Ok(None);
     }
     Ok(match ask.body {

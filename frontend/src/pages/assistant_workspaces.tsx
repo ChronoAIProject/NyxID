@@ -1,3 +1,4 @@
+import { passReason } from "@/components/assistant/workspace-map/model";
 import { PendingSetups } from "@/components/assistant/workspace-setup/progress";
 import { lazy, Suspense, useState, type ReactNode } from "react";
 import { InvitationLanding, InvitationManager } from "@/components/assistant/workspace-invitations";
@@ -623,9 +624,20 @@ function Detail({ board, id, picker, writable }: { board: Board; id: string; pic
 
 function Ask({ board, question: q, picker, answerable }: { board: Board; question: Question; picker: Picker; answerable: boolean }) {
   const { who } = picker;
+  const reason = passReason(q.pass_reason);
+  const previous = q.state === "canceled" && q.to.type === "agent" ? q.to : q.escalated_from;
   const options = q.body.options?.filter((v): v is Decision => ["accept","cancel","continue","reassign"].includes(v));
   return <article className="space-y-2 rounded-lg border border-hairline p-4">
     <p className={secondary}>{who(q.from)} → {who(q.to)} · {label(q.state)}</p>
+    {reason && <p className="type-secondary-emphasis">{[
+      q.state === "open" && (q.to.type === "member" && q.to.id === picker.member
+        ? translateUi("Waiting for you")
+        : translateUi("Waiting for {{value1}}", { value1: who(q.to) })),
+      previous && (q.state === "canceled"
+        ? who(previous)
+        : translateUi("Passed on by {{name}}", { name: who(previous) })),
+      reason,
+    ].filter(Boolean).join(" · ")}</p>}
     {q.body.kind === "decision" && q.body.reason && <p className="type-secondary-emphasis">{stopReason(q.body.reason)}</p>}
     {q.body.kind === "routing" && q.body.unclaimed && <p className="type-secondary-emphasis">{stopReason("unclaimed")}</p>}
     <p className={prose}>{q.body.text ?? q.body.detail ?? q.body.declined_reason ?? label(q.body.kind)}</p>

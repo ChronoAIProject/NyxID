@@ -63,7 +63,7 @@ validator = { version = "0.21", features = ["derive"] }
 lettre = { version = "0.11.24", default-features = false, features = ["builder", "smtp-transport", "tokio1-rustls", "aws-lc-rs", "webpki-roots"] }
 openidconnect = { version = "4.0.1", default-features = false }
 reqwest = { version = "0.12.28", features = ["json", "stream", "rustls-tls", "http2", "multipart"], default-features = false }
-guild-client = { git = "https://github.com/ChronoAIProject/chrono-guild.git", rev = "51f5940e8081d5020005731817a9e63a74e6f6d4" }
+guild-client = { git = "https://github.com/ChronoAIProject/chrono-guild.git", rev = "e039b8bea290f30a7efef439cca03f0a78a71aae" }
 utoipa = { version = "5.4", features = ["axum_extras", "uuid", "chrono"] }
 bytes = { version = "1.11", features = ["serde"] }
 anyhow = "1.0.101"

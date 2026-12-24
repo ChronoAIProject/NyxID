@@ -176,6 +176,7 @@ pub const CAPABILITIES: &[&str] = &[
     super::guild::REQUESTER_READINESS,
     super::guild::RECOVERY_READINESS,
     super::guild::MODES_READINESS,
+    super::guild::ANSWERS_READINESS,
     TURN_HANDOFF,
     TEAM_HANDOFF,
     CHAT_HANDOFF,

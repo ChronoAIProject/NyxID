@@ -79,7 +79,9 @@ export function WorkDiagram({ pages, workspace, outline, incomplete, toolbar, ac
     const needsAnswer = asks.some(a => a.kind === "decision");
     const blocker = item.blocked_by.length && t("Waits for {{name}}", { name: blockedBy(item) });
     const markers = [
-      ask, needsAnswer && label("decision"), blocker, !!handoffs && t("Handoffs · {{number}}", { number: handoffs }), coordinator,
+      ask, needsAnswer && label("decision"), review && label("review"),
+      asks.some(a => a.kind === "routing") && label("routing"),
+      asks.some(a => a.kind === "question") && label("asks"), blocker, !!handoffs && t("Handoffs · {{number}}", { number: handoffs }), coordinator,
       ...item.holds.filter(h => h !== "blocked" || !blocker).map(label),
     ].filter(Boolean).join(" · ");
     const Mark = review ? FileCheck2 : ask ? MessageCircleQuestion : blocker ? Link2 : handoffs ? ArrowRightLeft : GitFork;

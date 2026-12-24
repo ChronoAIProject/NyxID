@@ -1812,3 +1812,39 @@ it("reads the run’s own model independently of the current agent", async () =>
   show();
   expect(await screen.findByText("Chosen <model>")).toBeVisible();
 });
+
+it("shows the actual next recipient and the reason a routing question moved", async () => {
+  login("first", true, true);
+  location.item = item;
+  mapResponses(view => view === "questions" ? { items: [{
+    id: "ask_00000000000000000000000000", from: lead, to: person, state: "open",
+    escalated_from: lead, pass_reason: "no_credit", body: { kind: "routing" },
+  }] } : undefined);
+  show();
+  expect(await screen.findByText("Waiting for you · Passed on by Pixel · Not enough credits")).toBeVisible();
+});
+
+it("shows the pass reason from the current work map snapshot", async () => {
+  login("first", true, true);
+  location.map = "work";
+  location.item = item;
+  mapResponses(view => view === "work_tree" ? { as_of: position, partial: false, left_out: 0,
+    root_id: item, agents: [mapLead], outside: [],
+    items: [{ ...entry, status: "queued", blocked_by: [], asks: [{ kind: "routing", to: person, pass_reason: "no_credit" }], handoffs: 0 }] }
+    : undefined);
+  show();
+  expect(await screen.findByText(/Waiting for you · Not enough credits/)).toBeVisible();
+  expect(seen.some(u => /view=(waits|questions)/.test(u))).toBe(false);
+});
+
+it("explains canceled questions and never shows unrecognized reason text", async () => {
+  login("first", true, true);
+  location.item = item;
+  mapResponses(view => view === "questions" ? { items: [{
+    id: "ask_00000000000000000000000000", from: person, to: lead, state: "canceled",
+    pass_reason: "future_internal_code", body: { kind: "question", text: "Status?" },
+  }] } : undefined);
+  show();
+  expect(await screen.findByText("Pixel · The agent could not answer.")).toBeVisible();
+  expect(screen.queryByText(/future_internal_code/)).toBeNull();
+});

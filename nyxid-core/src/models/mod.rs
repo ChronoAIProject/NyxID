@@ -78,6 +78,7 @@ pub mod feature_flag_definition;
 pub mod feature_flag_metadata;
 pub mod feature_flag_override;
 pub mod group;
+pub mod guild_answer;
 pub mod guild_event;
 pub mod guild_link;
 pub mod guild_run;

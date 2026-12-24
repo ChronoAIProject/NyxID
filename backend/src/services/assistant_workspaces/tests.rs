@@ -1669,7 +1669,7 @@ async fn work_tree_accepts_a_child_and_keeps_hidden_blockers_and_omissions_expli
     let tree = json!({"root_id":root,"left_out":1,"partial":false,"next_cursor":"next","as_of":"0000000000000000003",
       "items":[{"id":ITEM,"parent_id":root,"key":"T-2","revision":2,"title":"Plan","status":"waiting",
       "goal":"private","holds":[],"assignee":{"type":"agent","id":AGENT},"department_id":DEP,"blocked_by":[blocker],
-      "asks":[{"id":ASK,"kind":"decision","to":{"type":"member","id":MEMBER},"detail":"private"}],
+      "asks":[{"id":ASK,"kind":"decision","to":{"type":"member","id":MEMBER},"pass_reason":"no_credit","detail":"private"}],
       "created_at":now,"updated_at":now,"handoffs":2}],
       "outside":[{"id":blocker}],"agents":[{"id":AGENT,"name":"Writer","runtime_id":"rtm_00000000000000000000000000","external_id":"private","state":"active"}]});
     Mock::given(path(format!("/v1/workspaces/{WS}/work-items/{ITEM}/tree")))
@@ -1684,6 +1684,7 @@ async fn work_tree_accepts_a_child_and_keeps_hidden_blockers_and_omissions_expli
     let result = operations::read(&state, person, read).await.unwrap();
     assert_eq!(result["root_id"], root);
     assert_eq!(result["items"][0]["asks"][0]["to"]["id"], MEMBER);
+    assert_eq!(result["items"][0]["asks"][0]["pass_reason"], "no_credit");
     assert_eq!(result["items"][0]["handoffs"], 2);
     assert!(result["outside"][0]["title"].is_null());
     assert_eq!(result["left_out"], 1);
@@ -1714,7 +1715,7 @@ async fn map_rejects_invalid_targets_oversize_and_looping_pages_and_projects_ope
         .is_err()
     );
     assert!(server.received_requests().await.unwrap().is_empty());
-    let ask = json!({"work_item_id":ITEM,"state":"open","to":{"type":"member","id":MEMBER},"body":{"kind":"decision","detail":"private"}});
+    let ask = json!({"work_item_id":ITEM,"state":"open","pass_reason":"no_credit","to":{"type":"member","id":MEMBER},"body":{"kind":"decision","detail":"private"}});
     for (n, rows) in [vec![ask.clone(); 31], vec![], vec![ask]]
         .into_iter()
         .enumerate()
@@ -1734,6 +1735,7 @@ async fn map_rejects_invalid_targets_oversize_and_looping_pages_and_projects_ope
         if n == 2 {
             let result = result.unwrap();
             assert_eq!(result["items"][0]["item"], ITEM);
+            assert_eq!(result["items"][0]["pass_reason"], "no_credit");
             assert!(!result.to_string().contains("private"));
         } else {
             assert_eq!(result, Err(operations::Error::Unavailable));

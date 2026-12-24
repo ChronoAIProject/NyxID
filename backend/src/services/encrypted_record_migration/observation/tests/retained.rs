@@ -41,6 +41,7 @@ async fn retained_fixture(f: &Family, k: &EncryptionKeys, current: bool) -> (Doc
             Adapter::GuildRun => {
                 let (phase, empty, purpose) = match f.entry.collection {
                     "workspace_proposals" => ("proposal", "head", "proposal"),
+                    "guild_answers" => ("sending", "ended", "answer"),
                     "guild_links" => ("creating", "ended", "create"),
                     _ => ("held", "ended", "briefing"),
                 };
@@ -249,7 +250,8 @@ async fn retained_storage_registry_matrix() {
             }
         }
     }
-    assert_eq!(seen.len(), 14);
+    assert_eq!(seen.len(), 15);
+    assert!(seen.contains("guild_answers"));
     assert!(seen.contains("guild_links"));
     assert!(seen.contains("workspace_proposals"));
 }

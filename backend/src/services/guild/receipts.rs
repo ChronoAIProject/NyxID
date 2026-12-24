@@ -24,6 +24,14 @@ pub(crate) async fn ensure_indexes(db: &Database) -> mongodb::error::Result<()> 
         .create_indexes([
             unique(doc! { "event_id": 1 }),
             IndexModel::builder()
+                .keys(doc! {"runtime_id":1,"workspace_id":1,"ask_id":1,"sequence":1})
+                .options(
+                    IndexOptions::builder()
+                        .partial_filter_expression(doc! {"ask_id":{"$type":"string"}})
+                        .build(),
+                )
+                .build(),
+            IndexModel::builder()
                 .keys(doc! {"runtime_id":1,"workspace_id":1,"route.item":1,"sequence":1})
                 .build(),
             IndexModel::builder()
@@ -67,6 +75,7 @@ pub(super) async fn store(db: &Database, events: Vec<(Identity, Effect)>) -> App
                 Receipt {
                     id: uuid::Uuid::new_v4().to_string(),
                     identity,
+                    ask_id: effect.ask.as_ref().map(|ask| ask.id.to_string()),
                     route: effect.route.take(),
                     received_at: now,
                     expires_at: now + RECEIPT_TTL,
@@ -125,9 +134,6 @@ pub(super) async fn store(db: &Database, events: Vec<(Identity, Effect)>) -> App
                         if pending.contains_key(row.identity.event_id.as_str()) {
                             refresh |= effect.refresh;
                             effect.project(&batch.db, session, row).await?;
-                            if effect.escalate {
-                                tracing::warn!("Guild agent ask left open for escalation");
-                            }
                         }
                     }
                     if refresh {

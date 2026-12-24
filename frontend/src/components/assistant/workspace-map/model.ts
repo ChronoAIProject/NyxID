@@ -3,10 +3,27 @@ import type { Actor, Item } from "@/schemas/assistant_workspaces";
 import type { Ask, Team, TreeItem, Wait } from "@/schemas/workspace-map";
 import type { TeamAgent } from "./team";
 
+export function passReason(code?: string | null) {
+  if (code == null) return undefined;
+  switch (code) {
+    case "no_credit": return t("Not enough credits");
+    case "agent_stopped": return t("The agent is unavailable.");
+    case "no_model": return t("No model is available.");
+    case "limit_reached": return t("Limit reached");
+    case "took_too_long": return t("The agent ran out of time.");
+    case "cannot_judge": return t("The agent could not decide from the available information.");
+    case "needs_person": return t("A person needs to decide.");
+    default: return t("The agent could not answer.");
+  }
+}
+
 export function waiting(asks: Ask[], me: string | null | undefined, who: (a: Actor) => string) {
-  if (me && asks.some(a => a.to.type === "member" && a.to.id === me)) return t("Waiting for you");
+  if (!asks.length) return undefined;
+  const mine = asks.filter(a => a.to.type === "member" && a.to.id === me);
   const names = [...new Set(asks.map(a => who(a.to)))];
-  return names.length ? t("Waiting for {{name}}", { name: names.join(", ") }) : undefined;
+  const person = mine.length ? t("Waiting for you") : t("Waiting for {{name}}", { name: names.join(", ") });
+  const reasons = new Set((mine.length ? mine : asks).map(a => passReason(a.pass_reason)).filter(Boolean));
+  return [person, ...reasons].join(" · ");
 }
 
 const done = new Set(["completed", "canceled", "rejected"]);

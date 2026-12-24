@@ -14,7 +14,8 @@ use guild_client::contract::{
     event::SCHEMA_BASE,
     signing::{ID_HEADER, SIGNATURE_HEADER, TIMESTAMP_HEADER},
 };
-use scenarios::{complete_offer, reoffer};
+pub(in crate::services::guild) use scenarios::complete_offer;
+use scenarios::reoffer;
 use serde_json::{Value, json};
 use std::sync::{
     Mutex,
@@ -25,6 +26,11 @@ use uuid::Uuid;
 #[derive(Default)]
 pub(in crate::services::guild) struct Remote {
     pub agent: Mutex<String>,
+    pub ask_writes: Mutex<Vec<Value>>,
+    pub ask_status: AtomicUsize,
+    pub team_unavailable: std::sync::atomic::AtomicBool,
+    pub ask_data: Mutex<std::collections::HashMap<String, Value>>,
+    pub claimed_at: Mutex<Option<tokio::time::Instant>>,
     pub(in crate::services::guild) created: Mutex<Vec<(String, Value)>>,
     pub(in crate::services::guild) returned: Mutex<Option<Value>>,
     pub(in crate::services::guild) addressed: std::sync::atomic::AtomicBool,
@@ -76,7 +82,8 @@ pub(in crate::services::guild) fn work() -> Value {
 impl Remote {
     pub(in crate::services::guild) fn handles(&self, req: &Request) -> bool {
         let path = req.uri().path();
-        path.ends_with("/work-items")
+        self.ask_data.lock().unwrap().contains_key(path)
+            || path.ends_with("/work-items")
             || path.contains("/asks/")
             || path.ends_with(&format!("agt_{:026}", 2))
             || path.contains("/work-items/")
@@ -89,6 +96,13 @@ impl Remote {
         runtime: &str,
     ) -> Response {
         let path = req.uri().path().to_string();
+        if path.ends_with("/team") && self.team_unavailable.swap(false, SeqCst) {
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        }
+        if let Some(value) = self.ask_data.lock().unwrap().get(&path) {
+            assert_eq!(req.headers()["acting-as"], id("agt"));
+            return Json(value.clone()).into_response();
+        }
         let fence = self.fence.load(SeqCst).max(1);
         let run_id = format!("run_{fence:026}");
         let mut active = run(runtime);
@@ -154,6 +168,55 @@ impl Remote {
             }
             return (StatusCode::CREATED, Json(item)).into_response();
         }
+        if path.contains("/asks/") && req.method() == reqwest::Method::POST {
+            let (resource, action) = path.rsplit_once('/').unwrap();
+            let mut ask = self.ask_data.lock().unwrap()[resource].clone();
+            let rev = ask["revision"].as_u64().unwrap();
+            assert_eq!(headers["if-match"], format!("\"{rev}\""));
+            assert!(!headers.contains_key("acting-run"));
+            let mut body: Value = serde_json::from_slice(
+                &axum::body::to_bytes(req.into_body(), 32768).await.unwrap(),
+            )
+            .unwrap();
+            body["key"] = json!(key.unwrap());
+            body["revision"] = json!(rev);
+            self.ask_writes.lock().unwrap().push(body.clone());
+            let status = self.ask_status.swap(0, SeqCst);
+            if status == 412 {
+                return (
+                    StatusCode::PRECONDITION_FAILED,
+                    Json(json!({
+                        "type":"about:blank","title":"Moved","status":412,"detail":"",
+                        "code":"revision_mismatch","request_id":"test"
+                    })),
+                )
+                    .into_response();
+            }
+            if status != 0 && status != 200 {
+                return StatusCode::from_u16(status as u16).unwrap().into_response();
+            }
+            ask["revision"] = json!(rev + 1);
+            match action {
+                "answer" => {
+                    assert!(body.get("reason").is_none());
+                    ask["state"] = json!("answered");
+                    ask["answer"] = body["answer"].clone();
+                    ask["answered_by"] = party();
+                }
+                "pass" => {
+                    assert!(body.get("answer").is_none());
+                    ask["pass_reason"] = body["reason"].clone();
+                    if status == 200 {
+                        ask["state"] = json!("canceled");
+                    } else {
+                        ask["escalated_from"] = party();
+                        ask["to"] = json!({"type":"member","id":id("mem")});
+                    }
+                }
+                _ => panic!("unexpected workspace answer operation"),
+            }
+            return Json(ask).into_response();
+        }
         if path.contains("/asks/") {
             return Json(json!({"id":id("ask"),"revision":1,"work_item_id":id("wrk"),"from":party(),
                 "to":{"type":"member","id":id("mem")},"body":{"kind":"question","text":"Which option?","choices":["left","right"]},
@@ -164,6 +227,7 @@ impl Remote {
                 .into_response();
         }
         if path.ends_with("/claim") {
+            *self.claimed_at.lock().unwrap() = Some(tokio::time::Instant::now());
             self.claims.lock().unwrap().push(key.unwrap());
             let request: Value =
                 serde_json::from_slice(&axum::body::to_bytes(req.into_body(), 4096).await.unwrap())
@@ -283,6 +347,11 @@ async fn signed(state: &AppState, n: u64, kind: &str, data: Value, member: bool)
     let subject = data["work_item"]["id"]
         .as_str()
         .or_else(|| data["work_item_id"].as_str())
+        .or_else(|| {
+            kind.starts_with("ask.")
+                .then(|| data["id"].as_str())
+                .flatten()
+        })
         .map(str::to_owned)
         .unwrap_or_else(|| id("wrk"));
     let bytes = serde_json::to_vec(&json!([{

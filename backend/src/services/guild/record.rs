@@ -2,7 +2,7 @@
 use crate::{
     crypto::aes::{EncryptionKeys, RecordContext},
     errors::{AppError, AppResult},
-    models::{guild_link, guild_run},
+    models::{guild_answer, guild_link, guild_run},
     services::{record_storage, transaction_service},
 };
 use bson::{Bson, Document, doc};
@@ -30,6 +30,12 @@ pub(crate) fn material<'a>(collection: &str, row: &'a Document) -> AppResult<Opt
             return Ok(None);
         }
         (crate::models::workspace_proposal::COLLECTION_NAME, "proposal") => "proposal",
+        (guild_answer::COLLECTION_NAME, "sending") => "answer",
+        (guild_answer::COLLECTION_NAME, "pending" | "running" | "ended")
+            if matches!(row.get("sealed"), None | Some(Bson::Null)) =>
+        {
+            return Ok(None);
+        }
         (guild_link::COLLECTION_NAME, "creating") => "create",
         (guild_link::COLLECTION_NAME, "linked" | "ended")
             if matches!(row.get("sealed"), None | Some(Bson::Null)) =>

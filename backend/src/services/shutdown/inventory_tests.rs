@@ -962,6 +962,13 @@ const ALLOWLIST: &[(&str, &str, &str, usize, &str)] = &[
         "The shutdown runtime joins both the change listener and the lease dispatcher. The dispatcher stops intake before draining its in-flight workers.",
     ),
     (
+        "services/guild/worker.rs",
+        "spawn",
+        "super::asks::spawn",
+        1,
+        "The shutdown runtime joins the answer dispatcher. It stops intake, returns a job it has just taken and drains its running answers.",
+    ),
+    (
         "services/hmac_lifecycle_service.rs",
         "independent_file_matches",
         "tokio::task::spawn_blocking",
