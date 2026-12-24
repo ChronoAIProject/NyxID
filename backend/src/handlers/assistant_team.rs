@@ -1700,8 +1700,12 @@ async fn execute_authorized_tool_impl(
             let mut schema = assistant_team_tools::schema(name);
             crate::services::skill_outline::extend_schema(name, &mut schema);
             assistant_team_tools::validate_against(name, args, &schema)?;
-        } else {
-            assistant_team_tools::validate(name, args)?;
+        } else if let Err(error) = assistant_team_tools::validate(name, args) {
+            use crate::services::assistant_workspaces::setup;
+            if setup::TOOLS.contains(&name) {
+                return Ok((setup::invalid_shape(name, args), true));
+            }
+            return Err(error);
         }
         let recovery = if name == "remember" && args.get("recovery").is_some() {
             let Some(part) = memory_recovery::part(args) else {

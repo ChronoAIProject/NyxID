@@ -421,12 +421,10 @@ async fn workspace_setup_resolves_resources_and_rejects_drift_or_revocation() {
     ] {
         let mut invalid = p.clone();
         invalid["agents"][1][field] = value;
-        assert_eq!(
-            propose(state, &f.chat, "draft_workspace", &json!({"plan":invalid}))
-                .await
-                .unwrap_err(),
-            Error::Invalid
-        );
+        assert!(matches!(
+            propose(state, &f.chat, "draft_workspace", &json!({"plan":invalid})).await,
+            Err(Error::Plan { .. })
+        ));
     }
     p["agents"][1]["services"] = json!([{"id":service}]);
     let record = propose(state, &f.chat, "draft_workspace", &json!({"plan":p}))
@@ -438,7 +436,23 @@ async fn workspace_setup_resolves_resources_and_rejects_drift_or_revocation() {
     state
         .db
         .collection::<Document>(crate::models::user_service::COLLECTION_NAME)
-        .update_one(doc! {"_id":&service}, doc! {"$inc":{"state_version":1_i64}})
+        .update_one(
+            doc! {"_id":&service},
+            doc! {"$set":{"updated_at":bson::DateTime::now()},"$inc":{"state_version":1_i64}},
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        human(state, person, id, Request::Read(None)).await.unwrap()["needs_review"],
+        false
+    );
+    state
+        .db
+        .collection::<Document>(crate::models::user_endpoint::COLLECTION_NAME)
+        .update_one(
+            doc! {"user_id":&f.owner},
+            doc! {"$set":{"url":"https://other.example.com"}},
+        )
         .await
         .unwrap();
     assert_eq!(
@@ -566,7 +580,7 @@ async fn workspace_setup_existing_specialist_keeps_mode_and_pins_and_own_scope()
     agents
         .update_one(
             doc! {"_id":&agent.id},
-            doc! {"$inc":{"skills_revision":1_i64}},
+            doc! {"$set":{"access_mode_override":"nyxmode"}},
         )
         .await
         .unwrap();
@@ -587,7 +601,7 @@ async fn workspace_setup_existing_specialist_keeps_mode_and_pins_and_own_scope()
         propose(state, &f.chat, "draft_workspace", &json!({"plan":p}))
             .await
             .unwrap_err(),
-        Error::Invalid
+        schema::issue("agents[1].id", "unknown_agent")
     );
 }
 
@@ -649,12 +663,12 @@ fn workspace_setup_department_membership_is_local_and_assigners_are_unique() {
         json!(["writer"]),
     ] {
         p["departments"][0]["agents"] = invalid;
-        assert_eq!(
+        assert!(matches!(
             serde_json::from_value::<Plan>(p.clone())
                 .unwrap()
                 .validate(true),
-            Err(Error::Invalid)
-        );
+            Err(Error::Plan { .. })
+        ));
     }
 }
 
@@ -741,7 +755,7 @@ async fn workspace_setup_only_selected_live_operations_enter_a_grant() {
         propose(&f.state, &f.chat, "draft_workspace", &json!({"plan":p}))
             .await
             .unwrap_err(),
-        Error::Invalid
+        schema::issue("agents[1].services[0]", "unknown_operation")
     );
 }
 
@@ -815,7 +829,7 @@ async fn workspace_setup_requires_live_membership_and_directory_permission() {
         propose(&f.state, &f.chat, "draft_workspace", &json!({"plan":p}))
             .await
             .unwrap_err(),
-        Error::Invalid
+        schema::issue("organization_id", "unknown_organization")
     );
     server.reset().await;
     directory(json!([org])).mount(&server).await;
@@ -840,4 +854,190 @@ async fn workspace_setup_requires_live_membership_and_directory_permission() {
             .unwrap_err(),
         Error::Changed
     );
+}
+
+#[tokio::test]
+async fn workspace_setup_stale_and_approved_are_readable_and_decisions_fail_closed() {
+    let (f, person) = fixture().await;
+    let proposal = draft(&f).await;
+    let id = proposal_id(&proposal);
+    for agent in ["chief", "writer"] {
+        human(&f.state, person, id, confirm(&proposal, agent))
+            .await
+            .unwrap();
+    }
+    let agents = f
+        .state
+        .db
+        .collection::<Document>(assistant_agent::COLLECTION_NAME);
+    agents
+        .update_one(
+            doc! {"_id":&f.chat.agent_id},
+            doc! {"$set":{"updated_at":bson::DateTime::now()},"$inc":{"skills_revision":1_i64}},
+        )
+        .await
+        .unwrap();
+    let card = human(&f.state, person, id, Request::Read(None))
+        .await
+        .unwrap();
+    assert_eq!(card["needs_review"], false);
+    assert_eq!(card["can_approve"], true);
+    let original = card["agents"][0]["mode"].as_str().unwrap();
+    let next = if original == "ask_every_time" {
+        "nyxmode"
+    } else {
+        "ask_every_time"
+    };
+    agents
+        .update_one(
+            doc! {"_id":&f.chat.agent_id},
+            doc! {"$set":{"access_mode_override":next}},
+        )
+        .await
+        .unwrap();
+    let stale = human(&f.state, person, id, Request::Read(None))
+        .await
+        .unwrap();
+    assert_eq!(stale["needs_review"], true);
+    assert_eq!(stale["changed_agents"], json!(["chief"]));
+    assert_eq!(stale["agents"][0]["mode"], original);
+    assert_eq!(stale["can_approve"], false);
+    assert_eq!(
+        human(&f.state, person, id, approve(&stale, true))
+            .await
+            .unwrap_err(),
+        Error::Changed
+    );
+    let revised = human(&f.state, person, id, edit(&stale, stale["plan"].clone()))
+        .await
+        .unwrap();
+    for agent in ["chief", "writer"] {
+        human(&f.state, person, id, confirm(&revised, agent))
+            .await
+            .unwrap();
+    }
+    human(&f.state, person, id, approve(&revised, true))
+        .await
+        .unwrap();
+    agents
+        .update_one(
+            doc! {"_id":&f.chat.agent_id},
+            doc! {"$set":{"access_mode_override":original}},
+        )
+        .await
+        .unwrap();
+    let approved = human(&f.state, person, id, Request::Read(None))
+        .await
+        .unwrap();
+    assert_eq!(approved["status"], "approved");
+    assert_eq!(approved["needs_review"], true);
+    assert_eq!(approved["agents"][0]["mode"], next);
+}
+
+#[tokio::test]
+async fn workspace_setup_diagnostics_use_only_schema_paths_and_closed_reasons() {
+    let (f, _) = fixture().await;
+    for (field, value, path, reason) in [
+        (
+            "services",
+            json!([{"id":"private-value"}]),
+            "agents[1].services[0]",
+            "unknown_service",
+        ),
+        (
+            "mode",
+            json!("autopilot"),
+            "agents[1].mode",
+            "invalid_value",
+        ),
+        (
+            "private-name",
+            json!("private-value"),
+            "agents[1]",
+            "unknown_field",
+        ),
+        (
+            "lead",
+            json!("chief"),
+            "departments[0].lead",
+            "is_coordinator",
+        ),
+    ] {
+        let mut p = plan(&f.chat.agent_id);
+        if field == "lead" {
+            p["departments"][0][field] = value;
+        } else {
+            p["agents"][1][field] = value;
+        }
+        let (reply, error) = Box::pin(crate::handlers::assistant_team::execute_tool(
+            &f.state,
+            &f.chat,
+            "nyxid__draft_workspace",
+            &json!({"plan":p}),
+        ))
+        .await;
+        assert!(error);
+        assert_eq!(
+            reply,
+            json!({"error":"invalid","path":path,"reason":reason})
+        );
+    }
+}
+
+#[tokio::test]
+async fn workspace_setup_bounds_open_versions_and_history() {
+    let (f, person) = fixture().await;
+    let record = draft(&f).await;
+    let id = proposal_id(&record);
+    let rows = f.state.db.collection::<Document>(COLLECTION_NAME);
+    let mut head = rows.find_one(doc! {"_id":id}).await.unwrap().unwrap();
+    let mut extra = vec![];
+    for i in 1..=store::MAX_LIST + 1 {
+        let uuid = Uuid::new_v4().to_string();
+        head.insert("_id", &uuid);
+        head.insert("proposal_id", &uuid);
+        if i >= store::MAX_OPEN as i64 {
+            head.insert("approved_at", bson::DateTime::now());
+        }
+        extra.push(head.clone());
+    }
+    rows.insert_many(extra).await.unwrap();
+    let listed = human(
+        &f.state,
+        person,
+        "",
+        Request::List(f.chat.conversation_id.clone()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        listed["proposals"].as_array().unwrap().len(),
+        store::MAX_LIST as usize
+    );
+    assert_eq!(
+        propose(
+            &f.state,
+            &f.chat,
+            "draft_workspace",
+            &json!({"plan":plan(&f.chat.agent_id)})
+        )
+        .await
+        .unwrap_err(),
+        schema::issue("plan", "draft_limit")
+    );
+    let mut current = store::current(&f.state.db, &f.owner, id).await.unwrap();
+    current.generation = store::MAX_VERSIONS;
+    assert!(matches!(
+        store::save(
+            &f.state,
+            Actor::Human(person),
+            &current,
+            Write::Revision(&json!({}))
+        )
+        .await,
+        Err(Error::Plan {
+            reason: "version_limit",
+            ..
+        })
+    ));
 }

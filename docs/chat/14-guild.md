@@ -189,8 +189,16 @@ Each proposal has a current pointer and immutable encrypted versions in
 `workspace_proposals`. Bind owner, source conversation and turn, expiry,
 version, destination, plan, server-resolved access and source revisions to
 the digest. Both editors compare the same current version and digest.
-Revisions clear every confirmation. Recheck authority and reject drift on
-review and decision. Require each ready agent's access confirmation and
+Revisions clear every confirmation. A chat admits at most eight open
+unexpired drafts and a proposal has at most 32 versions. Recheck authority
+on review and decision. Return the stored review with live machine status
+and mark the affected agent refs when identity, requested access, effective
+model or mode, assigners, payer, audience or readiness changes, or existing
+access grows. Status, bookkeeping timestamps and narrower existing access
+do not invalidate a decision. A draft without per-resource fingerprints
+requires a fresh review. Stale and approved versions remain readable.
+Only a current review can be confirmed or approved.
+Require each ready agent's access confirmation and
 explicit coordinator confirmation. Approval closes editing. No message or
 model tool can decide or apply. The decision, erasure fence and metadata-only
 audit commit together. All versions expire seven days after the first draft.
