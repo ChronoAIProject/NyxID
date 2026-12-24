@@ -82,8 +82,8 @@ importers:
         specifier: ^15.1.1
         version: 15.1.1(expo-font@55.0.8(expo@55.0.32)(react-native@0.83.10(patch_hash=fdb3bc24abcf254fe3865fa2d5b8cae6177bf9f6b05d460c02100d52bda801c9)(@babel/core@7.29.21)(@react-native/metro-config@0.85.0(@babel/core@7.29.21))(@types/react@19.2.14)(react@19.2.9))(react@19.2.9))(react-native@0.83.10(patch_hash=fdb3bc24abcf254fe3865fa2d5b8cae6177bf9f6b05d460c02100d52bda801c9)(@babel/core@7.29.21)(@react-native/metro-config@0.85.0(@babel/core@7.29.21))(@types/react@19.2.14)(react@19.2.9))(react@19.2.9)
       '@react-native-async-storage/async-storage':
-        specifier: ^2.1.2
-        version: 2.2.0(react-native@0.83.10(patch_hash=fdb3bc24abcf254fe3865fa2d5b8cae6177bf9f6b05d460c02100d52bda801c9)(@babel/core@7.29.21)(@react-native/metro-config@0.85.0(@babel/core@7.29.21))(@types/react@19.2.14)(react@19.2.9))
+        specifier: ^3.2.1
+        version: 3.2.1(react-native@0.83.10(patch_hash=fdb3bc24abcf254fe3865fa2d5b8cae6177bf9f6b05d460c02100d52bda801c9)(@babel/core@7.29.21)(@react-native/metro-config@0.85.0(@babel/core@7.29.21))(@types/react@19.2.14)(react@19.2.9))(react@19.2.9)
       '@react-native-community/netinfo':
         specifier: ^11.5.2
         version: 11.5.2(react-native@0.83.10(patch_hash=fdb3bc24abcf254fe3865fa2d5b8cae6177bf9f6b05d460c02100d52bda801c9)(@babel/core@7.29.21)(@react-native/metro-config@0.85.0(@babel/core@7.29.21))(@types/react@19.2.14)(react@19.2.9))(react@19.2.9)
@@ -203,7 +203,7 @@ importers:
         version: 4.1.0
       posthog-react-native:
         specifier: ^4.2.0
-        version: 4.42.4(7e6f7fd42002fb03a00628260b9f9b3e)
+        version: 4.42.4(214d90838f18fe6ea4c95482726c7bdd)
       punycode:
         specifier: ^2.3.1
         version: 2.3.1
@@ -1871,10 +1871,11 @@ packages:
   '@posthog/core@1.26.0':
     resolution: {integrity: sha512-q6pSkW7V9RC3rIXjJBo7IBXOH2KPJEh8o+xIcSqw7QD4vq7OYVzTJfUIvkD38+sm54RG/61/3QaPdpQZkDnOyg==}
 
-  '@react-native-async-storage/async-storage@2.2.0':
-    resolution: {integrity: sha512-gvRvjR5JAaUZF8tv2Kcq/Gbt3JHwbKFYfmb445rhOj6NUMx3qPLixmDx5pZAyb9at1bYvJ4/eTUipU5aki45xw==}
+  '@react-native-async-storage/async-storage@3.2.1':
+    resolution: {integrity: sha512-ABEpC0ITELBoDXh2Xgam+C9ag/wsAysNbvWglHkTpqSHIn2tTjf1/3z8fVCuTx/HImYdvUOnf5T9ZEVhrHhiXA==}
     peerDependencies:
-      react-native: ^0.0.0-0 || >=0.65 <1.0
+      react: '*'
+      react-native: '*'
 
   '@react-native-community/netinfo@11.5.2':
     resolution: {integrity: sha512-/g0m65BtX9HU+bPiCH2517bOHpEIUsGrWFXDzi1a5nNKn5KujQgm04WhL7/OSXWKHyrT8VVtUoJA0XKRxueBpQ==}
@@ -3326,6 +3327,9 @@ packages:
     resolution: {integrity: sha512-4fCk79wshMdzMp2rH06qWrJE4iolqLhCUH+OiuIgU++RB0+94NlDL81atO7GX55uUKueo0txHNtvEyI6D7WdMw==}
     engines: {node: '>=0.10.0'}
 
+  idb@8.0.3:
+    resolution: {integrity: sha512-LtwtVyVYO5BqRvcsKuB2iUMnHwPVByPCXFXOpuU96IZPPoPN6xjOGxZQ74pgSVVLQWtUOYgyeL4GE98BY5D3wg==}
+
   ignore@5.3.2:
     resolution: {integrity: sha512-hsBTNUqQTDwkWtcdYI2i06Y/nUBEsNEDJKjWdigLvegy8kDuJAS8uRlpkkcQpyEXL0Z/pjDy5HBmMjRCJ2gq+g==}
     engines: {node: '>= 4'}
@@ -3383,10 +3387,6 @@ packages:
   is-number@7.0.0:
     resolution: {integrity: sha512-41Cifkg6e8TylSpdtTpeLVMqvSBEVzTttHvERD741+pnZ8ANv0004MRL43QKPDlK9cGvNp6NZWZUBlbGXYxxng==}
     engines: {node: '>=0.12.0'}
-
-  is-plain-obj@2.1.0:
-    resolution: {integrity: sha512-YWnfyRwxL/+SsrWYfOpUtz5b3YD+nyfkHvjbcanzk8zgyO4ASD67uVMRt8k5bM4lLMDnXfriRhOpemw+NfT1eA==}
-    engines: {node: '>=8'}
 
   is-potential-custom-element-name@1.0.1:
     resolution: {integrity: sha512-bCYeRA2rVibKZd+s2625gGnGF/t7DSqDs4dP7CrLA1m7jKWz6pps0LpYLJN8Q64HtmPKJ1hrN3nzPNKFEKOUiQ==}
@@ -3815,10 +3815,6 @@ packages:
 
   memoize-one@5.2.1:
     resolution: {integrity: sha512-zYiwtZUcYyXKo/np96AGZAckk+FWWsUdJ3cHGGmld7+AhvcWmQyGCYUh1hc4Q/pkOhb65dQR/pqCyK0cOaHz4Q==}
-
-  merge-options@3.0.4:
-    resolution: {integrity: sha512-2Sug1+knBjkaMsMgf1ctR1Ujx+Ayku4EdJN4Z+C2+JzoeF7A3OZ9KM2GY0CpQS51NR61LTurMJrRKPhSs3ZRTQ==}
-    engines: {node: '>=10'}
 
   merge-stream@2.0.0:
     resolution: {integrity: sha512-abv/qOcuPfk3URPfDzmZU1LKmuw8kT+0nIHvKrKgFrwifol/doWcdA4ZqsWQ8ENrFKkd67Mfpo/LovbIUsbt3w==}
@@ -7183,9 +7179,10 @@ snapshots:
 
   '@posthog/core@1.26.0': {}
 
-  '@react-native-async-storage/async-storage@2.2.0(react-native@0.83.10(patch_hash=fdb3bc24abcf254fe3865fa2d5b8cae6177bf9f6b05d460c02100d52bda801c9)(@babel/core@7.29.21)(@react-native/metro-config@0.85.0(@babel/core@7.29.21))(@types/react@19.2.14)(react@19.2.9))':
+  '@react-native-async-storage/async-storage@3.2.1(react-native@0.83.10(patch_hash=fdb3bc24abcf254fe3865fa2d5b8cae6177bf9f6b05d460c02100d52bda801c9)(@babel/core@7.29.21)(@react-native/metro-config@0.85.0(@babel/core@7.29.21))(@types/react@19.2.14)(react@19.2.9))(react@19.2.9)':
     dependencies:
-      merge-options: 3.0.4
+      idb: 8.0.3
+      react: 19.2.9
       react-native: 0.83.10(patch_hash=fdb3bc24abcf254fe3865fa2d5b8cae6177bf9f6b05d460c02100d52bda801c9)(@babel/core@7.29.21)(@react-native/metro-config@0.85.0(@babel/core@7.29.21))(@types/react@19.2.14)(react@19.2.9)
 
   '@react-native-community/netinfo@11.5.2(react-native@0.83.10(patch_hash=fdb3bc24abcf254fe3865fa2d5b8cae6177bf9f6b05d460c02100d52bda801c9)(@babel/core@7.29.21)(@react-native/metro-config@0.85.0(@babel/core@7.29.21))(@types/react@19.2.14)(react@19.2.9))(react@19.2.9)':
@@ -8920,6 +8917,8 @@ snapshots:
     dependencies:
       safer-buffer: 2.1.2
 
+  idb@8.0.3: {}
+
   ignore@5.3.2: {}
 
   import-local@3.2.0:
@@ -8962,8 +8961,6 @@ snapshots:
   is-generator-fn@2.1.0: {}
 
   is-number@7.0.0: {}
-
-  is-plain-obj@2.1.0: {}
 
   is-potential-custom-element-name@1.0.1: {}
 
@@ -9616,10 +9613,6 @@ snapshots:
 
   memoize-one@5.2.1: {}
 
-  merge-options@3.0.4:
-    dependencies:
-      is-plain-obj: 2.1.0
-
   merge-stream@2.0.0: {}
 
   metro-babel-transformer@0.83.8:
@@ -10255,12 +10248,12 @@ snapshots:
       picocolors: 1.1.1
       source-map-js: 1.2.3
 
-  posthog-react-native@4.42.4(7e6f7fd42002fb03a00628260b9f9b3e):
+  posthog-react-native@4.42.4(214d90838f18fe6ea4c95482726c7bdd):
     dependencies:
       '@posthog/core': 1.26.0
       react-native-svg: 15.15.5(react-native@0.83.10(patch_hash=fdb3bc24abcf254fe3865fa2d5b8cae6177bf9f6b05d460c02100d52bda801c9)(@babel/core@7.29.21)(@react-native/metro-config@0.85.0(@babel/core@7.29.21))(@types/react@19.2.14)(react@19.2.9))(react@19.2.9)
     optionalDependencies:
-      '@react-native-async-storage/async-storage': 2.2.0(react-native@0.83.10(patch_hash=fdb3bc24abcf254fe3865fa2d5b8cae6177bf9f6b05d460c02100d52bda801c9)(@babel/core@7.29.21)(@react-native/metro-config@0.85.0(@babel/core@7.29.21))(@types/react@19.2.14)(react@19.2.9))
+      '@react-native-async-storage/async-storage': 3.2.1(react-native@0.83.10(patch_hash=fdb3bc24abcf254fe3865fa2d5b8cae6177bf9f6b05d460c02100d52bda801c9)(@babel/core@7.29.21)(@react-native/metro-config@0.85.0(@babel/core@7.29.21))(@types/react@19.2.14)(react@19.2.9))(react@19.2.9)
       '@react-navigation/native': 7.5.4(react-native@0.83.10(patch_hash=fdb3bc24abcf254fe3865fa2d5b8cae6177bf9f6b05d460c02100d52bda801c9)(@babel/core@7.29.21)(@react-native/metro-config@0.85.0(@babel/core@7.29.21))(@types/react@19.2.14)(react@19.2.9))(react@19.2.9)
       expo-application: 55.0.19(expo@55.0.32)
       expo-file-system: 55.0.26(expo@55.0.32)(react-native@0.83.10(patch_hash=fdb3bc24abcf254fe3865fa2d5b8cae6177bf9f6b05d460c02100d52bda801c9)(@babel/core@7.29.21)(@react-native/metro-config@0.85.0(@babel/core@7.29.21))(@types/react@19.2.14)(react@19.2.9))
