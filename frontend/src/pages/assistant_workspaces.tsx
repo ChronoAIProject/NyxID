@@ -4,7 +4,7 @@ import { DepartmentRouting, Departments, DirectoryStatus } from "@/components/as
 import { PersonalWorkspaceAgents, WorkspaceAgentPicker } from "@/components/assistant/workspace-agents";
 import { toast } from "sonner";
 import { Link, useNavigate, useSearch } from "@tanstack/react-router";
-import { List, Network, ArrowLeft, Bot, Building2, CheckCircle2, ChevronRight, Circle, CircleDashed, CircleDot, Clock3, Layers3, Plus, UserRound } from "lucide-react";
+import { History, List, Network, ArrowLeft, Bot, Building2, CheckCircle2, ChevronRight, Circle, CircleDashed, CircleDot, Clock3, Layers3, Plus, UserRound } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
@@ -27,17 +27,21 @@ import { useAuthStore } from "@/stores/auth-store";
 import * as schema from "@/schemas/assistant_workspaces";
 import type { Access, Action, Actor, Agent, Decision, Department, Item, Membership, Question } from "@/schemas/assistant_workspaces";
 
+const Activity = lazy(() => import("@/components/assistant/workspace-activity"));
 const WorkspaceMap = lazy(() => import("@/components/assistant/workspace-map"));
 const route = "/assistant/workspaces";
 
-function BoardSwitch({ workspace, map }: { workspace: string; map: boolean }) {
+function BoardSwitch({ workspace, map = false, activity = false }: { workspace: string; map?: boolean; activity?: boolean }) {
   const style = (active: boolean) => `flex items-center gap-1.5 rounded-full px-3 py-1.5 type-secondary-emphasis focus-visible:outline-2 focus-visible:outline-violet-deep ${active ? "bg-lilac-soft text-violet-deep" : "text-muted-foreground hover:bg-overlay"}`;
   return <nav aria-label={translateUi("Workspace view")} className="flex shrink-0 gap-1 rounded-full border border-hairline p-1">
-    <Link className={style(!map)} to={route} search={{ workspace }} aria-current={!map ? "page" : undefined}>
+    <Link className={style(!map && !activity)} to={route} search={{ workspace }} aria-current={!map && !activity ? "page" : undefined}>
       <List className="size-4" />{translateUi("List")}
     </Link>
     <Link className={style(map)} to={route} search={{ workspace, map: "team" }} aria-current={map ? "page" : undefined}>
       <Network className="size-4" />{translateUi("Map")}
+    </Link>
+    <Link className={style(activity)} to={route} search={{ workspace, activity: 1 }} aria-current={activity ? "page" : undefined}>
+      <History className="size-4" />{translateUi("Activity")}
     </Link>
   </nav>;
 }
@@ -194,11 +198,11 @@ function WorkspaceList({ places, organizations }: { places: Membership[]; organi
 }
 
 function Workspace({ board, item }: { board: Board; item?: string }) {
-  const { map, tree } = useSearch({ from: "/assistantLayout/assistant/workspaces" });
+  const { map, tree, activity } = useSearch({ from: "/assistantLayout/assistant/workspaces" });
   const directory = useWorkspaceRead({ user: board.user, revision: board.revision, view: "mine" }, schema.directory);
   const info = useWorkspaceRead({ ...board, view: "workspace" }, schema.workspace);
   const work = useWorkspacePages({ ...board, view: "work" }, schema.workItem);
-  if (!info.isSuccess || (!work.isSuccess && !(map && work.isFetchNextPageError))) return <>
+  if (!info.isSuccess || (!work.isSuccess && !((map || activity) && work.isFetchNextPageError))) return <>
     <Back>{translateUi("Workspaces")}</Back><Feedback query={info} /><Feedback query={work} />
   </>;
   const role = directory.isSuccess ? directory.data.workspaces.find((place) => place.id === board.workspace)?.role : undefined;
@@ -211,15 +215,15 @@ function Workspace({ board, item }: { board: Board; item?: string }) {
           <h1 className={heading}>{info.data.name}</h1></div><BoardSwitch workspace={board.workspace} map /></>}
         back={<Back>{translateUi("Workspaces")}</Back>} />
     </Suspense> : <BoardView board={board} item={item} work={work} initial={work.data?.pages[0]?.as_of}
-      workspace={info.data} role={role} places={directory.data?.workspaces ?? []} />}
+      workspace={info.data} role={role} activity={!!activity} organization={directory.data?.organizations[info.data.owner.id ?? ""]} places={directory.data?.workspaces ?? []} />}
   </>;
 }
 
 type Names = (actor?: Actor | null) => string;
 type WorkspaceInfo = ReturnType<typeof schema.workspace.parse>;
-function BoardView({ board, work, item, initial, workspace, role, places }: {
+function BoardView({ board, work, item, initial, workspace, role, places, activity, organization }: {
   board: Board; work: Pages & { rows: Item[] }; item?: string; initial?: string | null;
-  workspace: WorkspaceInfo; role?: string; places: Membership[];
+  workspace: WorkspaceInfo; role?: string; places: Membership[]; activity: boolean; organization?: string;
 }) {
   const { name, owner } = workspace;
   const manage = role === "admin" || role === "owner";
@@ -269,9 +273,10 @@ function BoardView({ board, work, item, initial, workspace, role, places }: {
       opener={shareFrom} refresh={agents.refetch} close={() => setShareFrom(null)} />}
     {item ? <Detail key={item} board={board} id={item} picker={picker} writable={writable} /> : <>
       <header className="flex flex-wrap items-center justify-between gap-3">
-        <div className="min-w-0"><div className={secondary}>{ownerLabel(owner)}{role && ` · ${label(role)}`}{workspace.state !== "active" && ` · ${label(workspace.state)}`}</div><h1 className={heading}>{name}</h1></div>
+        <div className="min-w-0"><div className={secondary}>{(activity && organization) || ownerLabel(owner)}{role && ` · ${label(role)}`}{workspace.state !== "active" && ` · ${label(workspace.state)}`}</div><h1 className={heading}>{name}</h1></div>
         <div className="flex flex-wrap items-center gap-2">
-          <BoardSwitch workspace={board.workspace} map={false} />
+          <BoardSwitch workspace={board.workspace} activity={activity} />
+          {!activity && <>
           {manage && <WorkspaceForm session={board} workspace={workspace}>
             <section className="border-t border-hairline pb-4 pt-4 [overflow-wrap:anywhere] md:pb-0">
               <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
@@ -287,9 +292,13 @@ function BoardView({ board, work, item, initial, workspace, role, places }: {
             </section>
           </WorkspaceForm>}
           {writable && <Change board={board} kind="create" picker={picker} />}
+          </>}
         </div>
       </header>
-      <div className="grid items-start gap-8 lg:grid-cols-[minmax(0,1fr)_16rem]">
+      {activity ? <Suspense fallback={<p role="status">{translateUi("Loading…")}</p>}>
+        <Activity board={board} workspace={workspace} organization={organization} work={work} agents={agents}
+          members={members} departments={departments} me={picker.member} problem={problem} />
+      </Suspense> : <div className="grid items-start gap-8 lg:grid-cols-[minmax(0,1fr)_16rem]">
         <div className="min-w-0 space-y-6">
           {work.rows.length === 0 && <p className={secondary}>{translateUi("No work items yet.")}</p>}
           {empty && setup(false)}
@@ -326,7 +335,7 @@ function BoardView({ board, work, item, initial, workspace, role, places }: {
           })}
           <More query={agents} /><More query={connections} />
         </aside>
-      </div>
+      </div>}
     </>}
   </>;
 }

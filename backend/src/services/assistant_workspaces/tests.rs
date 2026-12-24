@@ -1741,3 +1741,151 @@ async fn map_rejects_invalid_targets_oversize_and_looping_pages_and_projects_ope
     }
     state.db.drop().await.unwrap();
 }
+
+#[tokio::test]
+async fn activity_filters_newest_and_only_links_visible_items() {
+    use wiremock::matchers::query_param;
+    let server = MockServer::start().await;
+    let (state, auth) = fixture(&server.uri()).await;
+    let person = Person::authenticated(&auth).unwrap();
+    let event = |seq: u64, kind: &str, id: &str| {
+        json!({
+            "id":format!("evt_{seq:026}"),"type":kind,"specversion":"1.0","source":"private","subject":id,
+            "time":"2026-12-24T01:00:00Z","datacontenttype":"application/json","dataschema":"private",
+            "workspaceid":WS,"sequence":format!("{seq:019}"),"actortype":"agent","actorid":AGENT,
+            "data":{"work_item":{"id":id,"key":"T-1","status":"working","root_id":ITEM,
+            "revision":1,"originator":MEMBER,"priority":"normal","creator_ref":"private"},
+            "from":"queued","cause":"claim","failure_code":"private"}
+        })
+    };
+    let page = json!({"items":[event(8,"work_item.moved",ITEM),event(7,"future.type",ITEM),
+        event(6,"work_item.moved","wrk_00000000000000000000000001")],
+        "through":"0000000000000000005","more":true,
+        "work_items":[{"id":ITEM,"title":"Write","key":"T-1","root_id":ITEM}]});
+    Mock::given(path(format!("/v1/workspaces/{WS}/events")))
+        .and(query_param("order", "newest"))
+        .and(query_param("before", "0000000000000000009"))
+        .and(query_param("agent_id", AGENT))
+        .and(query_param("root_id", ITEM))
+        .and(query_param("type", "work_item.moved"))
+        .and(query_param("limit", "30"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(&page))
+        .mount(&server)
+        .await;
+    let read = |kind: &str| {
+        serde_urlencoded::from_str(&format!(
+        "view=activity&workspace={WS}&agent={AGENT}&root={ITEM}&kind={kind}&cursor=0000000000000000009")).unwrap()
+    };
+    let result = operations::read(&state, person, read("started"))
+        .await
+        .unwrap();
+    assert_eq!(result["items"].as_array().unwrap().len(), 1);
+    assert_eq!(result["items"][0]["actor"]["id"], AGENT);
+    assert_eq!(result["items"][0]["item"]["title"], "Write");
+    assert_eq!(result["items"][0]["kind"], "started");
+    assert!(!result.to_string().contains("private"));
+    let empty = operations::read(&state, person, read("failed"))
+        .await
+        .unwrap();
+    assert_eq!(
+        empty,
+        json!({"items":[],"next_cursor":"0000000000000000005"})
+    );
+    state.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn activity_keeps_hidden_spend_absent_and_uses_current_room_only() {
+    use wiremock::matchers::query_param;
+    let server = MockServer::start().await;
+    let (state, auth) = fixture(&server.uri()).await;
+    let person = Person::authenticated(&auth).unwrap();
+    let now = "2026-12-24T01:00:00Z";
+    let unknown = json!({"id":AGENT,"name":"Writer","runs":1,"runs_of_unknown_cost":1,
+        "input_tokens":1,"output_tokens":2,"detail":"private"});
+    let mut known = unknown.clone();
+    known["id"] = json!("agt_00000000000000000000000001");
+    known["spend_micros"] = json!(u64::MAX);
+    Mock::given(path(format!("/v1/workspaces/{WS}/usage")))
+        .and(query_param("from", "2026-10-01"))
+        .and(query_param("to", "2026-12-31"))
+        .and(query_param("by", "agent"))
+        .and(query_param("cursor", "a+b"))
+        .and(query_param("limit", "30"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "items":[unknown,known],"counted_since":now,"next_cursor":"older"})))
+        .mount(&server)
+        .await;
+    let read = || {
+        serde_urlencoded::from_str(&format!(
+            "view=usage&workspace={WS}&by=agent&from=2026-10-01&to=2026-12-31&cursor=a%2Bb"
+        ))
+        .unwrap()
+    };
+    flag(&state, &auth, false).await;
+    assert_eq!(
+        operations::read(&state, person, read()).await,
+        Err(operations::Error::Refused)
+    );
+    flag(&state, &auth, true).await;
+    let usage = operations::read(&state, person, read()).await.unwrap();
+    assert!(usage["items"][0]["spend_micros"].is_null());
+    assert_eq!(usage["items"][1]["spend_micros"], u64::MAX.to_string());
+    assert_eq!(usage["items"][1]["runs_of_unknown_cost"], "1");
+    assert_eq!(usage["next_cursor"], "older");
+    assert!(!usage.to_string().contains("private"));
+    Mock::given(path(format!("/v1/workspaces/{WS}/period-use"))).and(query_param("department_id",DEP))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"limits":[
+            {"reason":"spend_per_day","period_seconds":86400,"limit":8,"used_up":false},
+            {"reason":"spend_per_period","department_id":DEP,"period_seconds":60,"limit":3,"used":5,"used_up":true,"resets_at":now},
+            {"reason":"runs_per_period","period_seconds":60,"limit":12,"used":5,"used_up":false,"next_room_at":now}
+        ],"used_up":true,"resets_at":now}))).mount(&server).await;
+    let period = operations::read(
+        &state,
+        person,
+        serde_json::from_value(json!({
+        "view":"period_use","workspace":WS,"department":DEP}))
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+    assert!(period["limits"][0]["used"].is_null());
+    assert!(period["limits"][0]["left"].is_null());
+    assert_eq!(period["limits"][1]["left"], "0");
+    assert_eq!(period["limits"][2]["left"], "7");
+    assert_eq!(period["resets_at"], now);
+    let requests = server.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 2);
+    for request in requests {
+        assert!(is_profile(
+            &request.headers["authorization"].to_str().unwrap()[7..]
+        ));
+    }
+    state.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn activity_rejects_unbounded_or_cross_view_queries_before_sending() {
+    let server = MockServer::start().await;
+    let (state, auth) = fixture(&server.uri()).await;
+    let person = Person::authenticated(&auth).unwrap();
+    for q in [
+        "view=activity&agent=../not-an-agent",
+        "view=activity&kind=work_item.moved",
+        "view=activity&cursor=1",
+        "view=usage&from=2026-10-01&to=2027-01-01&by=root",
+        "view=usage&from=2026-12-02&to=2026-12-01&by=agent",
+        "view=usage&by=workspace",
+        "view=period_use&cursor=abc",
+        "view=workspace&kind=started",
+    ] {
+        if let Ok(read) = serde_urlencoded::from_str(&format!("workspace={WS}&{q}")) {
+            assert_eq!(
+                operations::read(&state, person, read).await,
+                Err(operations::Error::Invalid)
+            );
+        }
+    }
+    assert!(server.received_requests().await.unwrap().is_empty());
+    state.db.drop().await.unwrap();
+}

@@ -25,6 +25,7 @@ use serde_json::{Value, json};
 use super::{AppState, Person, Uuid};
 use crate::errors::AppError;
 
+mod activity;
 mod connection;
 mod invitations;
 mod map;
@@ -95,6 +96,9 @@ impl Error {
 #[derive(Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum View {
+    Activity,
+    Usage,
+    PeriodUse,
     Mine,
     Workspace,
     Identity,
@@ -122,6 +126,13 @@ pub(crate) struct Read {
     workspace: Option<WorkspaceId>,
     item: Option<WorkItemId>,
     cursor: Option<String>,
+    agent: Option<AgentId>,
+    root: Option<WorkItemId>,
+    kind: Option<activity::Kind>,
+    by: Option<guild_client::contract::usage::UsageBy>,
+    from: Option<guild_client::contract::usage::Date>,
+    to: Option<guild_client::contract::usage::Date>,
+    department: Option<DepartmentId>,
 }
 
 #[derive(Deserialize)]
@@ -339,6 +350,8 @@ struct Place {
 
 #[derive(Deserialize, Serialize)]
 struct Workspace {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    limits: Option<activity::Ceilings>,
     id: WorkspaceId,
     name: String,
     owner: Owner,
@@ -363,6 +376,8 @@ struct Agent {
 
 #[derive(Deserialize, Serialize)]
 struct Department {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    limits: Option<activity::Ceilings>,
     id: DepartmentId,
     revision: Revision,
     name: String,
@@ -389,6 +404,8 @@ struct Connection {
 
 #[derive(Deserialize, Serialize)]
 struct Item {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    limits: Option<activity::Ceilings>,
     id: WorkItemId,
     key: String,
     title: String,
@@ -776,19 +793,34 @@ async fn detail(state: &AppState, ws: &WorkspaceId, id: &WorkItemId, bytes: &[u8
 
 pub(crate) async fn read(state: &AppState, person: Person, query: Read) -> Result<Value> {
     person.admit(state).await?;
-    let Read {
-        view,
-        workspace,
-        item,
-        cursor,
-    } = query;
-    if cursor
+    if query
+        .cursor
         .as_ref()
         .is_some_and(|c| c.is_empty() || c.len() > 512)
     {
         return Err(Error::Invalid);
     }
+    if matches!(query.view, View::Activity | View::Usage | View::PeriodUse) {
+        return Box::pin(activity::read(state, person, query)).await;
+    }
+    let Read {
+        view,
+        workspace,
+        item,
+        cursor,
+        agent: None,
+        root: None,
+        department: None,
+        by: None,
+        from: None,
+        to: None,
+        kind: None,
+    } = query
+    else {
+        return Err(Error::Invalid);
+    };
     let name = match view {
+        View::Activity | View::Usage | View::PeriodUse => return Err(Error::Invalid),
         View::Invitations => {
             if item.is_some() {
                 return Err(Error::Invalid);
@@ -849,7 +881,9 @@ pub(crate) async fn read(state: &AppState, person: Person, query: Read) -> Resul
     }
     let bytes = request.send(state, person).await?;
     match view {
-        View::Mine | View::Invitations => Err(Error::Invalid),
+        View::Activity | View::Usage | View::PeriodUse | View::Mine | View::Invitations => {
+            Err(Error::Invalid)
+        }
         View::Identity => {
             let me: Me = parse(&bytes)?;
             if me.subject != person.user.to_string() {

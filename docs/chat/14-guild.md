@@ -78,6 +78,34 @@ Reads start with the board snapshot position. The browser reconnects after
 undecodable frame or expired cursor triggers a fresh read.
 The page receives no upstream event bodies and does no periodic list reads.
 
+### Activity and costs
+
+The person token and the same bounded reader serve three independent views.
+Each page makes one request. There is no privileged retry.
+
+- `activity` calls `listEvents` newest first. Optional `agent` and `root`
+  filter at the receiver. `kind` selects a human activity category. A
+  category can cover several event types or transitions. Filtering a page
+  can leave it empty. Unknown events are skipped. Only named, visible work
+  in the same answer supplies item links. Neither event bodies nor their
+  usage, references or traces reach the page. The continuation is the
+  last scanned position, passed as `before` on the next request.
+- `usage` calls `getUsage` with `by` (workspace, root, department or agent)
+  and inclusive UTC dates `from` and `to` spanning at most 92 days. Each
+  breakdown is independent. A missing amount is private. Runs of unknown
+  cost and the start of counting qualify the reported spend.
+- `period_use` calls `getPeriodUse` for the workspace and deployment,
+  optionally including one `department`. Current rolling run and spend
+  meters include their duration, ceiling, visible use and remaining room,
+  next release and reset times when known. The combined reset covers all
+  exhausted limits. Owners and admins see rolling spend. Other people
+  can still see eligible dated amounts under the receiver's visibility rules.
+
+Amounts and counters use decimal integer strings. Spend is in millionths
+of the workspace unit. The workspace, department and work reads also expose
+configured spend ceilings. They do not establish the effective balance
+of a goal. No reported total is reconstructed from other rows.
+
 ### Map reads
 
 The Map uses the same person token and bounded response reader. The
