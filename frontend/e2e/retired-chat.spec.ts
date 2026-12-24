@@ -25,6 +25,11 @@ test("with both engines disabled the account menu and Studio remain reachable", 
   await page.goto("/assistant?mock=1&nyxbot=0");
   await expect(page.getByRole("heading", { name: "Chat unavailable here" })).toBeVisible();
   await expect(page.getByRole("button", { name: "New chat", exact: true })).toHaveCount(0);
+  await page.getByRole("link", { name: "Automations", exact: true }).click();
+  await expect(page).toHaveURL(/\/assistant\/automations/);
+  await expect(page.getByRole("link", { name: "Automations", exact: true })).toHaveAttribute("aria-current", "page");
+  await expect(page.getByRole("button", { name: "New chat", exact: true })).toHaveCount(0);
+  await page.goBack();
   await page.getByRole("button", { name: "Account menu" }).click();
   await expect(page.getByText("Log out", { exact: true })).toBeVisible();
   await page.keyboard.press("Escape");

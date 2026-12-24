@@ -94,7 +94,7 @@ export function ChannelStep({
           </Button>
         </OnboardingNotice>
       )}
-      <fieldset className="nb-tiles nb-channel-tiles">
+      {catalog.data && <fieldset className="nb-tiles nb-channel-tiles">
         <Label asChild><legend className="sr-only">{t("channelTitle")}</legend></Label>
         {(["telegram", "whatsapp", "messenger", "instagram"] as const).map((option) => (
           <Label
@@ -131,7 +131,7 @@ export function ChannelStep({
             </span>
           </Label>
         ))}
-      </fieldset>
+      </fieldset>}
       {(channel === "messenger" || channel === "instagram") && <OnboardingNotice>
         <p>{t("Connect your business inbox, choose a support specialist, and explicitly enable customer conversations.")}</p>
         <Link className="nb-primary" to="/channel-bots/connect/$platform" params={{ platform: channel }}>{t("Set up customer inbox")}</Link>

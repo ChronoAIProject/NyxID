@@ -770,6 +770,14 @@ describe("Nyxbot onboarding", () => {
     expect(redirect).toHaveBeenCalledTimes(1);
     expect(redirect.mock.calls[0]![0]).toContain("/api/v1/auth/social/github?");
   });
+  it("retries a failed channel catalog without losing the Telegram selection", async () => {
+    get.mockRejectedValueOnce(new Error("Catalog unavailable"));
+    await mount();
+    await userEvent.click(await screen.findByRole("button", { name: "Retry" }));
+    expect(await screen.findByRole("link", { name: "Connect channel" }))
+      .toHaveAttribute("href", "/channel-bots/connect/telegram?onboarding=nyxbot");
+    expect(post).not.toHaveBeenCalled();
+  });
   it("falls back to bot tokens when Telegram creation is enabled but unconfigured", async () => {
     get.mockResolvedValueOnce({ platforms: [
       { platform: "telegram-new", enabled: true, platform_credentials: { configured: false } },
