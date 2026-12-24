@@ -57,8 +57,8 @@ tokio::task_local! {
     static CURRENT: Cell<Usage>;
 }
 
-pub(crate) async fn scope<F: Future>(future: F) -> F::Output {
-    CURRENT.scope(Cell::default(), future).await
+pub(crate) fn scope<F: Future>(future: F) -> impl Future<Output = F::Output> {
+    CURRENT.scope(Cell::default(), future)
 }
 
 #[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]

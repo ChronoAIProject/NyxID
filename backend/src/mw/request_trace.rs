@@ -180,8 +180,8 @@ impl Drop for PhaseTimer {
     }
 }
 
-pub(crate) async fn proxy_phases<F: Future>(request: F) -> F::Output {
-    mongo::scope(PHASES.scope(Phases::default(), request)).await
+pub(crate) fn proxy_phases<F: Future>(request: F) -> impl Future<Output = F::Output> {
+    mongo::scope(PHASES.scope(Phases::default(), request))
 }
 
 pub(crate) fn start_exchange() -> std::time::Instant {
