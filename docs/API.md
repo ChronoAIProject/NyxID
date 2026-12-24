@@ -5328,6 +5328,7 @@ Token introspection endpoint per [RFC 7662](https://tools.ietf.org/html/rfc7662)
   "active": true,
   "scope": "openid profile email roles",
   "username": "user@example.com",
+  "name": "Alice Example",
   "token_type": "access",
   "exp": 1717200000,
   "iat": 1717199100,
@@ -5339,6 +5340,8 @@ Token introspection endpoint per [RFC 7662](https://tools.ietf.org/html/rfc7662)
   "permissions": ["users:read", "users:write"]
 }
 ```
+
+`name` is the person's display name now. It is there only if the token has the scope `profile` and the person has set a name. Access tokens carry no name, so a server that gets the token of a person reads it here.
 
 **Response (200) -- Inactive/invalid token:**
 

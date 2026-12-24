@@ -242,6 +242,8 @@ pub struct IntrospectResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub username: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub token_type: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub exp: Option<i64>,
@@ -3687,6 +3689,7 @@ pub async fn introspect(
         resource: None,
         client_id: None,
         username: None,
+        name: None,
         token_type: None,
         exp: None,
         iat: None,
@@ -3728,6 +3731,7 @@ pub async fn introspect(
             Ok(Some(person)) => Json(IntrospectResponse {
                 active: true,
                 sub: Some(person.sub),
+                name: person.name,
                 client_id: Some(person.client_id),
                 token_type: Some(person.token_type),
                 exp: Some(person.exp),
@@ -3833,6 +3837,7 @@ pub async fn introspect(
             resource: None,
             client_id: Some(binding.client_id),
             username: None,
+            name: None,
             token_type: Some("broker_binding".to_string()),
             exp: None,
             iat: Some(binding.created_at.timestamp()),
@@ -3923,15 +3928,21 @@ pub async fn introspect(
         }
     }
 
-    // Fetch user email for username field
-    let username = state
+    let user = state
         .db
         .collection::<User>(USERS)
         .find_one(doc! { "_id": &claims.sub })
         .await
         .ok()
-        .flatten()
-        .map(|u| u.email);
+        .flatten();
+    let shown = claims.scope.split_whitespace().any(|s| s == "profile");
+    let (username, name) = match user {
+        Some(user) => {
+            let name = user.display_name.filter(|n| shown && !n.trim().is_empty());
+            (Some(user.email), name)
+        }
+        None => (None, None),
+    };
 
     // Always resolve RBAC from database rather than relying on JWT claims.
     // This ensures introspection returns correct roles/permissions even when
@@ -3969,6 +3980,7 @@ pub async fn introspect(
         resource: response_resources(claims.resources.unwrap_or_default()),
         client_id: None,
         username,
+        name,
         token_type: Some(claims.token_type),
         exp: Some(claims.exp),
         iat: Some(claims.iat),

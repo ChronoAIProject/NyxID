@@ -88,7 +88,7 @@ pub(crate) struct Claims {
     aud: String,
     pub sub: String,
     #[serde(skip_serializing_if = "Option::is_none")]
-    name: Option<String>,
+    pub name: Option<String>,
     sid: Uuid,
     pub client_id: String,
     pub iat: i64,
