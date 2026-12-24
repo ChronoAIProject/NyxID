@@ -11,6 +11,8 @@ use serde_json::{Value, json};
 pub(crate) struct ClaimInput {
     pub marker: Execution,
     pub checkpoint: Option<String>,
+    /// NyxID's words about the owner's decision, for the trusted turn note.
+    pub decision: Option<String>,
     pub guidance: Vec<String>,
     pub events: Vec<String>,
     pub children: Vec<requester::Batch>,
@@ -237,18 +239,18 @@ pub(super) async fn start(
         }
     }
     brief.messages.sort_by(|a, b| a.id.cmp(&b.id));
-    let mut text = stage(row, brief.work, &brief.messages, &updates)?;
-    let checkpoint = if row.resumed_card.is_some() {
-        text.insert_str(0, &authorization::context(db, row).await?);
-        if text.len() > limits::MAX_INPUT_BYTES {
-            return Err(invalid());
-        }
-        Some(row.checkpoint.clone().ok_or_else(invalid)?)
+    let text = stage(row, brief.work, &brief.messages, &updates)?;
+    let (checkpoint, decision) = if row.resumed_card.is_some() {
+        (
+            Some(row.checkpoint.clone().ok_or_else(invalid)?),
+            Some(authorization::context(db, row).await?),
+        )
     } else {
-        None
+        (None, None)
     };
     let claim = ClaimInput {
         checkpoint,
+        decision,
         marker: Execution {
             run_id: row.id.clone(),
             worker_epoch: row.epoch,

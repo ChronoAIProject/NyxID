@@ -4511,6 +4511,8 @@ async fn begin_owner_turn_with_handoff(
     // and eight group agents. Preserve the full roster without widening private notes.
     let note_limit = if row.collaboration.is_some() {
         6000
+    } else if worker.is_some() {
+        super::guild::MAX_NOTE_CHARS
     } else {
         1200
     };

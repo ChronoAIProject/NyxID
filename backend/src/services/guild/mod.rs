@@ -15,7 +15,7 @@ pub(crate) mod worker;
 pub use config::Config;
 #[cfg(test)]
 pub(crate) use config::tests::configured;
-pub(crate) use limits::{MAX_LIVE_INPUTS, MAX_PUSH_BYTES, PUSH_TIMEOUT};
+pub(crate) use limits::{MAX_LIVE_INPUTS, MAX_NOTE_CHARS, MAX_PUSH_BYTES, PUSH_TIMEOUT};
 pub(crate) use sync::spawn;
 
 #[cfg(test)]
