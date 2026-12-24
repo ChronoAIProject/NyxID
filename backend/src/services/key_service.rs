@@ -200,11 +200,11 @@ fn is_scoped_key(allow_all_services: bool, allow_all_nodes: bool) -> bool {
 }
 
 pub(super) fn generate_scoped_api_key() -> (String, String, String) {
-    use rand::RngCore;
+    use rand::Rng;
     use sha2::{Digest, Sha256};
 
     let mut bytes = [0u8; 32];
-    rand::thread_rng().fill_bytes(&mut bytes);
+    crate::crypto::os_rng().fill_bytes(&mut bytes);
 
     let hex_encoded = hex::encode(bytes);
     let full_key = format!("{}{hex_encoded}", crate::crypto::token::AGENT_KEY_PREFIX);

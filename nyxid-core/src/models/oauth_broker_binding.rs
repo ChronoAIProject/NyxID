@@ -1,5 +1,5 @@
 use chrono::{DateTime, Utc};
-use rand::RngCore;
+use rand::TryRng;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -91,7 +91,9 @@ pub struct OauthBrokerBinding {
 /// time and is never persisted server-side -- only its SHA-256 hash is stored.
 pub fn generate_binding_id() -> String {
     let mut bytes = [0u8; BINDING_ID_RANDOM_HEX_LEN / 2];
-    rand::thread_rng().fill_bytes(&mut bytes);
+    rand::rngs::SysRng
+        .try_fill_bytes(&mut bytes)
+        .expect("OS randomness unavailable");
     format!("{BINDING_ID_PREFIX}{}", hex::encode(bytes))
 }
 

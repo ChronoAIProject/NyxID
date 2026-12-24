@@ -6,7 +6,6 @@
  */
 const transformed = [
   "(jest-)?react-native",
-  "decode-uri-component",
   "@react-native(-community)?",
   "expo(nent)?",
   "@expo(nent)?/.*",
@@ -21,6 +20,8 @@ const transformed = [
 
 module.exports = {
   preset: "jest-expo",
+  // Lucide's native entry and individual icons are ESM modules.
+  transform: { "\\.mjs$": "babel-jest" },
   testMatch: [
     "<rootDir>/src/**/*.jest.test.ts",
     "<rootDir>/src/**/*.jest.test.tsx",

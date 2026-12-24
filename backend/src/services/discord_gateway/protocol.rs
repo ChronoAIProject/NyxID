@@ -2,7 +2,7 @@
 use std::{collections::VecDeque, future::Future, time::Duration};
 
 use futures::{SinkExt, StreamExt, future::BoxFuture};
-use rand::Rng;
+use rand::RngExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::time::{Instant, timeout};
@@ -183,7 +183,7 @@ where
     }
     let heartbeat_interval = Duration::from_millis(ms);
     let mut next_heartbeat =
-        Instant::now() + Duration::from_millis(rand::thread_rng().gen_range(0..ms));
+        Instant::now() + Duration::from_millis(rand::rng().random_range(0..ms));
     let mut ack_pending = false;
     let mut received = resume.sequence;
     let mut pending = VecDeque::<(Resume, Value)>::new();
@@ -319,10 +319,10 @@ pub(super) fn retry_delay(attempt: u32, failure: Failure) -> Duration {
         return Duration::from_secs(300);
     }
     if matches!(failure, Failure::InvalidSession(_)) {
-        return Duration::from_millis(rand::thread_rng().gen_range(1_000..=5_000));
+        return Duration::from_millis(rand::rng().random_range(1_000..=5_000));
     }
     let cap = (1_u64 << attempt.min(6)).min(60) * 1_000;
-    Duration::from_millis(rand::thread_rng().gen_range(cap / 2..=cap))
+    Duration::from_millis(rand::rng().random_range(cap / 2..=cap))
 }
 
 #[cfg(test)]

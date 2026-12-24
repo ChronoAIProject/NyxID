@@ -137,6 +137,17 @@ fn answer_routing_parts(
                 PrimaryDestination::ChannelEvent { origin }
             })
     } else if matches!(turn.origin, TurnOrigin::Event)
+        && let Some(event) = turn.events.first().filter(|e| e.guild_input.is_some())
+    {
+        event
+            .reply_to
+            .first()
+            .map_or(PrimaryDestination::App, |origin| {
+                PrimaryDestination::ChatUpdate {
+                    origins: vec![origin.clone()],
+                }
+            })
+    } else if matches!(turn.origin, TurnOrigin::Event)
         && turn.events.iter().any(|e| !e.source_event_ids.is_empty())
     {
         turn.events
@@ -1015,6 +1026,7 @@ pub struct TurnStart {
     /// Already-bound uploads from the group transcript (server-authored only).
     pub group_attachments: Vec<crate::models::assistant_conversation::TurnAttachment>,
     pub group_request_id: Option<String>,
+    pub(crate) guild: Option<super::guild::Start>,
     pub trigger: Option<super::trigger_schedule::TurnClaim>,
     pub conversation_id: Option<String>,
     pub text: String,
@@ -1214,6 +1226,7 @@ impl From<&TurnRequest> for TurnStart {
             attachment_ids: request.attachment_ids.clone(),
             group_request_id: None,
             group_attachments: Vec::new(),
+            guild: None,
             trigger: None,
             conversation_id: request.conversation_id.clone(),
             text: request.text.clone(),
@@ -2189,8 +2202,11 @@ async fn conversation_for_admission(
         .session(&mut *session)
         .await?
     {
-        if super::guild::requires_authority(&row) {
+        if super::guild::execution_thread(&row) {
             return Err(not_found());
+        }
+        if super::guild::requires_authority(&row) {
+            return Err(AppError::AssistantTurnActive);
         }
         return Ok(row);
     }
@@ -2250,7 +2266,11 @@ pub(crate) async fn get_public_authorized(
     Option<std::sync::Arc<super::org_agent_service::RequestAccess>>,
 )> {
     require_public_conversation(id)?;
-    get_authorized(db, user_id, id).await
+    let result = get_authorized(db, user_id, id).await?;
+    if super::guild::execution_thread(&result.0) {
+        return Err(not_found());
+    }
+    Ok(result)
 }
 
 pub(crate) async fn get_authorized(
@@ -2270,6 +2290,12 @@ pub(crate) async fn get_authorized(
         query
     };
     let row = query.await?.ok_or_else(not_found)?;
+    if super::guild::execution_thread(&row) {
+        Box::pin(super::guild::worker::check_turn(db, &row))
+            .await
+            .map_err(|_| not_found())?;
+        return Ok((row, None));
+    }
     let access = authorize_thread_read(db, &row).await?;
     Ok((row, access))
 }
@@ -3111,7 +3137,29 @@ async fn begin_owner_turn_with_handoff(
     let voice_request_id = voice_request_id.map(str::to_owned);
     let now = Utc::now();
     let collection = db.collection::<AssistantConversation>(CONVERSATIONS);
-    let mut row = if start.conversation_id.is_some() {
+    let worker = match &start.guild {
+        Some(super::guild::Start::Worker(claim)) => Some(claim),
+        _ => None,
+    };
+    let returning = match &start.guild {
+        Some(super::guild::Start::Return(a))
+            if start.origin == TurnOrigin::Event
+                && start.conversation_id.is_some()
+                && !start.guest
+                && start.trigger.is_none()
+                && handoff.is_none()
+                && platform.is_none()
+                && start.automation_work.is_none() =>
+        {
+            Some(a)
+        }
+        Some(super::guild::Start::Return(_)) => return Err(AppError::AssistantTurnRequired),
+        _ => None,
+    };
+    let mut row = if let Some(claim) = worker.filter(|c| c.marker.round > 0) {
+        collection.find_one(doc!{"_id":&id,"user_id":user_id,"guild_run_id":&claim.marker.run_id,"active_turn":null})
+            .session(&mut *session).await?.ok_or_else(not_found)?
+    } else if start.conversation_id.is_some() {
         conversation_for_admission(db, session, user_id, &id).await?
     } else {
         AssistantConversation {
@@ -3329,14 +3377,19 @@ async fn begin_owner_turn_with_handoff(
         row.guest_turn = start.guest;
     }
     // Refuses destroyed agents before any write.
-    let authority = super::assistant_agent_credential_service::authority_with_access(
-        db,
-        &row,
-        &mut *session,
-        start.org_access.as_ref(),
-        true,
-    )
-    .await?;
+    let authority = if let Some(claim) = worker.filter(|c| c.marker.round > 0) {
+        super::assistant_agent_credential_service::synthesis_authority(db, &row, session, claim)
+            .await?
+    } else {
+        super::assistant_agent_credential_service::authority_with_access(
+            db,
+            &row,
+            &mut *session,
+            start.org_access.as_ref(),
+            true,
+        )
+        .await?
+    };
     // For existing threads the caller's default agent can be the owner's
     // NyxBot. Inherit from the agent just authorized for this row instead.
     if row
@@ -3437,6 +3490,33 @@ async fn begin_owner_turn_with_handoff(
         if claimed.modified_count != 1 {
             return Err(AppError::NotFound("Queued group request not found".into()));
         }
+    }
+    if let Some(claim) = worker {
+        if start.origin != TurnOrigin::Trigger
+            || start.trigger.is_some()
+            || start.guest
+            || (start.conversation_id.is_some() != (claim.marker.round > 0))
+            || start.report_to.is_some()
+            || start.automation_work.is_some()
+            || row.agent_owner_id.is_some()
+            || row.channel.is_some()
+            || row.group_id.is_some()
+            || platform.is_some()
+        {
+            return Err(AppError::AssistantTurnRequired);
+        }
+        Box::pin(super::guild::worker::admit(
+            db,
+            session,
+            user_id,
+            row.agent_id.as_deref().ok_or_else(not_found)?,
+            claim,
+            &id,
+            &turn_id,
+        ))
+        .await?;
+        row.guild_run_id = Some(claim.marker.run_id.clone());
+        row.automation_thread = true;
     }
     let mut automation_work = start.automation_work.clone();
     if let Some(claim) = &start.trigger {
@@ -3651,7 +3731,17 @@ async fn begin_owner_turn_with_handoff(
         .pending_events
         .iter()
         .any(|event| !event.media_event_ids.is_empty());
-    let events = if let Some(handoff) = handoff {
+    let events = if let Some(a) = returning {
+        if gallery_opening || row.active_turn.is_some() {
+            return Err(AppError::AssistantTurnActive);
+        }
+        vec![
+            Box::pin(super::guild::requester::admit(
+                db, session, &mut row, turn_id, a,
+            ))
+            .await?,
+        ]
+    } else if let Some(handoff) = handoff {
         if start.origin != TurnOrigin::Event
             || gallery_opening
             || (!row.is_subagent()
@@ -3901,6 +3991,15 @@ async fn begin_owner_turn_with_handoff(
                             && request.recovery_replays == 0
                     })
                 {
+                    if matches!(
+                        start.owner_instruction_source,
+                        Some(
+                            OwnerInstructionSource::FirstPartyOwner
+                                | OwnerInstructionSource::VerifiedPrivateChannel
+                        )
+                    ) {
+                        row.guild_continuation = None;
+                    }
                     row.report_to = None;
                 }
             }
@@ -4001,6 +4100,11 @@ async fn begin_owner_turn_with_handoff(
     }
     row.stopped_window = None;
     let credential_id = credential.api_key_id.as_str();
+    if (returning.is_some() || worker.is_some_and(|c| c.marker.round > 0))
+        && row.credential_api_key_id != credential_id
+    {
+        return Err(AppError::AssistantTurnRequired);
+    }
     if voice_request
         .as_ref()
         .and_then(|r| r.credential_api_key_id.as_deref())
@@ -4463,7 +4567,7 @@ async fn begin_owner_turn_with_handoff(
         queue_deadline: None,
         heartbeat_at: Some(now),
         trigger_run_id: start.trigger.as_ref().map(|c| c.run_id.clone()),
-        guild: None,
+        guild: worker.map(|c| Box::new(c.marker.clone())),
         trigger_continuation: start.trigger.as_ref().is_some_and(|c| c.continuation),
         notifications_enabled,
         report_to,
@@ -4740,7 +4844,8 @@ async fn begin_owner_turn_with_handoff(
     };
     // Only on the owner's own thread (not a chat app thread), whose
     // queued messages come from the owner's own private chats.
-    if row.channel.is_none()
+    if returning.is_none()
+        && row.channel.is_none()
         && let Some(turn) = row.active_turn.as_mut()
     {
         for origin in turn
@@ -5414,6 +5519,9 @@ pub(crate) async fn claim_turn_with_handoff(
 /// rendered events an event turn drained.
 pub fn turn_input(row: &AssistantConversation, start: &TurnStart) -> String {
     match row.active_turn.as_ref() {
+        Some(_) if matches!(start.guild, Some(super::guild::Start::Return(_))) => {
+            start.text.clone()
+        }
         Some(turn) if turn.origin == TurnOrigin::Event => events_text(&turn.events),
         _ => start.text.clone(),
     }
@@ -6521,7 +6629,11 @@ artifact_recovery_target: None,
                     .ok_or_else(not_found)?;
                 let meta_grants = current.active_turn.as_ref().map(turn_meta_grants).unwrap_or_default();
                 for grant in &meta_grants {super::channel_meta_service::scopes::fence_reference(&db,session,grant,false).await?;}
-                let mut use_revoked = false;
+                let mut use_revoked = current.guild_run_id.is_some()
+                    && !Box::pin(super::guild::worker::settled(&db,session,&current)).await?;
+                if super::guild::requester::report_only(&current) {
+                    use_revoked = !Box::pin(super::guild::requester::settled(&db,session,&current,result.error.is_none())).await?;
+                }
                 if let Some(org) = super::org_agent_service::ordinary_member_org(&current) {
                     use_revoked = !Box::pin(super::org_agent_service::settlement_use_is_live(
                         &db,session,&current.user_id,org,current.agent_id.as_deref().ok_or_else(not_found)?,current.member_use
@@ -9222,6 +9334,10 @@ pub(crate) async fn delete_with_retirement_in_session(
             .session(&mut *session)
             .await?;
         }
+        db.collection::<bson::Document>(crate::models::guild_link::COLLECTION_NAME)
+            .delete_many(doc! {"user_id":user_id,"conversation_id":id})
+            .session(&mut *session)
+            .await?;
         super::trigger_schedule::continuation::delete_coordinator_in_session(db, row, session)
             .await?;
         super::trigger_schedule::direct::delete_thread_in_session(db, user_id, id, session).await?;

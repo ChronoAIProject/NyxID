@@ -949,7 +949,7 @@ fn signed_test_request_at(
     request: &serde_json::Value,
     timestamp: chrono::DateTime<chrono::Utc>,
 ) -> serde_json::Value {
-    use hmac::{Hmac, Mac};
+    use hmac::{Hmac, KeyInit, Mac};
     use sha2::Sha256;
     let mut request = request.clone();
     request["timestamp"] = timestamp.to_rfc3339().into();
@@ -1077,7 +1077,7 @@ mod tests {
         assert_eq!(req.headers["x-amz-security-token"], "local-token");
         assert_eq!(
             req.headers["x-amz-content-sha256"],
-            format!("{:x}", Sha256::digest(body))
+            hex::encode(Sha256::digest(body))
         );
         let auth = req.headers["authorization"].to_str().unwrap();
         assert!(auth.starts_with("AWS4-HMAC-SHA256 Credential=fixture/"));
@@ -1301,7 +1301,7 @@ mod tests {
     async fn selected_request_without_base_url_never_uses_local_credential_target() {
         use super::super::config::{CredentialConfig, NodeConfig};
         use super::super::encryption::LocalEncryption;
-        use hmac::{Hmac, Mac};
+        use hmac::{Hmac, KeyInit, Mac};
         use sha2::Sha256;
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

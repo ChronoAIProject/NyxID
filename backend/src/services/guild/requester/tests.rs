@@ -1,0 +1,715 @@
+use super::super::{
+    sync::tests::fixture,
+    worker::tests::{Driver, Remote, id, party, push, response, work},
+};
+use super::*;
+use crate::models::assistant_message;
+use std::sync::{Arc, atomic::Ordering::SeqCst};
+
+fn task(operation: Uuid) -> create::Request {
+    create::Request {
+        operation,
+        target: id("agt").try_into().unwrap(),
+        title: "Research".into(),
+        goal: "Prepare a report".into(),
+        criteria: vec![],
+        coordination: true,
+    }
+}
+
+struct Case {
+    state: AppState,
+    initial: AssistantConversation,
+    driver: Driver,
+    remote: Arc<Remote>,
+    server: tokio::task::JoinHandle<()>,
+    link: String,
+}
+
+impl Case {
+    async fn open() -> Self {
+        let (state, user, remote, server) = fixture().await;
+        let mut start = crate::handlers::assistant_team::event_turn("");
+        start.origin = TurnOrigin::User;
+        start.conversation_id = None;
+        start.text = "A private request".into();
+        start.owner_instruction_source = Some(chat::OwnerInstructionSource::FirstPartyOwner);
+        let thread = Box::pin(chat::begin_turn(
+            &state.db,
+            &user,
+            start,
+            &state.encryption_keys,
+        ))
+        .await
+        .unwrap();
+        let operation = Uuid::new_v4();
+        let link = Box::pin(create::reserve(&state, &thread, task(operation)))
+            .await
+            .unwrap();
+        assert_eq!(
+            Box::pin(create::reserve(&state, &thread, task(operation)))
+                .await
+                .unwrap(),
+            link
+        );
+        let mut changed = task(operation);
+        changed.goal = "Different".into();
+        assert!(
+            Box::pin(create::reserve(&state, &thread, changed))
+                .await
+                .is_err()
+        );
+        Self {
+            state,
+            initial: thread,
+            driver: Driver::default(),
+            remote,
+            server,
+            link,
+        }
+    }
+    async fn row(&self) -> Link {
+        links(&self.state.db)
+            .find_one(doc! {"_id":&self.link})
+            .await
+            .unwrap()
+            .unwrap()
+    }
+    async fn current(&self) -> AssistantConversation {
+        chat::get(&self.state.db, &self.initial.user_id, &self.initial.id)
+            .await
+            .unwrap()
+    }
+    async fn settle(&self) {
+        let current = self.current().await;
+        let result = chat::TurnResult {
+            text: "A reply".into(),
+            session_id: None,
+            response_id: None,
+            error: None,
+        };
+        Box::pin(chat::finish_turn(
+            &self.state.db,
+            &current,
+            &current.credential_api_key_id,
+            &Uuid::new_v4().to_string(),
+            &result,
+        ))
+        .await
+        .unwrap();
+    }
+    async fn step(&self) {
+        let db = &self.state.db;
+        let runtime = &self.state.guild.as_ref().unwrap().runtime_id;
+        let row = acquire(db, runtime)
+            .await
+            .unwrap()
+            .expect("expected queued work");
+        assert!(acquire(db, runtime).await.unwrap().is_none());
+        Box::pin(drive(&self.state, db, row, &self.driver)).await;
+    }
+    async fn due(&self) {
+        links(&self.state.db)
+            .update_one(
+                doc! {"_id":&self.link},
+                doc! {"$currentDate":{"due_at":true}},
+            )
+            .await
+            .unwrap();
+    }
+    async fn moved(&self, n: u64, status: &str) {
+        let mut w = work();
+        w["creator_ref"] = json!(self.row().await.creator_ref);
+        w["created_by"] = party();
+        w["revision"] = json!(n);
+        w["status"] = json!(status);
+        if status == "completed" {
+            w["result"] = json!({"summary":"Verified result"})
+        }
+        if status == "waiting" {
+            w["waiting_for"] = json!({"type":"asks","ask_ids":[id("ask")]})
+        }
+        *self.remote.returned.lock().unwrap() = Some(w.clone());
+        push(&self.state,n,"work_item.moved",json!({"work_item":w,"from":"working","cause":if status=="waiting"{"pause"}else{"submit"}})).await;
+    }
+    async fn guidance(&self, n: u64) {
+        self.remote.addressed.store(true, SeqCst);
+        let mut w = work();
+        w["creator_ref"] = json!(self.row().await.creator_ref);
+        w["created_by"] = party();
+        *self.remote.returned.lock().unwrap() = Some(w.clone());
+        push(&self.state,n,"guidance.sent",json!({"id":id("gdn"),"work_item_id":id("wrk"),"to":id("agt"),"state":"pending","creator_ref":w["creator_ref"]})).await;
+    }
+    async fn close(self) {
+        self.server.abort();
+        self.state.db.drop().await.unwrap()
+    }
+}
+
+#[tokio::test]
+async fn early_terminal_same_key_recovery_and_exactly_one_idle_answer() {
+    registration::TEST_READY
+        .scope((), async {
+            let c = Box::pin(Case::open()).await;
+            c.moved(3, "completed").await;
+            c.moved(3, "completed").await;
+            assert_eq!(c.row().await.pending.len(), 1);
+            let raw = c
+                .state
+                .db
+                .collection::<Document>(guild_link::COLLECTION_NAME)
+                .find_one(doc! {"_id":&c.link})
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(!raw.to_string().contains("Prepare a report"));
+            super::super::record::verify(
+                guild_link::COLLECTION_NAME,
+                &c.state.encryption_keys,
+                &raw,
+            )
+            .await
+            .unwrap();
+            c.remote.uncertain.store(true, SeqCst);
+            c.step().await;
+            assert_eq!(c.row().await.phase, "creating");
+            c.due().await;
+            c.step().await;
+            let link = c.row().await;
+            assert_eq!(link.phase, "linked");
+            assert!(link.sealed.is_none());
+            {
+                let created = c.remote.created.lock().unwrap();
+                assert_eq!(created.len(), 2);
+                assert_eq!(created[0], created[1]);
+                assert_eq!(created[0].1["creator_ref"], link.creator_ref);
+                assert_ne!(link.creator_ref, c.initial.id);
+                assert!(!created[0].1.to_string().contains(&c.initial.id));
+            }
+            c.settle().await;
+            c.step().await;
+            let active = c.current().await;
+            assert!(report_only(&active));
+            assert_eq!(active.guild_continuation.as_ref().unwrap().starts, 1);
+            assert_eq!(
+                active.active_turn.as_ref().unwrap().events[0]
+                    .guild_input
+                    .as_ref()
+                    .unwrap()
+                    .creator
+                    .as_ref()
+                    .unwrap()
+                    .turn_id,
+                link.turn_id
+            );
+            assert!(c.driver.reports.lock().unwrap()[0].contains("Verified result"));
+            let mut start = crate::handlers::assistant_team::event_turn(&active.id);
+            start.origin = TurnOrigin::User;
+            start.text = "next".into();
+            assert!(matches!(
+                Box::pin(chat::begin_turn(
+                    &c.state.db,
+                    &active.user_id,
+                    &start,
+                    &c.state.encryption_keys
+                ))
+                .await,
+                Err(AppError::AssistantTurnActive)
+            ));
+            response(&c.state.db, &active).await;
+            assert!(matches!(
+                Box::pin(chat::begin_turn(
+                    &c.state.db,
+                    &active.user_id,
+                    &start,
+                    &c.state.encryption_keys
+                ))
+                .await,
+                Err(AppError::AssistantTurnActive)
+            ));
+            assert!(matches!(
+                chat::get(&c.state.db, "another-owner", &active.id).await,
+                Err(AppError::NotFound(_))
+            ));
+            c.settle().await;
+            c.moved(4, "completed").await;
+            c.step().await;
+            assert_eq!(c.row().await.phase, "ended");
+            assert_eq!(c.driver.starts.load(SeqCst), 1);
+            assert!(c.current().await.active_turn.is_none());
+            start.owner_instruction_source = Some(chat::OwnerInstructionSource::FirstPartyOwner);
+            let next = Box::pin(chat::begin_turn(
+                &c.state.db,
+                &active.user_id,
+                &start,
+                &c.state.encryption_keys,
+            ))
+            .await
+            .unwrap();
+            assert!(next.guild_continuation.is_none());
+            c.close().await;
+        })
+        .await
+}
+
+#[tokio::test]
+async fn directed_message_before_response_is_steered_and_taken_once_without_a_run() {
+    registration::TEST_READY
+        .scope((), async {
+            let c = Box::pin(Case::open()).await;
+            c.step().await;
+            c.guidance(3).await;
+            c.step().await;
+            assert_eq!(c.remote.reads.load(SeqCst), 0);
+            response(&c.state.db, &c.initial).await;
+            c.due().await;
+            c.step().await;
+            assert_eq!(c.driver.steers.load(SeqCst), 1);
+            assert_eq!(c.remote.taken.load(SeqCst), 0);
+            c.step().await;
+            c.guidance(4).await;
+            assert_eq!(c.remote.taken.load(SeqCst), 1);
+            assert!(c.row().await.pending.is_empty());
+            let thread = c.current().await;
+            assert_eq!(thread.guild_continuation.as_ref().unwrap().starts, 0);
+            assert!(
+                Box::pin(create::reserve(&c.state, &thread, task(Uuid::new_v4())))
+                    .await
+                    .is_err()
+            );
+            c.close().await;
+        })
+        .await
+}
+
+#[tokio::test]
+async fn questions_wait_twice_then_terminal_and_capped_message_is_a_notice() {
+    registration::TEST_READY.scope((),async{
+        let c=Box::pin(Case::open()).await;
+        c.step().await;
+        c.settle().await;
+        for n in 3..=4{
+            c.moved(n,"waiting").await;
+            c.step().await;
+            assert!(report_only(&c.current().await));
+            assert!(c.driver.reports.lock().unwrap().last().unwrap().contains("Which option?"));
+            c.settle().await;
+        }
+        c.moved(5,"waiting").await;
+        assert!(c.row().await.pending.is_empty());
+        c.guidance(6).await;
+        c.step().await;
+        c.settle().await;
+        c.step().await;
+        c.moved(7,"completed").await;
+        c.step().await;
+        assert!(c.current().await.active_turn.is_none());
+        assert!(c.row().await.terminal);
+        assert_eq!(c.driver.starts.load(SeqCst),3);
+        assert_eq!(c.state.db.collection::<Document>(assistant_message::COLLECTION_NAME).count_documents(
+            doc!{"conversation_id":&c.initial.id,"text":{"$regex":"Verified result"},"role":"event"}).await.unwrap(),1);
+        c.close().await;
+    }).await
+}
+
+#[tokio::test]
+async fn wrong_recipient_and_withdrawal_never_admit() {
+    registration::TEST_READY.scope((),async{
+        let c=Box::pin(Case::open()).await;
+        c.step().await;
+        c.settle().await;
+        push(&c.state,2,"guidance.sent",json!({"id":id("gdn"),"work_item_id":id("wrk"),
+            "to":format!("agt_{:026}",2),"state":"pending","creator_ref":c.row().await.creator_ref})).await;
+        assert!(c.row().await.pending.is_empty());
+        c.moved(3,"waiting").await;
+        c.moved(4,"completed").await;
+        assert_eq!(c.row().await.pending.len(),1);
+        c.state.db.collection::<Share>(guild_share::COLLECTION_NAME).update_one(doc!{"user_id":&c.initial.user_id},doc!{"$inc":{"generation":1_i64}}).await.unwrap();
+        c.step().await;
+        assert_eq!(c.row().await.reason.as_deref(),Some("access_lost"));
+        assert!(c.current().await.pending_events.is_empty());
+        assert_eq!(c.driver.starts.load(SeqCst),0);
+        c.close().await;
+    }).await
+}
+
+#[test]
+fn report_allows_stateless_generation_but_removes_tools_and_forbids_effects() {
+    use crate::services::assistant_guest_model_setup::restrict_generation;
+    let original = json!({"model":"example","store":false,"input":"quoted","max_output_tokens":512,
+        "tools":[{"type":"function","name":"example","parameters":{"type":"object"}}]});
+    let callback = |path: &str, data: &Value| {
+        restrict_generation(true, true, "POST", path, data.to_string().into())
+    };
+    let projected: Value =
+        serde_json::from_slice(&callback("v1/responses", &original).unwrap()).unwrap();
+    assert_eq!(projected["tools"], json!([]));
+    assert_eq!(projected["tool_choice"], "none");
+    assert_eq!(projected["max_output_tokens"], 512);
+    assert!(callback("v1/files", &original).is_err());
+    assert!(
+        callback(
+            "v1/responses",
+            &json!({"model":"example","input":"quoted","store":true})
+        )
+        .is_err()
+    );
+    assert!(
+        restrict_generation(
+            true,
+            false,
+            "POST",
+            "v1/responses",
+            original.to_string().into()
+        )
+        .is_err()
+    );
+}
+
+#[tokio::test]
+async fn changed_private_topic_or_channel_generation_closes_the_route() {
+    use crate::models::nyxbot_channel as channel;
+    let db = crate::test_utils::connect_transaction_test_database("workspace_private").await;
+    let origin: assistant_conversation::ChannelOrigin =
+        bson::from_document(doc! {"nyxbot_channel_id":"bot",
+        "platform":"private","partition":"partition","native_event_id":"reply","thread":null})
+        .unwrap();
+    let channels = db.collection::<Document>(channel::COLLECTION_NAME);
+    let threads = db.collection::<Document>(channel::THREADS_COLLECTION_NAME);
+    channels
+        .insert_one(
+            doc! {"_id":"bot","status":"active","user_id":"owner","platform":"private",
+            "binding_id":"generation","follow_binding_generation":1_i64},
+        )
+        .await
+        .unwrap();
+    threads.insert_one(doc!{"_id":"route","channel_id":"bot","user_id":"owner","partition":"partition",
+        "kind":"private","owner_chat":true,"platform_chat_id":"chat","platform_thread_id":"one"}).await.unwrap();
+    let initial = access::destination(&db, "owner", &origin).await.unwrap();
+    assert!(access::destination(&db, "other", &origin).await.is_err());
+    threads
+        .update_one(doc! {}, doc! {"$set":{"platform_thread_id":"two"}})
+        .await
+        .unwrap();
+    let next = access::destination(&db, "owner", &origin).await.unwrap();
+    assert_ne!(initial.binding_hash, next.binding_hash);
+    channels
+        .update_one(doc! {}, doc! {"$inc":{"follow_binding_generation":1_i64}})
+        .await
+        .unwrap();
+    assert_ne!(
+        next.binding_hash,
+        access::destination(&db, "owner", &origin)
+            .await
+            .unwrap()
+            .binding_hash
+    );
+    threads
+        .update_one(doc! {}, doc! {"$set":{"owner_chat":false}})
+        .await
+        .unwrap();
+    assert!(access::destination(&db, "owner", &origin).await.is_err());
+    db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn lost_delivery_settles_once_and_never_replays_as_another_turn() {
+    registration::TEST_READY
+        .scope((), async {
+            let c = Box::pin(Case::open()).await;
+            c.step().await;
+            c.settle().await;
+            c.moved(3, "failed").await;
+            c.step().await;
+            let thread = c.current().await;
+            let turn = thread.active_turn.as_ref().unwrap();
+            assert!(report_only(&thread));
+            let auth = crate::services::assistant_acknowledgement_service::chat_for_conversation(
+                &c.state.db,
+                &thread,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert!(auth.workspace_report());
+            let fence = auth.turn_fence();
+            let gate = |route| {
+                crate::services::assistant_acknowledgement_service::enforce_turn_gate(
+                    &c.state.db,
+                    &fence,
+                    &thread.user_id,
+                    Some(&thread.credential_api_key_id),
+                    None,
+                    None,
+                    None,
+                    route,
+                )
+            };
+            gate("proxy.uuid").await.unwrap();
+            assert!(gate("mcp").await.is_err());
+            assert!(worker::confirmation(&c.state.db, &auth).await.is_err());
+            c.state
+                .db
+                .collection::<Document>(assistant_conversation::COLLECTION_NAME)
+                .update_one(
+                    doc! {"_id":&thread.id},
+                    doc! {"$set":{"active_turn.heartbeat_at":DateTime::from_millis(1)}},
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                Box::pin(chat::sweep_orphaned_turns(&c.state.db))
+                    .await
+                    .unwrap(),
+                1
+            );
+            assert_eq!(
+                Box::pin(chat::sweep_orphaned_turns(&c.state.db))
+                    .await
+                    .unwrap(),
+                0
+            );
+            assert!(c.row().await.terminal);
+            let count = c
+                .state
+                .db
+                .collection::<Document>(assistant_message::COLLECTION_NAME)
+                .count_documents(doc! {"turn_id":&turn.turn_id,"role":"assistant"})
+                .await
+                .unwrap();
+            assert_eq!(count, 1);
+            c.moved(4, "failed").await;
+            c.step().await;
+            assert_eq!(c.driver.starts.load(SeqCst), 1);
+            c.close().await;
+        })
+        .await
+}
+
+#[tokio::test]
+async fn takeover_and_changed_credential_cannot_consume_the_old_reference() {
+    registration::TEST_READY
+        .scope((), async {
+            let c = Box::pin(Case::open()).await;
+            let db = &c.state.db;
+            c.step().await;
+            c.settle().await;
+            c.moved(3, "completed").await;
+            let old = acquire(db, &c.row().await.runtime_id)
+                .await
+                .unwrap()
+                .unwrap();
+            links(db)
+                .update_one(
+                    doc! {"_id":&old.id},
+                    doc! {"$set":{"lease_until":null,"due_at":DateTime::now()}},
+                )
+                .await
+                .unwrap();
+            let next = acquire(db, &old.runtime_id).await.unwrap().unwrap();
+            assert_ne!(next.epoch, old.epoch);
+            Box::pin(drive(&c.state, db, old, &c.driver)).await;
+            assert!(c.current().await.pending_events.is_empty());
+            db.collection::<Document>(assistant_conversation::COLLECTION_NAME)
+                .update_one(
+                    doc! {"_id":&c.initial.id},
+                    doc! {"$set":{"credential_api_key_id":Uuid::new_v4().to_string()}},
+                )
+                .await
+                .unwrap();
+            Box::pin(drive(&c.state, db, next, &c.driver)).await;
+            assert_eq!(c.row().await.reason.as_deref(), Some("access_lost"));
+            assert_eq!(c.driver.starts.load(SeqCst), 0);
+            c.close().await;
+        })
+        .await
+}
+
+#[tokio::test]
+async fn requester_readiness_is_separate_from_assigned_work() {
+    use crate::services::security_readiness_service as readiness;
+    let db = crate::test_utils::connect_transaction_test_database("workspace_readiness").await;
+    readiness::ready_test_replica(&db).await;
+    let old = readiness::overlapping_test_replica(&db).await;
+    ready(&db).await.unwrap();
+    readiness::remove_test_replica_capability(&db, &old, super::super::REQUESTER_READINESS).await;
+    readiness::require_serving(&db, super::super::READINESS)
+        .await
+        .unwrap();
+    assert!(ready(&db).await.is_err());
+    readiness::stop_test_replica(&db).await;
+    db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn full_event_queue_defers_and_preserves_unrelated_input() {
+    registration::TEST_READY
+        .scope((), async {
+            let c = Box::pin(Case::open()).await;
+            c.step().await;
+            c.settle().await;
+            let db = &c.state.db;
+            let events = (0..20)
+                .map(|_| team::event("message", "Ordinary input".into(), None))
+                .collect::<Vec<_>>();
+            chat::push_events(db, &c.initial.user_id, &c.initial.id, events.clone())
+                .await
+                .unwrap();
+            c.moved(3, "completed").await;
+            c.step().await;
+            assert!(!c.row().await.pending[0].queued);
+            assert_eq!(c.current().await.pending_events.len(), 20);
+            db.collection::<Document>(assistant_conversation::COLLECTION_NAME)
+                .update_one(
+                    doc! {"_id":&c.initial.id},
+                    doc! {"$pop":{"pending_events":1}},
+                )
+                .await
+                .unwrap();
+            c.due().await;
+            c.step().await;
+            let active = c.current().await;
+            assert!(report_only(&active));
+            assert_eq!(active.pending_events.len(), 19);
+            assert_eq!(active.pending_events[0].id, events[0].id);
+            assert_eq!(active.active_turn.as_ref().unwrap().events.len(), 1);
+            c.close().await;
+        })
+        .await
+}
+
+#[tokio::test]
+async fn directed_message_during_wait_uses_its_response_and_terminal_remains_due() {
+    registration::TEST_READY
+        .scope((), async {
+            let c = Box::pin(Case::open()).await;
+            c.step().await;
+            c.settle().await;
+            c.moved(3, "waiting").await;
+            c.step().await;
+            let active = c.current().await;
+            response(&c.state.db, &active).await;
+            c.guidance(4).await;
+            c.step().await;
+            assert_eq!(c.driver.steers.load(SeqCst), 1);
+            c.step().await;
+            assert_eq!(c.remote.taken.load(SeqCst), 1);
+            c.moved(5, "completed").await;
+            c.settle().await;
+            c.step().await;
+            assert_eq!(c.driver.starts.load(SeqCst), 2);
+            assert!(c.driver.reports.lock().unwrap()[1].contains("Verified result"));
+            c.close().await;
+        })
+        .await
+}
+
+#[tokio::test]
+async fn wrong_early_item_cannot_shadow_the_bound_terminal_result() {
+    registration::TEST_READY
+        .scope((), async {
+            let c = Box::pin(Case::open()).await;
+            let mut wrong = work();
+            wrong["id"] = json!(format!("wrk_{:026}", 2));
+            wrong["creator_ref"] = json!(c.row().await.creator_ref);
+            wrong["status"] = json!("failed");
+            wrong["revision"] = json!(33);
+            push(
+                &c.state,
+                2,
+                "work_item.moved",
+                json!({"work_item":wrong,"from":"working","cause":"permanent_failure"}),
+            )
+            .await;
+            c.moved(3, "completed").await;
+            c.step().await;
+            assert_eq!(c.row().await.pending.len(), 1);
+            c.settle().await;
+            c.remote.returned.lock().unwrap().as_mut().unwrap()["revision"] = json!(4);
+            c.step().await;
+            assert_eq!(c.driver.starts.load(SeqCst), 1);
+            assert!(c.driver.reports.lock().unwrap()[0].contains("Verified result"));
+            c.close().await;
+        })
+        .await
+}
+
+#[tokio::test]
+async fn stop_suppresses_the_return_and_deletion_forgets_the_route() {
+    registration::TEST_READY
+        .scope((), async {
+            let c = Box::pin(Case::open()).await;
+            c.step().await;
+            c.settle().await;
+            c.moved(3, "waiting").await;
+            c.step().await;
+            let active = c.current().await;
+            let turn = active.active_turn.as_ref().unwrap();
+            let db = &c.state.db;
+            chat::request_stop_row_target(db, &active)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(
+                Box::pin(chat::force_stop(
+                    db,
+                    &active.user_id,
+                    &active.id,
+                    &turn.turn_id
+                ))
+                .await
+                .unwrap()
+            );
+            assert_eq!(c.row().await.reason.as_deref(), Some("stopped"));
+            c.moved(4, "completed").await;
+            assert!(c.row().await.pending.is_empty());
+            Box::pin(chat::delete(db, &active.user_id, &active.id))
+                .await
+                .unwrap();
+            assert_eq!(
+                links(db)
+                    .count_documents(doc! {"_id":&c.link})
+                    .await
+                    .unwrap(),
+                0
+            );
+            assert!(c.remote.created.lock().unwrap().len() == 1);
+            c.close().await;
+        })
+        .await
+}
+
+#[tokio::test]
+async fn unrelated_active_turn_and_changed_remote_identity_cannot_receive() {
+    registration::TEST_READY
+        .scope((), async {
+            let c = Box::pin(Case::open()).await;
+            c.step().await;
+            c.settle().await;
+            let mut start = crate::handlers::assistant_team::event_turn(&c.initial.id);
+            start.origin = TurnOrigin::User;
+            start.text = "Another topic".into();
+            let other = Box::pin(chat::begin_turn(
+                &c.state.db,
+                &c.initial.user_id,
+                start,
+                &c.state.encryption_keys,
+            ))
+            .await
+            .unwrap();
+            response(&c.state.db, &other).await;
+            c.guidance(3).await;
+            c.step().await;
+            assert_eq!(c.driver.steers.load(SeqCst), 0);
+            assert_eq!(c.remote.reads.load(SeqCst), 0);
+            c.settle().await;
+            *c.remote.agent.lock().unwrap() = Uuid::new_v4().to_string();
+            c.due().await;
+            c.step().await;
+            assert_eq!(c.row().await.reason.as_deref(), Some("access_lost"));
+            assert_eq!(c.remote.reads.load(SeqCst), 0);
+            assert_eq!(c.driver.starts.load(SeqCst), 0);
+            c.close().await;
+        })
+        .await
+}

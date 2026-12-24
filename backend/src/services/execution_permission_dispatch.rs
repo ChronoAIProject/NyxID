@@ -750,7 +750,7 @@ fn stream_effect_digest(mut fields: serde_json::Value, body: &[u8]) -> String {
 
     fields["body"] = serde_json::Value::Null;
     let fields = super::mcp_service::canonical_json(fields);
-    let mut hash = Sha256::new();
+    let mut hash = digest_io::IoWrapper(Sha256::new());
     let mut writer = std::io::BufWriter::new(&mut hash);
     let mut serializer = serde_json::Serializer::new(&mut writer);
     let mut map = serializer
@@ -767,7 +767,7 @@ fn stream_effect_digest(mut fields: serde_json::Value, body: &[u8]) -> String {
     map.end().expect("hash writes cannot fail");
     writer.flush().expect("hash writes cannot fail");
     drop(writer);
-    format!("sha256:{}", hex::encode(hash.finalize()))
+    format!("sha256:{}", hex::encode(hash.0.finalize()))
 }
 
 fn target_digest(target: &proxy_service::ProxyTarget) -> String {

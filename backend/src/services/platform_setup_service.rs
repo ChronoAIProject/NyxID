@@ -1595,6 +1595,7 @@ pub(crate) fn native_scope(
     profile: &str,
     sender: &str,
 ) -> AppResult<String> {
+    use crate::crypto::hmac_keys::HmacKeyInit;
     use hmac::{Hmac, Mac};
     let mut mac = Hmac::<Sha256>::new_from_slice(state.auth_device_hmac_key.as_slice())
         .map_err(|_| invalid("Draft admission unavailable"))?;

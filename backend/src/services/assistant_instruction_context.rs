@@ -156,7 +156,7 @@ impl Prepared {
     pub fn fresh_session(&mut self) {
         self.binding.session_id.clear();
         self.binding.session_input_chars = None;
-        self.binding.marker = Some(hex::encode(rand::random::<[u8; 32]>()));
+        self.binding.marker = Some(crate::crypto::token::generate_random_token());
     }
 
     pub fn instructions(&self) -> String {

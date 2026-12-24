@@ -653,6 +653,11 @@ export function GroupSettingsDialog({
     }
   }
 
+  const submitSettings = form.handleSubmit(save);
+  async function saveSettings() {
+    await submitSettings();
+  }
+
   async function leaveGroup() {
     try {
       await update.mutateAsync({ id: group.id, leave: true });
@@ -692,7 +697,7 @@ export function GroupSettingsDialog({
             <form
               aria-label={translateUi("Group settings")}
               noValidate
-              onSubmit={form.handleSubmit(save)}
+              onSubmit={submitSettings}
             >
               <DialogBody className="space-y-5 pt-4 pb-[18px] md:px-5">
                 {org ? (
@@ -733,9 +738,8 @@ export function GroupSettingsDialog({
                     title={translateUi("Unavailable agents")}
                     footer={translateUi("Unavailable agents will be removed on the next save.")}
                   >
-                    <ChangeReview entries={[{ label: "group settings", dirty: true, changes, save: form.handleSubmit(save), discard: () => {} }]} disabled={busy || !members.length} save={async () => {
-                      let saved = false;
-                      await form.handleSubmit(async (values) => { saved = await save(values); })();
+                    <ChangeReview entries={[{ label: "group settings", dirty: true, changes, save: saveSettings, discard: () => {} }]} disabled={busy || !members.length} save={async () => {
+                      const saved = await submitSettings();
                       return saved ? ["group settings"] : [];
                     }}>{(review) => <GroupedRow asChild interactive>
                       <button
@@ -786,7 +790,7 @@ export function GroupSettingsDialog({
                 dirty={form.formState.isDirty}
                 pending={busy}
                 disabled={!canManage || !form.formState.isValid}
-                save={form.handleSubmit(save)}
+                save={saveSettings}
                 discard={() => {
                   form.reset();
                   setError(undefined);

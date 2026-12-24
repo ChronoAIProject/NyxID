@@ -103,14 +103,14 @@ jobs:
           --profile ci --message-format json > test-inventory.json
       - name: Record build runner OS identity
         run: python3 .github/scripts/coverage_identity.py --record build-identity.json
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ inputs.coverage && 'backend-coverage-build' || 'backend-test-build' }}-archive
           path: backend-tests.tar.zst
           compression-level: 0
           if-no-files-found: error
           retention-days: 1
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ inputs.coverage && 'backend-coverage-build' || 'backend-test-build' }}-inventory
           path: |
@@ -121,7 +121,7 @@ jobs:
       - name: Upload build resource samples
         if: always()
         continue-on-error: true
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ inputs.coverage && 'resources-coverage-backend-build' || 'resources-backend-test-build' }}
           path: ${{ runner.temp }}/nyxid-ci-resources
@@ -148,7 +148,7 @@ jobs:
       - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2
         with:
           tool: cargo-nextest@0.9.146
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: backend-test-build-archive
       - name: Start transaction-capable MongoDB
@@ -166,7 +166,7 @@ jobs:
       - name: Upload resource samples
         if: always()
         continue-on-error: true
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: resources-backend-billing-smoke
           path: ${{ runner.temp }}/nyxid-ci-resources
@@ -196,7 +196,7 @@ jobs:
       - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2
         with:
           tool: ${{ inputs.coverage && 'cargo-llvm-cov@0.9.4,cargo-nextest@0.9.146' || 'cargo-nextest@0.9.146' }}
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: ${{ inputs.coverage && 'backend-coverage-build' || 'backend-test-build' }}-archive
       - name: Discard reports from earlier executions
@@ -249,6 +249,7 @@ jobs:
             echo 'No junit.xml: preserve the earlier setup or execution failure.'
             exit 0
           fi
+          echo '${{ matrix.shard }}' > shard-evidence/shard-number
           cp target/nextest/ci/junit.xml shard-evidence/junit.xml
           if [ '${{ inputs.coverage }}' = 'true' ]; then
             python3 .github/scripts/coverage_identity.py --record shard-evidence/identity.json
@@ -256,7 +257,7 @@ jobs:
           fi
       - name: Upload shard evidence
         if: always() && hashFiles('shard-evidence/junit.xml') != ''
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ inputs.coverage && 'backend-coverage' || 'backend-test' }}-shard-${{ matrix.shard }}
           path: shard-evidence/
@@ -265,7 +266,7 @@ jobs:
       - name: Upload test resource samples
         if: always()
         continue-on-error: true
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: resources-${{ inputs.coverage && 'coverage-backend' || 'backend-test' }}-shard-${{ matrix.shard }}
           path: ${{ runner.temp }}/nyxid-ci-resources
@@ -280,17 +281,17 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: ${{ inputs.coverage && 'backend-coverage-build' || 'backend-test-build' }}-inventory
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         if: inputs.coverage
         with:
           name: backend-coverage-build-archive
       # Never merge-multiple here: LLVM's pooled filenames repeat per runner.
-      # Preserve missing-evidence failures until the execution-result check and
-      # inventory verifier can report the failed shard or missing directory.
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+      # Report available diagnostics before enforcing download and execution results.
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        id: shard-download
         continue-on-error: true
         with:
           pattern: ${{ inputs.coverage && 'backend-coverage' || 'backend-test' }}-shard-*
@@ -302,6 +303,15 @@ jobs:
         run: |
           mkdir -p results
           shopt -s nullglob
+          # A single pattern match extracts directly into results, even with
+          # merge-multiple disabled. Keep its diagnostics under the correct shard.
+          if [[ -f results/shard-number ]]; then
+            shard=$(<results/shard-number)
+            [[ "$shard" =~ ^[1-9][0-9]*$ && "$shard" -le "$SHARD_COUNT" ]] || exit 1
+            files=(results/*)
+            mkdir "results/shard-$shard"
+            mv -- "${files[@]}" "results/shard-$shard/"
+          fi
           for dir in results/"$PREFIX"-shard-*; do
             mv -- "$dir" "results/${dir#results/"$PREFIX"-}"
           done
@@ -312,7 +322,7 @@ jobs:
           --count "$SHARD_COUNT" --output backend-test-summary.json
       - name: Upload diagnostic evidence
         if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ inputs.coverage && 'backend-coverage' || 'backend-test' }}-diagnostics
           path: |
@@ -323,7 +333,10 @@ jobs:
       - name: Require every execution job to pass
         env:
           SHARD_RESULT: ${{ needs.run.result }}
-        run: test "$SHARD_RESULT" = success
+          DOWNLOAD_RESULT: ${{ steps.shard-download.outcome }}
+        run: |
+          test "$SHARD_RESULT" = success
+          test "$DOWNLOAD_RESULT" = success
       - name: Require billing smoke to pass
         if: '!inputs.coverage'
         env:
@@ -345,7 +358,7 @@ jobs:
           show: fail
       - name: Upload backend test results
         if: always() && !inputs.coverage
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: test-results-backend
           path: target/nextest/ci/junit.xml
@@ -385,7 +398,7 @@ jobs:
         run: cp coverage-backend.raw.json coverage-backend.base.json
       - name: Publish exact-commit coverage baseline
         if: inputs.coverage && github.event_name != 'pull_request'
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: backend-coverage-baseline
           path: |
@@ -396,7 +409,7 @@ jobs:
       - name: Cache reusable base report
         if: inputs.coverage && github.event_name != 'pull_request' && steps.coverage-identity.outputs.reusable == 'true'
         continue-on-error: true
-        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: coverage-backend.base.json
           key: coverage-backend-base-v2-${{ github.sha }}-${{ steps.coverage-identity.outputs.fingerprint }}
@@ -405,7 +418,7 @@ jobs:
         run: cargo llvm-cov report --nextest-archive-file backend-tests.tar.zst --package nyxid --package nyxid-core --fail-under-lines 73
       - name: Upload coverage artifact
         if: always() && inputs.coverage
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ github.event_name == 'pull_request' && 'backend-coverage-head' || 'coverage-backend' }}
           path: |

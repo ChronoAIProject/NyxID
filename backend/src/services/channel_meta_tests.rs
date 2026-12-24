@@ -1413,6 +1413,7 @@ async fn facebook_page_picker_keeps_siblings_independent_and_records_login_prove
 }
 
 fn provider_request(subject: serde_json::Value, issued: i64) -> String {
+    use crate::crypto::hmac_keys::HmacKeyInit;
     use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
     use hmac::{Hmac, Mac};
     let payload = URL_SAFE_NO_PAD.encode(

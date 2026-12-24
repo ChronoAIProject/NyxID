@@ -91,7 +91,7 @@ pub fn binding(
         "provider": provider.map(|p| (&p.id, p.updated_at, p.is_active, p.requires_gateway_url)),
         "operation": operation.map(|op| (&op.id, op.operation_generation, op.updated_at, &op.path, &op.method, &op.parameters, &op.risk, &op.publication)),
     });
-    format!("{:x}", Sha256::digest(projection.to_string().as_bytes()))
+    hex::encode(Sha256::digest(projection.to_string().as_bytes()))
 }
 
 pub fn view(

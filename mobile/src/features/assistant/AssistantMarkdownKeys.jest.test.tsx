@@ -4,14 +4,6 @@ import { AssistantMarkdownBody } from "./AssistantMarkdownBody";
 
 jest.mock("../../lib/api/connectLinksApi", () => ({ connectLinksApi: {} }));
 
-// The published CommonJS build exposes the same rule as the ESM deep import.
-jest.mock("markdown-it/lib/rules_inline/image.mjs", () => {
-  const MarkdownIt = jest.requireActual("markdown-it");
-  return new MarkdownIt().inline.ruler.__rules__.find(
-    (rule: { name: string }) => rule.name === "image",
-  ).fn;
-});
-
 const mockParsed: string[] = [];
 jest.mock("./assistantMarkdown", () => {
   const actual = jest.requireActual<typeof import("./assistantMarkdown")>("./assistantMarkdown");

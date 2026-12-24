@@ -1,5 +1,6 @@
 //! A retained pin identifies one credential generation. Its authentication covers
 //! the exact producer envelopes while the pin's dependencies survive a rewrap.
+use crate::crypto::hmac_keys::HmacKeyInit;
 use crate::{
     errors::{AppError, AppResult},
     models::channel_bot::{ChannelBot, CredentialContinuity, RetainedCredentialPin},

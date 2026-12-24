@@ -34,7 +34,7 @@ This document details NyxID's security architecture, threat mitigations, and ope
 Server-held credential fields use **AES-256-GCM** (Galois/Counter Mode). Passwords and session tokens use hashes; account/profile metadata is not universally encrypted at the application layer:
 
 - **Key size:** 256 bits (32 bytes); the local KEK comes from `ENCRYPTION_KEY` (64 hex characters), while AWS/GCP KMS providers wrap DEKs through KMS
-- **Nonce:** Random 96-bit (12-byte) nonce generated per encryption operation via `OsRng`
+- **Nonce:** Each encryption uses a fresh 96-bit (12-byte) nonce from the operating system's random number generator.
 - **Authentication:** GCM provides authenticated encryption -- tampering is detected on decryption
 
 ### Ciphertext Formats
@@ -727,7 +727,7 @@ When processing a Telegram callback, the handler verifies that `callback_query.m
 | Entropy        | ~41 bits (36^8 combinations)                       |
 | Expiry         | 5 minutes                                          |
 | Usage          | Single-use (cleared after successful linking)      |
-| Generation     | `rand::thread_rng()` with `gen_range(0..36)`       |
+| Generation     | OS randomness with `random_range(0..36)`           |
 
 ### Idempotency
 

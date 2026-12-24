@@ -201,7 +201,7 @@ pub(crate) fn test_dpop_keypair() -> (jsonwebtoken::EncodingKey, Jwk) {
     use p256::ecdsa::SigningKey;
     use p256::pkcs8::{EncodePrivateKey, LineEnding};
 
-    let signing_key = SigningKey::random(&mut rand::rngs::OsRng);
+    let signing_key = SigningKey::random(&mut p256::elliptic_curve::rand_core::OsRng);
     let private_pem = signing_key
         .to_pkcs8_pem(LineEnding::LF)
         .expect("encode P-256 private key");

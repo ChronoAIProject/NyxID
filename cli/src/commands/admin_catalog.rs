@@ -2496,7 +2496,7 @@ mod tests {
             pkcs8::{EncodePrivateKey, LineEnding},
         };
         use sha2::{Digest, Sha256};
-        let key = SecretKey::random(&mut rand::rngs::OsRng);
+        let key = SecretKey::random(&mut rand_core::OsRng);
         let pem = key.to_pkcs8_pem(LineEnding::LF).unwrap();
         let point = key.public_key().to_encoded_point(false);
         let encode = base64::engine::general_purpose::URL_SAFE_NO_PAD;

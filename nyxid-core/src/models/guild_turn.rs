@@ -1,7 +1,7 @@
 //! Metadata only. Guild inputs refer to an authorized local source for content.
 use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Execution {
     pub run_id: String,
     pub worker_epoch: i64,

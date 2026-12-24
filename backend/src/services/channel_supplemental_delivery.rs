@@ -74,7 +74,7 @@ pub fn reference_binding(ciphertext: &[u8], expires: DateTime<Utc>) -> String {
     hash.update(b"nyxbot-reference-relay-v1\0");
     hash.update(expires.timestamp_millis().to_be_bytes());
     hash.update(ciphertext);
-    format!("{:x}", hash.finalize())
+    hex::encode(hash.finalize())
 }
 
 /// Merge into the same atomic update that installs the reference and its deadline.
@@ -443,7 +443,7 @@ fn destination_hash(
     let mut hash = Sha256::new();
     hash.update(b"nyxbot-supplemental-result-v1\0");
     hash.update(encoded);
-    format!("{:x}", hash.finalize())
+    hex::encode(hash.finalize())
 }
 
 pub(crate) fn saved_destination_key(
@@ -467,7 +467,7 @@ pub(crate) fn saved_key(turn: &str, origin: &ChannelOrigin) -> String {
 pub(crate) fn side_message_key<T: Serialize>(identity: &T, part: usize) -> String {
     let encoded = serde_json::to_vec(&(identity, part)).expect("dispatch identifiers serialize");
     let digest = Sha256::digest(encoded);
-    format!("nyxbot-side-v1:{digest:x}")
+    format!("nyxbot-side-v1:{}", hex::encode(digest))
 }
 
 tokio::task_local! {pub(crate) static SAVED_RELAY_KEY: String;}

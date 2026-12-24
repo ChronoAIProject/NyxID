@@ -1,7 +1,10 @@
-import { bareAutolinkTarget, splitBareAutolinks } from "./autolinkPunctuation";
+import {
+  assistantLinkifier,
+  bareAutolinkTarget,
+  splitBareAutolinks,
+} from "./autolinkPunctuation";
 import { translateApp } from "../../i18n/appTranslation";
-import type MarkdownIt from "markdown-it";
-import imageRule from "markdown-it/lib/rules_inline/image.mjs";
+import type { MarkdownIt } from "markdown-it";
 import footnote from "markdown-it-footnote";
 import { firstPartyFrontendUrls } from "../../lib/env";
 import { assistantLinkTarget } from "./assistantLinkTarget";
@@ -37,6 +40,7 @@ export function safeAssistantLinkUrl(
 
 /** Convert GFM extensions to native tokens, never HTML or remote image loads. */
 export function configureAssistantMarkdown(parser: MarkdownIt): MarkdownIt {
+  parser.linkify = assistantLinkifier();
   parser.validateLink = (url) => safeAssistantLinkUrl(url) !== null;
   parser.use(footnote);
   // Resolve bare URLs after inline Markdown delimiters have been parsed.
@@ -101,6 +105,11 @@ export function configureAssistantMarkdown(parser: MarkdownIt): MarkdownIt {
   parser.inline.ruler.disable("footnote_inline");
   // Parse image labels even when their URL is unsafe. The native renderer
   // literalizes them, matching the web sanitizer, without fetching any bytes.
+  // markdown-it 15 bundles the rules and no longer exports individual modules.
+  const imageRule = parser.inline.ruler.__rules__.find(
+    (rule) => rule.name === "image",
+  )?.fn;
+  if (!imageRule) throw new Error("Missing Markdown image rule");
   parser.inline.ruler.at("image", (state, silent) => {
     const validate = state.md.validateLink;
     state.md.validateLink = () => true;

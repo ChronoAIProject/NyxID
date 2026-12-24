@@ -179,6 +179,7 @@ pub struct AppStateInner {
     pub(crate) jobs: Arc<services::job_health::Jobs>,
     pub crash_reports: Arc<services::crash_report_export::CrashConfig>,
     pub guild: Option<Arc<services::guild::Config>>,
+    pub workspaces: Option<services::assistant_workspaces::Config>,
     pub db: DbHandle,
     pub(crate) pools: db::Monitor,
     pub config: AppConfig,
@@ -1331,6 +1332,7 @@ async fn server_run(cli: Cli) {
     );
     let staging_qr = services::staging_qr::Peer::from_environment(&config)
         .expect("Invalid staging QR configuration");
+    let guild = services::guild::Config::from_env().map(Arc::new);
     let state = AppState(Arc::new(AppStateInner {
         pools,
         jobs,
@@ -1339,7 +1341,8 @@ async fn server_run(cli: Cli) {
         refusal_throttle: Arc::new(mw::refusal_throttle::RefusalThrottle::default()),
         shutdown: services::shutdown::process(),
         crash_reports: crash_reports.clone(),
-        guild: services::guild::Config::from_env().map(Arc::new),
+        workspaces: services::assistant_workspaces::Config::from_env(guild.as_deref()),
+        guild,
         db: db.clone(),
         config: config.clone(),
         jwt_keys,
@@ -1548,7 +1551,7 @@ async fn server_run(cli: Cli) {
     let _orphan_sweep_worker =
         services::personal_erasure_orphan_sweep::jobs::spawn_worker(state.clone());
     let _personal_erasure_worker = services::personal_erasure_service::spawn_worker(state.clone());
-    services::guild::spawn(state.clone());
+    services::guild::spawn(state.clone(), std::sync::Arc::new(handlers::guild::Engine));
     services::telemetry_erasure_service::spawn_worker(state.db.clone(), erasure_clients);
     services::skill_template_catalog_service::spawn_worker(
         services::transaction_service::durable_database(&state.db),
@@ -3194,7 +3197,7 @@ mod tests {
             .await
             .expect("isolated MongoDB required");
         let dir = tempfile::tempdir().unwrap();
-        let private = RsaPrivateKey::new(&mut rand::rngs::OsRng, 2048).unwrap();
+        let private = RsaPrivateKey::new(&mut rsa::rand_core::OsRng, 2048).unwrap();
         let pem = private.to_pkcs8_pem(LineEnding::LF).unwrap();
         let private_path = dir.path().join("legacy-private.pem");
         let public_path = dir.path().join("legacy-public.pem");

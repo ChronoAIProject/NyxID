@@ -2403,6 +2403,7 @@
   "Workspace and browser": "Workspace and browser",
   "Workspace roots: ": "Workspace roots: ",
   "Workspace settings must fit within 1 MiB. Remove unused saved views or panels to save.": "Workspace settings must fit within 1 MiB. Remove unused saved views or panels to save.",
+  "Workspaces": "Workspaces",
   "Write something this agent should remember across chats. Saving adds it to the agent’s memory.": "Write something this agent should remember across chats. Saving adds it to the agent’s memory.",
   "Writes and destructive operations require approval by default; reads and stateless model inference can proceed. ": "Writes and destructive operations require approval by default; reads and stateless model inference can proceed. ",
   "Written by": "Written by",

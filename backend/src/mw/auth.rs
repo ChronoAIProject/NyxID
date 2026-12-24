@@ -198,6 +198,18 @@ impl AuthUser {
         method: &Method,
         path: &str,
     ) -> AppResult<()> {
+        if self
+            .assistant_chat
+            .as_ref()
+            .is_some_and(|chat| chat.workspace_report())
+            && (*method != Method::POST
+                || !path
+                    .strip_prefix("/api/v1")
+                    .unwrap_or(path)
+                    .starts_with("/proxy/"))
+        {
+            return Err(AppError::AssistantTurnRequired);
+        }
         if self.assistant_turn_fence.is_some()
             && path
                 .strip_prefix("/api/v1")
@@ -4385,6 +4397,7 @@ mod tests {
             mfa_enabled: None,
             assistant_turn_fence: Some(Box::new(
                 crate::services::assistant_acknowledgement_service::AssistantTurnFence {
+                    guild: None,
                     channel_adapter_origin: None,
                     invocation_id: None,
                     invocation_controlled: false,
@@ -4473,6 +4486,7 @@ mod tests {
             mfa_enabled: None,
             assistant_turn_fence: Some(Box::new(
                 crate::services::assistant_acknowledgement_service::AssistantTurnFence {
+                    guild: None,
                     channel_adapter_origin: None,
                     invocation_id: None,
                     invocation_controlled: false,
@@ -4655,6 +4669,7 @@ mod tests {
         let mut user = test_auth_user(AuthMethod::ApiKey, "proxy");
         user.assistant_turn_fence = Some(Box::new(
             crate::services::assistant_acknowledgement_service::AssistantTurnFence {
+                guild: None,
                 channel_adapter_origin: None,
                 invocation_id: None,
                 invocation_controlled: false,
@@ -4763,6 +4778,7 @@ mod tests {
     #[test]
     fn conversation_fence_requires_a_live_non_stopped_turn() {
         let base = crate::services::assistant_acknowledgement_service::AssistantTurnFence {
+            guild: None,
             channel_adapter_origin: None,
             invocation_id: None,
             invocation_controlled: false,
@@ -5670,6 +5686,7 @@ mod tests {
             let mut original = test_auth_user(AuthMethod::ApiKey, "proxy");
             original.assistant_turn_fence = Some(Box::new(
                 crate::services::assistant_acknowledgement_service::AssistantTurnFence {
+                    guild: None,
                     channel_adapter_origin: None,
                     invocation_id: None,
                     invocation_controlled: false,

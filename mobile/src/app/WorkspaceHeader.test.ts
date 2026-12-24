@@ -37,6 +37,8 @@ function setup({
 }: Partial<BackProps> & { inSheet?: boolean; column?: boolean } = {}) {
   const slots: unknown[] = [];
   const effects = new Map<number, Effect>();
+  const insertionEffects = new Map<number, Effect>();
+  let pendingInsertions: number[] = [];
   const layoutEffects = new Map<number, Effect>();
   let pendingEffects: number[] = [];
   let pendingLayouts: number[] = [];
@@ -53,7 +55,6 @@ function setup({
   let closePresses = 0;
   let cancelledNavigations = 0;
   let header: ReturnType<typeof workspaceHeaderOptions>;
-  let preventionId = 0;
   const listeners = new Set<BeforeRemove>();
   const hardware = new Set<() => boolean>();
   const guards = new Map<string, boolean>();
@@ -131,6 +132,9 @@ function setup({
         slots[i] = { callback, dependencies };
       return (slots[i] as { callback: T }).callback;
     },
+    useId: () => `prevent-${cursor++}`,
+    useInsertionEffect: (run: Effect["run"], dependencies?: unknown[]) =>
+      effect(insertionEffects, pendingInsertions, run, dependencies),
     useEffect: (run: Effect["run"], dependencies?: unknown[]) =>
       effect(effects, pendingEffects, run, dependencies),
     useLayoutEffect: (run: Effect["run"], dependencies?: unknown[]) =>
@@ -216,12 +220,12 @@ function setup({
     "../theme/ThemeContext": {
       useTheme: () => ({ colors: { textPrimary: "white" } }),
     },
-    "nanoid/non-secure": { nanoid: () => `prevent-${++preventionId}` },
     "./useNavigation": { useNavigation: () => navigation },
     "./useRoute": { useRoute: () => ({ key: "editor-route" }) },
     "./usePreventRemoveContext": {
       usePreventRemoveContext: () => ({
-        setPreventRemove: setPreventRemove,
+        setPreventRemove,
+        notifyPreventRemove: () => {},
       }),
     },
     "use-latest-callback": {
@@ -332,7 +336,12 @@ function setup({
   }
   function flush() {
     let iterations = 0;
-    while (dirty || pendingLayouts.length || pendingEffects.length) {
+    while (
+      dirty ||
+      pendingInsertions.length ||
+      pendingLayouts.length ||
+      pendingEffects.length
+    ) {
       if (++iterations > 30)
         throw new Error("Header removal guard did not settle");
       if (dirty) {
@@ -347,6 +356,9 @@ function setup({
           });
         else module.useWorkspaceBack(props);
       }
+      const insertions = pendingInsertions;
+      pendingInsertions = [];
+      commit(insertionEffects, insertions);
       const layouts = pendingLayouts;
       pendingLayouts = [];
       commit(layoutEffects, layouts);
@@ -423,7 +435,7 @@ function setup({
       if (settle) flush();
     },
     unmount: () => {
-      for (const map of [layoutEffects, effects])
+      for (const map of [insertionEffects, layoutEffects, effects])
         for (const item of map.values()) item.cleanup?.();
     },
   };

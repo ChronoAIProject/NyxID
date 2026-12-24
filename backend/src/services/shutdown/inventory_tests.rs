@@ -437,6 +437,20 @@ const ALLOWLIST: &[(&str, &str, &str, usize, &str)] = &[
         "Subscription (b): dedicated remote observer, durable cursor; existing Reconnect action resumes without executing work.",
     ),
     (
+        "handlers/assistant_workspaces.rs",
+        "events",
+        "sse",
+        1,
+        "Subscription (b). The browser resumes from its last cursor and rereads the snapshot on gaps. The shutdown middleware closes the observer.",
+    ),
+    (
+        "services/assistant_workspaces/stream.rs",
+        "start",
+        "tokio::spawn",
+        1,
+        "The subscription guard spans the upstream observer. Dropping the HTTP body or stopping intake cancels it, including idle reads and renewals. It owns no durable work.",
+    ),
+    (
         "handlers/assistant_direct.rs",
         "attach_in_flight_permit",
         "body_stream",
@@ -763,7 +777,7 @@ const ALLOWLIST: &[(&str, &str, &str, usize, &str)] = &[
         "server_run",
         "services::guild::spawn",
         1,
-        "The shutdown runtime tracks the listener, local checks and registration worker. Drain stops new claims. A bounded in-flight sync settles or leaves its durable lease for recovery.",
+        "The shutdown runtime tracks Guild listeners, registration and work leases. Drain stops new claims, settles or releases held work and preserves durable retries.",
     ),
     (
         "main.rs",
@@ -932,6 +946,13 @@ const ALLOWLIST: &[(&str, &str, &str, usize, &str)] = &[
         "tokio::task::spawn_blocking",
         1,
         "Awaited CPU/parsing/hash work under its request or worker; no independent durable ownership or external effect. Hard deadline bounds runtime teardown.",
+    ),
+    (
+        "services/guild/sync.rs",
+        "spawn",
+        "super::worker::spawn",
+        1,
+        "The shutdown runtime joins both the change listener and the lease dispatcher. The dispatcher stops intake before draining its in-flight workers.",
     ),
     (
         "services/hmac_lifecycle_service.rs",

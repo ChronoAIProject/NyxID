@@ -520,8 +520,10 @@ deferred wake-ups and waiting group members.
 
 ### Durable wake admission and rollout
 
-[Guild receipts](14-guild.md#stored-markers) have their own readiness gate.
+[Workspace receipts](14-guild.md#stored-markers) have their own readiness gate.
 Ordinary wake selection leaves them queued for authorized delivery.
+Each [workspace return](14-guild.md#work-and-return-routing) selects one
+receipt for the creating conversation and uses the ordinary event budget.
 
 An ordinary rolling upgrade needs no additional operator action: no flag,
 migration, roster declaration or manual activation. The existing replica

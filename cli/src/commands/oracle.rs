@@ -14,12 +14,12 @@ use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
 use aes_gcm::aead::{Aead, Payload};
-use aes_gcm::{Aes256Gcm, KeyInit, Nonce};
+use aes_gcm::{Aes256Gcm, KeyInit};
 use anyhow::{Context, Result, bail};
 use base64::Engine;
 use comfy_table::{Table, presets::UTF8_FULL_CONDENSED};
 use hkdf::Hkdf;
-use rand::RngCore;
+use rand_core::RngCore;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
@@ -1934,12 +1934,12 @@ fn encrypt_login_snapshot(plaintext: &[u8], worker_token: &[u8]) -> Result<Vec<u
     }
     let mut salt = [0_u8; 32];
     let mut nonce_bytes = [0_u8; 12];
-    rand::rngs::OsRng.fill_bytes(&mut salt);
-    rand::rngs::OsRng.fill_bytes(&mut nonce_bytes);
+    rand_core::OsRng.fill_bytes(&mut salt);
+    rand_core::OsRng.fill_bytes(&mut nonce_bytes);
     let cipher = snapshot_cipher(&salt, worker_token)?;
     let ciphertext = cipher
         .encrypt(
-            Nonce::from_slice(&nonce_bytes),
+            (&nonce_bytes).into(),
             Payload {
                 msg: plaintext,
                 aad: SESSION_INFO,
@@ -2567,6 +2567,8 @@ fn yes_no(b: bool) -> String {
 }
 
 #[cfg(test)]
+mod known_answers;
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::cli::OutputFormat;
@@ -2821,7 +2823,7 @@ mod tests {
         // though this is only a test vector. A random token still exercises the
         // roundtrip and the wrong-token rejection below.
         let mut token_bytes = [0_u8; 24];
-        rand::rngs::OsRng.fill_bytes(&mut token_bytes);
+        rand_core::OsRng.fill_bytes(&mut token_bytes);
         let token = format!("nyx_owk_{}", hex::encode(token_bytes)).into_bytes();
         let token = token.as_slice();
         let plaintext = br#"{"version":1,"cookies":[],"origins":[]}"#;
@@ -2839,7 +2841,7 @@ mod tests {
         let cipher = snapshot_cipher(&salt, token).expect("derive cipher");
         let restored = cipher
             .decrypt(
-                Nonce::from_slice(&nonce),
+                nonce.as_slice().try_into().unwrap(),
                 Payload {
                     msg: &ciphertext,
                     aad: SESSION_INFO,
@@ -2849,13 +2851,13 @@ mod tests {
         assert_eq!(restored, plaintext);
 
         let mut wrong_bytes = [0_u8; 24];
-        rand::rngs::OsRng.fill_bytes(&mut wrong_bytes);
+        rand_core::OsRng.fill_bytes(&mut wrong_bytes);
         let wrong_token = format!("nyx_owk_{}", hex::encode(wrong_bytes)).into_bytes();
         let wrong = snapshot_cipher(&salt, wrong_token.as_slice()).expect("derive cipher");
         assert!(
             wrong
                 .decrypt(
-                    Nonce::from_slice(&nonce),
+                    nonce.as_slice().try_into().unwrap(),
                     Payload {
                         msg: &ciphertext,
                         aad: SESSION_INFO,
@@ -2882,7 +2884,7 @@ mod tests {
         let cipher = snapshot_cipher(&salt, token.as_bytes()).unwrap();
         let restored = cipher
             .decrypt(
-                Nonce::from_slice(&nonce),
+                nonce.as_slice().try_into().unwrap(),
                 Payload {
                     msg: &ciphertext,
                     aad: SESSION_INFO,

@@ -1173,6 +1173,7 @@ mod tests {
 
     #[tokio::test]
     async fn x_signed_delivery_is_account_bound_deduplicated_and_requires_live_connection() {
+        use crate::crypto::hmac_keys::HmacKeyInit;
         use crate::services::{channel_adapters::x::REQUIRED_SCOPES, platform_credential_service};
         use base64::{Engine, engine::general_purpose::STANDARD};
         use hmac::{Hmac, Mac};
@@ -1418,6 +1419,7 @@ mod tests {
         callback_status: &str,
         reject_receipts: bool,
     ) {
+        use crate::crypto::hmac_keys::HmacKeyInit;
         use hmac::{Hmac, Mac};
         use sha2::{Digest, Sha256};
 
@@ -2205,6 +2207,7 @@ mod tests {
         sender_is_bot: bool,
         nyxbot: NyxbotLink,
     ) {
+        use crate::crypto::hmac_keys::HmacKeyInit;
         use hmac::{Hmac, Mac};
         use sha2::{Digest, Sha256};
 
@@ -2997,6 +3000,7 @@ mod tests {
 #[cfg(test)]
 mod whatsapp_activation_tests {
     use super::*;
+    use crate::crypto::hmac_keys::HmacKeyInit;
     use crate::handlers::credential_record_fixtures::BotSecret;
     use hmac::{Hmac, Mac};
     use serde_json::json;

@@ -116,7 +116,7 @@ use std::sync::Arc;
 
 use aes::Aes256;
 use base64::Engine;
-use cbc::cipher::{BlockDecryptMut, KeyIvInit, block_padding::Pkcs7};
+use cbc::cipher::{BlockModeDecrypt, KeyIvInit, block_padding::Pkcs7};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 
@@ -452,18 +452,19 @@ fn decrypt_event_body(encrypt_key: &str, encrypted_body: &str) -> AppResult<Vec<
             )
         })?;
 
-    if decoded.len() <= 16 {
+    let Some((iv, ciphertext)) = decoded
+        .split_first_chunk::<16>()
+        .filter(|(_, data)| !data.is_empty())
+    else {
         return Err(AppError::ChannelWebhookVerificationFailed(
             "encrypted Lark/Feishu payload is too short".to_string(),
         ));
-    }
+    };
 
-    let iv = &decoded[..16];
-    let ciphertext = &decoded[16..];
     let key = Sha256::digest(encrypt_key.as_bytes());
     let mut buffer = ciphertext.to_vec();
     let plaintext = Aes256CbcDec::new(&key, iv.into())
-        .decrypt_padded_mut::<Pkcs7>(&mut buffer)
+        .decrypt_padded::<Pkcs7>(&mut buffer)
         .map_err(|_| {
             AppError::ChannelWebhookVerificationFailed(
                 "failed to decrypt Lark/Feishu payload".to_string(),
@@ -1501,9 +1502,11 @@ impl PlatformAdapter for LarkFamilyAdapter {
 // ---------------------------------------------------------------------------
 
 #[cfg(test)]
+mod known_answers;
+#[cfg(test)]
 mod tests {
     use super::*;
-    use cbc::cipher::{BlockEncryptMut, block_padding::Pkcs7};
+    use cbc::cipher::{BlockModeEncrypt, block_padding::Pkcs7};
 
     #[tokio::test]
     async fn token_verification_classifies_http_rejections_before_json() {
@@ -1756,7 +1759,7 @@ mod tests {
         let pad_len = block_size - (buffer.len() % block_size);
         buffer.resize(buffer.len() + pad_len, 0);
         let ciphertext = Aes256CbcEnc::new(&key, (&iv).into())
-            .encrypt_padded_mut::<Pkcs7>(&mut buffer, plaintext.len())
+            .encrypt_padded::<Pkcs7>(&mut buffer, plaintext.len())
             .unwrap()
             .to_vec();
 

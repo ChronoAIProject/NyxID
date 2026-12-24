@@ -779,6 +779,11 @@ pub async fn refresh_tokens_for_client(
         .await?
         .ok_or_else(|| Refusal::RefreshNotFound.unauthorized("Refresh token not found"))?;
 
+    super::assistant_workspaces::ordinary_client(&stored.client_id)?;
+    if let RefreshClient::Identified(id, _) = &client_credentials {
+        super::assistant_workspaces::ordinary_client(id)?;
+    }
+
     // A signed-out device is no longer authority, even when its refresh row
     // was batch-revoked. Reject before reuse detection can cascade again.
     let bound_first_party =

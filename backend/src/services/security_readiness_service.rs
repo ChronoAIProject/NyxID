@@ -169,6 +169,9 @@ pub const CAPABILITIES: &[&str] = &[
     super::device_code_service::USER_CODE_READINESS,
     super::billing::schedules::recipients::READINESS,
     super::assistant_wake_service::READINESS,
+    super::guild::READINESS,
+    super::guild::REQUESTER_READINESS,
+    super::guild::RECOVERY_READINESS,
     TURN_HANDOFF,
     TEAM_HANDOFF,
     CHAT_HANDOFF,
@@ -1068,7 +1071,6 @@ pub async fn require_flag_enable(db: &Database, key: &str) -> AppResult<()> {
     } else if key == super::feature_flag_service::TURN_HANDOFF_FLAG_KEY {
         &[TURN_HANDOFF][..]
     } else if key == super::feature_flag_service::ASSISTANT_GUILD_FLAG_KEY {
-        // Reader-only generations deliberately omit this from CAPABILITIES.
         &[super::guild::READINESS][..]
     } else if known_capability(key) {
         &individual[..]

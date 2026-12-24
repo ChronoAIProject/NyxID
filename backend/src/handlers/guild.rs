@@ -1,4 +1,6 @@
 use std::net::SocketAddr;
+mod engine;
+pub(crate) use engine::Engine;
 
 use axum::{
     Extension, Json,
@@ -106,7 +108,7 @@ async fn admit(
     {
         return Err(StatusCode::UNSUPPORTED_MEDIA_TYPE);
     }
-    let bytes = super::body_limit::read_body(body, MAX_PUSH_BYTES, "Guild events")
+    let bytes = super::body_limit::read_body(body, MAX_PUSH_BYTES, "Workspace events")
         .await
         .map_err(|error| match error {
             AppError::RequestBodyTooLarge { .. } => StatusCode::PAYLOAD_TOO_LARGE,

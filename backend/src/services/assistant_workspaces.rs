@@ -1,0 +1,287 @@
+//! First-party Workspaces authority. No OAuth grant, credential store or worker identity.
+use std::time::Duration;
+
+use bson::doc;
+use chrono::Utc;
+use jsonwebtoken::{Algorithm, Header, Validation};
+use reqwest::header::HeaderValue;
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+use zeroize::Zeroizing;
+
+use super::{
+    feature_flag_service, oauth_token_authority_service::AuthorityReads, session_authority,
+};
+use crate::{
+    AppState,
+    errors::{AppError, AppResult},
+    models::{oauth_client::OauthClient, session, user},
+    mw::auth::{AuthUser, require_first_party_human},
+};
+
+const PREFIX: &str = "nyxid-workspaces-";
+pub(crate) const TOKEN_TYPE: &str = "nyxid-workspaces+jwt";
+const PURPOSE: &str = "assistant_workspaces";
+const LIFETIME: i64 = 300;
+
+pub fn reserved(id: &str) -> bool {
+    id.starts_with(PREFIX)
+}
+
+pub fn ordinary_client(id: &str) -> AppResult<()> {
+    if reserved(id) {
+        return Err(AppError::AuthenticationFailed(
+            "Invalid client credentials".into(),
+        ));
+    }
+    Ok(())
+}
+
+#[derive(Clone)]
+pub struct Config {
+    base: String,
+    client_id: String,
+    introspector: String,
+    http: reqwest::Client,
+}
+
+impl Config {
+    pub fn from_env(worker: Option<&super::guild::Config>) -> Option<Self> {
+        Self::new(
+            worker?.url.as_str(),
+            std::env::var("GUILD_WORKSPACES_CLIENT_ID").ok()?,
+            std::env::var("GUILD_INTROSPECTION_CLIENT_ID").ok()?,
+        )
+    }
+
+    fn new(base: &str, client_id: String, introspector: String) -> Option<Self> {
+        let valid = |id: &str| {
+            !id.is_empty()
+                && id
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || b"_-".contains(&c))
+        };
+        let suffix = client_id.strip_prefix(PREFIX)?;
+        if !valid(suffix) || suffix.len() > 64 || !valid(&introspector) || reserved(&introspector) {
+            return None;
+        }
+        Some(Self {
+            base: base.trim_end_matches('/').to_owned(),
+            client_id,
+            introspector,
+            http: reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .no_proxy()
+                .connect_timeout(Duration::from_secs(3))
+                .read_timeout(Duration::from_secs(45))
+                .build()
+                .ok()?,
+        })
+    }
+}
+
+// Deliberately lacks scope. Even an older ordinary Claims reader fails closed.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Claims {
+    iss: String,
+    aud: String,
+    pub sub: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    name: Option<String>,
+    sid: Uuid,
+    pub client_id: String,
+    pub iat: i64,
+    pub exp: i64,
+    jti: Uuid,
+    pub token_type: String,
+    purpose: String,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Person {
+    user: Uuid,
+    sid: Uuid,
+}
+
+fn refused() -> AppError {
+    AppError::Forbidden("Workspaces access requires a live personal session".into())
+}
+
+struct DisplayName(Option<String>);
+
+impl Person {
+    pub(crate) fn authenticated(auth: &AuthUser) -> AppResult<Self> {
+        require_first_party_human(auth)?;
+        Ok(Self {
+            user: auth.user_id,
+            sid: auth.session_id.ok_or_else(refused)?,
+        })
+    }
+
+    // Only check drain at the start of an operation. Already admitted
+    // directory batches must still be able to revalidate the session.
+    async fn admit(self, state: &AppState) -> AppResult<()> {
+        if state.shutdown.is_draining() {
+            // Preserve a real denial even when this replica is draining.
+            self.check(state).await?;
+            return Err(AppError::OAuthAuthorityUnavailable);
+        }
+        Ok(())
+    }
+
+    async fn live(self, state: &AppState) -> AppResult<Option<DisplayName>> {
+        if state.workspaces.is_none() {
+            return Ok(None);
+        }
+        let id = self.user.to_string();
+        let mut reads = AuthorityReads::new(&state.db);
+        let person = reads
+            .read::<user::User>(
+                user::COLLECTION_NAME,
+                doc! {"_id": &id, "is_active": true, "platform_personal_deleting": {"$ne": true}},
+            )
+            .await?;
+        let Some(person) = person.filter(|p| p.user_type.is_person()) else {
+            return Ok(None);
+        };
+        let live = reads
+            .read::<session::Session>(
+                session::COLLECTION_NAME,
+                session_authority::authenticated(doc! {
+                    "_id": self.sid.to_string(), "user_id": &id, "revoked": false,
+                    "expires_at": {"$gt": bson::DateTime::now()},
+                }),
+            )
+            .await?;
+        if !live.is_some_and(|s| {
+            s.expires_at > Utc::now()
+                && (!person.mfa_enabled || session_authority::satisfies_mfa(&s))
+        }) {
+            return Ok(None);
+        }
+        if !feature_flag_service::personal_flag_enabled(
+            &state.db,
+            &id,
+            feature_flag_service::WORKSPACES_FLAG_KEY,
+        )
+        .await?
+        {
+            return Ok(None);
+        }
+        Ok(Some(DisplayName(
+            person.display_name.filter(|name| !name.trim().is_empty()),
+        )))
+    }
+
+    async fn check(self, state: &AppState) -> AppResult<DisplayName> {
+        tokio::time::timeout(Duration::from_secs(5), self.live(state))
+            .await
+            .map_err(|_| AppError::OAuthAuthorityUnavailable)??
+            .ok_or_else(refused)
+    }
+
+    async fn mint(self, state: &AppState) -> AppResult<Zeroizing<String>> {
+        let DisplayName(name) = self.check(state).await?;
+        let config = state.workspaces.as_ref().ok_or_else(refused)?;
+        let iat = Utc::now().timestamp();
+        let claims = Claims {
+            iss: state.config.jwt_issuer.clone(),
+            aud: state.config.jwt_audience().to_owned(),
+            sub: self.user.to_string(),
+            name,
+            sid: self.sid,
+            client_id: config.client_id.clone(),
+            iat,
+            exp: iat + LIFETIME,
+            jti: Uuid::new_v4(),
+            token_type: "access".into(),
+            purpose: PURPOSE.into(),
+        };
+        let mut header = Header::new(Algorithm::RS256);
+        header.kid = Some(state.jwt_keys.kid.clone());
+        header.typ = Some(TOKEN_TYPE.into());
+        jsonwebtoken::encode(&header, &claims, &state.jwt_keys.encoding)
+            .map(Zeroizing::new)
+            .map_err(|_| AppError::OAuthAuthorityUnavailable)
+    }
+
+    async fn bearer(self, state: &AppState) -> AppResult<HeaderValue> {
+        secret_header(self.mint(state).await?)
+    }
+}
+
+fn secret_header(token: Zeroizing<String>) -> AppResult<HeaderValue> {
+    // Header clones share one allocation, cleared when the transport drops it.
+    struct Secret(Zeroizing<Vec<u8>>);
+    impl AsRef<[u8]> for Secret {
+        fn as_ref(&self) -> &[u8] {
+            self.0.as_slice()
+        }
+    }
+    let mut buf = Zeroizing::new(Vec::with_capacity(7 + token.len()));
+    buf.extend_from_slice(b"Bearer ");
+    buf.extend_from_slice(token.as_bytes());
+    let mut header = HeaderValue::from_maybe_shared(bytes::Bytes::from_owner(Secret(buf)))
+        .map_err(|_| AppError::OAuthAuthorityUnavailable)?;
+    header.set_sensitive(true);
+    Ok(header)
+}
+
+pub(crate) fn is_profile(token: &str) -> bool {
+    jsonwebtoken::decode_header(token).is_ok_and(|h| h.typ.as_deref() == Some(TOKEN_TYPE))
+}
+
+pub(crate) async fn introspect(
+    state: &AppState,
+    caller: &OauthClient,
+    token: &str,
+) -> AppResult<Option<Claims>> {
+    let Some(config) = &state.workspaces else {
+        return Ok(None);
+    };
+    if caller.id != config.introspector || caller.client_type != "confidential" || !caller.is_active
+    {
+        return Ok(None);
+    }
+    let Ok(key) = state.jwt_keys.decoding_key(token) else {
+        return Ok(None);
+    };
+    let mut policy = Validation::new(Algorithm::RS256);
+    policy.set_issuer(&[&state.config.jwt_issuer]);
+    policy.set_audience(&[state.config.jwt_audience()]);
+    policy.leeway = 0;
+    let Ok(data) = jsonwebtoken::decode::<Claims>(token, key, &policy) else {
+        return Ok(None);
+    };
+    let c = data.claims;
+    let Ok(user) = Uuid::parse_str(&c.sub) else {
+        return Ok(None);
+    };
+    let now = Utc::now().timestamp();
+    if data.header.typ.as_deref() != Some(TOKEN_TYPE)
+        || c.client_id != config.client_id
+        || c.token_type != "access"
+        || c.purpose != PURPOSE
+        || c.iat > now
+        || c.exp <= now
+        || c.exp.saturating_sub(c.iat) > LIFETIME
+    {
+        return Ok(None);
+    }
+    let person = Person { user, sid: c.sid };
+    let draining = state.shutdown.is_draining();
+    match person.check(state).await {
+        Ok(_) if c.exp <= Utc::now().timestamp() => Ok(None),
+        Ok(_) if draining => Err(AppError::OAuthAuthorityUnavailable),
+        Ok(_) => Ok(Some(c)),
+        Err(AppError::Forbidden(_)) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+pub(crate) mod operations;
+pub(crate) mod stream;
+
+#[cfg(test)]
+mod tests;

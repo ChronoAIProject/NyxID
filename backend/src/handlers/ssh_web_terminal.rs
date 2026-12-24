@@ -767,7 +767,7 @@ pub(crate) async fn generate_ephemeral_credentials(
     principal: &str,
     permit_pty: bool,
 ) -> AppResult<EphemeralSshCredentials> {
-    let mut rng = rand::rngs::OsRng;
+    let mut rng = ssh_key::rand_core::OsRng;
     let ephemeral_key = ssh_key::PrivateKey::random(&mut rng, ssh_key::Algorithm::Ed25519)
         .map_err(|e| AppError::Internal(format!("Failed to generate ephemeral key: {e}")))?;
 

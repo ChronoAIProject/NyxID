@@ -3493,6 +3493,7 @@ mod tests {
         auth.scope = "proxy".into();
         auth.api_key_id = Some(uuid::Uuid::new_v4().to_string());
         auth.assistant_turn_fence = Some(Box::new(AssistantTurnFence {
+            guild: None,
             channel_adapter_origin: None,
             invocation_id: None,
             invocation_controlled: true,

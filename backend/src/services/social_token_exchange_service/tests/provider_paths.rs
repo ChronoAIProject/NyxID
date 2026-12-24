@@ -14,7 +14,10 @@ async fn provider_fixture() -> (reqwest::Client, Arc<Mutex<Vec<String>>>) {
     let cert =
         rcgen::generate_simple_self_signed(PROVIDER_HOSTS.map(str::to_owned).to_vec()).unwrap();
     let root = reqwest::Certificate::from_der(cert.cert.der()).unwrap();
-    let tls = rustls::ServerConfig::builder()
+    let provider = rustls::crypto::CryptoProvider::get_default().unwrap();
+    let tls = rustls::ServerConfig::builder_with_provider(provider.clone())
+        .with_safe_default_protocol_versions()
+        .unwrap()
         .with_no_client_auth()
         .with_single_cert(
             vec![cert.cert.der().clone()],

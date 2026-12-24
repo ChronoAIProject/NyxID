@@ -631,7 +631,7 @@ mod tests {
     use zeroize::Zeroizing;
 
     fn test_entry_with_cert(certificate_openssh: Option<String>) -> SshKeyEntry {
-        let mut rng = rand_10::rng();
+        let mut rng = rand::rand_core::UnwrapErr(rand::rngs::SysRng);
         let private_key =
             russh::keys::PrivateKey::random(&mut rng, Algorithm::Ed25519).expect("private key");
         let private_key_pem = private_key.to_openssh(LineEnding::LF).expect("openssh");
@@ -652,7 +652,7 @@ mod tests {
     }
 
     fn user_certificate_for_entry(entry: &SshKeyEntry) -> String {
-        let mut rng = rand_10::rng();
+        let mut rng = rand::rand_core::UnwrapErr(rand::rngs::SysRng);
         let subject_key = decode_secret_key(entry.private_key_pem.as_str(), None).unwrap();
         let ca_key = russh::keys::PrivateKey::random(&mut rng, Algorithm::Ed25519).expect("ca key");
         let mut builder = certificate::Builder::new_with_random_nonce(
@@ -830,7 +830,7 @@ mod tests {
             policy: host_key_policy(&entry),
             observed_sha256: Arc::default(),
         };
-        let mut rng = rand_10::rng();
+        let mut rng = rand::rand_core::UnwrapErr(rand::rngs::SysRng);
         let host_key = russh::keys::PrivateKey::random(&mut rng, Algorithm::Ed25519).unwrap();
         let expected = host_key_sha256(host_key.public_key());
         let presented = host_key.public_key().clone().into();

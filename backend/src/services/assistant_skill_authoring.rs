@@ -6,6 +6,7 @@ use super::{
     assistant_agent_learning_review as review, assistant_team_service as team,
     feature_flag_service,
 };
+use crate::crypto::hmac_keys::HmacKeyInit;
 use crate::{
     AppState,
     errors::{AppError, AppResult},
@@ -380,8 +381,8 @@ pub async fn create(
         }
         return Err(error);
     }
-    let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(state.audit_chain_hmac_key.as_slice())
-        .expect("HMAC key");
+    let mut mac =
+        Hmac::<Sha256>::new_from_slice(state.audit_chain_hmac_key.as_slice()).expect("HMAC key");
     mac.update(b"nyxid-authored-skill-v1\0");
     mac.update(agent.id.as_bytes());
     mac.update(&encoded);

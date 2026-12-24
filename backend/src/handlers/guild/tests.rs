@@ -320,8 +320,10 @@ async fn concurrent_replay_and_rebatch_preserve_one_expiring_receipt_per_event()
         .unwrap()
         .unwrap();
     assert_eq!(unknown.get_str("event_type").unwrap(), "unknown");
+    assert_eq!(original.len(), 10);
+    assert!(original.get_document("route").unwrap().contains_key("item"));
+    assert_eq!(unknown.len(), 9);
     for row in [original, unknown] {
-        assert_eq!(row.len(), 9);
         assert!(uuid::Uuid::parse_str(row.get_str("_id").unwrap()).is_ok());
         assert!(!row.to_string().contains("must-not-persist"));
     }

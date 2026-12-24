@@ -24,7 +24,7 @@ use mongodb::{
     bson::{self, Document, doc},
     options::{IndexOptions, ReturnDocument},
 };
-use rand::{RngCore, rngs::OsRng};
+use rand::Rng;
 use std::sync::Arc;
 use zeroize::Zeroizing;
 
@@ -74,7 +74,7 @@ fn new_key(
     predecessor: Option<String>,
 ) -> (ApiKey, RuntimeCredential) {
     let mut entropy = Zeroizing::new([0_u8; 32]);
-    OsRng.fill_bytes(entropy.as_mut());
+    crate::crypto::os_rng().fill_bytes(entropy.as_mut());
     let raw = Zeroizing::new(format!(
         "{}{}",
         crate::crypto::token::AGENT_KEY_PREFIX,
@@ -913,6 +913,7 @@ fn redact_intent_bearers(text: &str) -> String {
 }
 
 fn reply_digest(state: &AppState, body: &str) -> AppResult<String> {
+    use crate::crypto::hmac_keys::HmacKeyInit;
     use hmac::Mac;
     let mut mac = hmac::Hmac::<sha2::Sha256>::new_from_slice(state.auth_device_hmac_key.as_slice())
         .map_err(|_| denied())?;

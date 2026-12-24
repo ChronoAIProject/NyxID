@@ -1,0 +1,88 @@
+//! One personal candidate for a pushed offer. The claim key is the row ID.
+//! No Debug implementation. Remote fences and sealed replay bodies stay local.
+use bson::{Binary, DateTime};
+use serde::{Deserialize, Serialize};
+
+pub const COLLECTION_NAME: &str = "guild_runs";
+
+#[derive(Serialize, Deserialize, Clone)]
+pub struct Run {
+    #[serde(rename = "_id")]
+    pub id: String,
+    pub user_id: String,
+    pub agent_id: String,
+    pub generation: i64,
+    pub runtime_id: String,
+    pub workspace_id: String,
+    pub remote_id: String,
+    pub item: String,
+    pub root: String,
+    pub offer: i64,
+    pub event_id: String,
+    pub sequence: i64,
+    pub phase: String,
+    pub created_at: DateTime,
+    pub epoch: i64,
+    #[serde(default)]
+    pub revoked: bool,
+    #[serde(default)]
+    pub sent_at: Option<DateTime>,
+    #[serde(default)]
+    pub admitted_at: Option<DateTime>,
+    #[serde(default)]
+    pub response_started: Option<DateTime>,
+    #[serde(default)]
+    pub run_id: Option<String>,
+    #[serde(default)]
+    pub fence: Option<i64>,
+    #[serde(default)]
+    pub conversation_id: Option<String>,
+    #[serde(default)]
+    pub turn_id: Option<String>,
+    #[serde(default)]
+    pub reason: Option<String>,
+    #[serde(default)]
+    pub sealed: Option<Binary>,
+    #[serde(default)]
+    pub inputs: Vec<String>,
+    #[serde(default)]
+    pub round: i32,
+    #[serde(default)]
+    pub previous_turns: Vec<String>,
+    #[serde(default)]
+    pub has_children: bool,
+    /// Only a definite open_children refusal advances the finish key.
+    #[serde(default)]
+    pub finish_attempt: u32,
+    #[serde(default)]
+    pub open_children: Option<Vec<String>>,
+    #[serde(default)]
+    pub delivered: Vec<String>,
+    /// Directed messages presented with a synthesis round, awaiting response.created.
+    #[serde(default)]
+    pub child_receipts: Vec<(String, String)>,
+    #[serde(default)]
+    pub taken: Vec<String>,
+    #[serde(default)]
+    pub creator_hash: Option<String>,
+    #[serde(default)]
+    pub parent_hash: Option<String>,
+    #[serde(default)]
+    pub repeats: u32,
+    #[serde(default)]
+    pub earlier_usage: Vec<EarlierUsage>,
+}
+
+/// Local meter identity and the totals the workspace already counted.
+/// A release before admission can also have reported a preceding balance.
+#[derive(Serialize, Deserialize, Clone)]
+pub struct EarlierUsage {
+    pub conversation_id: Option<String>,
+    pub turn_id: Option<String>,
+    #[serde(default)]
+    pub previous_turns: Vec<String>,
+    pub created_at: DateTime,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub spend_micros: u64,
+}

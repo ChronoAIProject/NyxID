@@ -5105,7 +5105,27 @@ async fn execute_resolved_proxy_inner<'a>(
         (bytes, None, None, None)
     };
 
-    // Only an authenticated, server-created setup thread gets this projection.
+    if auth_user
+        .assistant_chat
+        .as_ref()
+        .is_some_and(|chat| chat.workspace_report())
+        && (is_ws_candidate
+            || shared_connect
+            || is_pool_attempt
+            || node_route.is_some()
+            || streaming_body.is_some()
+            || target.service.inference.is_none()
+            || !crate::services::channel_guest_access::guest_tools::stateless_model_request(
+                &method,
+                path,
+                query.as_deref(),
+                &all_headers,
+                &body_bytes,
+            ))
+    {
+        return Err(AppError::AssistantTurnRequired);
+    }
+    // Only an authenticated setup or workspace reporting turn gets this projection.
     // The exact same bounded body reaches admission, billing and provider egress.
     let body_bytes = crate::services::assistant_guest_model_setup::restrict_callback(
         &state.db,
@@ -19492,6 +19512,7 @@ mod nyxagent_admission_tests {
                     let mut auth = test_auth_user(&owner);
                     auth.api_key_id = Some(row.credential_api_key_id.clone());
                     auth.assistant_turn_fence = Some(Box::new(AssistantTurnFence {
+                        guild: None,
                         channel_adapter_origin: None,
                         invocation_id: None,
                         invocation_controlled: false,

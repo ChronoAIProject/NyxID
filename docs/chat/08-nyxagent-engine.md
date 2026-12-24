@@ -37,6 +37,33 @@ rate limiting and credential decryption, including reloads during revalidation.
 Skipped phases report zero. The final send guards run in the downstream interval.
 Streaming responses retain the timing snapshot through termination.
 
+For an LT-08 timing sample, set `NYXID_LIVE_TOKEN` to a dedicated first-party
+QA access token in the environment. Each invocation posts one arithmetic turn,
+writes history and may incur charges. Supply `--conversation nyxa-…` to reuse a
+dedicated thread. Omit it for a new thread. The probe never retries a POST.
+
+```sh
+python3 scripts/test-nyxagent-timing-live.py --origin http://127.0.0.1:3001
+python3 -m unittest discover -s scripts -p 'test_nyxagent_timing.py'
+```
+
+The JSON sample times response headers, the first SSE event, the first
+`engine_accepted` status when present, the first nonblank `block.delta` and
+`turn.completed` from the start of the POST on one monotonic client clock.
+Keepalives and notices do not count as text. This measures protocol arrival
+before rendering. A separate GET checks the latest saved pair in the idle QA
+thread. Exit 0 indicates a correct sample within `--target-ms` (default 3000),
+1 a correct but slower sample, and 2 an invalid sample. The threshold is
+diagnostic. A single sample cannot establish a percentile.
+
+The `server` fields come from the same terminal event. Missing observations
+remain null. `admission_wait_ms` covers engine request start through acceptance,
+distinct from proxy admission above. `first_output_ms` starts at server turn
+start and can include reasoning or tool output before visible text. Compare
+client intervals within a sample and use its turn ID to find the matching
+[turn trace](../TURN_TRACE.md#admin-reader). Server and client durations have
+different origins and cannot be subtracted to isolate network latency.
+
 A browser or mobile **live reply interrupted** notice describes a lost client
 subscription, not a failed server turn. It is transient and keyed to the exact
 turn. History refresh (polling, live invalidation or foreground recovery) clears
@@ -2434,9 +2461,19 @@ bandwidth measurements are in [validation and measurements](../MACHINE_NODES.md#
 
 ## Trigger turns
 
-[Guild work](14-guild.md#stored-markers) reserves a separate execution
-marker. Ordinary admission and key authority reject marked executions even
-when the personal flag is off. A Guild marker never supplies a schedule claim.
+[Workspace assignments](14-guild.md#stored-markers) reserves a separate execution
+marker. Ordinary admission rejects marked executions. The dedicated key
+requires a live [worker lease](14-guild.md#worker-leases-and-input) and
+current sharing authority. A workspace marker never supplies a schedule claim.
+Internal steering binds the active session and response and records workspace
+input as an event. The [workspace worker](14-guild.md#worker-leases-and-input)
+distinguishes requester corrections from colleague information and handles
+interruption recovery on a fresh claim. Public steering still requires a
+first-party person.
+A [return to the creator](14-guild.md#work-and-return-routing) uses the
+original chat and a separate event admission. Its callback allows only
+stateless model generation with tools disabled. An owner message during
+that delivery receives `turn_active`.
 
 Scheduled and assistant-webhook work enters the same engine with
 `TurnOrigin::Trigger`, `guest = false` and an internal fenced `TurnClaim`.

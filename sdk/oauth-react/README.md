@@ -4,9 +4,16 @@ React bindings for NyxID OAuth SDK.
 
 ## Install
 
+For basic redirect login, install the published packages in your React app.
+
 ```bash
 npm install @nyxids/oauth-react @nyxids/oauth-core
 ```
+
+The [demo](../demo-react/README.md#setup) and the refresh and incremental
+consent examples below use the **0.9.0 workspace**. With npm release `0.1.0`,
+`useNyxID()` lacks `getAccessToken()` and `refreshToken()`. To use these APIs
+in your app, [build and install both local packages](../oauth-core/README.md#install).
 
 ## Usage
 

@@ -14,6 +14,12 @@ test("speech uses prose, link labels and inline code without markdown or raw URL
     "Visit link.",
   );
 });
+test("speech omits the whole bare link including Unicode query punctuation", () => {
+  assert.equal(
+    voiceSpeechText("Visit https://example.com/s?q=你好，世界&x=1 today."),
+    "Visit link today.",
+  );
+});
 test("speech shortens fenced and indented code and strips internal tool markup", () => {
   assert.equal(
     voiceSpeechText("Before.\n\n```sh\nrm -rf /secret\n```\n\nAfter."),

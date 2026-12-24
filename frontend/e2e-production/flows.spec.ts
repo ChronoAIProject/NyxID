@@ -26,7 +26,7 @@ test("managed WhatsApp rejects an unlisted runtime API origin", async ({ page },
   const dialog = page.getByRole("dialog");
   await dialog.getByLabel("Label", { exact: true }).fill("Runtime policy fixture");
   await dialog.getByRole("button", { name: "Connect with Meta" }).click();
-  await expect(dialog.getByText("Failed to fetch", { exact: true })).toBeVisible();
+  await expect(dialog.getByText("Couldn't reach NyxID. Check your connection and try again.", { exact: true })).toBeVisible();
   expect(new URL(page.url()).pathname).toBe("/channel-bots");
   expect(attempts).toBe(0);
 });
@@ -83,22 +83,22 @@ for (const status of [401, 503]) {
     await page.getByLabel("Email", { exact: true }).fill("policy@example.test");
     await page.getByLabel("Password", { exact: true }).fill("fixture-only-password");
     await page.getByRole("button", { name: "Sign in", exact: true }).click();
-    await page.getByRole("textbox", { name: "Authenticator or recovery code" }).fill("123456");
+    await page.getByRole("textbox", { name: "Authenticator code", exact: true }).fill("123456");
     await page.getByRole("button", { name: "Verify", exact: true }).click();
-    expect(new URL(page.url()).pathname).not.toBe("/dashboard");
     if (status === 401) {
       await expect(page.getByLabel("Email", { exact: true })).toBeVisible();
       await page.getByLabel("Email", { exact: true }).fill("policy@example.test");
       await page.getByLabel("Password", { exact: true }).fill("fixture-only-password");
       await page.getByRole("button", { name: "Sign in", exact: true }).click();
-      await page.getByRole("textbox", { name: "Authenticator or recovery code" }).fill("123456");
+      await page.getByRole("textbox", { name: "Authenticator code", exact: true }).fill("123456");
     } else {
       await expect(page.getByRole("alert")).toHaveText("Verification failed. Please try again.");
-      await expect(page.getByRole("textbox", { name: "Authenticator or recovery code" })).toBeDisabled();
+      await expect(page.getByRole("textbox", { name: "Authenticator code", exact: true })).toBeDisabled();
     }
+    expect(new URL(page.url()).pathname).toBe("/login");
     refreshWorks = true;
     await page.getByRole("button", { name: status === 401 ? "Verify" : "Retry session check", exact: true }).click();
-    await expect(page).toHaveURL(/\/dashboard$/);
+    await expect(page).toHaveURL(/\/assistant$/);
     expect(tokens).toEqual(Array.from({ length: status === 401 ? 2 : 1 }, (_, index) => ({ code: "123456", mfa_token: `fixture-retry-mfa-${index + 1}`, client: "web" })));
   });
 }
@@ -119,9 +119,9 @@ for (const sessionIssued of [true, false]) {
     await page.getByLabel("Email", { exact: true }).fill("policy@example.test");
     await page.getByLabel("Password", { exact: true }).fill("fixture-only-password");
     await page.getByRole("button", { name: "Sign in", exact: true }).click();
-    await page.getByRole("textbox", { name: "Authenticator or recovery code" }).fill("123456");
+    await page.getByRole("textbox", { name: "Authenticator code", exact: true }).fill("123456");
     await page.getByRole("button", { name: "Verify", exact: true }).click();
-    if (sessionIssued) await expect(page).toHaveURL(/\/dashboard$/);
+    if (sessionIssued) await expect(page).toHaveURL(/\/assistant$/);
     else await expect(page.getByLabel("Email", { exact: true })).toBeVisible();
     expect(posts).toBe(1);
   });
@@ -215,21 +215,46 @@ test("actual Telegram loader uses bound cross-origin messages without eval, spoo
   expect(callbacks).toHaveLength(1);
 });
 
-test("landing executes the authenticated Unicorn loader and actual scene under enforcing CSP", async ({ page, context }) => {
-  await context.route("https://cdn.jsdelivr.net/gh/hiunicornstudio/unicornstudio.js@v2.1.4/dist/unicornStudio.umd.js", (route) => route.fulfill({
-    contentType: "text/javascript", body: fixture("unicornstudio-v2.1.4.js"), headers: { "access-control-allow-origin": "*" },
-  }));
-  let scenes = 0;
-  for (const url of ["https://assets.unicorn.studio/embeds/**", "https://storage.googleapis.com/unicornstudio-production/embeds/**"]) {
-    await context.route(url, async (route) => {
-      scenes++;
-      await route.fulfill({ contentType: "application/json", body: fixture("unicorn-scene.json"), headers: { "access-control-allow-origin": "*" } });
-    });
-  }
+test("landing runs the local WebGL hero and scroll effects under enforcing CSP", async ({ page, baseURL }) => {
+  const origin = new URL(baseURL!).origin;
+  const unexpected: string[] = [];
+  const errors: Error[] = [];
+  page.on("pageerror", (error) => errors.push(error));
+  await page.route("**/*", (route) => {
+    const request = route.request();
+    const url = new URL(request.url());
+    // The shared fixture serves the two font transports. All hero assets are local.
+    if (url.origin === origin
+      || (url.origin === "https://fonts.googleapis.com" && request.resourceType() === "stylesheet")
+      || (url.origin === "https://fonts.gstatic.com" && request.resourceType() === "font")) {
+      return route.fallback();
+    }
+    unexpected.push(url.origin);
+    return route.abort();
+  });
+  const motion = page.waitForResponse((response) => {
+    const url = new URL(response.url());
+    return url.origin === origin && /^\/assets\/nyx-home-motion-[\w-]+\.js$/.test(url.pathname);
+  });
   await page.goto("/");
-  await expect(page.locator('[data-us-project] canvas')).toHaveCount(1, { timeout: 15_000 });
-  expect(scenes).toBeGreaterThan(0);
-  expect(await page.locator('script[src*="unicornstudio.js"]').getAttribute("integrity")).toMatch(/^sha384-/);
+  expect((await motion).ok()).toBe(true);
+  await expect(page.locator("[data-us-project], script[src*='unicornstudio']")).toHaveCount(0);
+  const canvas = page.locator("[data-mark].gl-on canvas");
+  await expect(canvas).toBeVisible();
+  expect(await canvas.evaluate((element: HTMLCanvasElement) => {
+    const gl = element.getContext("webgl");
+    return gl && !gl.isContextLost() && gl.drawingBufferWidth > 0 && gl.drawingBufferHeight > 0;
+  })).toBe(true);
+  await expect(page.locator("[data-rain] > *").first()).toBeAttached();
+  await expect(page.locator("html")).toContainClass("lenis");
+  const progress = page.locator("[data-hud-y]");
+  await expect(progress).toHaveText("000");
+  await page.mouse.move(200, 320);
+  await page.mouse.wheel(0, 650);
+  await expect.poll(() => page.evaluate(() => window.scrollY)).toBeGreaterThan(400);
+  await expect.poll(async () => Number(await progress.textContent())).toBeGreaterThan(0);
+  expect(unexpected).toEqual([]);
+  expect(errors).toEqual([]);
 });
 
 test("actual Facebook SDK loader and bundle initialize under enforcing CSP", async ({ page, context }) => {
@@ -289,6 +314,8 @@ test("claim initial documents, resource referrers and access logs hide normalize
         document.body.append(image);
         const link = document.createElement("a"); link.id = "referrer-probe";
         link.href = "https://api.nyxid.example/referrer-probe"; link.textContent = "Probe";
+        // The no-JavaScript boot shell covers links in the normal document flow.
+        link.style.cssText = "position: fixed; top: 0; left: 0; z-index: 2147483647";
         document.body.append(link);
       });
       await expect.poll(() => resourceReferrers.length).toBe(referrers.length + 1);

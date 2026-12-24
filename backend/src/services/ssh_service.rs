@@ -2,7 +2,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use chrono::Utc;
 use mongodb::bson::doc;
-use rand::RngCore;
+use ssh_key::rand_core::RngCore;
 use ssh_key::{Algorithm, LineEnding, PrivateKey, PublicKey, certificate};
 
 use crate::crypto::aes::EncryptionKeys;
@@ -329,7 +329,7 @@ async fn generate_service_ca(
     encryption_keys: &EncryptionKeys,
     service_id: &str,
 ) -> AppResult<(Option<Vec<u8>>, Option<String>, Option<u8>)> {
-    let mut rng = rand::rngs::OsRng;
+    let mut rng = ssh_key::rand_core::OsRng;
     let mut ca_key = PrivateKey::random(&mut rng, Algorithm::Ed25519)
         .map_err(|e| AppError::Internal(format!("Failed to generate SSH CA key: {e}")))?;
     ca_key.set_comment(format!("nyxid-ssh-ca:{service_id}"));
@@ -414,7 +414,7 @@ pub async fn issue_certificate(
         .map_err(|e| AppError::Internal(format!("System clock error: {e}")))?
         .as_secs();
 
-    let mut rng = rand::rngs::OsRng;
+    let mut rng = ssh_key::rand_core::OsRng;
     let mut cert_builder = certificate::Builder::new_with_random_nonce(
         &mut rng,
         subject_public_key.key_data().clone(),
@@ -711,7 +711,7 @@ mod tests {
         .await
         .expect("ssh config");
 
-        let mut rng = rand::rngs::OsRng;
+        let mut rng = ssh_key::rand_core::OsRng;
         let public_key = ssh_key::PrivateKey::random(&mut rng, ssh_key::Algorithm::Ed25519)
             .expect("subject key")
             .public_key()

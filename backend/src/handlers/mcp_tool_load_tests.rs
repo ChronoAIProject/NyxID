@@ -155,7 +155,10 @@ async fn mounted_tools_list_preserves_bytes_and_live_authority() {
     let server = MockServer::start().await;
     local_specs(&server, 2, async {
         let cold = rpc(&app, &headers, "tools/list").await;
-        eprintln!("fixture response SHA-256 {:x}", Sha256::digest(&cold));
+        eprintln!(
+            "fixture response SHA-256 {}",
+            hex::encode(Sha256::digest(&cold))
+        );
         let text = std::str::from_utf8(&cold).unwrap();
         assert!(text.contains("service0__get_record_0"));
         assert!(text.contains("service1__template_op"));

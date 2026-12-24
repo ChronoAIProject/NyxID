@@ -69,6 +69,7 @@ import {
   AutomationsGlyph,
   HomeGlyph,
   MachinesGlyph,
+  WorkspacesGlyph,
   PluginsGlyph,
 } from "@/components/assistant/sidebar-nav-glyphs";
 import { Button } from "@/components/ui/button";
@@ -1123,6 +1124,13 @@ function GroupsSection({ model }: { readonly model: SidebarGroups }) {
   );
 }
 
+const workspacesDestination = {
+  view: "workspaces",
+  to: "/assistant/workspaces",
+  get label() { return translateUi("Workspaces"); },
+  icon: WorkspacesGlyph,
+} as const;
+
 const learnDestination = {
   view: "learn",
   to: "/assistant/learn",
@@ -1152,6 +1160,7 @@ export function AssistantSidebar({
     | "approvals"
     | "automations"
     | "machines"
+    | "workspaces"
     | "sandboxes";
   readonly deletingId?: string;
   readonly notice?: string;
@@ -1174,6 +1183,7 @@ export function AssistantSidebar({
   );
   const counts = useAssistantWorkspaceCounts();
   const workspacePreview = useFeature(FEATURE_FLAG.ASSISTANT_WORKSPACE_PREVIEW);
+  const workspaces = useFeature(FEATURE_FLAG.ASSISTANT_WORKSPACES);
   const pluginsActive = activeView === "plugins";
   const approvalsActive = activeView === "approvals";
   const nyxbotAgent = agents?.agents.find((agent) => agent.kind === "nyxbot");
@@ -1339,6 +1349,7 @@ export function AssistantSidebar({
               get label() { return translateUi("Machines"); },
               icon: MachinesGlyph,
             },
+            ...(workspaces ? [workspacesDestination] : []),
           ] as const
         ).map((item) => (
           <Link
@@ -1577,7 +1588,7 @@ function SidebarRail({
   readonly onNewChat: () => void;
   readonly agents?: SidebarAgents;
   readonly groups?: SidebarGroups;
-  readonly activeView: "chat" | "learn" | "plugins" | "approvals" | "automations" | "machines" | "sandboxes";
+  readonly activeView: "chat" | "learn" | "plugins" | "approvals" | "automations" | "machines" | "workspaces" | "sandboxes";
   readonly activeConversationId: string | undefined;
   readonly pendingApprovals: number;
   readonly accountOpen: boolean;
@@ -1587,10 +1598,12 @@ function SidebarRail({
   const homeActive = agents ? Boolean(agents.homeActive) : false;
   const iconClass = (active: boolean) => cn("h-4 w-4", active && "text-nyx-secondary-400");
   const linkClass = (active: boolean) => cn(RAIL_BUTTON, active && "bg-overlay-strong text-foreground");
+  const workspaces = useFeature(FEATURE_FLAG.ASSISTANT_WORKSPACES);
   const destinations = [
     learnDestination,
     { view: "automations", to: "/assistant/automations", get label() { return translateUi("Automations"); }, icon: AutomationsGlyph },
     { view: "machines", to: "/assistant/machines", get label() { return translateUi("Machines"); }, icon: MachinesGlyph },
+    ...(workspaces ? [workspacesDestination] : []),
     { view: "plugins", to: "/assistant/plugins", label: translateUi("Plugins"), icon: PluginsGlyph },
   ] as const;
   const liveAgents = (agents?.agents ?? []).filter((agent) => agent.status !== "destroyed");

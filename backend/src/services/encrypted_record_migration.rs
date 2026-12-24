@@ -77,6 +77,7 @@ enum Adapter {
     MetaConsentAssets,
     ChannelGuestReplyHandle,
     GeminiCallSignature,
+    GuildRun,
 }
 
 struct Entry {
@@ -405,6 +406,16 @@ const REGISTRY: &[Entry] = &[
         adapter: Adapter::GeminiCallSignature,
         fields: &["signature_encrypted"],
     },
+    Entry {
+        collection: "guild_runs",
+        adapter: Adapter::GuildRun,
+        fields: &["sealed"],
+    },
+    Entry {
+        collection: "guild_links",
+        adapter: Adapter::GuildRun,
+        fields: &["sealed"],
+    },
 ];
 
 /// Safe control-plane report: no database cursors, record IDs, ciphertext,
@@ -622,16 +633,32 @@ pub async fn status(db: &Database, keys: &EncryptionKeys) -> AppResult<Option<Re
                 .iter()
                 .map(|entry| (entry.collection, entry.fields)),
         )?,
+        Some("2358ebeae5a12eed7d75d48ee763e779c2e0157a52674c3f331584e7085b91e7") => project_labels(
+            &row,
+            REGISTRY
+                .iter()
+                .take_while(|entry| entry.collection != "guild_links")
+                .map(|entry| (entry.collection, entry.fields)),
+        )?,
+        Some("20af054cee07713d2adfb4cf2bb6666bd56eccbea9b5a21ade9691b1edf3e3fa") => project_labels(
+            &row,
+            REGISTRY
+                .iter()
+                .take_while(|entry| !matches!(entry.adapter, Adapter::GuildRun))
+                .map(|entry| (entry.collection, entry.fields)),
+        )?,
         Some("3e52e42149349fe4f6963bbff6e37496a114eace77b0d8cb2da78d12cae5069a") => project_labels(
             &row,
             REGISTRY
                 .iter()
+                .take_while(|entry| !matches!(entry.adapter, Adapter::GuildRun))
                 .map(|entry| (entry.collection, before_identity_events(entry))),
         )?,
         Some("804fae8a9107b7d2eaf7b37cbe34768ad53775c2cfba23874cfee39aff817fcb") => project_labels(
             &row,
             REGISTRY
                 .iter()
+                .take_while(|entry| !matches!(entry.adapter, Adapter::GuildRun))
                 .map(|entry| (entry.collection, previous_fields(entry))),
         )?,
         Some(previous_labels::BEFORE_GEMINI_SIGNATURES_DIGEST) => project_labels(
@@ -968,6 +995,9 @@ async fn verify(
         Adapter::MetaConsentAssets => {
             Box::pin(super::channel_meta_service::asset_record::verify(keys, row)).await
         }
+        Adapter::GuildRun => {
+            Box::pin(super::guild::record::verify(entry.collection, keys, row)).await
+        }
         Adapter::GeminiCallSignature => {
             Box::pin(super::platform_model_execution::signatures::verify(
                 keys, row,
@@ -1169,6 +1199,15 @@ async fn migrate(
         Adapter::MetaConsentAssets => {
             Box::pin(super::channel_meta_service::asset_record::migrate(
                 db, keys, row,
+            ))
+            .await
+        }
+        Adapter::GuildRun => {
+            Box::pin(super::guild::record::rewrap(
+                entry.collection,
+                db,
+                keys,
+                row,
             ))
             .await
         }

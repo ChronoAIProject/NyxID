@@ -29,7 +29,10 @@ impl Peer {
     async fn start(keep_alive: bool) -> Self {
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let key = rcgen::generate_simple_self_signed(vec![HOST.into()]).unwrap();
-        let config = rustls::ServerConfig::builder()
+        let provider = rustls::crypto::CryptoProvider::get_default().unwrap();
+        let config = rustls::ServerConfig::builder_with_provider(provider.clone())
+            .with_safe_default_protocol_versions()
+            .unwrap()
             .with_no_client_auth()
             .with_single_cert(
                 vec![key.cert.der().clone()],

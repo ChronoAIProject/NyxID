@@ -28,6 +28,8 @@ pub struct Config {
     pub runtime_id: String,
     pub service_account_id: String,
     pub service_account_secret: Secret,
+    pub(super) wake: tokio::sync::broadcast::Sender<()>,
+    pub(super) token: tokio::sync::Mutex<Option<super::directory::Token>>,
     pub signing_secrets: Vec<SigningSecret>,
 }
 
@@ -150,6 +152,8 @@ impl Config {
                     .service_account_secret
                     .required("service_account_secret", |s| hex_id(s, "sas_", 64))?,
             ),
+            wake: tokio::sync::broadcast::channel(32).0,
+            token: Default::default(),
             signing_secrets,
         })
     }

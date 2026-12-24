@@ -7176,6 +7176,7 @@ async fn platform_thread_requires_live_turn_with_ordinary_rollout_disabled() {
     let db = connect_transaction_test_database("nyxa_platform_gate_off").await;
     let owner = Uuid::new_v4().to_string();
     let mut fence = AssistantTurnFence {
+        guild: None,
         channel_adapter_origin: None,
         invocation_id: None,
         invocation_controlled: false,

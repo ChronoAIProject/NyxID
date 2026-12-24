@@ -1,0 +1,987 @@
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { act, cleanup, render, screen, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import type { ReactNode } from "react";
+import { useAuthStore } from "@/stores/auth-store";
+import { captureWorkspaceInvite, clearWorkspaceInvite, workspaceLink } from "@/lib/workspace-invite";
+import { WorkspacesPage } from "./assistant_workspaces";
+
+const location = vi.hoisted(() => ({ workspace: "", item: "" } as { workspace?: string; item?: string }));
+vi.mock("@tanstack/react-router", async (load) => ({
+  ...await load<typeof import("@tanstack/react-router")>(),
+  useSearch: () => location,
+  useNavigate: () => vi.fn(),
+  Link: ({ children }: { children: ReactNode }) => <a>{children}</a>,
+}));
+
+const workspace = "wsp_00000000000000000000000000";
+const item = "wrk_00000000000000000000000000";
+const position = "0000000000000000001";
+const next = "0000000000000000002";
+const place = { id: workspace, name: "Release team", state: "active", role: "member", entered: false, revision: 5, organization_access: "members", owner: { type: "organization", id: "org" } };
+const agent = { id: "agt_00000000000000000000000000", name: "Editor", state: "active", enabled: true,
+  owner: { type: "workspace" }, runtime_id: "rtm_00000000000000000000000000" };
+const entry = { id: item, title: "Prepare notes", key: "PR-42", goal: "<img src='https://example.invalid/test'>", status: "queued",
+  holds: [], blocked_by: [], acceptance_criteria: [] };
+const client = new QueryClient();
+const seen: string[] = [];
+const keys: string[] = [];
+let role: string;
+const member = "mem_00000000000000000000000000";
+const pixel = { ...agent, name: "Pixel", id: agent.id.slice(0, -1) + "3" };
+const lead = { type: "agent", id: pixel.id };
+const person = { type: "member", id: member };
+const editor = { type: "agent", id: agent.id };
+const department = {
+  id: "dep_00000000000000000000000000", name: "Editorial", description: "<img src='https://example.invalid/art'>",
+  revision: 7, state: "active", routing: "leader", leader: lead, members: [lead, editor],
+};
+const second = { ...department, name: "Design", id: department.id.slice(0, -1) + "1", routing: "open" };
+const archived = { ...department, name: "Archives", id: department.id.slice(0, -1) + "2", state: "archived" };
+let departments: (typeof department)[];
+let status: string;
+let pausedRun: string | undefined;
+let actions: unknown[];
+let recipient: string;
+let askKind: string;
+let planning: Record<string, unknown>;
+let options: string[];
+let worker: boolean;
+const link = { id: "inv_00000000000000000000000000", role: "member", expires_at: "2026-12-30T00:00:00Z" };
+const secret = "b".repeat(43);
+let refusal: string;
+let response: number;
+let stream: ReadableStreamDefaultController<Uint8Array>;
+let signal: AbortSignal | null | undefined;
+
+function login(id: string, enabled = true) {
+  useAuthStore.setState({ user: {
+    id, display_name: "Example", email: "reader@example.com", avatar_url: null,
+    email_verified: true, mfa_enabled: false, is_admin: false, is_active: true,
+    created_at: "2026-01-01T00:00:00Z",
+    capabilities: { billing_available: false, enabled_features: enabled ? ["assistant:workspaces"] : [] },
+  } });
+}
+
+function show() {
+  return render(<QueryClientProvider client={client}><WorkspacesPage /></QueryClientProvider>);
+}
+
+function event(name: string, data = "none") {
+  stream.enqueue(new TextEncoder().encode(`event: ${name}\ndata: ${data}\n\n`));
+}
+
+beforeEach(() => {
+  location.workspace = workspace;
+  delete location.item;
+  login("first");
+  seen.length = 0;
+  keys.length = 0;
+  departments = [];
+  role = "member";
+  status = "queued";
+  pausedRun = undefined;
+  recipient = member;
+  askKind = "review";
+  worker = false;
+  planning = {};
+  options = [];
+  actions = [];
+  response = 200;
+  refusal = "already_answered";
+  globalThis.__nyxidAssistantHttpMock = ({ endpoint, init }) => {
+    seen.push(endpoint);
+    if (endpoint.includes("/events?")) {
+      signal = init.signal;
+      return new Response(new ReadableStream({ start(controller) { stream = controller; event("live"); } }),
+        { headers: { "content-type": "text/event-stream" } });
+    }
+    if (worker && endpoint.endsWith("/agents?include_destroyed=false")) {
+      const local = {kind:"specialist",status:"idle",created_at:"2026-10-26T00:00:00Z",last_active_at:"2026-10-26T00:00:00Z"};
+      return Response.json({ limits:{skip_destructive_confirmation:false,max_live_subagents:5,max_concurrent_subagent_turns:3,max_live_subagents_limit:10,max_concurrent_subagent_turns_limit:5}, agents:[
+        {...local,id:"own",name:"Writer",owner_id:"first"},
+        {...local,id:"org",name:"Company",owner_kind:"org"},
+        {...local,id:"theirs",name:"Borrowed",share_role:"user"},
+        {...local,id:"gone",name:"Gone",status:"destroyed"},
+      ] });
+    }
+    if (worker && endpoint.endsWith("/agents/own/guild")) {
+      return Response.json({enabled:false,workspace_id:null,tools:"off",status:"archived"});
+    }
+    if (init.method === "POST") {
+      const sent = JSON.parse(String(init.body));
+      keys.push(sent.key);
+      actions.push(sent.action);
+      if (sent.action.kind === "preview_invitation") return Response.json({ ...link, workspace_name: "Team North" });
+      if (sent.action.kind === "create_invitation") return Response.json({ token: secret, invitation: link });
+      if (["accept_invitation","revoke_invitation"].includes(sent.action.kind)) return Response.json({ok:true});
+      return Response.json([409,403].includes(response) ? { error: refusal } :
+        { id: sent.action.kind === "new_workspace" ? workspace : item }, { status: response });
+    }
+    const view = new URL(endpoint, "http://localhost").searchParams.get("view");
+    if (view === "mine") return Response.json({
+      workspaces: [{ ...place, name: useAuthStore.getState().user?.id, role }],
+      can_create_for: [{ id: "org", name: "North" }], organizations: { org: "North" },
+    });
+    if (view === "departments") return Response.json({ items: departments });
+    if (view === "members") return Response.json({ items: [
+      { id: member, display_name: "Taylor", active: true },
+      { id: member.slice(0, -1) + "1", display_name: "Former", active: false },
+    ] });
+    if (view === "identity") return Response.json(member);
+    if (view === "invitations") return Response.json({items:[link]});
+    if (view === "connections" && worker) return Response.json({items:[{runtime_id:agent.runtime_id, delivery_state:"healthy", scopes:["work_create","work_perform","agents_manage"]}]});
+    if (view === "workspace") return Response.json({...place,nyxid_runtime:agent.runtime_id,spend_unit:"credit"});
+    if (view === "item") return Response.json({ ...entry, status, ...planning, resume_run: pausedRun,
+      waiting_for: pausedRun ? { type: "authorization", reason: "Work was interrupted" } : undefined });
+    if (view === "questions") return Response.json({ items: [{
+      id: "ask_00000000000000000000000000", state: "open", from: agent.owner, to: { type: "member", id: recipient },
+      body: { kind: askKind, options, text: askKind === "question" ? "Ready?" : undefined },
+    }] });
+    return Response.json({ items: view === "work" ? [entry] : view === "agents" ? [agent, pixel] : [], as_of: position });
+  };
+});
+
+afterEach(() => {
+  cleanup();
+  client.clear();
+  clearWorkspaceInvite();
+  globalThis.__nyxidAssistantHttpMock = undefined;
+  useAuthStore.setState({ user: null });
+});
+
+it("does not fetch for a disabled feature or an invalid path", () => {
+  login("first", false);
+  show();
+  expect(screen.getByText(/not enabled/)).toBeVisible();
+  cleanup();
+  login("first");
+  location.workspace = "../other";
+  show();
+  expect(screen.getByRole("alert")).toBeVisible();
+  expect(seen).toEqual([]);
+});
+
+it("orders entered workspaces newest first before slicing and collapses archived workspaces separately", async () => {
+  delete location.workspace;
+  const row = (n: number, entered = true, state = "active") => ({
+    ...place, id: "wsp_" + String(n).padStart(26, "0"), name: "Studio " + n, state, entered,
+  });
+  const all = [
+    ...Array.from({ length: 31 }, (_, i) => row(i + 50, true, "archived")),
+    ...Array.from({ length: 30 }, (_, i) => row(i + 1)), row(49, false), row(42), row(41),
+  ];
+  globalThis.__nyxidAssistantHttpMock = () => Response.json({ workspaces: all, can_create_for: [], organizations: {} });
+  const user = userEvent.setup();
+  show();
+  expect(await screen.findByText("Studio 42")).toBeVisible();
+  expect(screen.getAllByText(/^Studio /).slice(0, 3).map((node) => node.textContent))
+    .toEqual(["Studio 42", "Studio 41", "Studio 30"]);
+  expect(screen.queryByText("Studio 49")).toBeNull();
+  const archive = screen.getByText("Archived (31)");
+  expect(archive.closest("details")).not.toHaveAttribute("open");
+  expect(screen.getByText("Studio 80")).not.toBeVisible();
+  await user.click(screen.getAllByRole("button", { name: "Load more" })[0]!);
+  expect(screen.getByText("Studio 49")).toBeVisible();
+  expect(screen.queryByText("Studio 50")).toBeNull();
+  await user.click(archive);
+  expect(screen.getByText("Studio 80")).toBeVisible();
+  await user.click(within(archive.closest("details")!).getByRole("button", { name: "Load more" }));
+  expect(screen.getByText("Studio 50")).toBeVisible();
+});
+
+it("separates directory answers when the account changes", async () => {
+  delete location.workspace;
+  show();
+  expect(await screen.findByText("first")).toBeVisible();
+  act(() => login("second"));
+  expect(screen.queryByText("first")).toBeNull();
+  expect(await screen.findByText("second")).toBeVisible();
+  expect(seen).toHaveLength(2);
+});
+
+it("leaves untrusted content as text and makes a viewer read-only", async () => {
+  role = "viewer";
+  status = "waiting";
+  pausedRun = "run_00000000000000000000000001";
+  location.item = item;
+  show();
+  expect(await screen.findByText(entry.goal)).toBeVisible();
+  expect(screen.queryByRole("img")).toBeNull();
+  expect(screen.queryByText("Add comment")).toBeNull();
+  expect(screen.queryByText("Cancel work")).toBeNull();
+  expect(screen.queryByText("Accept result")).toBeNull();
+  expect(screen.queryByText("Resume work")).toBeNull();
+});
+
+it("confirms a deliberate restart for the exact interrupted run and clears a stale confirmation", async () => {
+  const user = userEvent.setup();
+  location.item = item;
+  status = "waiting";
+  pausedRun = "run_00000000000000000000000001";
+  show();
+  const resume = { name: "Resume work" };
+  await user.click(await screen.findByRole("button", resume));
+  expect(screen.getByRole("dialog")).toHaveTextContent("Starting again may repeat those actions");
+  expect(actions).toHaveLength(0);
+  pausedRun = "run_00000000000000000000000002";
+  await act(() => client.invalidateQueries());
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  expect(actions).toHaveLength(0);
+  await user.click(await screen.findByRole("button", resume));
+  await user.click(within(screen.getByRole("dialog")).getByRole("button", resume));
+  await waitFor(() => expect(actions).toEqual([{ kind: "resume", item, run: pausedRun }]));
+});
+
+it("shows the organization payer and keeps a single action key on retry", async () => {
+  const user = userEvent.setup();
+  role = "member";
+  show();
+  await user.click(await screen.findByRole("button", { name: "Create work" }));
+  const dialog = within(screen.getByRole("dialog"));
+  await user.type(dialog.getByLabelText("Title"), "Review");
+  await user.type(dialog.getByLabelText("Goal"), "Review the release.");
+  await user.selectOptions(dialog.getByRole("combobox"), agent.id);
+  expect(dialog.getByText(/organization pays/)).toBeVisible();
+  response = 503;
+  await user.click(dialog.getByRole("button", { name: "Create work" }));
+  expect(await dialog.findByRole("alert")).toHaveTextContent("Workspaces cannot be reached right now");
+  await user.click(dialog.getByRole("button", { name: "Create work" }));
+  await waitFor(() => expect(keys).toHaveLength(2));
+  expect(keys[0]).toBeTruthy();
+  expect(keys[1]).toBe(keys[0]);
+});
+
+it("closes a silent stream after 15 seconds and resumes without timing out an idle live stream", async () => {
+  const request = globalThis.__nyxidAssistantHttpMock!;
+  const attempts: string[] = [];
+  const cancel = vi.fn();
+  let first: AbortSignal | null | undefined;
+  globalThis.__nyxidAssistantHttpMock = (args) => {
+    if (args.endpoint.includes("/events?")) {
+      attempts.push(args.endpoint);
+      if (attempts.length === 1) {
+        first = args.init.signal;
+        return new Response(new ReadableStream({
+          start(c) { c.enqueue(new TextEncoder().encode(": keep-alive\n\n")); }, cancel,
+        }), { headers: { "content-type": "text/event-stream" } });
+      }
+    }
+    return request(args);
+  };
+  vi.useFakeTimers();
+  try {
+    const view = show();
+    const tick = (ms: number) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
+    await tick(100);
+    expect(screen.getByText("Connecting…")).toBeVisible();
+    expect(first?.aborted).toBe(false);
+    await tick(14_800);
+    expect(cancel).not.toHaveBeenCalled();
+    await tick(200);
+    expect(cancel).toHaveBeenCalledTimes(1);
+    expect(first?.aborted).toBe(true);
+    expect(screen.getByText("Reconnecting")).toBeVisible();
+    await tick(1000);
+    expect(attempts[0]).toContain(`after=${position}`);
+    expect(attempts).toEqual([attempts[0], attempts[0]]);
+    expect(screen.getByText("Live")).toBeVisible();
+    await tick(45_000);
+    expect(signal?.aborted).toBe(false);
+    expect(attempts).toHaveLength(2);
+    view.unmount();
+    await tick(30_000);
+    expect(attempts).toHaveLength(2);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it("reconnects after a draining server returns 503 and keeps the snapshot cursor", async () => {
+  const request = globalThis.__nyxidAssistantHttpMock!;
+  const attempts: string[] = [];
+  globalThis.__nyxidAssistantHttpMock = (args) => {
+    if (args.endpoint.includes("/events?")) {
+      attempts.push(args.endpoint);
+      if (attempts.length === 1) return Response.json({ error: "unavailable" }, { status: 503 });
+    }
+    return request(args);
+  };
+  show();
+  expect(await screen.findByText("Reconnecting")).toBeVisible();
+  expect(screen.queryByRole("alert")).toBeNull();
+  expect(await screen.findByText("Live", {}, { timeout: 3500 })).toBeVisible();
+  expect(attempts).toHaveLength(2);
+  expect(attempts[0]).toContain(`after=${position}`);
+  expect(attempts[1]).toBe(attempts[0]);
+});
+
+it("starts at the snapshot, refreshes on gaps and resumes a single stream until refused", async () => {
+  const view = show();
+  expect(await screen.findByText("Live")).toBeVisible();
+  const streams = () => seen.filter((url) => url.includes("/events?"));
+  expect(streams()).toHaveLength(1);
+  expect(streams()[0]).toContain(`after=${position}`);
+  const reads = () => seen.filter((url) => url.includes("view=work&")).length;
+  expect(reads()).toBe(1);
+  const directories = () => seen.filter((url) => url.includes("view=mine")).length;
+  event("changed", next);
+  event("changed", next);
+  await waitFor(() => expect(reads()).toBe(2));
+  expect(directories()).toBe(1);
+  event("gap", next);
+  await waitFor(() => expect(reads()).toBe(3));
+  expect(directories()).toBe(2);
+  expect(streams()).toHaveLength(1);
+  stream.close();
+  await waitFor(() => expect(streams()).toHaveLength(2), { timeout: 3000 });
+  expect(streams()[1]).toContain(`after=${next}`);
+  event("refused");
+  expect(await screen.findByRole("alert")).toBeVisible();
+  expect(screen.queryByText("Prepare notes")).toBeNull();
+  view.unmount();
+  expect(signal?.aborted).toBe(true);
+});
+
+it("only offers creation for organizations returned by the receiver", async () => {
+  delete location.workspace;
+  const user = userEvent.setup();
+  show();
+  await user.click(await screen.findByRole("button", { name: "Create workspace" }));
+  const dialog = within(screen.getByRole("dialog"));
+  expect(dialog.getAllByRole("option")).toHaveLength(2);
+  await user.selectOptions(dialog.getByLabelText("Owner"), "org");
+  await user.type(dialog.getByLabelText("Workspace name"), "Review");
+  await user.type(dialog.getByLabelText("Work item prefix"), "ops");
+  await user.selectOptions(dialog.getByLabelText("Who can enter"), "invite_only");
+  await user.click(dialog.getByRole("button", {name:"Create workspace"}));
+  await waitFor(() => expect(actions).toEqual([{ kind: "new_workspace", name: "Review", key_prefix: "OPS", organization: "org", access: "invite_only" }]));
+});
+
+it.each(["viewer", "member", "admin", "owner"])("uses the effective %s role for board controls", async (effective) => {
+  role = effective;
+  show();
+  expect(await screen.findByText("Live")).toBeVisible();
+  const manage = role === "admin" || role === "owner";
+  expect(!!screen.queryByText("Create department")).toBe(manage);
+  expect(screen.queryByText("People with access")).toBeNull();
+  expect(screen.queryByText("Invitations")).toBeNull();
+  expect(!!screen.queryByText("Workspace settings")).toBe(manage);
+  expect(!!screen.queryByText("Create work")).toBe(role !== "viewer");
+  if (manage) {
+    await userEvent.setup().click(screen.getByRole("button", { name: "Workspace settings" }));
+    const settings = within(screen.getByRole("dialog"));
+    expect(settings.getByText("People with access")).toBeVisible();
+    expect(settings.getByText("Taylor")).toBeVisible();
+    expect(settings.queryByText("Former")).toBeNull();
+    expect(settings.getByRole("button", { name: "Invitations" })).toBeVisible();
+  }
+});
+
+it("keeps the original settings revision", async () => {
+  const user = userEvent.setup();
+  role = "admin";
+  show();
+  await user.click(await screen.findByRole("button", {name:"Workspace settings"}));
+  await user.selectOptions(screen.getByLabelText("Who can enter"), "invite_only");
+  await user.click(screen.getByRole("button", {name:"Save"}));
+  await waitFor(() => expect(actions).toEqual([{kind:"settings", name:place.name, revision:5, access:"invite_only"}]));
+});
+
+it("hides cancellation on closed work and a review for another member", async () => {
+  status = "completed";
+  location.item = item;
+  show();
+  expect(await screen.findByText("Add comment")).toBeVisible();
+  expect(screen.queryByText("Cancel work")).toBeNull();
+  cleanup();
+  status = "in_review";
+  recipient = "mem_00000000000000000000000001";
+  show();
+  expect(await screen.findByText("Review the result")).toBeVisible();
+  expect(screen.queryByText("Accept result")).toBeNull();
+});
+
+it("reports an answered review and refreshes the receiver’s decisions", async () => {
+  const user = userEvent.setup();
+  status = "in_review";
+  location.item = item;
+  response = 409;
+  show();
+  await user.click(await screen.findByRole("button", { name: "Accept result" }));
+  await user.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Accept result" }));
+  expect(await screen.findByRole("alert")).toHaveTextContent(/already answered/);
+  await waitFor(() => expect(seen.filter((url) => url.includes("view=mine"))).toHaveLength(2));
+});
+
+it.each([
+  ["Answer", "Your answer", {kind:"answer", text:"Ready", ask:"ask_00000000000000000000000000"}],
+  ["Request changes", "What should change?", {kind:"review", approve:false, feedback:"Ready", ask:"ask_00000000000000000000000000"}],
+  ["Add comment", "Comment", {kind:"comment", text:"Ready", item}],
+  ["Cancel work", "Reason for canceling", {kind:"cancel", reason:"Ready", item}],
+] as const)("submits %s to the selected work or question", async (button, field, action) => {
+  const user = userEvent.setup();
+  status = "in_review";
+  if (action.kind === "answer") askKind = "question";
+  location.item = item;
+  show();
+  await user.click(await screen.findByRole("button", {name:button}));
+  const dialog = within(screen.getByRole("dialog"));
+  await user.type(dialog.getByLabelText(field),"Ready");
+  await user.click(dialog.getByRole("button", {name:button}));
+  await waitFor(() => expect(actions).toEqual([action]));
+});
+
+it.each(["routing","decision"])("answers a %s ask with a worker and payer confirmation", async (kind) => {
+  location.item = item;
+  askKind = kind;
+  options = ["continue","reassign","future"];
+  status = "waiting";
+  const user = userEvent.setup();
+  show();
+  const title = kind === "routing" ? "Choose a worker" : "Make a decision";
+  await user.click(await screen.findByRole("button",{name:title}));
+  const dialog = within(screen.getByRole("dialog"));
+  if (kind === "decision") {
+    expect(dialog.queryByText("Cancel work")).toBeNull();
+    expect(dialog.queryByText("future")).toBeNull();
+    await user.selectOptions(dialog.getByLabelText("Decision"),"reassign");
+  }
+  expect(dialog.getByRole("button",{name:title})).toBeDisabled();
+  await user.selectOptions(dialog.getByLabelText("Assign to"), agent.id);
+  expect(dialog.getByText(/organization pays/)).toBeVisible();
+  await user.click(dialog.getByRole("button",{name:title}));
+  await waitFor(() => expect(actions[0]).toEqual({
+    kind:kind === "routing" ? "route":"decide", ask:"ask_00000000000000000000000000",assignee:agent.id,
+    ...(kind === "decision" ? {choice:"reassign"} : {}),
+  }));
+});
+
+it.each(["failed","backlog"])("starts %s work for its originator with the same item id", async (state) => {
+  location.item = item;
+  status = state;
+  planning = {originator:member, assignee:{type:"agent",id:agent.id}};
+  const user = userEvent.setup();
+  show();
+  const title = state === "failed" ? "Start again" : "Start work";
+  await user.click(await screen.findByRole("button",{name:title}));
+  const dialog = within(screen.getByRole("dialog"));
+  const warning = dialog.queryByText("Check what the agent already did. Starting again may repeat those actions.");
+  if (state === "failed") expect(warning).toBeVisible();
+  else expect(warning).toBeNull();
+  expect(dialog.getByText(/organization pays/)).toBeVisible();
+  await user.click(dialog.getByRole("button",{name:title}));
+  await waitFor(() => expect(actions).toEqual([{kind:"start",item}]));
+});
+
+it("does not offer restart outside planning authority or below a closed parent", async () => {
+  location.item = item;
+  status = "failed";
+  for (planning of [{}, {originator:member,parent_id:item,parent_open:false}]) {
+    show();
+    expect(await screen.findByText(entry.goal)).toBeVisible();
+    expect(screen.queryByText("Start again")).toBeNull();
+    cleanup();
+  }
+});
+
+it("gives a department leader the assignment picker", async () => {
+  location.item=item;
+  planning={leader:{type:"member",id:member}};
+  const user=userEvent.setup();
+  show();
+  await user.click(await screen.findByRole("button",{name:"Assign work"}));
+  const dialog=within(screen.getByRole("dialog"));
+  await user.selectOptions(dialog.getByLabelText("Assign to"),agent.id);
+  await user.click(dialog.getByRole("button",{name:"Assign work"}));
+  await waitFor(() => expect(actions[0]).toEqual({kind:"assign",item,assignee:agent.id}));
+});
+
+it("scrubs a link opened on the current directory before routing and allows dismissal", async () => {
+  delete location.workspace;
+  const user = userEvent.setup();
+  show();
+  await screen.findByText("first");
+  act(() => {
+    history.replaceState(null, "", workspaceLink(workspace, link.id, secret));
+    window.dispatchEvent(new PopStateEvent("popstate"));
+  });
+  expect(window.location.hash).toBe("");
+  expect(await screen.findByText("Team North")).toBeVisible();
+  await user.click(screen.getByRole("button", { name: "Dismiss" }));
+  expect(screen.queryByText("Team North")).toBeNull();
+  expect(actions).toHaveLength(1);
+  history.replaceState(null, "", "/");
+});
+
+it("previews before accepting and never caches or addresses an invitation by its secret", async () => {
+  delete location.workspace;
+  history.replaceState(null,"",workspaceLink(workspace,link.id,secret));
+  captureWorkspaceInvite();
+  const user = userEvent.setup();
+  show();
+  expect(await screen.findByText("Team North")).toBeVisible();
+  expect(actions).toEqual([{kind:"preview_invitation",invitation:link.id,token:secret}]);
+  expect(sessionStorage.getItem("nyxid:workspace-invitation:v1")).toBeNull();
+  await user.click(screen.getByRole("button",{name:"Join workspace"}));
+  await waitFor(() => expect(actions[1]).toEqual({kind:"accept_invitation",invitation:link.id,token:secret}));
+  expect(JSON.stringify(seen)).not.toContain(secret);
+  expect(JSON.stringify(client.getQueryCache().getAll().map((q) => [q.queryKey,q.state]))).not.toContain(secret);
+  expect(client.getMutationCache().getAll()).toHaveLength(0);
+  history.replaceState(null,"","/");
+});
+
+it.each(["admin","owner"])("allows %s to manage only the invitation roles they can offer", async (effective) => {
+  role=effective;
+  const user=userEvent.setup();
+  show();
+  await user.click(await screen.findByRole("button",{name:"Workspace settings"}));
+  await user.click(await screen.findByRole("button",{name:"Invitations"}));
+  const dialog = within(screen.getByRole("dialog"));
+  expect(!!dialog.queryByRole("option",{name:"Admin"})).toBe(role==="owner");
+  expect(dialog.queryByRole("option",{name:"Owner"})).toBeNull();
+  await user.selectOptions(dialog.getByLabelText("Invitation role"),"member");
+  await user.click(dialog.getByRole("button",{name:"Create link"}));
+  expect(await dialog.findByLabelText("Invitation link")).toHaveValue(workspaceLink(workspace,link.id,secret));
+  await user.click(dialog.getByRole("button",{name:"Revoke"}));
+  await waitFor(() => expect(actions).toEqual([{kind:"create_invitation",role:"member"},{kind:"revoke_invitation",invitation:link.id}]));
+  await waitFor(() => expect(dialog.queryByLabelText("Invitation link")).toBeNull());
+});
+
+function enableSharing() {
+  const profile=useAuthStore.getState().user!;
+  useAuthStore.setState({user:{...profile,capabilities:{...profile.capabilities!,enabled_features:["assistant:workspaces","assistant:guild","assistant:nyxagent-engine"]}}});
+}
+
+function emptyWorkspace() {
+  const request = globalThis.__nyxidAssistantHttpMock!;
+  globalThis.__nyxidAssistantHttpMock = (args) =>
+    /view=(work|agents)&/.test(args.endpoint) ? Response.json({ items: [], as_of: position }) : request(args);
+}
+
+it.each(["owner", "admin", "member", "viewer"])("explains the next step on an empty board for a %s", async (effective) => {
+  role = effective;
+  enableSharing();
+  emptyWorkspace();
+  show();
+  expect(await screen.findByText("No work items yet.")).toBeVisible();
+  if (role === "owner" || role === "admin") {
+    expect(await screen.findByRole("button", { name: "Turn on agents" })).toBeEnabled();
+    expect(screen.getByText(/so people can share their NyxBot/)).toBeVisible();
+  } else {
+    expect(await screen.findByText(/Ask a workspace administrator/)).toBeVisible();
+    expect(screen.queryByRole("button", { name: "Turn on agents" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Share my agent" })).toBeNull();
+  }
+  expect(actions).toHaveLength(0);
+});
+
+it.each(["member", "owner"])("guides a %s through an empty assignment picker without submitting the work", async (effective) => {
+  role = effective;
+  enableSharing();
+  emptyWorkspace();
+  planning = { originator: member };
+  location.item = item;
+  const user = userEvent.setup();
+  show();
+  await user.click(await screen.findByRole("button", { name: "Assign work" }));
+  const picker = within(screen.getByRole("dialog"));
+  expect(picker.queryByText("No available agents on this page.")).toBeNull();
+  if (role === "member") {
+    expect(picker.getByText(/Ask a workspace administrator to turn on agents/)).toBeVisible();
+    expect(picker.queryByRole("button", { name: "Turn on agents" })).toBeNull();
+    return;
+  }
+  await user.click(picker.getByRole("button", { name: "Turn on agents" }));
+  const confirm = within(screen.getByRole("dialog", { name: "Turn on agents" }));
+  expect(confirm.getByText(/Each person still chooses/)).toBeVisible();
+  expect(actions).toHaveLength(0);
+  worker = true;
+  await user.click(confirm.getByRole("button", { name: "Turn on agents" }));
+  expect(await picker.findByRole("button", { name: "Share my agent" })).toBeVisible();
+  expect(actions).toEqual([{ kind: "connect_nyxid" }]);
+  expect(picker.getByRole("button", { name: "Assign work" })).toBeDisabled();
+});
+
+it.each([true, false])("replaces setup with an account explanation when flags are off (stale flags %s)", async (stale) => {
+  role = "admin";
+  if (stale) enableSharing();
+  emptyWorkspace();
+  const user = userEvent.setup();
+  show();
+  if (stale) {
+    response = 403;
+    refusal = "agents_disabled";
+    await user.click(await screen.findByRole("button", { name: "Turn on agents" }));
+    await user.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Turn on agents" }));
+  }
+  expect(await screen.findByText(/Agent sharing isn’t enabled for your account/)).toBeVisible();
+  expect(screen.queryByRole("button", { name: "Turn on agents" })).toBeNull();
+  await user.click(screen.getByRole("button", { name: "Create work" }));
+  const picker = within(screen.getByRole("dialog"));
+  expect(picker.getByText(/Agent sharing isn’t enabled for your account/)).toBeVisible();
+  expect(picker.queryByRole("button", { name: "Turn on agents" })).toBeNull();
+  expect(actions).toHaveLength(stale ? 1 : 0);
+});
+
+it("only offers the current person's live agents for sharing", async () => {
+  worker = true;
+  enableSharing();
+  const user = userEvent.setup();
+  show();
+  expect(screen.queryByText("Turn on agents")).toBeNull();
+  await user.click(await screen.findByRole("button",{name:"Share my agent"}));
+  const dialog=within(screen.getByRole("dialog"));
+  const own=await dialog.findByRole("button",{name:/Writer/});
+  expect(dialog.queryByText(/Company|Borrowed|Gone/)).toBeNull();
+  await user.click(own);
+  expect(await screen.findByRole("switch")).not.toBeChecked();
+  expect(screen.getByText(/You pay for its runs/)).toBeVisible();
+});
+
+it.each(["admin","member"])("requires explicit admin confirmation to turn on agents as a %s", async (effective) => {
+  role = effective;
+  enableSharing();
+  const user = userEvent.setup();
+  show();
+  await screen.findByText("Live");
+  if (role === "member") {
+    expect(await screen.findByText(/Ask a workspace administrator to turn on agents/)).toBeVisible();
+    expect(screen.queryByText("Turn on agents")).toBeNull();
+    return;
+  }
+  await user.click(await screen.findByRole("button", {name:"Turn on agents"}));
+  const dialog = within(screen.getByRole("dialog"));
+  expect(dialog.getByText(/Each person still chooses/)).toBeVisible();
+  expect(actions).toHaveLength(0);
+  await user.click(dialog.getByRole("button", {name:"Turn on agents"}));
+  await waitFor(() => expect(actions).toEqual([{kind:"connect_nyxid"}]));
+});
+
+it.each([
+  [409, "invalid_state", /current state/],
+  [403, "person_required", /Sign in again/],
+] as const)("keeps failed work visible and refreshes after %i %s", async (code, reason, message) => {
+  role = "admin";
+  location.item = item;
+  status = "failed";
+  response = code;
+  refusal = reason;
+  const user = userEvent.setup();
+  show();
+  await user.click(await screen.findByRole("button", {name:"Start again"}));
+  await user.click(within(screen.getByRole("dialog")).getByRole("button", {name:"Start again"}));
+  expect(await screen.findByRole("alert")).toHaveTextContent(message);
+  await waitFor(() => expect(seen.filter((url) => url.includes("view=mine"))).toHaveLength(2));
+  expect(actions).toEqual([{kind:"start", item}]);
+});
+
+it("filters owner-only agents and shows the payer for a personal or external worker", async () => {
+  const request = globalThis.__nyxidAssistantHttpMock!;
+  globalThis.__nyxidAssistantHttpMock = (args) => {
+    if (!args.endpoint.includes("view=agents")) return request(args);
+    const own = {...agent, name:"My NyxBot", owner:{type:"member", id:member}, access:"owner"};
+    return Response.json({items:[
+      own,
+      {...own, id:agent.id.slice(0,-1)+"1", owner:{type:"member", id:member.slice(0,-1)+"1"}, name:"Private"},
+      {...agent, id:agent.id.slice(0,-1)+"2", runtime_id:agent.runtime_id.slice(0,-1)+"2", name:"Translator", access:"workspace"},
+      {...agent, id:agent.id.slice(0,-1)+"3", access:"workspace", state:"paused", name:"Paused"},
+    ]});
+  };
+  const user = userEvent.setup();
+  show();
+  await user.click(await screen.findByRole("button", {name:"Create work"}));
+  const dialog = within(screen.getByRole("dialog"));
+  expect(await dialog.findByRole("option", {name:/My NyxBot.*NyxID/})).toBeVisible();
+  expect(dialog.queryByRole("option", {name:/Private|Paused/})).toBeNull();
+  expect(dialog.getByRole("option", {name:/Translator.*Other product/})).toBeVisible();
+  await user.selectOptions(dialog.getByLabelText("Assign to"), agent.id);
+  expect(dialog.getByText(/You pay for this agent/)).toBeVisible();
+});
+
+it.each(["viewer", "member"])("shows departments and shared agents as plain text without management controls to a %s", async (effective) => {
+  departments = [department, second, archived];
+  role = effective;
+  const user = userEvent.setup();
+  show();
+  for (const d of departments) await user.click(await screen.findByText(d.name));
+  expect(screen.getAllByText(department.description)).toHaveLength(3);
+  for (const d of departments) {
+    const row = within(screen.getByText(d.name).closest("details")!);
+    expect(row.getByRole("list")).toHaveTextContent("PixelEditor");
+  }
+  expect(screen.queryByRole("img")).toBeNull();
+  expect(screen.queryByRole("button", { name: /Create department|Edit|Archive/ })).toBeNull();
+});
+
+it("creates a department with only agents to choose as lead and workers", async () => {
+  role = "admin";
+  const user = userEvent.setup();
+  show();
+  await user.click(await screen.findByRole("button", { name: "Create department" }));
+  const dialog = within(screen.getByRole("dialog"));
+  const create = dialog.getByRole("button", { name: "Create department" });
+  expect(create).toBeDisabled();
+  await user.type(dialog.getByLabelText("Department name"), "Design");
+  await user.type(dialog.getByLabelText("Description (optional)"), "Cover art");
+  await user.selectOptions(dialog.getByLabelText("Department lead"), pixel.id);
+  expect(dialog.queryByText(/Taylor|Former/)).toBeNull();
+  expect(dialog.getByRole("checkbox", { name: /Pixel/ })).toBeChecked();
+  expect(dialog.getByRole("checkbox", { name: /Pixel/ })).toBeDisabled();
+  await user.click(dialog.getByRole("checkbox", { name: /Editor/ }));
+  await user.selectOptions(dialog.getByLabelText("Who chooses the worker?"), "open");
+  await user.click(create);
+  await waitFor(() => expect(actions).toEqual([{ kind: "create_department",
+    fields: { name: "Design", description: "Cover art", leader: pixel.id, members: [agent.id], routing: "open" } }]));
+});
+
+async function openDepartment(button = "Edit") {
+  role = "owner";
+  departments = [department, archived];
+  const user = userEvent.setup();
+  show();
+  await user.click(await screen.findByText(archived.name));
+  const closed = within(screen.getByText(archived.name).closest("details")!);
+  expect(closed.queryByRole("button", { name: "Edit" })).toBeNull();
+  expect(closed.queryByRole("button", { name: "Archive" })).toBeNull();
+  await user.click(screen.getByText(department.name));
+  await user.click(screen.getByRole("button", { name: button }));
+  return { user, dialog: within(screen.getByRole("dialog")) };
+}
+
+it("changes lead, retains the former lead until removed, and edits only changed fields", async () => {
+  const { user, dialog } = await openDepartment();
+  await user.selectOptions(dialog.getByLabelText("Department lead"), agent.id);
+  const previous = dialog.getByRole("checkbox", { name: /Pixel/ });
+  expect(previous).toBeChecked();
+  await user.click(previous);
+  await user.clear(dialog.getByLabelText("Description (optional)"));
+  await user.click(dialog.getByRole("button", { name: "Save" }));
+  await waitFor(() => expect(actions).toEqual([{ kind: "edit_department", department: department.id, revision: 7,
+    fields: { leader: agent.id, members: [], description: "" } }]));
+});
+
+it.each(["Edit", "Archive"])("blocks a stale %s after a live update without replacing the draft", async (button) => {
+  const { user, dialog } = await openDepartment(button);
+  if (button === "Edit") await user.type(dialog.getByLabelText("Department name"), " team");
+  departments = [{ ...department, revision: 8, name: "Changed elsewhere" }];
+  act(() => event("changed", next));
+  expect(await dialog.findByRole("alert")).toHaveTextContent("This department changed");
+  if (button === "Edit") expect(dialog.getByLabelText("Department name")).toHaveValue("Editorial team");
+  expect(dialog.getByRole("button", { name: button === "Edit" ? "Save" : "Archive department" })).toBeDisabled();
+  expect(actions).toHaveLength(0);
+  await user.click(dialog.getByRole("button", { name: "Back" }));
+  await user.click(screen.getByRole("button", { name: "Edit" }));
+  expect(screen.getByLabelText("Department name")).toHaveValue("Changed elsewhere");
+});
+
+it("refreshes on a 412 and never applies an old edit to the new revision", async () => {
+  const { user, dialog } = await openDepartment();
+  await user.type(dialog.getByLabelText("Department name"), " team");
+  departments = [{ ...department, revision: 9 }];
+  response = 412;
+  await user.click(dialog.getByRole("button", { name: "Save" }));
+  expect(await dialog.findByRole("alert")).toHaveTextContent("This department changed");
+  await waitFor(() => expect(seen.filter((url) => url.includes("view=departments"))).toHaveLength(2));
+  expect(dialog.getByRole("button", { name: "Save" })).toBeDisabled();
+  expect(actions).toEqual([{ kind: "edit_department", department: department.id, revision: 7, fields: { name: "Editorial team" } }]);
+});
+
+it("confirms archive by revision and reuses the key after an uncertain result", async () => {
+  const { user, dialog } = await openDepartment("Archive");
+  expect(dialog.getByText(/Queued work waits/)).toBeVisible();
+  expect(actions).toHaveLength(0);
+  response = 503;
+  const confirm = dialog.getByRole("button", { name: "Archive department" });
+  await user.click(confirm);
+  expect(await dialog.findByRole("alert")).toHaveTextContent("Workspaces cannot be reached");
+  response = 200;
+  await user.click(confirm);
+  await waitFor(() => expect(keys).toHaveLength(2));
+  expect(keys[1]).toBe(keys[0]);
+  expect(actions[0]).toEqual({ kind: "archive_department", department: department.id, revision: 7 });
+});
+
+it("removes the department editor if the receiver withdraws the role", async () => {
+  const { user, dialog } = await openDepartment();
+  await user.type(dialog.getByLabelText("Department name"), " team");
+  role = "viewer";
+  response = 403;
+  refusal = "refused";
+  await user.click(dialog.getByRole("button", { name: "Save" }));
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  expect(screen.queryByRole("button", { name: "Edit" })).toBeNull();
+  expect(screen.queryByRole("button", { name: "Create department" })).toBeNull();
+});
+
+it("keeps agents from unloaded pages when replacing the roster", async () => {
+  const request = globalThis.__nyxidAssistantHttpMock!;
+  const writer = { ...agent, name: "Writer", id: agent.id.slice(0, -1) + "2" };
+  globalThis.__nyxidAssistantHttpMock = (args) => args.endpoint.includes("view=agents")
+    ? Response.json({ items: [pixel, writer], next_cursor: "later" }) : request(args);
+  const { user, dialog } = await openDepartment();
+  expect(dialog.getByRole("button", { name: "Load more agents" })).toBeVisible();
+  expect(dialog.getByRole("checkbox", { name: /Agent/ })).toBeChecked();
+  await user.click(dialog.getByRole("checkbox", { name: /Writer/ }));
+  await user.click(dialog.getByRole("button", { name: "Save" }));
+  await waitFor(() => expect(actions).toEqual([{ kind: "edit_department", department: department.id, revision: 7,
+    fields: { members: [agent.id, writer.id] } }]));
+});
+
+it.each([false, true])("keeps an old person lead outside the choices and only replaces people on confirmation (%s)", async (replace) => {
+  role = "owner";
+  departments = [{ ...department, leader: person, members: [person, editor] }];
+  const user = userEvent.setup();
+  show();
+  await user.click(await screen.findByText("Lead · A person"));
+  expect(screen.getByRole("list")).toHaveTextContent("Editor");
+  expect(screen.getByRole("list")).not.toHaveTextContent("Taylor");
+  await user.click(screen.getByRole("button", { name: "Edit" }));
+  const dialog = within(screen.getByRole("dialog"));
+  const save = dialog.getByRole("button", { name: "Save" });
+  expect(dialog.queryByText(/Taylor/)).toBeNull();
+  await user.clear(dialog.getByLabelText("Description (optional)"));
+  if (replace) {
+    await user.selectOptions(dialog.getByLabelText("Department lead"), pixel.id);
+    expect(save).toBeDisabled();
+    await user.click(dialog.getByRole("checkbox", { name: /Replace people/ }));
+  }
+  await user.click(save);
+  await waitFor(() => expect(actions).toEqual([{ kind: "edit_department", department: department.id, revision: 7,
+    fields: replace ? { description: "", leader: pixel.id, members: [agent.id] } : { description: "" } }]));
+});
+
+it("reads historical work assigned to a person and lets an agent take over", async () => {
+  location.item = item;
+  planning = { originator: member, assignee: person };
+  const user = userEvent.setup();
+  show();
+  expect(await screen.findByText(/PR-42 · Queued · Taylor/)).toBeVisible();
+  await user.click(screen.getByRole("button", { name: "Reassign work" }));
+  const dialog = within(screen.getByRole("dialog"));
+  expect(dialog.queryByRole("option", { name: /Taylor/ })).toBeNull();
+  await user.selectOptions(dialog.getByLabelText("Assign to"), agent.id);
+  await user.click(dialog.getByRole("button", { name: "Reassign work" }));
+  await waitFor(() => expect(actions).toEqual([{ kind: "assign", item, assignee: agent.id }]));
+});
+
+it("leaves the board usable without management controls when the department read fails", async () => {
+  role = "owner";
+  const request = globalThis.__nyxidAssistantHttpMock!;
+  globalThis.__nyxidAssistantHttpMock = (args) => args.endpoint.includes("view=departments")
+    ? Response.json({ error: "unavailable" }, { status: 503 }) : request(args);
+  show();
+  expect(await screen.findByRole("alert")).toHaveTextContent("Some entries couldn’t be loaded.");
+  expect(screen.queryByText("Create department")).toBeNull();
+  expect(screen.getByText(entry.title)).toBeVisible();
+  expect(screen.getByRole("button", { name: "Create work" })).toBeEnabled();
+  globalThis.__nyxidAssistantHttpMock = request;
+  await userEvent.setup().click(screen.getByRole("button", { name: "Retry" }));
+  expect(await screen.findByText("No departments yet.")).toBeVisible();
+  expect(screen.getByRole("button", { name: "Create department" })).toBeEnabled();
+});
+
+it("blocks saving a new department when its chosen lead is archived", async () => {
+  role = "owner";
+  const user = userEvent.setup();
+  show();
+  await user.click(await screen.findByRole("button", { name: "Create department" }));
+  const dialog = within(screen.getByRole("dialog"));
+  await user.type(dialog.getByLabelText("Department name"), "Design");
+  await user.selectOptions(dialog.getByLabelText("Department lead"), pixel.id);
+  const create = dialog.getByRole("button", { name: "Create department" });
+  expect(create).toBeEnabled();
+  const request = globalThis.__nyxidAssistantHttpMock!;
+  globalThis.__nyxidAssistantHttpMock = (args) => args.endpoint.includes("view=agents")
+    ? Response.json({ items: [agent, { ...pixel, state: "archived" }] }) : request(args);
+  act(() => event("changed", next));
+  expect(await dialog.findByRole("alert")).toHaveTextContent("A selected agent is no longer available.");
+  expect(create).toBeDisabled();
+  expect(dialog.queryByRole("option", { name: "Pixel" })).toBeNull();
+  await user.selectOptions(dialog.getByLabelText("Department lead"), agent.id);
+  expect(create).toBeEnabled();
+  expect(actions).toHaveLength(0);
+});
+
+it("withholds department changes even from an owner in an archived workspace", async () => {
+  role = "owner";
+  departments = [department];
+  const request = globalThis.__nyxidAssistantHttpMock!;
+  globalThis.__nyxidAssistantHttpMock = (args) => args.endpoint.includes("view=workspace")
+    ? Response.json({ ...place, state: "archived" }) : request(args);
+  const user = userEvent.setup();
+  show();
+  await user.click(await screen.findByText(department.name));
+  expect(screen.queryByRole("button", { name: /Create department|Edit|Archive/ })).toBeNull();
+});
+
+it("does not submit an assignment after the chosen department is archived", async () => {
+  departments = [department];
+  planning = { originator: member };
+  location.item = item;
+  const user = userEvent.setup();
+  show();
+  await user.click(await screen.findByRole("button", { name: "Assign work" }));
+  const dialog = within(screen.getByRole("dialog"));
+  await user.selectOptions(dialog.getByLabelText("Assign to"), department.id);
+  const assign = dialog.getByRole("button", { name: "Assign work" });
+  expect(assign).toBeEnabled();
+  departments = [{ ...department, revision: 8, state: "archived" }];
+  act(() => event("changed", next));
+  expect(await dialog.findByRole("alert")).toHaveTextContent("The assignee is no longer available.");
+  expect(assign).toBeDisabled();
+  expect(actions).toHaveLength(0);
+});
+
+it("marks sparse and failed department pages and retries without submitting the form", async () => {
+  const request = globalThis.__nyxidAssistantHttpMock!;
+  let pages = 0;
+  globalThis.__nyxidAssistantHttpMock = (args) => {
+    if (!args.endpoint.includes("view=departments")) return request(args);
+    if (!args.endpoint.includes("cursor=more")) return Response.json({ items: [], next_cursor: "more" });
+    if (!pages++) return Response.json({ error: "unavailable" }, { status: 503 });
+    return Response.json({ items: [second] });
+  };
+  const user = userEvent.setup();
+  show();
+  await user.click(await screen.findByRole("button", { name: "Create work" }));
+  const dialog = within(screen.getByRole("dialog"));
+  await user.click(await dialog.findByRole("button", { name: "Load more departments" }));
+  expect(await dialog.findByRole("alert")).toHaveTextContent("Some entries couldn’t be loaded.");
+  await user.click(dialog.getByRole("button", { name: "Retry" }));
+  expect(await dialog.findByRole("option", { name: second.name })).toBeInTheDocument();
+  expect(actions).toHaveLength(0);
+  expect(pages).toBe(2);
+});
+
+it.each(["create", "assign", "decide", "route"])("offers departments only for a supported %s target", async (kind) => {
+  departments = [second, archived];
+  if (kind !== "create") location.item = item;
+  planning = { originator: member };
+  askKind = kind === "route" ? "routing" : "decision";
+  options = ["reassign"];
+  const user = userEvent.setup();
+  show();
+  const title = kind === "create" ? "Create work" : kind === "assign" ? "Assign work" : kind === "decide" ? "Make a decision" : "Choose a worker";
+  await user.click(await screen.findByRole("button", { name: title }));
+  const dialog = within(screen.getByRole("dialog"));
+  if (kind === "decide") await user.selectOptions(dialog.getByLabelText("Decision"), "reassign");
+  const picker = dialog.getByLabelText("Assign to") as HTMLSelectElement;
+  expect(Array.from(picker.options, (o) => o.value)).toEqual(kind === "route"
+    ? ["", agent.id, pixel.id] : ["", second.id, agent.id, pixel.id]);
+  if (kind === "route") {
+    expect(dialog.queryByRole("option", { name: second.name })).toBeNull();
+    return;
+  }
+  if (kind === "create") {
+    await user.type(dialog.getByLabelText("Title"), "Launch");
+    await user.type(dialog.getByLabelText("Goal"), "Cover");
+  }
+  expect(dialog.queryByRole("option", { name: archived.name })).toBeNull();
+  await user.selectOptions(dialog.getByLabelText("Assign to"), second.id);
+  expect(dialog.getByText(/first available/)).toBeVisible();
+  expect(dialog.getByText(/organization pays for its agents/)).toHaveTextContent("personal agent’s owner pays");
+  await user.click(dialog.getByRole("button", { name: title }));
+  await waitFor(() => expect(actions[0]).toMatchObject({ kind, assignee: second.id }));
+});

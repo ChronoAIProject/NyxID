@@ -2388,7 +2388,11 @@ pub async fn stop(
 ) -> AppResult<StatusCode> {
     let user_id = auth.user_id.to_string();
     engine::require_enabled(&state.db, &user_id).await?;
-    let target = engine::get_public(&state.db, &user_id, &id).await?;
+    engine::require_public_conversation(&id)?;
+    let target = engine::get(&state.db, &user_id, &id).await?;
+    if target.guild_run_id.is_some() {
+        super::login_client_context::require_first_party_human(&auth)?;
+    }
     use crate::models::assistant_conversation::GallerySkillState;
     let target = if crate::services::assistant_skill_templates::launch(&target)
         .is_some_and(|launch| launch.state() == GallerySkillState::Queued)
@@ -3500,7 +3504,8 @@ pub(crate) async fn start_turn_with_handoff(
     {
         let _ = crate::services::assistant_notification_service::enabled(&state.db, &user_id).await;
     }
-    let mut metadata = if engine::restart_enabled(&state.db, &user_id)
+    let mut metadata = if start.guild.is_none()
+        && engine::restart_enabled(&state.db, &user_id)
         && (!team_candidate || team_ready)
         && voice_request_id.is_none()
         && !start.guest
@@ -3548,6 +3553,17 @@ pub(crate) async fn start_turn_with_handoff(
     }
     if let Some(watch) = crate::services::async_service_operation::bound(&state.db, &row).await? {
         crate::services::async_service_operation::apply_delivery(&mut row, &watch);
+    }
+    if crate::services::guild::requester::report_only(&row) {
+        let saved = row
+            .active_turn
+            .as_ref()
+            .and_then(|t| t.events.first())
+            .and_then(|e| e.reply_to.first())
+            .cloned();
+        if row.channel.is_none() {
+            row.reply_channel = saved
+        }
     }
     let mut text = engine::turn_input(&row, start);
     if start.origin == crate::models::assistant_conversation::TurnOrigin::Channel

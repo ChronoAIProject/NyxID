@@ -654,6 +654,8 @@ describe("canonical chat presentation", () => {
     } as DOMRect);
     const width = vi.spyOn(HTMLElement.prototype, "offsetWidth", "get").mockReturnValue(600);
     const height = vi.spyOn(HTMLElement.prototype, "offsetHeight", "get").mockReturnValue(600);
+    const clientWidth = vi.spyOn(HTMLElement.prototype, "clientWidth", "get").mockReturnValue(600);
+    const clientHeight = vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockReturnValue(600);
     try {
       const history = Array.from({ length: longTranscriptSize }, (_, index): ChatMessage => ({
         ...BASE, id: `fixture-${index + 1}`, content: transcriptFixtureText(index + 1),
@@ -690,6 +692,8 @@ describe("canonical chat presentation", () => {
       rect.mockRestore();
       width.mockRestore();
       height.mockRestore();
+      clientWidth.mockRestore();
+      clientHeight.mockRestore();
     }
   });
 

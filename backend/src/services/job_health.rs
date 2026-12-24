@@ -2,6 +2,7 @@
 pub(crate) mod assistant;
 pub(crate) mod capacity;
 mod histogram;
+mod memory;
 pub(crate) mod metrics;
 pub(crate) mod requests;
 

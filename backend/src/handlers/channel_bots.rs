@@ -2221,9 +2221,9 @@ pub(crate) async fn verify_bot_with_adapter(
     );
 
     let raw_secret = {
-        use rand::RngCore;
+        use rand::Rng;
         let mut bytes = [0u8; 32];
-        rand::thread_rng().fill_bytes(&mut bytes);
+        crate::crypto::os_rng().fill_bytes(&mut bytes);
         hex::encode(bytes)
     };
     let new_hash = {

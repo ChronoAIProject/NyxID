@@ -441,6 +441,12 @@ Alert on any exhaustion with
 For mean backoff per capacity refusal, divide the summed rate of wait seconds
 by the summed rate of refusals over the same window and origins.
 
+On Linux with glibc, the listener also exports the gauge
+`nyxid_allocator_bytes{state}`. `in_use` is memory that the process has
+allocated and not freed. `retained` is memory that it freed and the allocator
+keeps for reuse. Read both beside the resident set size: growth in `retained`
+is not a leak. Other platforms export no such series.
+
 **NyxAgent phase timing.** The private listener exports the classic histogram
 `nyxid_assistant_phase_seconds{phase}` with the 20 fixed phases below. Each
 process starts at zero and exports 400 samples, including cumulative buckets
