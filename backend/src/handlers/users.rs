@@ -805,6 +805,14 @@ impl DeleteAccountResponse {
     }
 }
 
+/// Apply the same deployment constraints to a profile and its admin preview.
+pub(super) fn retain_available_features(state: &AppState, enabled_features: &mut Vec<String>) {
+    if state.workspaces.is_none() {
+        enabled_features
+            .retain(|key| key != crate::services::feature_flag_service::WORKSPACES_FLAG_KEY);
+    }
+}
+
 // --- Handlers ---
 
 /// GET /api/v1/users/me
@@ -828,10 +836,7 @@ pub async fn get_me(
         roles,
         crate::services::feature_flag_service::resolve_personal_features(&state.db, user_id)
     )?;
-    if state.workspaces.is_none() {
-        enabled_features
-            .retain(|key| key != crate::services::feature_flag_service::WORKSPACES_FLAG_KEY);
-    }
+    retain_available_features(&state, &mut enabled_features);
     let role = platform_role.as_str().to_owned();
     let (is_admin, is_operator) = platform_role.legacy_flags();
     let operator_holds =

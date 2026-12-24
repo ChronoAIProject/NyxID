@@ -6518,6 +6518,23 @@ nullable `slug`. A caller who cannot edit the referenced flag receives 403.
 Successful searches emit metadata-only audit events containing the flag key and
 target kind. Creation and existing writes retain audit events.
 
+`GET /api/v1/admin/feature-flag-access` is a read-only personal flag lookup
+for platform admins and operators with a privileged session. Flag-only roles
+do not gain directory access. Operator reads use the usual admin audit marker.
+Optional `mine=true` restricts results to the signed-in person. Otherwise
+`search` matches active people's name or email literally, ignoring case, or
+their exact ID (128 bytes maximum). Pass `next_cursor` as `after` to advance
+through pages of 20 people in ascending ID order.
+
+The response contains `flag_keys` (including runtime and sunset flags),
+`people` (each with `id`, `email`, `display_name` and `enabled_features`) and
+nullable `next_cursor`. Enabled keys use the saved personal flag rules from
+`/users/me`, including active memberships, individual overrides and the
+profile's availability check for workspaces. This
+describes flag state only. Organization-specific contexts, other permission
+checks and unsaved rollout edits are outside this view. The web page filters
+these results by flag and state within each page of people.
+
 `GET /users/me` includes `capabilities.read_feature_flags`,
 `create_feature_flags`, and `manage_all_feature_flags`. The admin navigation and
 route guard expose `/admin/feature-flags` to these role holders without opening

@@ -1,6 +1,7 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api, ApiError } from "@/lib/api-client";
 import { isGlobalOnlyFlag } from "@/lib/feature-flags";
+import { featureAccessPageSchema } from "@/schemas/admin-feature-flags";
 import type {
   FeatureFlagHistoryResponse,
   AdminFeatureFlagListResponse,
@@ -223,6 +224,30 @@ export function useCreateFeatureFlag() {
       await client.invalidateQueries({ queryKey: QUERY_KEY });
       await client.invalidateQueries({ queryKey: ["user", "me"] });
     },
+  });
+}
+
+export function useFeatureAccess(
+  actor: string,
+  mine: boolean,
+  search: string,
+  after: string | undefined,
+  enabled: boolean,
+) {
+  return useQuery({
+    queryKey: [...QUERY_KEY, "access", actor, mine, search, after],
+    queryFn: async () => {
+      const params = new URLSearchParams();
+      if (mine) params.set("mine", "true");
+      else if (search) params.set("search", search);
+      if (after) params.set("after", after);
+      return featureAccessPageSchema.parse(
+        await api.get<unknown>(`/admin/feature-flag-access?${params}`),
+      );
+    },
+    enabled,
+    gcTime: 0,
+    staleTime: 0,
   });
 }
 

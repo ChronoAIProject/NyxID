@@ -17,6 +17,7 @@ import {
   Search,
   SlidersHorizontal,
   Sunset,
+  Users,
 } from "lucide-react";
 import { toast } from "sonner";
 import { PageHeader } from "@/components/shared/page-header";
@@ -65,7 +66,8 @@ import {
   MAX_FEATURE_FLAG_OWNER_LENGTH,
 } from "@/schemas/admin-feature-flags";
 import { useAuthStore } from "@/stores/auth-store";
-import { canAdminWrite, canCreateFeatureFlags } from "@/types/api";
+import { canAdminWrite, canCreateFeatureFlags, hasAdminRead } from "@/types/api";
+import { FlagAccess } from "@/components/admin/feature-flags/flag-access";
 import { isGlobalOnlyFlag, isUserOnlyFlag } from "@/lib/feature-flags";
 import { FlagOrganizationEditor } from "@/components/admin/feature-flags/flag-organization-editor";
 import {
@@ -114,6 +116,8 @@ export function AdminFeatureFlagsPage() {
   const clearOverride = useClearAdminFeatureFlag();
   const currentUser = useAuthStore((s) => s.user);
   const canWrite = canCreateFeatureFlags(currentUser);
+  const [accessOpen, setAccessOpen] = useState(false);
+  const viewingAccess = accessOpen && hasAdminRead(currentUser);
   const [drafts, setDrafts] = useState<Record<string, ScopeState>>({});
   const draftVersions = useRef<Record<string, number>>({});
   const draftBaselines = useRef<Record<string, ScopeState>>({});
@@ -372,31 +376,47 @@ export function AdminFeatureFlagsPage() {
     <div className="space-y-6">
       {rolloutReview.dialog}
       <PageHeader
-        title={translateUi("Feature Flags")}
-        description={translateUi("Organize rollouts, track every change, and keep finished work out of the way.")}
+        title={viewingAccess ? translateUi("Feature access") : translateUi("Feature Flags")}
+        description={viewingAccess
+          ? translateUi("Saved personal flags, including inherited settings. Other permissions may still apply.")
+          : translateUi("Organize rollouts, track every change, and keep finished work out of the way.")}
         actions={
-          canWrite && (
-            <AddCtaButton
-              id="create-feature-flag"
-              label={translateUi("Create feature flag")}
-              variant="subtle"
-              aria-expanded={createOpen}
-              aria-controls="create-feature-flag-form"
-              disabled={createOpen}
-              onClick={() => setCreateOpen(true)}
-            />
-          )
+          <>
+            {hasAdminRead(currentUser) && (
+              <Button
+                variant="outline"
+                onClick={() => setAccessOpen(!viewingAccess)}
+              >
+                {viewingAccess ? <Flag aria-hidden /> : <Users aria-hidden />}
+                {viewingAccess ? translateUi("Back to flags") : translateUi("Feature access")}
+              </Button>
+            )}
+            {canWrite && !viewingAccess && (
+              <AddCtaButton
+                id="create-feature-flag"
+                label={translateUi("Create feature flag")}
+                variant="subtle"
+                aria-expanded={createOpen}
+                aria-controls="create-feature-flag-form"
+                disabled={createOpen}
+                onClick={() => setCreateOpen(true)}
+              />
+            )}
+          </>
         }
       />
 
+      {viewingAccess && currentUser && (
+        <FlagAccess key={currentUser.id} actor={currentUser.id} />
+      )}
       {canWrite && (
         <CreateFlagForm
-          open={createOpen}
+          open={createOpen && !viewingAccess}
           onClose={() => setCreateOpen(false)}
         />
       )}
 
-      {canWrite && pendingCount > 0 && (
+      {!viewingAccess && canWrite && pendingCount > 0 && (
         <div className="sticky top-2 z-20 flex flex-wrap items-center justify-between gap-3 rounded-lg border border-warning/30 bg-card px-3 py-2 shadow-sm">
           <span className="flex items-center gap-2 type-row-title text-foreground">
             <span
@@ -423,6 +443,7 @@ export function AdminFeatureFlagsPage() {
       )}
 
       <Tabs
+        className={viewingAccess ? "hidden" : undefined}
         value={lifecycle}
         onValueChange={(value) =>
           setFilters((current) => ({
