@@ -3324,6 +3324,14 @@ pub async fn turns(
     auth: AuthUser,
     request: Request<Body>,
 ) -> AppResult<Response> {
+    crate::services::job_health::mongo::scope(turns_inner(state, auth, request)).await
+}
+
+async fn turns_inner(
+    state: AppState,
+    auth: AuthUser,
+    request: Request<Body>,
+) -> AppResult<Response> {
     let started = Instant::now();
     let user_id = auth.user_id.to_string();
     use crate::services::assistant_model_policy as policies;
@@ -3394,6 +3402,12 @@ pub async fn turns(
         .assistant
         .turn_admission
         .observe(started.elapsed());
+    state
+        .jobs
+        .mongodb
+        .phases
+        .turn_admission
+        .observe(crate::services::job_health::mongo::Usage::current());
     let mut response = subscribe_events(
         receiver,
         LiveReply::new(state.jobs.assistant.clone()),

@@ -1141,7 +1141,7 @@ async fn gateway_request_inner(
         crate::services::proxy_authorization::CanonicalPath::from_mcp_built(request.uri().path())?;
     }
     let model_cancellation = crate::downstream_disconnect::request_cancellation(&request);
-    let gateway_started_at = std::time::Instant::now();
+    let gateway_started_at = crate::mw::request_trace::start_exchange();
     let gateway_uri = request.uri().clone();
     let gateway_extensions = request.extensions().clone();
     llm_gateway_service::require_ordinary_purpose(auth_user.api_key_purpose)?;

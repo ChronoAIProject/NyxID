@@ -12,6 +12,7 @@ links for each boundary the change crosses. [Local setup](SETUP.md),
 | --- | --- |
 | HTTP request or response shapes, routes and error codes | [API reference](API.md), [route registration](../backend/src/routes.rs), [error registry](../nyxid-core/src/errors/mod.rs) |
 | Startup, feature flags, rolling upgrades and releases | [Environment reference](ENV.md), [release and graceful drain](DEPLOYMENT.md), [fleet readiness](SECURITY_ROLLOUT_READINESS.md), [binary release integrity](RELEASING.md) |
+| Private Prometheus metrics, MongoDB client timing and worker health | [Listener and metric contract](SERVICE_MONITORING.md#listener-and-metric-contract) |
 | Collection models, encryption, export or erasure | [MongoDB conventions](DEVELOPER_GUIDE.md#mongodb-patterns), [encryption architecture](ENCRYPTION_ARCHITECTURE.md), [encrypted fields](security/ENCRYPTED_FIELD_INVENTORY.md), [erasure inventory](security/PERSONAL_ERASURE_INVENTORY.md), [account data export](ACCOUNT_DATA_EXPORT.md) |
 | Authentication, sessions, MFA, OAuth/OIDC and delegated tokens | [Security](SECURITY.md), [OIDC](OIDC.md), [Domain migration](DOMAIN_MIGRATION.md), [OAuth authority rollout](security/OAUTH_AUTHORITY_ROLLOUT.md), [MCP delegation](MCP_DELEGATION_FLOW.md), [Codex connection](CODEX_CONNECTION.md) |
 | CLI, web or mobile sign-in and scoped key delivery | [Device login protocol](DEVICE_LOGIN_PROTOCOL.md), [Agent Key issuance](API_KEY_ISSUANCE.md), [CLI command definitions](../cli/src/cli.rs), [OAuth client SDK](../sdk/oauth-core/README.md) |
