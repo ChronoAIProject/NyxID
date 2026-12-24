@@ -495,6 +495,7 @@ selects active, published endpoint IDs with the same HTTP/catalog effect class
 as a read action card. A GET can be marked as changing. A POST needs a trusted
 read contract to qualify. Method, catalog marks and the request's default
 effects determine the class. The operation's name and summary have no effect.
+An operation whose path no rule can express, such as `/{Sid}.json`, is left out.
 
 A restricted specialist keeps only its previously selected read IDs and their
 saved input limits. A changed contract that would widen access causes a conflict.

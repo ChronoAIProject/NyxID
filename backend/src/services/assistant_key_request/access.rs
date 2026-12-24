@@ -1,10 +1,18 @@
 //! Resolve only connections an ordinary proxy key with no nodes can use.
 use super::*;
-use crate::services::{
-    agent_operation_scope_service as scopes,
-    mcp_service::{self, McpToolService, McpToolSource},
+use crate::{
+    models::{
+        agent_operation_scope::{AgentOperationScope, ScopedOperation},
+        downstream_service::{ProxyOperationPolicy, ProxyOperationRule},
+        service_endpoint::{self, EndpointRisk, PublicationState, ServiceEndpoint},
+    },
+    services::{
+        agent_operation_scope_service as scopes,
+        mcp_service::{self, McpToolEndpoint, McpToolService, McpToolSource},
+        proxy_authorization,
+    },
 };
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -17,6 +25,9 @@ pub(super) struct Choice {
     #[serde(default)]
     endpoint_ids: Vec<String>,
 }
+
+const UNPUBLISHED: &str =
+    "Choose published operations from list_my_services with for_key:true and service_id.";
 
 const CHOOSE: &str = "Ask which services the owner wants if unclear. Use list_my_services with for_key:true and choose 1–8 distinct personal connections. Specify all_operations:true, read_only:true or nonempty endpoint_ids for each.";
 
@@ -84,13 +95,178 @@ async fn catalog(
                     if effective_owner_id == owner
             )
     });
-    for s in &mut services {
-        s.endpoints = std::mem::take(&mut s.endpoints)
+    let rows = stored_operations(db, &services).await?;
+    for service in &mut services {
+        let endpoints = std::mem::take(&mut service.endpoints);
+        if service.is_generic_proxy {
+            continue;
+        }
+        let rows = [Some(service.service_id.as_str()), catalog_id(service)]
             .into_iter()
-            .filter(|e| mcp_service::producer_operation_generation(s, e).is_some())
-            .collect();
+            .flatten()
+            .filter_map(|id| rows.get(id))
+            .flatten()
+            .collect::<Vec<_>>();
+        let mut seen = HashSet::new();
+        for endpoint in endpoints {
+            let endpoint =
+                if mcp_service::producer_operation_generation(service, &endpoint).is_some() {
+                    Some(endpoint)
+                } else if rows.is_empty() {
+                    route_rule(&endpoint).is_some().then_some(endpoint)
+                } else {
+                    bind_stored(service, endpoint, &rows)
+                };
+            if let Some(endpoint) = endpoint
+                && seen.insert(endpoint.endpoint_id.clone())
+            {
+                service.endpoints.push(endpoint);
+            }
+        }
     }
     Ok(services)
+}
+
+fn catalog_id(service: &McpToolService) -> Option<&str> {
+    scopes::mcp_catalog_id(service)
+}
+
+/// Every stored row of the connections whose operations carry no stored
+/// identity, by the service that owns the rows. Inactive rows count as well:
+/// the compiler accepts literal rules only where no row exists.
+async fn stored_operations(
+    db: &Database,
+    services: &[McpToolService],
+) -> AppResult<HashMap<String, Vec<ServiceEndpoint>>> {
+    let owners = services
+        .iter()
+        .filter(|s| {
+            !s.is_generic_proxy
+                && s.endpoints
+                    .iter()
+                    .any(|e| mcp_service::producer_operation_generation(s, e).is_none())
+        })
+        .flat_map(|s| [Some(s.service_id.as_str()), catalog_id(s)])
+        .flatten()
+        .collect::<HashSet<_>>();
+    let mut rows = HashMap::<String, Vec<ServiceEndpoint>>::new();
+    if owners.is_empty() {
+        return Ok(rows);
+    }
+    let found: Vec<ServiceEndpoint> = db
+        .collection::<ServiceEndpoint>(service_endpoint::COLLECTION_NAME)
+        .find(doc! {"service_id":{"$in":owners.into_iter().collect::<Vec<_>>()}})
+        .await?
+        .try_collect()
+        .await?;
+    for row in found {
+        rows.entry(row.service_id.clone()).or_default().push(row);
+    }
+    Ok(rows)
+}
+
+/// A connection that mounts its service's specification gives operations
+/// identities of their own. Limits name stored rows, so use the row of the same
+/// route. The mounted specification may narrow what that row says.
+fn bind_stored(
+    service: &mut McpToolService,
+    mut endpoint: McpToolEndpoint,
+    rows: &[&ServiceEndpoint],
+) -> Option<McpToolEndpoint> {
+    let same_route = rows
+        .iter()
+        .filter(|row| {
+            row.is_active
+                && row.publication == PublicationState::Published
+                && row.operation_generation > 0
+                && row.method.eq_ignore_ascii_case(&endpoint.method)
+                && row.path == endpoint.path
+        })
+        .collect::<Vec<_>>();
+    let row = match same_route.as_slice() {
+        [row] => row,
+        several => several.iter().find(|row| row.name == endpoint.name)?,
+    };
+    let own = service
+        .durable_endpoint_metadata
+        .get(&endpoint.endpoint_id)
+        .copied()
+        .unwrap_or_default();
+    let mut metadata = mcp_service::stored_endpoint_metadata(row, None);
+    metadata.destructive |= own.destructive;
+    if own.changes_existing == Some(true) {
+        metadata.changes_existing = Some(true);
+    }
+    if own.risk == Some(EndpointRisk::Write) {
+        metadata.risk = own.risk;
+    }
+    service
+        .durable_endpoint_metadata
+        .insert(row.id.clone(), metadata);
+    endpoint.endpoint_id = row.id.clone();
+    // The review must not change when the specification cannot be read and the
+    // stored rows are used instead.
+    endpoint.name = row.name.clone();
+    Some(endpoint)
+}
+
+/// The literal limit for an operation of a service without stored rows.
+fn route_rule(endpoint: &McpToolEndpoint) -> Option<ProxyOperationRule> {
+    let rule = ProxyOperationRule {
+        method: endpoint.method.clone(),
+        path_template: endpoint.path.clone(),
+        ..Default::default()
+    };
+    proxy_authorization::normalize_policy(ProxyOperationPolicy { rules: vec![rule] })
+        .ok()?
+        .rules
+        .pop()
+}
+
+fn reads(service: &McpToolService, endpoint: &McpToolEndpoint) -> bool {
+    let metadata = service
+        .durable_endpoint_metadata
+        .get(&endpoint.endpoint_id)
+        .copied()
+        .unwrap_or_default();
+    reqwest::Method::from_bytes(endpoint.method.as_bytes())
+        .is_ok_and(|method| mcp_service::operation_effects(&method, metadata).reads)
+}
+
+/// Compile the limits of one connection. Without stored rows, they are literal
+/// rules for the operations that the connection's own specification publishes.
+async fn compile(
+    db: &Database,
+    service: &McpToolService,
+    choice: &Choice,
+) -> AppResult<AgentOperationScope> {
+    let by_route = service
+        .endpoints
+        .iter()
+        .any(|e| mcp_service::producer_operation_generation(service, e).is_none());
+    if !by_route {
+        return scopes::compile_addition(
+            db,
+            &choice.id,
+            false,
+            &choice.endpoint_ids,
+            vec![],
+            choice.read_only,
+        )
+        .await;
+    }
+    let chosen = service.endpoints.iter().filter(|e| {
+        if choice.read_only {
+            reads(service, e)
+        } else {
+            choice.endpoint_ids.contains(&e.endpoint_id)
+        }
+    });
+    let rules = chosen.filter_map(route_rule).collect::<Vec<_>>();
+    if !choice.read_only && rules.len() != choice.endpoint_ids.len() {
+        return Err(AppError::ValidationError(UNPUBLISHED.into()));
+    }
+    scopes::compile_addition(db, &choice.id, false, &[], rules, false).await
 }
 
 pub(crate) async fn inventory(
@@ -152,26 +328,27 @@ pub(super) async fn resolve(
         };
         let mut operations = Vec::new();
         if !choice.all_operations {
-            let mut scope =
-                scopes::compile_addition(db, id, false, &choice.endpoint_ids, choice.read_only)
-                    .await?;
-            // A mounted instance spec may hide stored catalog operations. A
-            // read snapshot can only narrow to the live inventory. Explicit
-            // selections must match it in full.
-            let published = |op: &crate::models::agent_operation_scope::ScopedOperation| {
-                service
-                    .endpoints
-                    .iter()
-                    .find(|e| Some(&e.endpoint_id) == op.endpoint_id.as_ref())
+            let mut scope = compile(db, service, choice).await?;
+            // A mounted instance spec may hide stored catalog operations or say
+            // that one changes something. A read snapshot can only narrow to the
+            // live inventory. Explicit selections must match it in full.
+            let published = |op: &ScopedOperation| {
+                service.endpoints.iter().find(|e| match &op.endpoint_id {
+                    Some(id) => id == &e.endpoint_id,
+                    None => {
+                        e.path == op.rule.path_template
+                            && e.method.eq_ignore_ascii_case(&op.rule.method)
+                    }
+                })
             };
             if choice.read_only {
-                scope.operations.retain(|op| published(op).is_some());
+                scope
+                    .operations
+                    .retain(|op| published(op).is_some_and(|e| reads(service, e)));
             }
             for op in &scope.operations {
                 let Some(endpoint) = published(op) else {
-                    return Err(AppError::ValidationError(
-                        "Choose published operations from list_my_services with for_key:true and service_id.".into(),
-                    ));
+                    return Err(AppError::ValidationError(UNPUBLISHED.into()));
                 };
                 generations.push(mcp_service::producer_operation_generation(
                     service, endpoint,

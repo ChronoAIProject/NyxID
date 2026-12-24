@@ -530,7 +530,7 @@ pub(crate) async fn preview_addition(
     platform: bool,
     ids: &[String],
 ) -> AppResult<String> {
-    let scope = compile_addition(db, service, platform, ids, false).await?;
+    let scope = compile_addition(db, service, platform, ids, vec![], false).await?;
     Ok(contract_digest(Some(&scope)))
 }
 
@@ -539,6 +539,7 @@ pub(super) async fn compile_addition(
     service: &str,
     platform: bool,
     ids: &[String],
+    rules: Vec<ProxyOperationRule>,
     read_only: bool,
 ) -> AppResult<AgentOperationScope> {
     let granted = [service.to_owned()];
@@ -551,7 +552,7 @@ pub(super) async fn compile_addition(
         expected_revision: 0,
         all_operations: false,
         endpoint_ids: ids.to_vec(),
-        rules: vec![],
+        rules,
         contract_digest: None,
         inputs: Default::default(),
     };
@@ -667,17 +668,8 @@ async fn compile_for(
                 "selection.endpoint_ids[{index}] has an unsupported method or path contract."
             ))
         };
-        let rule = proxy_authorization::rule_from_endpoint(
-            &endpoint.method,
-            &endpoint.path,
-            endpoint.parameters.as_ref(),
-        )
-        .map_err(invalid_contract)?;
-        let policy =
-            proxy_authorization::normalize_policy(ProxyOperationPolicy { rules: vec![rule] })
-                .map_err(invalid_contract)?;
+        let rule = endpoint_rule(endpoint).map_err(invalid_contract)?;
         let metadata = mcp_service::stored_endpoint_metadata(endpoint, catalog_slug.as_deref());
-        let rule = policy.rules[0].clone();
         let inputs = match input.inputs.get(id) {
             Some(inputs) if !inputs.is_empty() => {
                 inputs
@@ -755,6 +747,19 @@ fn published_effect_class(
     Some(service_action_class(effects.reads, effects.destructive))
 }
 
+/// The rule that limits a key to one stored operation. Some published paths,
+/// such as `/{Sid}.json`, have no such rule.
+fn endpoint_rule(endpoint: &ServiceEndpoint) -> AppResult<ProxyOperationRule> {
+    let rule = proxy_authorization::rule_from_endpoint(
+        &endpoint.method,
+        &endpoint.path,
+        endpoint.parameters.as_ref(),
+    )?;
+    let mut policy =
+        proxy_authorization::normalize_policy(ProxyOperationPolicy { rules: vec![rule] })?;
+    Ok(policy.rules.remove(0))
+}
+
 fn read_only_selection(
     input: &OperationSelection,
     previous: Option<&AgentOperationScope>,
@@ -763,7 +768,9 @@ fn read_only_selection(
 ) -> AppResult<OperationSelection> {
     let mut selected = input.clone();
     for endpoint in endpoints {
-        if published_effect_class(endpoint, catalog_slug) != Some(OwnerActionClass::Read) {
+        if published_effect_class(endpoint, catalog_slug) != Some(OwnerActionClass::Read)
+            || endpoint_rule(endpoint).is_err()
+        {
             continue;
         }
         if let Some(scope) = previous {

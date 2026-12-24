@@ -41,7 +41,11 @@ one key UUID in a secret-free assistant action receipt. A new key uses
 connections from the workspace grant catalog. Ask which services to include
 when unclear. Each connection requires all operations, a
 [read-only snapshot](AGENT_OPERATION_SCOPES.md#filter-or-save-read-only-operations)
-or selected published endpoint IDs. A service with no known reads is
+or selected published endpoint IDs. A connection can carry its service's
+specification. Its operations then use the stored endpoint of the same method
+and path, and the connection's own marks can only narrow what counts as a read.
+For a service without stored endpoints, the limits are explicit rules for the
+operations in the connection's specification. A service with no known reads is
 shown as excluded from a read-only request. Refuse a request with no
 usable grant before asking for approval. There is no node, automatic
 connection or allow-all-services grant.

@@ -717,3 +717,299 @@ async fn recheck_before_acceptance_and_issue_and_never_insert_without_limits() {
     );
     db.drop().await.unwrap();
 }
+
+/// Give a connection its service's specification, as a catalog connection has.
+async fn mount(f: &Fixture, service: &str, url: &str) {
+    let db = &f.state.db;
+    let row = db
+        .collection::<Document>(SERVICES)
+        .find_one(doc! {"_id":service})
+        .await
+        .unwrap()
+        .unwrap();
+    db.collection::<Document>(crate::models::user_endpoint::COLLECTION_NAME)
+        .update_one(
+            doc! {"_id":row.get_str("endpoint_id").unwrap()},
+            doc! {"$set":{"openapi_spec_url":url}},
+        )
+        .await
+        .unwrap();
+}
+
+fn specification(paths: Value) -> Value {
+    json!({"openapi":"3.1.0","info":{"title":"Test","version":"1"},"paths":paths})
+}
+
+async fn key_operations(f: &Fixture, service: &str) -> Vec<Value> {
+    let args = json!({"for_key":true,"service_id":service});
+    let listed = f
+        .tools()
+        .execute(&f.auth, "nyxid__list_my_services", &args)
+        .await;
+    assert!(!listed.is_error, "{}", listed.value);
+    listed.value["items"].as_array().unwrap().clone()
+}
+
+/// Which of these calls a key with this scope may make.
+fn allowed(key: &ApiKey, service: &str, calls: &[(&str, &str)]) -> Vec<bool> {
+    calls
+        .iter()
+        .map(|(method, path)| {
+            crate::services::agent_operation_scope_service::authorize(
+                &key.assistant_operation_scopes,
+                service,
+                None,
+                None,
+                method,
+                &crate::services::proxy_authorization::CanonicalPath::from_mcp_literal(path)
+                    .unwrap(),
+                false,
+                false,
+            )
+            .is_ok()
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn a_mounted_specification_offers_the_stored_operations_of_the_same_route() {
+    use crate::{
+        models::service_endpoint::{self, ServiceEndpoint},
+        test_utils::test_service_endpoint,
+    };
+    const URL: &str = "https://mounted.example.com/openapi.json";
+    let f = orchestrator_fixture("key_request_mounted").await;
+    let db = &f.state.db;
+    mode(&f, AccessMode::Nyxmode).await;
+    crate::test_utils::set_agent_operation_scopes_enabled(db, &f.owner, true).await;
+    let (service, find, publish) = published(&f, "reports").await;
+    let rows = db.collection::<ServiceEndpoint>(service_endpoint::COLLECTION_NAME);
+    let catalog = rows
+        .find_one(doc! {"_id":&find})
+        .await
+        .unwrap()
+        .unwrap()
+        .service_id;
+    let list = test_service_endpoint(&catalog, "list_posts", "GET", "/posts");
+    let refresh = test_service_endpoint(&catalog, "refresh", "GET", "/refresh");
+    let gone = test_service_endpoint(&catalog, "gone", "GET", "/gone");
+    let file = test_service_endpoint(&catalog, "file", "GET", "/files/{name}.json");
+    rows.insert_many([&list, &refresh, &gone, &file])
+        .await
+        .unwrap();
+    mount(&f, &service, URL).await;
+    crate::services::api_docs_service::cache_test_spec(
+        URL,
+        Some(&f.owner),
+        specification(json!({
+            "/find":{"post":{"operationId":"other_name"}},
+            "/publish":{"get":{}},
+            "/posts":{"get":{"operationId":"posts"}, "post":{}},
+            // This connection says that the call changes something.
+            "/refresh":{"get":{"x-nyxid-changes-existing":true}},
+            "/files/{name}.json":{"get":{}},
+            "/hidden":{"get":{}},
+            "/extra":{"get":{}}
+        })),
+    );
+    let mut offered = key_operations(&f, &service)
+        .await
+        .iter()
+        .map(|e| e["id"].as_str().unwrap().to_owned())
+        .collect::<Vec<_>>();
+    offered.sort();
+    let mut expected = [&find, &publish, &list.id, &refresh.id, &file.id].map(Clone::clone);
+    expected.sort();
+    assert_eq!(offered, expected);
+
+    let args = json!({"name":"Reader","services":[{"id":service,"read_only":true}]});
+    let request = prepared(&f, CREATE, args.clone()).await;
+    let view = review(&f.state, &f.owner, &request).await.unwrap();
+    let mut operations = view.service_access.unwrap()[0].operations.clone();
+    operations.sort();
+    assert_eq!(
+        operations,
+        ["find_posts (POST /find)", "list_posts (GET /posts)"]
+    );
+    let created = issue(&f.state, &f.owner, &request).await.unwrap();
+    let key = key_service::get_api_key(db, &f.owner, &created.id)
+        .await
+        .unwrap();
+    assert_eq!(key.allowed_service_ids, [service.as_str()]);
+    let calls = [
+        ("GET", "/posts"),
+        ("POST", "/find"),
+        ("POST", "/posts"),
+        ("GET", "/publish"),
+        ("GET", "/refresh"),
+        ("GET", "/extra"),
+    ];
+    assert_eq!(
+        allowed(&key, &service, &calls),
+        [true, true, false, false, false, false]
+    );
+
+    // The person chose this one, and a stored operation that the connection
+    // does not publish cannot be chosen.
+    let choose = |id: &str| json!({"name":"One","services":[{"id":service,"endpoint_ids":[id]}]});
+    let request = prepared(&f, CREATE, choose(&publish)).await;
+    let created = issue(&f.state, &f.owner, &request).await.unwrap();
+    let key = key_service::get_api_key(db, &f.owner, &created.id)
+        .await
+        .unwrap();
+    assert_eq!(
+        allowed(&key, &service, &calls),
+        [false, false, false, true, false, false]
+    );
+    let refused = f.tools().execute(&f.auth, CREATE, &choose(&gone.id)).await;
+    assert!(refused.is_error && refused.value.get("acknowledgement_id").is_none());
+    db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn hosted_specifications_give_a_read_only_key_that_reads() {
+    use crate::models::downstream_service::{COLLECTION_NAME, DownstreamService};
+    let f = orchestrator_fixture("key_request_hosted").await;
+    let db = &f.state.db;
+    mode(&f, AccessMode::Nyxmode).await;
+    crate::test_utils::set_agent_operation_scopes_enabled(db, &f.owner, true).await;
+    let mut entries = Vec::new();
+    for (slug, key) in [("api-github", "github"), ("api-twilio", "twilio")] {
+        let mut catalog = crate::test_utils::test_auto_connected_catalog_service();
+        catalog.slug = slug.into();
+        catalog.created_by = "system".into();
+        db.collection::<DownstreamService>(COLLECTION_NAME)
+            .insert_one(&catalog)
+            .await
+            .unwrap();
+        let service = connected(db, &f.owner, key, "https://example.com").await;
+        db.collection::<Document>(SERVICES)
+            .update_one(
+                doc! {"_id":&service},
+                doc! {"$set":{"catalog_service_id":&catalog.id}},
+            )
+            .await
+            .unwrap();
+        let url = format!("https://api.example.com/api/v1/catalog-specs/{key}/openapi.json");
+        mount(&f, &service, &url).await;
+        entries.push(service);
+    }
+    crate::services::catalog_spec_sync::sync_seeded_service_endpoints(db)
+        .await
+        .unwrap();
+    let services = entries
+        .iter()
+        .map(|id| json!({"id":id,"read_only":true}))
+        .collect::<Vec<_>>();
+    let request = prepared(&f, CREATE, json!({"name":"Reader","services":services})).await;
+    let created = issue(&f.state, &f.owner, &request).await.unwrap();
+    let key = key_service::get_api_key(db, &f.owner, &created.id)
+        .await
+        .unwrap();
+    let github = &key.assistant_operation_scopes[&entries[0]].operations;
+    assert!(github.len() > 15, "{}", github.len());
+    assert!(github.iter().all(|op| op.endpoint_id.is_some()));
+    assert_eq!(
+        allowed(
+            &key,
+            &entries[0],
+            &[
+                ("GET", "/user"),
+                ("POST", "/user/repos"),
+                ("DELETE", "/user")
+            ]
+        ),
+        [true, false, false]
+    );
+    // Its paths with a name before `.json` have no rule, so they stay out.
+    let messages = "/2010-04-01/Accounts/AC1/Messages.json";
+    assert_eq!(
+        allowed(
+            &key,
+            &entries[1],
+            &[
+                ("GET", messages),
+                ("POST", messages),
+                ("GET", "/2010-04-01/Accounts/AC1/Messages/SM1.json"),
+            ]
+        ),
+        [true, false, false]
+    );
+    db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_service_without_stored_operations_uses_its_own_specification() {
+    const URL: &str = "https://devices.example.com/openapi.json";
+    let f = orchestrator_fixture("key_request_own_spec").await;
+    let db = &f.state.db;
+    mode(&f, AccessMode::Nyxmode).await;
+    crate::test_utils::set_agent_operation_scopes_enabled(db, &f.owner, true).await;
+    let service = connected(db, &f.owner, "devices", "https://devices.example.com").await;
+    mount(&f, &service, URL).await;
+    let publish = |extra: bool| {
+        let mut paths = json!({
+            "/devices":{"get":{"operationId":"devices"},"post":{"operationId":"add"}},
+            "/devices/{id}":{"get":{},"delete":{}},
+            "/reset":{"get":{"x-nyxid-changes-existing":true}},
+            // A document from outside cannot say that a POST only reads.
+            "/search":{"post":{"x-aevatar-tool":{"readOnly":true}}},
+            "/files/{name}.json":{"get":{}}
+        });
+        if extra {
+            paths["/secrets"] = json!({"get":{}});
+        }
+        crate::services::api_docs_service::cache_test_spec(
+            URL,
+            Some(&f.owner),
+            specification(paths),
+        );
+    };
+    publish(false);
+    let args = json!({"name":"Reader","services":[{"id":service,"read_only":true}]});
+    let request = prepared(&f, CREATE, args.clone()).await;
+    let created = issue(&f.state, &f.owner, &request).await.unwrap();
+    let key = key_service::get_api_key(db, &f.owner, &created.id)
+        .await
+        .unwrap();
+    let calls = [
+        ("GET", "/devices"),
+        ("GET", "/devices/7"),
+        ("POST", "/devices"),
+        ("DELETE", "/devices/7"),
+        ("GET", "/reset"),
+        ("POST", "/search"),
+        ("GET", "/files/a.json"),
+        ("GET", "/secrets"),
+    ];
+    assert_eq!(
+        allowed(&key, &service, &calls),
+        [true, true, false, false, false, false, false, false]
+    );
+
+    let add = key_operations(&f, &service)
+        .await
+        .into_iter()
+        .find(|e| e["method"] == "POST" && e["path"] == "/devices")
+        .unwrap();
+    let chosen = json!({"name":"Add","services":[{"id":service,"endpoint_ids":[add["id"]]}]});
+    let request = prepared(&f, CREATE, chosen).await;
+    let created = issue(&f.state, &f.owner, &request).await.unwrap();
+    let key = key_service::get_api_key(db, &f.owner, &created.id)
+        .await
+        .unwrap();
+    assert_eq!(
+        allowed(&key, &service, &calls[..4]),
+        [false, false, true, false]
+    );
+    let unknown = json!({"name":"No","services":[{"id":service,"endpoint_ids":["unknown"]}]});
+    let refused = f.tools().execute(&f.auth, CREATE, &unknown).await;
+    assert!(refused.is_error && refused.value.get("acknowledgement_id").is_none());
+
+    // What the person reviewed is what the key gets.
+    let request = prepared(&f, CREATE, args).await;
+    publish(true);
+    assert!(review(&f.state, &f.owner, &request).await.is_err());
+    assert!(issue(&f.state, &f.owner, &request).await.is_err());
+    db.drop().await.unwrap();
+}
