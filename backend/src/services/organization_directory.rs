@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use bson::{Document, doc};
 use futures::TryStreamExt;
@@ -31,34 +31,80 @@ pub(crate) struct Membership {
     pub name: Option<String>,
 }
 
-/// Resolve only the requested pairs. The unique (org, member) index bounds
-/// the input to both joins even if subjects belong to many organizations.
-pub async fn check(db: &Database, checks: &[Check]) -> AppResult<Vec<Option<OrgRole>>> {
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Row {
+    Membership(Membership),
+    Person {
+        #[serde(rename = "_id")]
+        id: String,
+    },
+}
+
+pub(crate) struct Answers {
+    pub roles: Vec<Option<OrgRole>>,
+    pub active: HashSet<String>,
+}
+
+pub(crate) async fn check(
+    db: &Database,
+    checks: &[Check],
+    people: &[String],
+) -> AppResult<Answers> {
     let valid = |s: &str| !s.trim().is_empty() && s.len() <= 128;
-    if !(1..=100).contains(&checks.len())
+    if !(1..=100).contains(&(checks.len() + people.len()))
+        || people.iter().any(|s| !valid(s))
         || checks
             .iter()
             .any(|c| !valid(&c.organization_id) || !valid(&c.subject))
     {
         return Err(AppError::BadRequest("Invalid membership checks".into()));
     }
-    let pairs: Vec<_> = checks
-        .iter()
-        .map(|c| {
-            doc! {
-                "org_user_id": &c.organization_id, "member_user_id": &c.subject
+    // One primary aggregation, even for a mixed call. The two projections
+    // are disjoint: only the people branch returns _id.
+    let people_pipeline = || {
+        vec![
+            doc! {"$match":super::auth_service::active_person_filter(doc!{"$in":people})},
+            doc! {"$project":{"_id":1}},
+        ]
+    };
+    let (collection, pipeline) = if checks.is_empty() {
+        (user::COLLECTION_NAME, people_pipeline())
+    } else {
+        let pairs: Vec<_> = checks
+            .iter()
+            .map(|c| {
+                doc! {
+                    "org_user_id": &c.organization_id, "member_user_id": &c.subject
+                }
+            })
+            .collect();
+        let mut pipeline = membership_pipeline(doc! {"$or":pairs}, Audience::Pairs);
+        if !people.is_empty() {
+            pipeline.push(
+                doc! {"$unionWith":{"coll":user::COLLECTION_NAME,"pipeline":people_pipeline()}},
+            );
+        }
+        (org_membership::COLLECTION_NAME, pipeline)
+    };
+    let mut roles = HashMap::new();
+    let mut active = HashSet::new();
+    let rows = read::<Row>(db, collection, pipeline).await?;
+    for row in &rows {
+        match row {
+            Row::Membership(m) => {
+                roles.insert((&m.org_user_id, &m.member_user_id), m.role);
             }
-        })
-        .collect();
-    let rows = lookup(db, doc! {"$or": pairs}, Audience::Pairs).await?;
-    let roles: HashMap<_, _> = rows
-        .iter()
-        .map(|m| ((&m.org_user_id, &m.member_user_id), m.role))
-        .collect();
-    Ok(checks
+            Row::Person { id } => {
+                active.insert(id.clone());
+            }
+        }
+    }
+    let roles = checks
         .iter()
         .map(|c| roles.get(&(&c.organization_id, &c.subject)).copied())
-        .collect())
+        .collect();
+    Ok(Answers { roles, active })
 }
 
 pub(super) enum Audience {
@@ -68,9 +114,18 @@ pub(super) enum Audience {
 
 pub(super) async fn lookup(
     db: &Database,
-    mut filter: Document,
+    filter: Document,
     audience: Audience,
 ) -> AppResult<Vec<Membership>> {
+    read(
+        db,
+        org_membership::COLLECTION_NAME,
+        membership_pipeline(filter, audience),
+    )
+    .await
+}
+
+fn membership_pipeline(mut filter: Document, audience: Audience) -> Vec<Document> {
     filter.insert("revoked_at", bson::Bson::Null);
     let mut projection = doc! {"_id":0,"org_user_id":1,"member_user_id":1,"role":1};
     let mut org_fields = doc! {"_id":1};
@@ -107,12 +162,20 @@ pub(super) async fn lookup(
         pipeline.push(doc! {"$sort":{"org_user_id":1}});
     }
     pipeline.push(doc! {"$project":projection});
+    pipeline
+}
+
+async fn read<T: serde::de::DeserializeOwned + Send + Sync>(
+    db: &Database,
+    collection: &str,
+    pipeline: Vec<Document>,
+) -> AppResult<Vec<T>> {
     tokio::time::timeout(AUTHORITY_READ_BUDGET, async {
-        db.collection::<org_membership::OrgMembership>(org_membership::COLLECTION_NAME)
+        db.collection::<Document>(collection)
             .aggregate(pipeline)
             .selection_criteria(SelectionCriteria::ReadPreference(ReadPreference::Primary))
             .max_time(AUTHORITY_READ_BUDGET)
-            .with_type::<Membership>()
+            .with_type::<T>()
             .await?
             .try_collect()
             .await

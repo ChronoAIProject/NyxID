@@ -5285,7 +5285,9 @@ curl http://localhost:3001/oauth/userinfo \
 
 An active confidential client with platform approval authenticates with HTTP
 Basic and sends JSON. This server-to-server check requires no user token.
-Send 1–100 pairs of nonblank identifiers (up to 128 bytes each).
+Send a required `checks` array of organization and subject pairs and an
+optional `people` array of subject IDs. The two arrays together must contain
+1–100 entries. Each identifier must be nonblank and at most 128 bytes.
 
 ```json
 {"checks":[{"organization_id":"org-id","subject":"user-id"}]}
@@ -5298,6 +5300,20 @@ reads the primary in one batch and returns `Cache-Control: no-store`.
 
 ```json
 {"memberships":[{"organization_id":"org-id","subject":"user-id","role":"member"}]}
+```
+
+When the request includes `people`, the response includes one answer per
+subject in request order, including duplicates. An active person who can
+sign in has `active: true` regardless of organization membership. Unknown,
+deleted, disabled and deleting accounts, organizations and service accounts
+all return `false`. Omitting `people` omits it from the response.
+
+```json
+{"checks":[],"people":["user-id"]}
+```
+
+```json
+{"memberships":[],"people":[{"subject":"user-id","active":true}]}
 ```
 
 Invalid requests return 400, invalid credentials or inactive or public
