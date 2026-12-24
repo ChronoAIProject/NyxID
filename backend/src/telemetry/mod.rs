@@ -20,6 +20,7 @@ pub mod schema;
 pub mod scrub;
 pub mod web_pageview;
 
+pub(crate) use context::observe_and_emit;
 pub use context::{TelemetryContext, emit_event};
 // Re-exported for downstream emit-site chunks.
 #[allow(unused_imports)]
@@ -186,16 +187,17 @@ impl TelemetryClient {
         } else {
             Stream::Custom
         };
+        let denied = || self.metrics.record(stream, Stage::AdmissionDenied);
         let dropped = || self.metrics.record(stream, Stage::AdmissionDropped);
+        if !ctx.analytics_allowed || ctx.analytics_account.as_deref() != Some(distinct_id) {
+            denied();
+            return;
+        }
         let Ok(_admission_slot) = self.admission_slots.try_acquire() else {
             dropped();
             return;
         };
-        if !ctx.analytics_allowed
-            || ctx.analytics_account.as_deref() != Some(distinct_id)
-            || self.tx.is_closed()
-            || self.tx.capacity() == 0
-        {
+        if self.tx.is_closed() || self.tx.capacity() == 0 {
             dropped();
             return;
         }
@@ -209,22 +211,23 @@ impl TelemetryClient {
             } => Some(pageview_revision.as_str()),
             _ => None,
         };
-        let Some(consent_revision) =
-            crate::services::analytics_consent_service::permitted_relay_revision(
-                db,
-                distinct_id,
-                pageview_revision,
-            )
-            .await
-        else {
-            dropped();
-            return;
+        use crate::services::analytics_consent_service::{ConsentPermission, relay_permission};
+        let consent_revision = match relay_permission(db, distinct_id, pageview_revision).await {
+            ConsentPermission::Permitted(revision) => revision,
+            ConsentPermission::Denied => {
+                denied();
+                return;
+            }
+            ConsentPermission::Unknown => {
+                dropped();
+                return;
+            }
         };
         if let TelemetryEvent::ClientOriginated { revision, .. }
         | TelemetryEvent::WebPageview { revision, .. } = &event
             && revision != &consent_revision
         {
-            dropped();
+            denied();
             return;
         }
         let event_name = event.name();

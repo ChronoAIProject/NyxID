@@ -31,11 +31,11 @@ labels!(Outcome {
     Refused => "http_4xx", RateLimited => "http_429", Failed => "http_5xx", Other => "http_other",
 });
 labels!(Milestone {
-    Signup => "signup", EmailVerified => "email_verified", Login => "login",
+    Signup => "signup", EmailVerified => "email_verified", Login => "login", AgentLogin => "agent_login",
     MfaSucceeded => "mfa_succeeded", MfaFailed => "mfa_failed",
     KeyCreated => "key_created", KeyDeleted => "key_deleted",
     ServiceConnected => "service_connected", ServiceDisconnected => "service_disconnected",
-    McpStarted => "mcp_started", SshOpened => "ssh_opened", NodeRegistered => "node_registered",
+    McpStarted => "mcp_started", SshOpened => "ssh_opened", NodeRegistered => "node_registered", NodeConnected => "node_connected",
     ApprovalDecided => "approval_decided", ProxyUpstreamSuccess => "proxy_upstream_success",
     ProxyError => "proxy_error",
 });
@@ -133,6 +133,11 @@ impl Operations {
         self.milestones[milestone as usize].fetch_add(1, Relaxed);
     }
 
+    #[cfg(test)]
+    pub(super) fn milestone_count(&self, milestone: Milestone) -> u64 {
+        self.milestones[milestone as usize].load(Relaxed)
+    }
+
     pub(super) fn render(&self, text: &mut String) {
         writeln!(text, "# HELP nyxid_product_http_operations_total Response headers by registered operation family and outcome.\n# TYPE nyxid_product_http_operations_total counter").unwrap();
         for &operation in Operation::ALL {
@@ -141,7 +146,7 @@ impl Operations {
                 writeln!(text, "nyxid_product_http_operations_total{{operation=\"{}\",outcome=\"{}\"}} {value}", operation.label(), outcome.label()).unwrap();
             }
         }
-        writeln!(text, "# HELP nyxid_product_milestones_total Request-scoped server-confirmed milestones.\n# TYPE nyxid_product_milestones_total counter").unwrap();
+        writeln!(text, "# HELP nyxid_product_milestones_total Server-confirmed milestones.\n# TYPE nyxid_product_milestones_total counter").unwrap();
         for &milestone in Milestone::ALL {
             let value = self.milestones[milestone as usize].load(Relaxed);
             writeln!(

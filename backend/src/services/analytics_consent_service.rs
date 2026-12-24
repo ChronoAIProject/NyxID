@@ -186,12 +186,20 @@ impl ConsentPermission<String> {
 }
 
 /// Never cache positive permission. Queued work retains its admitted revision.
+pub(crate) async fn relay_permission(
+    db: &Database,
+    user_id: &str,
+    pageview_revision: Option<&str>,
+) -> ConsentPermission<String> {
+    permitted_revision_for(db, user_id, false, pageview_revision).await
+}
+
 pub(crate) async fn permitted_relay_revision(
     db: &Database,
     user_id: &str,
     pageview_revision: Option<&str>,
 ) -> Option<String> {
-    permitted_revision_for(db, user_id, false, pageview_revision)
+    relay_permission(db, user_id, pageview_revision)
         .await
         .revision()
 }

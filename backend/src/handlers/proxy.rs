@@ -47,7 +47,7 @@ use crate::services::{
     proxy_discovery_service, proxy_service, service_pool_health_service, service_pool_service,
     ws_frame_injector,
 };
-use crate::telemetry::{TelemetryContext, TelemetryEvent, emit_event};
+use crate::telemetry::{TelemetryContext, TelemetryEvent};
 use crate::turn_trace::{GuestServiceFailure, Stage};
 
 #[path = "proxy_ingress.rs"]
@@ -1107,8 +1107,8 @@ async fn proxy_request_unthrottled(
                 Err(err) => proxy_error_event(&resolved_slug, err),
             };
             if let Some(event) = event {
-                emit_event(
-                    state.telemetry.as_deref(),
+                crate::telemetry::observe_and_emit(
+                    state,
                     &auth_user.user_id.to_string(),
                     auth_user.api_key_id.as_deref(),
                     &tele,
@@ -1508,8 +1508,8 @@ async fn proxy_request_by_slug_unthrottled(
                 Err(err) => proxy_error_event(&resolved_slug, err),
             };
             if let Some(event) = event {
-                emit_event(
-                    state.telemetry.as_deref(),
+                crate::telemetry::observe_and_emit(
+                    state,
                     &auth_user.user_id.to_string(),
                     auth_user.api_key_id.as_deref(),
                     &tele,

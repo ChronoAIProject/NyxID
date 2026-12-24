@@ -161,7 +161,9 @@ async fn metrics_export_all_fixed_series_and_retain_failures_across_scrapes() {
     let jobs = Arc::new(Jobs::new(&config));
     let runtime = Runtime::default();
     let initial = scrape_samples(&jobs, &runtime).await;
-    assert_eq!(initial.len(), 58 + 20 * 20);
+    // Job/drain series, assistant histograms, analytics gauge and stages,
+    // product HTTP outcomes, and server milestones.
+    assert_eq!(initial.len(), 58 + 20 * 20 + 1 + 24 + 17 * 7 + 17);
     assert_eq!(initial["nyxid_draining"], 0.0);
     for job in [
         "turn_sweep",
@@ -364,7 +366,7 @@ async fn metrics_initialize_all_jobs_and_states_and_reset_on_restart() {
             .lines()
             .filter(|line| !line.starts_with('#'))
             .count(),
-        58 + 20 * 20 + 1 + 22 + 17 * 7 + 15
+        58 + 20 * 20 + 1 + 24 + 17 * 7 + 17
     );
     assert_eq!(sample(&initial, "nyxid_draining"), 0.0);
     for (job, status) in jobs.snapshot() {

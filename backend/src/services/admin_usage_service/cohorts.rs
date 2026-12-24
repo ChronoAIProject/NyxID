@@ -72,7 +72,7 @@ fn window(now: DateTime<Utc>) -> (DateTime<Utc>, DateTime<Utc>) {
 pub async fn report(db: &Database, now: DateTime<Utc>) -> AppResult<Response> {
     let _slot = REPORT_SLOT
         .try_acquire()
-        .map_err(|_| AppError::AdminUsageQueryTimeout)?;
+        .map_err(|_| AppError::RateLimitedWithRetry { retry_after: 5 })?;
     let (cohort_start, cohort_end) = window(now);
     let pipeline = pipeline(cohort_start, cohort_end);
     let rows: Vec<Document> = tokio::time::timeout(
@@ -104,7 +104,7 @@ pub async fn report(db: &Database, now: DateTime<Utc>) -> AppResult<Response> {
         }
     }
     if population > MAX_OWNERS {
-        return Err(AppError::AdminUsageQueryTimeout);
+        return Err(AppError::Conflict("Cohort exceeds the owner limit".into()));
     }
 
     Ok(Response {
@@ -119,12 +119,12 @@ fn pipeline(start: DateTime<Utc>, end: DateTime<Utc>) -> Vec<Document> {
     vec![
         doc! {"$match":{
             "created_at":{"$gte":bson::DateTime::from_chrono(start),"$lt":bson::DateTime::from_chrono(end)},
-            "user_type":{"$in":["person","org"]},"is_active":true,"is_admin":{"$ne":true},
+            "user_type":{"$in":["person","org",null]},"is_active":true,"is_admin":{"$ne":true},
             "is_operator":{"$ne":true},"platform_personal_deleting":{"$ne":true},
         }},
         doc! {"$limit":MAX_OWNERS + 1},
         doc! {"$project":{
-            "user_type":1,"start":"$created_at",
+            "user_type":{"$ifNull":["$user_type","person"]},"start":"$created_at",
             "day7":{"$dateAdd":{"startDate":"$created_at","unit":"day","amount":7}},
             "day14":{"$dateAdd":{"startDate":"$created_at","unit":"day","amount":14}},
         }},
@@ -157,7 +157,9 @@ fn pipeline(start: DateTime<Utc>, end: DateTime<Utc>) -> Vec<Document> {
             ],"default":"no_observed_core_usage"}},
             "funding":{"$switch":{"branches":[
                 {"case":{"$not":[{"$or":["$usage.early","$usage.later"]}]},"then":"no_observed_core_usage"},
-                {"case":"$usage.unknown","then":"unknown"},
+                {"case":{"$and":["$usage.unknown","$usage.free","$usage.wallet"]},"then":"mixed_with_unknown"},
+                {"case":{"$and":["$usage.unknown","$usage.free"]},"then":"free_funded_with_unknown"},
+                {"case":{"$and":["$usage.unknown","$usage.wallet"]},"then":"wallet_funded_with_unknown"},
                 {"case":{"$and":["$usage.free","$usage.wallet"]},"then":"mixed"},
                 {"case":"$usage.free","then":"free_funded"},
                 {"case":"$usage.wallet","then":"wallet_funded"},
@@ -228,10 +230,23 @@ fn purchases() -> Vec<Document> {
                 {"$project":{"_id":0,"stripe_purchase.livemode":1,"stripe_purchase.credits_available_at":1,
                     "stripe_purchase.reversal_review_required":1,"stripe_purchase.reversal_totals_agree":1,
                     "stripe_purchase.refunded_minor":1,"stripe_purchase.total_minor":1,
-                    "stripe_purchase.reversals.status":1}},
+                    "stripe_purchase.reversals.status":1,"stripe_purchase.reversals.amount_minor":1,
+                    "stripe_purchase.reversals.decision.action":1,"stripe_purchase.reversals.decision.state":1}},
             ],"as":"orders",
         }},
         doc! {"$set":{"stripe":{"$first":"$orders.stripe_purchase"}}},
+        doc! {"$set":{
+            "lost_dispute":{"$max":{"$map":{
+                "input":{"$ifNull":["$stripe.reversals",[]]},"as":"reversal",
+                "in":{"$cond":[{"$in":["$$reversal.status",["lost","charge_refunded"]]},
+                    {"$ifNull":["$$reversal.amount_minor",0]},0]},
+            }}},
+            "applied_credit_reversal":{"$anyElementTrue":[{"$map":{
+                "input":{"$ifNull":["$stripe.reversals",[]]},"as":"reversal",
+                "in":{"$and":[{"$eq":["$$reversal.decision.action","reverse_credits"]},
+                    {"$eq":["$$reversal.decision.state","applied"]}]},
+            }}]},
+        }},
         doc! {"$project":{"created_at":1,"rank":{"$switch":{"branches":[
             {"case":{"$ne":[{"$ifNull":["$movement",""]},"stripe_purchase"]},"then":2},
             {"case":{"$eq":["$stripe.livemode",false]},"then":0},
@@ -244,10 +259,13 @@ fn purchases() -> Vec<Document> {
             ]},"then":3},
             {"case":{"$or":[
                 {"$gte":[{"$ifNull":["$stripe.refunded_minor",0]},"$stripe.total_minor"]},
-                {"$gt":[{"$size":{"$setIntersection":[{"$ifNull":["$stripe.reversals.status",[]]},
-                    ["lost","charge_refunded","warning_closed","prevented"]]}},0]},
+                {"$gte":["$lost_dispute","$stripe.total_minor"]},
             ]},"then":1},
-            {"case":{"$eq":["$stripe.reversal_review_required",true]},"then":3},
+            {"case":{"$or":[
+                {"$eq":["$stripe.reversal_review_required",true]},
+                {"$gt":["$lost_dispute",0]},
+                "$applied_credit_reversal",
+            ]},"then":3},
         ],"default":4}}}},
         doc! {"$group":{
             "_id":null,"rank":{"$max":"$rank"},

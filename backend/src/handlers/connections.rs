@@ -189,6 +189,11 @@ pub async fn connect_service(
     )
     .await?;
 
+    state
+        .jobs
+        .requests
+        .record_milestone(crate::services::job_health::product::Milestone::ServiceConnected);
+
     tracing::info!(
         user_id = %user_id,
         service_id = %service_id,
@@ -271,6 +276,10 @@ pub async fn disconnect_service(
     let user_id = auth_user.user_id.to_string();
 
     connection_service::disconnect_user(&state.db, &user_id, &service_id).await?;
+    state
+        .jobs
+        .requests
+        .record_milestone(crate::services::job_health::product::Milestone::ServiceDisconnected);
 
     tracing::info!(
         user_id = %user_id,
@@ -349,6 +358,66 @@ mod tests {
             .insert_one(&svc)
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn committed_connection_records_a_milestone_but_duplicate_and_rotation_do_not() {
+        use crate::services::job_health::product::Milestone;
+        let db = connect_test_database("connection_milestones")
+            .await
+            .unwrap();
+        let owner = uuid::Uuid::new_v4().to_string();
+        insert_connection_service(&db, "milestone-fixture").await;
+        let state = test_app_state(db);
+        assert!(state.telemetry.is_none());
+        let connect = || {
+            connect_service(
+                State(state.clone()),
+                test_auth_user(&owner),
+                Path("milestone-fixture".into()),
+                Json(ConnectRequest {
+                    credential: Some("fixture".into()),
+                    credential_label: None,
+                }),
+            )
+        };
+        connect().await.unwrap();
+        assert!(matches!(
+            connect().await,
+            Err(crate::errors::AppError::Conflict(_))
+        ));
+        update_connection_credential(
+            State(state.clone()),
+            test_auth_user(&owner),
+            Path("milestone-fixture".into()),
+            Json(UpdateCredentialRequest {
+                credential: "replacement".into(),
+                credential_label: None,
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            state
+                .jobs
+                .requests
+                .milestone_count(Milestone::ServiceConnected),
+            1
+        );
+        disconnect_service(
+            State(state.clone()),
+            test_auth_user(&owner),
+            Path("milestone-fixture".into()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            state
+                .jobs
+                .requests
+                .milestone_count(Milestone::ServiceDisconnected),
+            1
+        );
     }
 
     #[tokio::test]

@@ -2775,8 +2775,8 @@ async fn handle_initialize(
         .and_then(|ci| ci.get("name"))
         .and_then(|n| n.as_str())
         .map(str::to_owned);
-    emit_event(
-        state.telemetry.as_deref(),
+    crate::telemetry::observe_and_emit(
+        state,
         user_id,
         api_key_id,
         tele,

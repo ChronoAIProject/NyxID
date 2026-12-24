@@ -35,6 +35,9 @@ async fn usage_and_purchase_cohorts_are_disjoint_bounded_and_privacy_suppressed(
         ("grant", 12),
         ("stripe", 10),
         ("mixed_payment", 10),
+        ("partial_funding", 10),
+        ("partial_dispute", 10),
+        ("warning_closed", 10),
         ("lago", 10),
         ("unknown", 10),
         ("reversed", 10),
@@ -46,16 +49,23 @@ async fn usage_and_purchase_cohorts_are_disjoint_bounded_and_privacy_suppressed(
         for i in 0..count {
             let owner = format!("{kind}-{i}");
             let other_actor = format!("member-{i}");
-            users.push(doc! {
+            let mut user = doc! {
                 "_id": &owner, "user_type": if kind == "org" {"org"} else {"person"},
                 "created_at": date(0), "is_active": kind != "inactive",
-            });
+            };
+            if kind == "grant" {
+                user.remove("user_type");
+            }
+            users.push(user);
             let mut first = doc! {
                 "billing_owner_id": &owner, "actor_user_id": if kind == "org" {&other_actor} else {&owner},
                 "created_at": date(1), "finalized_at": date(1), "status":"finalized",
                 "layer":"platform","forwarded":true,"quantity":4,"metric":"requests",
             };
-            if matches!(kind, "stripe" | "mixed_payment") {
+            if matches!(
+                kind,
+                "stripe" | "mixed_payment" | "partial_funding" | "warning_closed"
+            ) {
                 first.insert("funding", doc! {"settled":true,"wallet_funded_micros":25});
             } else if kind != "unknown" && kind != "rare" {
                 first.insert("funding", doc! {"settled":true,"grant_funded_micros":25});
@@ -63,33 +73,55 @@ async fn usage_and_purchase_cohorts_are_disjoint_bounded_and_privacy_suppressed(
             let mut second = first.clone();
             second.insert(
                 "created_at",
-                date(if matches!(kind, "stripe" | "mixed_payment") {
-                    8
-                } else {
-                    14
-                }),
+                date(
+                    if matches!(
+                        kind,
+                        "stripe" | "mixed_payment" | "partial_funding" | "warning_closed"
+                    ) {
+                        8
+                    } else {
+                        14
+                    },
+                ),
             );
             second.insert(
                 "finalized_at",
-                date(if matches!(kind, "stripe" | "mixed_payment") {
-                    8
-                } else {
-                    14
-                }),
+                date(
+                    if matches!(
+                        kind,
+                        "stripe" | "mixed_payment" | "partial_funding" | "warning_closed"
+                    ) {
+                        8
+                    } else {
+                        14
+                    },
+                ),
             );
+            if kind == "partial_funding" {
+                second.remove("funding");
+            }
             usage.extend([first, second]);
             let id = format!("{owner}-order");
             match kind {
-                "stripe" | "mixed_payment" | "reversed" | "pending" | "unknown" => {
-                    if kind == "mixed_payment" {
+                "stripe" | "mixed_payment" | "reversed" | "pending" | "unknown"
+                | "warning_closed" | "partial_dispute" => {
+                    if kind == "mixed_payment" || kind == "warning_closed" {
                         ledger.push(doc! {"owner_id":&owner,"event_type":"wallet_credited","created_at":date(0)});
                     }
                     ledger.push(doc! {"owner_id":&owner,"event_type":"accounting_v2","movement":"stripe_purchase",
                         "reference_id":&id,"created_at":date(3)});
+                    let reversals = match kind {
+                        "warning_closed" => {
+                            vec![doc! {"status":"warning_closed","amount_minor":200}]
+                        }
+                        "partial_dispute" => vec![doc! {"status":"lost","amount_minor":80}],
+                        _ => Vec::new(),
+                    };
                     orders.push(doc! {"_id":&id,"owner_id":&owner,"stripe_purchase":{
                         "livemode":kind != "unknown", "credits_available_at":date(3),
                         "reversal_review_required":kind=="pending", "reversal_totals_agree":true,
                         "total_minor":200, "refunded_minor":if kind=="reversed" {200} else {0},
+                        "reversals":reversals,
                     }});
                 }
                 "lago" | "org" | "rare" => {
@@ -126,9 +158,58 @@ async fn usage_and_purchase_cohorts_are_disjoint_bounded_and_privacy_suppressed(
             .await
             .unwrap();
     }
+    // Same owner/date index already shipped by db/schema.rs. Verify the
+    // correlated lookup uses it instead of scanning unrelated settlement rows.
+    let ledger_rows = db.collection::<Document>(billing_ledger::COLLECTION_NAME);
+    ledger_rows
+        .create_index(
+            mongodb::IndexModel::builder()
+                .keys(doc! {"owner_id":1,"created_at":-1})
+                .build(),
+        )
+        .await
+        .unwrap();
+    ledger_rows
+        .insert_many((0..400).map(|i| {
+            doc! {
+                "owner_id":format!("unrelated-{i}"), "event_type":"accounting_v2",
+                "movement":"usage_settled", "created_at":date(3),
+            }
+        }))
+        .await
+        .unwrap();
+    let (_, end) = window(now());
+    let explanation = db.run_command(doc! {
+        "explain":{"aggregate":user::COLLECTION_NAME,"pipeline":pipeline(start,end),"cursor":{}},
+        "verbosity":"executionStats",
+    }).await.unwrap();
+    let ledger_lookup = explanation
+        .get_array("stages")
+        .unwrap()
+        .iter()
+        .filter_map(bson::Bson::as_document)
+        .find(|stage| {
+            stage
+                .get_document("$lookup")
+                .and_then(|lookup| lookup.get_str("from"))
+                .is_ok_and(|from| from == billing_ledger::COLLECTION_NAME)
+        })
+        .expect("ledger lookup execution stage");
+    assert!(
+        ledger_lookup
+            .get_array("indexesUsed")
+            .unwrap()
+            .contains(&bson::Bson::String("owner_id_1_created_at_-1".into()))
+    );
+    let scanned = ledger_lookup.get_i64("totalDocsExamined").unwrap();
+    assert!(
+        scanned < 400,
+        "ledger lookups must not scan unrelated settlements: {scanned}"
+    );
+    println!("cohort explain used owner_id_1_created_at_-1, ledger documents examined={scanned}");
     let result = report(&db, now()).await.unwrap();
-    assert_eq!(result.cells.len(), 8);
-    assert!(result.cells.iter().all(|cell| cell.owners == MIN_CELL_SIZE));
+    assert_eq!(result.cells.len(), 9);
+    assert!(result.cells.iter().all(|cell| cell.owners >= MIN_CELL_SIZE));
     let find = |kind: &str, funding: &str, purchase: &str| {
         result
             .cells
@@ -162,6 +243,30 @@ async fn usage_and_purchase_cohorts_are_disjoint_bounded_and_privacy_suppressed(
     find("person", "free_funded", "stripe_reversed");
     find("person", "free_funded", "stripe_pending_or_unverified");
     find("person", "unknown", "no_observed_purchase");
+    assert_eq!(
+        find(
+            "person",
+            "wallet_funded_with_unknown",
+            "no_observed_purchase"
+        )
+        .owners,
+        10
+    );
+    assert_eq!(
+        find("person", "free_funded", "stripe_pending_or_unverified").owners,
+        20
+    );
+    assert_eq!(
+        result
+            .cells
+            .iter()
+            .find(|cell| cell.purchase == "stripe_live_net_paid"
+                && cell.conversion == "purchase_before_or_at_first_usage")
+            .unwrap()
+            .owners,
+        20
+    );
+
     find("person", "free_funded", "lago_provider_reported");
     find("org", "free_funded", "lago_provider_reported");
     let json = serde_json::to_string(&result).unwrap();

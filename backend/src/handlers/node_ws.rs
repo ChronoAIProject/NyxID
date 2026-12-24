@@ -981,6 +981,9 @@ async fn handle_node_connection(
                     .await
                     {
                         Ok((node, raw_auth_token, raw_signing_secret)) => {
+                            state.jobs.requests.record_milestone(
+                                crate::services::job_health::product::Milestone::NodeRegistered,
+                            );
                             let ok_msg = serde_json::json!({
                                 "type": "register_ok",
                                 "node_id": &node.id,
@@ -1389,8 +1392,8 @@ async fn handle_node_connection(
     // TODO(telemetry): see TELEMETRY.md §6.5 degraded emissions -- profile unknown server-side
     {
         let ctx = TelemetryContext::default();
-        emit_event(
-            state.telemetry.as_deref(),
+        crate::telemetry::observe_and_emit(
+            &state,
             &owner_user_id,
             None,
             &ctx,
@@ -2349,6 +2352,80 @@ mod tests {
         })
         .await
         .expect("socket reservations must be released even when the client is idle");
+    }
+
+    #[tokio::test]
+    async fn upgraded_node_socket_records_registration_and_connection_without_product_consent() {
+        use crate::services::job_health::product::Milestone;
+        use futures::{SinkExt, StreamExt};
+        let db = test_db("node_socket_milestones").await;
+        let owner = uuid::Uuid::new_v4().to_string();
+        db.collection::<crate::models::user::User>("users")
+            .insert_one(crate::test_utils::test_user(
+                &owner,
+                crate::models::user::UserType::Person,
+            ))
+            .await
+            .unwrap();
+        let (_, token, _) = crate::services::node_service::create_registration_token(
+            &db,
+            &owner,
+            "metrics-fixture",
+            2,
+            120,
+        )
+        .await
+        .unwrap();
+        let state = test_app_state(db);
+        assert!(state.telemetry.is_none());
+        let (url, server) = start_node_ws_test_server(state.clone()).await;
+        let (mut socket, _) = tokio_tungstenite::connect_async(url).await.unwrap();
+        socket
+            .send(tokio_tungstenite::tungstenite::Message::Text(
+                serde_json::json!({"type":"register","token":token})
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+        let ack = tokio::time::timeout(std::time::Duration::from_secs(5), socket.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let ack: Value = serde_json::from_str(ack.to_text().unwrap()).unwrap();
+        assert_eq!(ack["type"], "register_ok");
+
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while state
+                .jobs
+                .requests
+                .milestone_count(Milestone::NodeConnected)
+                == 0
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("upgrade callback must observe the successful node connection");
+        assert_eq!(
+            state
+                .jobs
+                .requests
+                .milestone_count(Milestone::NodeRegistered),
+            1
+        );
+        assert_eq!(
+            state
+                .jobs
+                .requests
+                .milestone_count(Milestone::NodeConnected),
+            1
+        );
+        socket.close(None).await.unwrap();
+        wait_for_socket_count(&state.node_ws_manager, 0).await;
+        server.abort();
+        let _ = server.await;
     }
 
     #[tokio::test]

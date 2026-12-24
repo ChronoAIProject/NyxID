@@ -117,7 +117,7 @@ relay. `nyxid_analytics_pipeline_total` has two streams, `pageview` and
 | `offer` | A browser pageview permission read marked with `X-NyxID-Web-Pageview: 1` passed all existing offer gates. The marker grants no authority. |
 | `eligible_preference` | An unmarked preference read met the same gates. This can come from ordinary custom event admission and is a denominator for continued eligible browser traffic, without counting people or visits. |
 | `received`, `rejected` | The authenticated relay decoded a typed envelope, and handler validation or session-proof checks may refuse it. Malformed envelopes, HTTP authentication errors and rate limits can stop earlier and appear in the HTTP relay operation family. |
-| `admission_dropped`, `queued` | In-process admission, live consent, event construction and queue capacity determined whether the event was enqueued. |
+| `admission_denied`, `admission_dropped`, `queued` | Device, account and stale-revision denials are counted separately from queue, bounded read or event construction failures. Queue success is counted once. |
 | `dispatch_dropped`, `dispatch` | The final consent and durable dispatch checks gate the network attempt. |
 | `accepted`, `http_failed`, `transport_uncertain` | The endpoint answered 2xx, answered another status, or the network result is uncertain. 2xx is HTTP acceptance. |
 | `settlement_uncertain` | The dispatch receipt could not be settled in NyxID. This can overlap a successful HTTP response. |
@@ -131,9 +131,9 @@ permission behavior during diagnosis.
 [The alert rules and operator queries](../monitoring/README.md) use held
 windows and minimum volume. They distinguish silence before requests reach the
 API, rejection, admission loss, queue-to-acceptance loss and HTTP/transport
-failures. Total producer loss requires continuing eligible unmarked reads,
-custom HTTP acceptance, historically observed pageviews and current zero
-marked offers and typed receipts. A quiet or disabled relay and absent scrape
+failures. Total producer loss requires at least 100 eligible unmarked reads and 20 custom
+HTTP acceptances in 15 minutes, with zero marked offers and typed receipts.
+The live eligibility signal remains available throughout a sustained outage. A quiet or disabled relay and absent scrape
 series produce no traffic-based warning. Verify scrape health separately.
 HTTP acceptance cannot establish project arrival. Reconcile aggregate project
 events after ingestion delay using a closed UTC window.
@@ -147,12 +147,14 @@ not populate these groups. A stream may fail after sending 2xx headers.
 MFA challenges, protocol-level failures and application outcomes inside a
 successful HTTP response require their own signals.
 
-`nyxid_product_milestones_total` counts the selected authoritative server
-milestones reached in an instrumented HTTP request, independently of optional
-analytics consent. It records fixed categories, including persisted signup
-and verification, issued login, MFA outcomes, key and service changes, MCP
-session start, SSH opening, node registration, approval decisions and proxy
-upstream response outcomes. Detached tasks may be outside that scope. Use the
+`nyxid_product_milestones_total` counts selected authoritative server milestones directly through the API
+process handle, independently of optional analytics consent or HTTP request
+lifetime. It records fixed categories, including persisted signup
+and verification, issued human or separate Agent Key login, MFA outcomes, key
+changes, committed service connections, MCP session start, SSH opening, node
+registration and connection, approval decisions and proxy upstream outcomes.
+Service connection milestones cover successful human and service-account
+connect handlers. Credential updates and duplicate connections are excluded. Use the
 existing assistant phase metrics for worker observations and the restricted
 billing cohort report for actual funding and purchases. None of these
 counters measure distinct customers or store visit history.

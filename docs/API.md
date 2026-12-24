@@ -8110,8 +8110,9 @@ read access and privileged-session enforcement. The response has
 `cohort_start`, `cohort_end`, `minimum_cell_size` and `cells`. Each cell has
 `account_kind`, `activity`, `funding`, `purchase`, `conversion` and `owners`.
 Owners are rounded down to a multiple of ten after suppressing small groups.
-The response is `no-store`. Unknown parameters return 400, and query
-capacity or deadline exhaustion returns 503. See
+The response is `no-store`. Unknown parameters return 400, exceeding the
+owner limit returns 409, a busy report returns 429 with `Retry-After`, and
+deadline exhaustion returns 503. See
 [observed usage cohorts](BILLING_ANALYTICS.md#observed-usage-cohorts).
 
 #### GET /api/v1/admin/usage/identities

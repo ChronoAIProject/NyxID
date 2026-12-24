@@ -99,6 +99,15 @@ impl Requests {
         }
     }
 
+    pub(crate) fn record_milestone(&self, milestone: Milestone) {
+        self.operations.milestone(milestone);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn milestone_count(&self, milestone: Milestone) -> u64 {
+        self.operations.milestone_count(milestone)
+    }
+
     pub(crate) fn render(&self, text: &mut String) {
         self.operations.render(text);
         let series: Vec<_> = self
@@ -242,10 +251,6 @@ impl InFlight {
             self.counters.server_errors_total.fetch_add(1, Relaxed);
         }
         self.counters.headers.observe(&HEADER_BOUNDS_MS, elapsed);
-    }
-
-    pub(crate) fn milestone(&self, milestone: Milestone) {
-        self.operations.milestone(milestone);
     }
 
     pub(crate) fn read(&self, bytes: u64, crossed_large_threshold: bool) {

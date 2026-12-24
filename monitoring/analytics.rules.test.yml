@@ -1,26 +1,26 @@
 rule_files: [analytics.rules.yml]
 evaluation_interval: 1m
 tests:
-  - name: producer disappears while eligible and custom traffic continue
+  - name: producer disappears and stays missing beyond three hours while eligible and custom traffic continue
     interval: 1m
     input_series:
       - series: "nyxid_analytics_enabled{job=\"api\",instance=\"a\"}"
-        values: "1x150"
+        values: "1x380"
       - series: "nyxid_analytics_pipeline_total{job=\"api\",instance=\"a\",stream=\"pageview\",stage=\"eligible_preference\"}"
-        values: "0+4x150"
+        values: "0+10x380"
       - series: "nyxid_analytics_pipeline_total{job=\"api\",instance=\"a\",stream=\"custom\",stage=\"accepted\"}"
-        values: "0+4x150"
+        values: "0+10x380"
       - series: "nyxid_analytics_pipeline_total{job=\"api\",instance=\"a\",stream=\"pageview\",stage=\"accepted\"}"
-        values: "0+4x60 240x89"
+        values: "0+4x60 240x319"
       - series: "nyxid_analytics_pipeline_total{job=\"api\",instance=\"a\",stream=\"pageview\",stage=\"offer\"}"
-        values: "0+4x60 240x89"
+        values: "0+4x60 240x319"
       - series: "nyxid_analytics_pipeline_total{job=\"api\",instance=\"a\",stream=\"pageview\",stage=\"received\"}"
-        values: "0+4x60 240x89"
+        values: "0+4x60 240x319"
     alert_rule_test:
-      - eval_time: 80m
+      - eval_time: 73m
         alertname: NyxIDPageviewProducerMissing
         exp_alerts: []
-      - eval_time: 100m
+      - eval_time: 250m
         alertname: NyxIDPageviewProducerMissing
         exp_alerts:
           - exp_labels:
@@ -30,7 +30,7 @@ tests:
               stage: eligible_preference
             exp_annotations:
               summary: "NyxID eligible browser traffic and custom delivery continue without pageview production"
-      - eval_time: 100m
+      - eval_time: 365m
         alertname: NyxIDPageviewRelayMissing
         exp_alerts: []
   - name: typed receive absent with marked offers and other accepted events

@@ -16,6 +16,7 @@ pub(crate) enum Stage {
     Offer,
     Received,
     Rejected,
+    AdmissionDenied,
     AdmissionDropped,
     Queued,
     DispatchDropped,
@@ -27,11 +28,12 @@ pub(crate) enum Stage {
 }
 
 impl Stage {
-    const ALL: [Self; 12] = [
+    const ALL: [Self; 13] = [
         Self::EligiblePreference,
         Self::Offer,
         Self::Received,
         Self::Rejected,
+        Self::AdmissionDenied,
         Self::AdmissionDropped,
         Self::Queued,
         Self::DispatchDropped,
@@ -48,6 +50,7 @@ impl Stage {
             Self::Offer => "offer",
             Self::Received => "received",
             Self::Rejected => "rejected",
+            Self::AdmissionDenied => "admission_denied",
             Self::AdmissionDropped => "admission_dropped",
             Self::Queued => "queued",
             Self::DispatchDropped => "dispatch_dropped",

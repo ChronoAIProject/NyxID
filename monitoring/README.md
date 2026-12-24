@@ -38,7 +38,7 @@ sum by (operation) (rate(nyxid_product_http_operations_total{job="$job",outcome=
 / on (operation)
 (sum by (operation) (rate(nyxid_product_http_operations_total{job="$job"}[5m])) > 0)
 
-# Server-confirmed milestones observed inside instrumented HTTP requests.
+# Server-confirmed milestones, including asynchronous upgrade callbacks.
 sum by (milestone) (increase(nyxid_product_milestones_total{job="$job"}[1h]))
 
 # NyxAgent turn/model-stream phase latency from existing worker observations.
@@ -76,7 +76,7 @@ categories, so a few selected custom events are a liveness cross-check.
 Investigate a sustained gap using both sides. A pageview count of zero while
 custom events arrive does not by itself establish which stage lost pageviews.
 
-For a consented funnel, use `service.connected` then `proxy.success` in
+For a consented funnel, use `key.created` then `proxy.success` in
 activity order within seven days, grouped in aggregate. For repeat usage,
 compare eligible `proxy.success` users on a start date with returning
 `proxy.success` users in a fixed later window. These are observations among

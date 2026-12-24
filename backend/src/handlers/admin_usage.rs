@@ -167,18 +167,32 @@ pub async fn get_free_grants(
 }
 
 /// Bounded observed activation, repeat usage, funding and purchase cohorts.
-#[utoipa::path(get, path = "/api/v1/admin/usage/cohorts", tag = "Admin", responses((status = 200, body = admin_usage_service::cohorts::Response)), security(("bearer_auth" = [])))]
+#[utoipa::path(
+    get, path = "/api/v1/admin/usage/cohorts", tag = "Admin",
+    responses((status = 200, body = admin_usage_service::cohorts::Response),
+        (status = 400, description = "Unsupported parameter"),
+        (status = 403, description = "Admin Usage read access required"),
+        (status = 409, description = "Owner limit exceeded"),
+        (status = 429, description = "Cohort report in progress"),
+        (status = 503, description = "Report deadline exceeded")),
+    security(("bearer_auth" = []))
+)]
 pub async fn get_cohorts(
     State(state): State<AppState>,
     auth: AuthUser,
     Query(_query): Query<admin_usage_service::cohorts::Query>,
 ) -> AppResult<(
-    [(axum::http::header::HeaderName, &'static str); 1],
+    axum::http::HeaderMap,
     Json<admin_usage_service::cohorts::Response>,
 )> {
     require_admin_usage_read(&state, &auth, "admin.usage.cohorts").await?;
+    let mut headers = axum::http::HeaderMap::new();
+    headers.insert(
+        axum::http::header::CACHE_CONTROL,
+        axum::http::HeaderValue::from_static("no-store"),
+    );
     Ok((
-        [(axum::http::header::CACHE_CONTROL, "no-store")],
+        headers,
         Json(admin_usage_service::cohorts::report(&state.db, Utc::now()).await?),
     ))
 }

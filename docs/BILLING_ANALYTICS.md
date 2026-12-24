@@ -84,13 +84,14 @@ Admin, Operator, or Usage Viewer authorization and privileged-session checks.
 It accepts no query filters and responds with `Cache-Control: no-store`. It
 reads one bounded MongoDB snapshot, with a 20-second database maximum, a
 22-second query deadline, at most 20,000 cohort owners and one concurrent
-report per API process. A report that cannot finish within those limits is
-unavailable rather than truncated. There are no account drill-downs or
+report per API process. Contention returns 429 with a retry delay, exceeding
+the owner limit returns 409, and deadline expiry returns 503. There are no account drill-downs or
 identifiers in the response.
 
 The report uses the most recent UTC Monday-to-Monday creation cohort with
 14 complete follow-up days for every entrant. It includes currently active
-personal and organization owners with an explicit account type, excludes
+personal and organization owners, using the model default for legacy documents
+without an account type. It excludes
 deleting accounts and legacy admin/operator flags, and keeps personal and
 organization aggregates separate. The week starts at most 28 days before the
 report, within the meter's normal 30-day minimum raw retention. Current
@@ -110,16 +111,19 @@ supply inputs.
   to members.
 - **Funding.** Settled grant or allowance consumption is free-funded usage.
   Positive settled wallet funding is wallet-funded usage. Both types produce
-  mixed funding. Missing or ambiguous funding on any qualifying row yields
-  unknown. A wallet debit alone cannot establish where the owner's credits
+  mixed funding. Missing or ambiguous rows yield unknown if no funding is
+  established. A `_with_unknown` suffix preserves known funding when other
+  qualifying rows are ambiguous. A wallet debit alone cannot establish where the owner's credits
   originally came from. Wallet existence, plan, default Lago subscription,
   and promotional issuance alone do not classify actual usage.
 - **Purchase and conversion.** Count evidence once per financial owner using
   Stripe purchase settlement or a Lago paid-credit receipt dated inside the
   follow-up window. Stripe requires a matching live purchase, credit
   availability and net retained payment with confirmed reversal totals.
-  Test-mode purchases are excluded. Full refunds and terminal adverse
-  disputes are separated from unsettled or contested purchases. Legacy and
+  Test-mode purchases are excluded. A verified full refund or full-amount
+  adverse dispute is reversed. Partial losses or unresolved credit reversals
+  without a confirmed net amount are pending. Closing an inquiry by itself
+  does not reverse a payment. Legacy and
   v2 Lago `wallet_credited` receipts establish provider-reported credit
   evidence only. They can be delayed, duplicated or missing, and their
   balance snapshots have no revenue meaning. Checkout initiation, opening

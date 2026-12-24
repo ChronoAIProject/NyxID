@@ -21,7 +21,7 @@ use crate::services::auth_device_service::{
     self, ApproveInput, DenyInput, PollClaim, PreviewOutput,
 };
 use crate::services::{api_key_validation, auth_agent_key_login_service as agent_key};
-use crate::telemetry::{TelemetryContext, TelemetryEvent, emit_event};
+use crate::telemetry::{TelemetryContext, TelemetryEvent};
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -504,8 +504,8 @@ pub async fn poll_auth_device_web(
         None,
     );
 
-    emit_event(
-        state.telemetry.as_deref(),
+    crate::telemetry::observe_and_emit(
+        &state,
         &approved_user_id,
         None,
         &telemetry,
