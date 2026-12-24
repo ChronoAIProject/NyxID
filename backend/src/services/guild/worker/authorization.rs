@@ -147,6 +147,7 @@ pub(super) async fn parked(db: &Database, row: &Run) -> AppResult<()> {
     if result.matched_count != 1 {
         return Err(invalid());
     }
+    store::wake_next(db, row).await;
     Ok(())
 }
 
@@ -222,6 +223,8 @@ pub(super) async fn prepare(db: &Database, row: &Run, prior: &Run) -> AppResult<
         && prior.reason.as_deref() == Some(WAIT)
         && prior.user_id == row.user_id
         && prior.runtime_id == row.runtime_id
+        && prior.workspace_id == row.workspace_id
+        && prior.item == row.item
         && prior.generation == row.generation
         && prior.agent_id == row.agent_id
         && prior.remote_id == row.remote_id
@@ -364,7 +367,7 @@ pub(super) async fn admit(
     if prior.has_children || prior.round > 0 {
         db.collection::<Document>(crate::models::guild_link::COLLECTION_NAME)
             .update_many(
-                doc! {"parent.run":&prior.id,"user_id":&row.user_id,"conversation_id":thread},
+                doc! {"parent.run":&prior.id,"user_id":&row.user_id,"workspace_id":&row.workspace_id,"conversation_id":thread},
                 doc! {"$set":{"parent.run":&row.id}},
             )
             .session(&mut *tx)

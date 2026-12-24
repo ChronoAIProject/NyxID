@@ -8,6 +8,7 @@ use std::sync::{Arc, atomic::Ordering::SeqCst};
 
 fn task(operation: Uuid) -> create::Request {
     create::Request {
+        workspace: None,
         operation,
         target: id("agt").try_into().unwrap(),
         title: "Research".into(),
@@ -712,4 +713,56 @@ async fn unrelated_active_turn_and_changed_remote_identity_cannot_receive() {
             c.close().await;
         })
         .await
+}
+
+#[tokio::test]
+async fn owner_chat_requires_a_destination_and_never_replays_an_operation_across_workspaces() {
+    registration::TEST_READY
+        .scope(
+            (),
+            Box::pin(async {
+                let c = Case::open().await;
+                let row = c.row().await;
+                let other = format!("wsp_{:026}", 2);
+                let selected: WorkspaceId = other.clone().try_into().unwrap();
+                let choice = serde_json::from_value(json!({"workspace_id":other})).unwrap();
+                registration::update(
+                    &c.state,
+                    &crate::test_utils::test_auth_user(&row.user_id),
+                    &row.agent_id,
+                    Some(choice),
+                )
+                .await
+                .unwrap();
+                assert!(super::super::publish_one(&c.state).await.unwrap());
+                let db = &c.state.db;
+                assert!(matches!(
+                    access::creator(db, &c.initial, None).await,
+                    Err(AppError::BadRequest(_))
+                ));
+                assert_eq!(
+                    access::creator(db, &c.initial, Some(&selected))
+                        .await
+                        .unwrap()
+                        .workspace_id,
+                    other
+                );
+                let mut repeat = task(row.operation.parse().unwrap());
+                repeat.workspace = Some(selected.clone());
+                assert!(
+                    Box::pin(create::reserve(&c.state, &c.initial, repeat))
+                        .await
+                        .is_err()
+                );
+                let mut fresh = task(Uuid::new_v4());
+                fresh.workspace = Some(selected);
+                let link = Box::pin(create::reserve(&c.state, &c.initial, fresh))
+                    .await
+                    .unwrap();
+                assert_ne!(link, row.id);
+                c.server.abort();
+                db.drop().await.unwrap();
+            }),
+        )
+        .await;
 }

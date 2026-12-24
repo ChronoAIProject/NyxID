@@ -1,6 +1,7 @@
 //! Personal consent. Remote verification precedes the transaction. Only a
 //! committed choice can cause publication, and only the worker publishes.
 use chrono::Utc;
+use futures::TryStreamExt;
 use guild_client::contract::ids::WorkspaceId;
 use mongodb::{
     ClientSession, Database, IndexModel,
@@ -41,7 +42,7 @@ pub(super) async fn ensure_indexes(db: &Database) -> mongodb::error::Result<()> 
                 .keys(doc! {"user_id":1, "_id":1})
                 .build(),
             IndexModel::builder()
-                .keys(doc! {"agent_id":1})
+                .keys(doc! {"agent_id":1, "workspace_id":1})
                 .options(IndexOptions::builder().unique(true).build())
                 .build(),
             IndexModel::builder()
@@ -78,6 +79,14 @@ pub(crate) struct Choice {
 
 #[derive(Serialize)]
 pub(crate) struct Selection {
+    #[serde(flatten)]
+    pub single: Entry,
+    pub shares: Vec<Entry>,
+    pub can_share_multiple: bool,
+}
+
+#[derive(Serialize)]
+pub(crate) struct Entry {
     pub enabled: bool,
     pub workspace_id: Option<String>,
     pub tools: Tools,
@@ -134,8 +143,7 @@ fn valid_agent(a: &Agent) -> bool {
 pub(super) async fn eligible_names(
     db: &Database,
     rows: &[Share],
-) -> AppResult<std::collections::HashMap<String, String>> {
-    use futures::TryStreamExt;
+) -> AppResult<std::collections::HashMap<(String, String), String>> {
     let mut names = std::collections::HashMap::new();
     if !ready(db).await? {
         return Ok(names);
@@ -188,7 +196,7 @@ pub(super) async fn eligible_names(
                 .iter()
                 .any(|s| s.agent_id == a._id && s.user_id == a.user_id)
         {
-            names.insert(a._id, a.agent.name);
+            names.insert((a.user_id, a._id), a.agent.name);
         }
     }
     Ok(names)
@@ -227,10 +235,76 @@ pub(super) async fn capability_ready(db: &Database, capability: &str) -> AppResu
     }
 }
 
-pub(crate) async fn current(db: &Database, owner: &str, id: &str) -> AppResult<Option<Share>> {
+pub(crate) async fn multiple(db: &Database) -> AppResult<bool> {
+    capability_ready(db, super::MULTI_SHARE_READINESS).await
+}
+
+fn single_only() -> AppError {
+    AppError::Conflict(
+        "Sharing this agent with another workspace is temporarily unavailable. Try again later."
+            .into(),
+    )
+}
+
+// Startup installs the compound constraint before advertising support.
+// Defer retirement until a verified second consent actually needs it.
+// The old binary also requires its index at boot, before it serves.
+async fn allow_additional(db: &Database) -> AppResult<()> {
+    if !multiple(db).await? {
+        return Err(single_only());
+    }
+    let db = transaction_service::durable_database(db);
+    let shares = db.collection::<Share>(COLLECTION_NAME);
+    let mut indexes = shares.list_indexes().await?;
+    let mut compound = false;
+    let mut legacy = false;
+    while let Some(index) = indexes.try_next().await? {
+        let options = index.options.unwrap_or_default();
+        if options.unique == Some(true) && options.partial_filter_expression.is_none() {
+            compound |= index
+                .keys
+                .iter()
+                .eq(doc! {"agent_id":1,"workspace_id":1}.iter());
+            legacy |=
+                options.name.as_deref() == Some("agent_id_1") && index.keys == doc! {"agent_id":1};
+        }
+    }
+    if !compound {
+        return Err(single_only());
+    }
+    if legacy {
+        if !multiple(&db).await? {
+            return Err(single_only());
+        }
+        // A concurrent consent can already have retired the same index.
+        if let Err(error) = shares.drop_index("agent_id_1").await
+            && !matches!(error.kind.as_ref(), mongodb::error::ErrorKind::Command(e) if e.code == 27)
+        {
+            return Err(error.into());
+        }
+    }
+    Ok(())
+}
+
+pub(crate) async fn all(db: &Database, owner: &str, id: &str) -> AppResult<Vec<Share>> {
     Ok(db
         .collection(COLLECTION_NAME)
-        .find_one(doc! {"agent_id":id, "user_id":owner})
+        .find(doc! {"agent_id":id,"user_id":owner})
+        .sort(doc! {"workspace_id":1})
+        .await?
+        .try_collect()
+        .await?)
+}
+
+pub(crate) async fn current(
+    db: &Database,
+    owner: &str,
+    id: &str,
+    workspace: &str,
+) -> AppResult<Option<Share>> {
+    Ok(db
+        .collection(COLLECTION_NAME)
+        .find_one(doc! {"agent_id":id, "user_id":owner,"workspace_id":workspace})
         .await?)
 }
 
@@ -238,23 +312,34 @@ pub(crate) async fn get(db: &Database, auth: &AuthUser, id: &str) -> AppResult<S
     require_first_party_human(auth)?;
     let owner = auth.user_id.to_string();
     agent(db, &owner, id).await?.ok_or_else(absent)?;
-    let row = current(db, &owner, id).await?;
-    let active = row.as_ref().filter(|s| s.desired);
+    let rows = all(db, &owner, id).await?;
     let can_describe = capability_ready(db, super::CARD_READINESS).await?;
+    let entry = |row: Option<&Share>| {
+        let active = row.filter(|s| s.desired);
+        Entry {
+            enabled: active.is_some(),
+            workspace_id: row.map(|s| s.workspace_id.clone()),
+            tools: active.map_or(Tools::Off, |s| s.tools),
+            status: row.map_or(Status::Archived, |s| s.status),
+            generation: row.map_or(0, |s| s.generation),
+            description: active.and_then(|s| s.description.clone()),
+            show_skills: active.is_some_and(|s| s.show_skills),
+            show_model: active.is_some_and(|s| s.show_model),
+            can_describe,
+            can_show_details: can_describe,
+        }
+    };
+    let mut single = entry(match rows.as_slice() {
+        [row] => Some(row),
+        _ => None,
+    });
+    if !single.enabled && !rows.iter().any(|s| s.may_be_live) {
+        single.workspace_id = None;
+    }
     Ok(Selection {
-        enabled: active.is_some(),
-        workspace_id: row
-            .as_ref()
-            .filter(|s| s.desired || s.may_be_live)
-            .map(|s| s.workspace_id.clone()),
-        tools: active.map_or(Tools::Off, |s| s.tools),
-        status: row.as_ref().map_or(Status::Archived, |s| s.status),
-        generation: row.as_ref().map_or(0, |s| s.generation),
-        description: active.and_then(|s| s.description.clone()),
-        show_skills: active.is_some_and(|s| s.show_skills),
-        show_model: active.is_some_and(|s| s.show_model),
-        can_describe,
-        can_show_details: can_describe,
+        single,
+        shares: rows.iter().map(|s| entry(Some(s))).collect(),
+        can_share_multiple: multiple(db).await?,
     })
 }
 
@@ -265,6 +350,9 @@ struct Change<'a> {
     actor: AuditActor,
     agent_id: &'a str,
     agent: Agent,
+    workspace: String,
+    additional: bool,
+    legacy_delete: bool,
     previous: Option<i64>,
     target: Option<Target>,
 }
@@ -292,7 +380,7 @@ pub(crate) fn valid_description(text: &str) -> bool {
 }
 
 fn changed() -> AppError {
-    AppError::Conflict("Workspace sharing changed or the agent is still being archived.".into())
+    AppError::Conflict("Workspace sharing changed. Check this workspace and try again.".into())
 }
 
 pub(crate) async fn update(
@@ -302,7 +390,34 @@ pub(crate) async fn update(
     choice: Option<Choice>,
 ) -> AppResult<()> {
     require_first_party_human(auth)?;
-    update_as(state, AuditActor::from_auth_user(auth), id, choice, None).await
+    update_as(
+        state,
+        AuditActor::from_auth_user(auth),
+        id,
+        choice,
+        None,
+        None,
+    )
+    .await
+}
+
+pub(crate) async fn withdraw(
+    state: &AppState,
+    auth: &AuthUser,
+    id: &str,
+    workspace: WorkspaceId,
+    generation: i64,
+) -> AppResult<()> {
+    require_first_party_human(auth)?;
+    update_as(
+        state,
+        AuditActor::from_auth_user(auth),
+        id,
+        None,
+        Some((workspace, generation)),
+        None,
+    )
+    .await
 }
 
 /// Use the same directory proof, owner consent, audit and publication worker as Share.
@@ -327,6 +442,7 @@ pub(crate) async fn share_for_setup(
             show_skills: None,
             show_model: None,
         }),
+        None,
         Some((ticket, previous)),
     )
     .await
@@ -337,12 +453,35 @@ async fn update_as(
     actor: AuditActor,
     id: &str,
     choice: Option<Choice>,
+    withdrawal: Option<(WorkspaceId, i64)>,
     setup: Option<(&Ticket, Option<i64>)>,
 ) -> AppResult<()> {
     let db = &state.db;
     let owner = &actor.user_id;
     let agent = agent(db, owner, id).await?.ok_or_else(absent)?;
-    let previous = current(db, owner, id).await?;
+    let legacy_delete = choice.is_none() && withdrawal.is_none();
+    let workspace = match (&choice, &withdrawal) {
+        (Some(c), _) => c.workspace_id.as_str().to_owned(),
+        (_, Some((ws, _))) => ws.as_str().to_owned(),
+        _ => match all(db, owner, id).await?.as_slice() {
+            [] => return Ok(()),
+            [row] => row.workspace_id.clone(),
+            _ => return Err(changed()),
+        },
+    };
+    let previous = current(db, owner, id, &workspace).await?;
+    if let Some((_, generation)) = withdrawal
+        && previous.as_ref().map(|s| s.generation) != Some(generation)
+    {
+        return Err(changed());
+    }
+    let additional = choice.is_some()
+        && previous.is_none()
+        && db
+            .collection::<Share>(COLLECTION_NAME)
+            .find_one(doc! {"agent_id":id,"workspace_id":{"$ne":&workspace}})
+            .await?
+            .is_some();
     if let Some((_, expected)) = setup
         && (previous.as_ref().map(|s| s.generation) != expected
             || previous
@@ -392,6 +531,9 @@ async fn update_as(
                 ));
             }
         };
+        if additional && !multiple(db).await? {
+            return Err(single_only());
+        }
         let binding = tokio::time::timeout(limits::DIRECTORY_TIMEOUT, async {
             Directory::connect(state)
                 .await?
@@ -436,7 +578,13 @@ async fn update_as(
     } else {
         None
     };
+    if additional {
+        allow_additional(db).await?;
+    }
     let change = Change {
+        workspace,
+        additional,
+        legacy_delete,
         setup: setup.map(|p| p.0),
         db,
         actor,
@@ -476,17 +624,33 @@ async fn apply(tx: &mut ClientSession, change: &Change<'_>) -> AppResult<()> {
         return Err(absent());
     }
     let shares = db.collection::<Share>(COLLECTION_NAME);
+    // The agent write above serializes concurrent first choices, even when
+    // the old index is absent. Never upgrade a first choice on transaction retry.
+    if (change.previous.is_none() || change.additional || change.legacy_delete)
+        && shares
+            .find_one(doc! {"agent_id":id,"workspace_id":{"$ne":&change.workspace}})
+            .session(&mut *tx)
+            .await?
+            .is_some()
+    {
+        if change.legacy_delete {
+            return Err(changed());
+        }
+        if !change.additional || !multiple(db).await? {
+            return Err(single_only());
+        }
+    }
     let old = shares
-        .find_one(doc! {"agent_id":id})
+        .find_one(doc! {"agent_id":id,"workspace_id":&change.workspace})
         .session(&mut *tx)
         .await?;
     if old.as_ref().is_some_and(|r| &r.user_id != owner) {
         return Err(absent());
     }
+    if old.as_ref().map(|r| r.generation) != change.previous {
+        return Err(changed());
+    }
     let (workspace, tools, generation) = if let Some(target) = &change.target {
-        if old.as_ref().map(|r| r.generation) != change.previous {
-            return Err(changed());
-        }
         let now = Utc::now();
         let mut row = old.unwrap_or_else(|| Share {
             id: Uuid::new_v4().to_string(),
@@ -526,8 +690,12 @@ async fn apply(tx: &mut ClientSession, change: &Change<'_>) -> AppResult<()> {
             row.member_id.clone_from(&target.member_id);
         }
         if row.desired {
-            super::worker::authorization::invalidate(db, tx, doc! {"user_id":owner,"agent_id":id})
-                .await?;
+            super::worker::authorization::invalidate(
+                db,
+                tx,
+                doc! {"user_id":owner,"agent_id":id,"workspace_id":&change.workspace},
+            )
+            .await?;
         }
         row.generation += 1;
         row.desired = true;
@@ -548,7 +716,12 @@ async fn apply(tx: &mut ClientSession, change: &Change<'_>) -> AppResult<()> {
         let Some(row) = old.filter(|row| row.desired) else {
             return Ok(());
         };
-        revoke_in_session(db, tx, owner, Some(id)).await?;
+        revoke_matching(
+            db,
+            tx,
+            doc! {"user_id":owner,"agent_id":id,"workspace_id":&row.workspace_id,"desired":true},
+        )
+        .await?;
         (row.workspace_id, Tools::Off, row.generation + 1)
     };
     let intent = audit_service::required::intent(
@@ -588,6 +761,14 @@ pub(crate) async fn revoke_in_session(
     if let Some(id) = agent {
         filter.insert("agent_id", id);
     }
+    revoke_matching(db, tx, filter).await
+}
+
+async fn revoke_matching(
+    db: &Database,
+    tx: &mut ClientSession,
+    filter: bson::Document,
+) -> AppResult<()> {
     let mut pending = filter.clone();
     pending.remove("desired");
     super::worker::authorization::invalidate(db, tx, pending).await?;

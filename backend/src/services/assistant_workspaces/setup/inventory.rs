@@ -30,7 +30,9 @@ struct Inventory {
     services: BTreeMap<String, mcp_service::McpToolService>,
     models: BTreeMap<String, Value>,
     organizations: Vec<Value>,
-    shares: BTreeMap<String, guild_share::Share>,
+    shares: Vec<guild_share::Share>,
+    workspace_names: BTreeMap<String, String>,
+    multiple: bool,
     system: Option<system::Context>,
     mode: AccessMode,
     model_policy: bool,
@@ -225,12 +227,21 @@ async fn load(state: &AppState, actor: Actor<'_>, with_orgs: bool) -> Result<Inv
         .await?
         .try_collect()
         .await?;
-    let organizations = if with_orgs {
-        let mut rows = super::super::operations::setup_organizations(state, actor).await?;
+    let (organizations, workspace_names) = if with_orgs {
+        let names = shares.iter().any(|s| s.desired);
+        let mut directory = super::super::operations::setup_directory(state, actor, names).await?;
+        let mut rows: Vec<Value> = serde_json::from_value(directory["can_create_for"].take())
+            .map_err(|_| Error::Unavailable)?;
         rows.sort_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));
-        rows
+        let names = directory["workspaces"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|w| Some((w["id"].as_str()?.to_owned(), w["name"].as_str()?.to_owned())))
+            .collect();
+        (rows, names)
     } else {
-        vec![]
+        Default::default()
     };
     let model_policy = policy::active(db, owner).await?;
     Ok(Inventory {
@@ -244,10 +255,9 @@ async fn load(state: &AppState, actor: Actor<'_>, with_orgs: bool) -> Result<Inv
         system,
         model_policy,
         mode: settings.access_mode,
-        shares: shares
-            .into_iter()
-            .map(|s| (s.agent_id.clone(), s))
-            .collect(),
+        multiple: shares.is_empty() || crate::services::guild::registration::multiple(db).await?,
+        shares,
+        workspace_names,
         remaining,
         worker_available: state.guild.is_some()
             && crate::services::guild::registration::enabled(db, owner).await?,
@@ -262,12 +272,10 @@ impl Inventory {
     fn reason(&self, id: &str) -> Option<&'static str> {
         if !self.worker_available {
             Some("Workspace agents are unavailable for this account.")
-        } else if self
-            .shares
-            .get(id)
-            .is_some_and(|s| s.desired || s.may_be_live)
-        {
-            Some("This agent already has a workspace connection.")
+        } else if !self.multiple && self.shares.iter().any(|s| s.agent_id == id) {
+            Some(
+                "Sharing this agent with another workspace is temporarily unavailable. Try again later.",
+            )
         } else {
             None
         }
@@ -322,9 +330,11 @@ pub(super) async fn inspect(state: &AppState, actor: Actor<'_>) -> Result<Value>
     let inv = Box::pin(load(state, actor, true)).await?;
     let mut agents: Vec<_> = inv.agents.iter().map(|a| {
         let reason = inv.reason(&a.id);
+        let workspaces:Vec<_>=inv.shares.iter().filter(|s|s.agent_id==a.id && s.desired)
+            .map(|s|json!({"id":s.workspace_id,"name":inv.workspace_names.get(&s.workspace_id),"status":s.status})).collect();
         json!({"id":a.id,"name":a.name,"kind":if a.is_nyxbot(){"nyxbot"}else{"specialist"},
             "mode":a.access_mode_override.unwrap_or(inv.mode),"model":inv.model(a),"ready":reason.is_none(),"reason":reason,
-            "existing":inv.existing(a)})
+            "workspaces":workspaces,"existing":inv.existing(a)})
     }).collect();
     agents.extend(
         inv.keys.values().map(
@@ -458,7 +468,9 @@ async fn resolve_agent(
     };
     row["name"] = json!(a.name.as_deref().unwrap_or(&agent.name));
     row["handle"] = json!(agent.name);
-    let mut revision = json!({"share":inv.shares.get(id).map(|s|s.generation),
+    // A proposal creates a fresh workspace. Another consent can never
+    // supply its generation or change the approved digest.
+    let mut revision = json!({"share":null,
         "scopes":scope_digests(&agent.operation_scopes),
         "skills":system::read_view(&agent,inv.system.as_ref()).skills.iter()
             .filter(|p|!p.disabled).map(|pin|(&pin.skill_id,canonical_digest(&json!([pin.version,pin.sha256,pin.dependencies]))))
@@ -880,7 +892,9 @@ pub(super) async fn check_step(
             {
                 return Err(Error::Changed);
             }
-            let current = inv.shares.get(id);
+            let current = inv.shares.iter().find(|s| {
+                s.agent_id == id && Some(s.workspace_id.as_str()) == result(run, "workspace", None)
+            });
             if let Some(generation) = result(run, "consent", index) {
                 let share = current.ok_or(Error::Changed)?;
                 if share.generation.to_string() != generation

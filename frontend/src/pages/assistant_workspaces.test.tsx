@@ -671,7 +671,7 @@ it("only offers the current person's live agents for sharing", async () => {
   expect(screen.getByText(/You pay for its runs/)).toBeVisible();
 });
 
-type Share = { description?: string; generation?: number; can_describe?: boolean; enabled: boolean; workspace_id: string | null; tools: string; status: string };
+type Share = { shares?: Share[]; can_share_multiple?: boolean; description?: string; generation?: number; can_describe?: boolean; enabled: boolean; workspace_id: string | null; tools: string; status: string };
 const unshared: Share = { enabled: false, workspace_id: null, tools: "off", status: "archived" };
 const shared: Share = { enabled: true, workspace_id: workspace, tools: "off", status: "active" };
 const elsewhere = workspace.slice(0, -1) + "2";
@@ -940,6 +940,32 @@ it("shows a disabled NyxBot here and confirms withdrawal once, including keyboar
   await user.click(screen.getByRole("button", { name: "Stop sharing" }));
   await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
   expect(state.writes).toEqual([["DELETE", null]]);
+});
+
+it("starts fresh consent here while naming the agent’s other workspace", async () => {
+  const other = { ...shared, workspace_id: elsewhere, tools: "read", generation: 4,
+    description: "Internal", show_skills: true, show_model: true };
+  const state = sharing({ ...other, shares: [other], can_share_multiple: true, can_describe: true });
+  const { user, dialog } = await pickAgent();
+  expect(await screen.findByText("Also shared with Design studio.")).toBeVisible();
+  expect(dialog).toHaveAccessibleName("Share Writer with Release team");
+  expect(screen.queryByRole("button", { name: "Stop sharing" })).toBeNull();
+  expect(screen.getByLabelText("Workspace description")).toHaveValue("");
+  expect(screen.getByRole("combobox")).toHaveValue("off");
+  await user.click(screen.getByRole("button", { name: "Share" }));
+  await waitFor(() => expect(state.writes).toEqual([["PUT", {
+    workspace_id: workspace, generation: 0, description: "", tools: "off",
+  }]]));
+});
+
+it("explains why another workspace is unavailable while servers are updating", async () => {
+  const other = { ...shared, workspace_id: elsewhere, generation: 3 };
+  const state = sharing({ ...other, shares: [other], can_share_multiple: false });
+  await pickAgent();
+  expect(await screen.findByText(/another workspace is temporarily unavailable/)).toBeVisible();
+  expect(screen.queryByRole("button", { name: "Share" })).toBeNull();
+  expect(screen.queryByRole("button", { name: "Stop sharing" })).toBeNull();
+  expect(state.writes).toEqual([]);
 });
 
 it("names the other workspace, waits for archive and requires fresh consent before moving", async () => {

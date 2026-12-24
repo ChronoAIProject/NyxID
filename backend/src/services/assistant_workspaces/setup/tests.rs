@@ -1326,3 +1326,84 @@ async fn workspace_sharing_draft_is_private_replaceable_and_never_consent() {
             .is_none()
     );
 }
+
+pub(super) async fn earlier_share(f: &fixtures::Fixture, n: i64) -> Document {
+    let now = bson::DateTime::now();
+    let row = doc! {"_id":format!("share-{n}"),"user_id":&f.owner,"agent_id":&f.chat.agent_id,
+    "workspace_id":format!("wsp_{n:026}"),"runtime_id":"runtime","member_id":"member","description":"First workspace","show_skills":true,
+    "desired":true,"generation":n,"status":"active","may_be_live":true,"created_at":now,"updated_at":now};
+    f.state
+        .db
+        .collection::<Document>(crate::models::guild_share::COLLECTION_NAME)
+        .insert_one(&row)
+        .await
+        .unwrap();
+    row
+}
+
+#[tokio::test]
+async fn setup_reuses_coordinator_lists_shares_and_requires_unambiguous_drafts() {
+    let (mut f, person) = fixture().await;
+    let server = directory_fixture(&mut f).await;
+    let a = earlier_share(&f, 1).await;
+    let b = earlier_share(&f, 2).await;
+    wiremock::Mock::given(wiremock::matchers::path("/v1/people/workspaces"))
+        .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(json!({"can_create_for":[],
+            "workspaces":[{"id":a.get_str("workspace_id").unwrap(),"name":"First","owner":{"type":"person","id":f.owner},
+                "state":"active","role":"owner","entered":true}]}))).mount(&server).await;
+    let inventory = propose(&f.state, &f.chat, "inspect_workspace_setup", &json!({}))
+        .await
+        .unwrap();
+    let agent = inventory["agents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["id"] == f.chat.agent_id)
+        .unwrap();
+    assert_eq!(agent["workspaces"].as_array().unwrap().len(), 2);
+    assert!(
+        agent["workspaces"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["name"] == "First")
+    );
+    let mut edit = json!({"agent_id":f.chat.agent_id,"description":"New role"});
+    assert!(matches!(
+        propose(&f.state, &f.chat, "draft_workspace_share", &edit).await,
+        Err(Error::Plan {
+            reason: "choose_workspace",
+            ..
+        })
+    ));
+    edit["workspace_name"] = json!("First");
+    propose(&f.state, &f.chat, "draft_workspace_share", &edit)
+        .await
+        .unwrap();
+    let named = store::sharing(&f.state, &f.owner, &f.chat.conversation_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(named["generation"], 1);
+    edit.as_object_mut().unwrap().remove("workspace_name");
+    edit["workspace_id"] = json!(b.get_str("workspace_id").unwrap());
+    propose(&f.state, &f.chat, "draft_workspace_share", &edit)
+        .await
+        .unwrap();
+    let draft_card = store::sharing(&f.state, &f.owner, &f.chat.conversation_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(draft_card["generation"], 2);
+    let reference = draft(&f).await;
+    let card = human(
+        &f.state,
+        person,
+        proposal_id(&reference),
+        Request::Read(None),
+    )
+    .await
+    .unwrap();
+    assert_eq!(card["agents"][0]["ready"], true);
+    assert!(card["agents"][0]["reason"].is_null());
+}

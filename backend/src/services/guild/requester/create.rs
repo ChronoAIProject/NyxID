@@ -9,6 +9,7 @@ use guild_client::contract::common::Limits;
 use zeroize::Zeroizing;
 
 pub(crate) struct Request {
+    pub workspace: Option<WorkspaceId>,
     pub operation: Uuid,
     pub target: AgentId,
     pub title: String,
@@ -118,7 +119,7 @@ pub(crate) async fn reserve(
     let turn = chat::live_turn(thread, Utc::now())
         .filter(|t| !t.stop_requested)
         .ok_or_else(invalid)?;
-    let share = access::creator(db, thread).await?;
+    let share = access::creator(db, thread, request.workspace.as_ref()).await?;
     let remote = share.remote_id.as_deref().ok_or_else(invalid)?;
     if !state.encryption_keys.contextual_record_writes()
         || turn.voice_request_id.is_some()
@@ -241,11 +242,18 @@ async fn save(
         "$or",
         vec![
             doc! {"operation":&row.operation},
-            doc! {"digest":&row.digest},
+            doc! {"digest":&row.digest,"workspace_id":&row.workspace_id},
         ],
     );
-    if let Some(old) = links(db).find_one(identity).session(&mut *tx).await? {
-        if old.digest != row.digest || old.generation != row.generation {
+    // An operation key from another workspace must fail even when a
+    // separate request in this workspace has the same body.
+    let mut matches = links(db).find(identity).limit(2).session(&mut *tx).await?;
+    if let Some(old) = matches.next(&mut *tx).await.transpose()? {
+        if old.workspace_id != row.workspace_id
+            || old.digest != row.digest
+            || old.generation != row.generation
+            || matches.next(&mut *tx).await.transpose()?.is_some()
+        {
             return Err(invalid());
         }
         return Ok(old.id);

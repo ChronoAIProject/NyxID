@@ -878,6 +878,8 @@ async fn creation_stop_fences_a_leased_worker_preserves_receipts_and_never_start
 async fn creation_idle_sweep_skips_readiness_and_worker_waits_for_share_without_sweep() {
     let (mut f, person) = fixture().await;
     let (_server, records) = serve(&mut f).await;
+    guild::ensure_indexes(&f.state.db).await.unwrap();
+    let original = super::super::tests::earlier_share(&f, 1).await;
     let mut p = plan(&f.chat.agent_id);
     p["agents"].as_array_mut().unwrap().truncate(1);
     p["departments"] = json!([]);
@@ -908,6 +910,22 @@ async fn creation_idle_sweep_skips_readiness_and_worker_waits_for_share_without_
     let saved = store::current(db, &f.owner, &head.id).await.unwrap();
     assert_eq!(progress(&saved)["status"], "complete");
     assert_eq!(saved.creation.unwrap().epoch, 1);
+    let shares = db.collection::<Document>(crate::models::guild_share::COLLECTION_NAME);
+    assert_eq!(
+        shares
+            .count_documents(doc! {"agent_id":&f.chat.agent_id})
+            .await
+            .unwrap(),
+        2
+    );
+    assert_eq!(
+        shares
+            .find_one(doc! {"_id":"share-1"})
+            .await
+            .unwrap()
+            .unwrap(),
+        original
+    );
     assert_eq!(records.lock().unwrap().agents.len(), 1);
     let replica = security_readiness_service::overlapping_test_replica(db).await;
     security_readiness_service::remove_test_replica_capability(db, &replica, CREATE_READY).await;

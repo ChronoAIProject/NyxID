@@ -62,7 +62,10 @@ async fn personal_first_party_only_and_no_implicit_consent() {
     state.guild = Some(Arc::new(guild::configured()));
     let auth = test_auth_user(&owner);
     let db = &state.db;
-    let status = registration::get(db, &auth, &agent.id).await.unwrap();
+    let status = registration::get(db, &auth, &agent.id)
+        .await
+        .unwrap()
+        .single;
     assert!(!status.enabled && status.tools == Tools::Off && status.workspace_id.is_none());
     let other = Uuid::new_v4().to_string();
     db.collection::<user::User>(user::COLLECTION_NAME)
@@ -132,12 +135,18 @@ struct Stub {
     manage: AtomicBool,
     enabled: AtomicBool,
     wrong_identity: AtomicBool,
+    lose_reply: AtomicBool,
 }
 
 // Use the pinned kit over loopback. The stub accepts locally issued test
 // tokens, splits both directory scans across pages and can hold a PUT open.
 async fn respond(State(stub): State<Arc<Stub>>, req: Request) -> Json<Value> {
-    let wsp = workspace();
+    let other = format!("wsp_{:026}", 2);
+    let wsp = if req.uri().path().contains(&other) {
+        other.clone()
+    } else {
+        workspace()
+    };
     let runtime = &stub.runtime;
     let member = format!("mem_{:026}", 1);
     let now = "2026-12-22T10:00:00Z";
@@ -160,8 +169,14 @@ async fn respond(State(stub): State<Arc<Stub>>, req: Request) -> Json<Value> {
             if stub.manage.load(Ordering::SeqCst) {
                 scopes.push("agents_manage");
             }
-            json!({"items":[{"workspace_id":wsp,"runtime_id":runtime,"revision":1,"scopes":scopes,
-                "delivery_state":"healthy","acknowledged":"0000000000000000000","created_at":now}]})
+            let items: Vec<_> = [wsp, other]
+                .into_iter()
+                .map(|ws| {
+                    json!({"workspace_id":ws,"runtime_id":runtime,"revision":1,"scopes":scopes,
+                "delivery_state":"healthy","acknowledged":"0000000000000000000","created_at":now})
+                })
+                .collect();
+            json!({"items":items})
         } else if path == format!("/v1/workspaces/{wsp}") {
             json!({"id":wsp,"revision":1,"name":"Test","owner":{"type":"person","id":stub.owner},
                 "state":"active","key_prefix":"T","escalation_contact":member,"spend_unit":"credit",
@@ -253,7 +268,12 @@ async fn dispatch(State(stub): State<Arc<Stub>>, req: Request) -> axum::response
     if stub.worker.handles(&req) {
         return stub.worker.respond(req, &stub.runtime).await;
     }
-    respond(State(stub), req).await.into_response()
+    let put = req.method() == "PUT";
+    let reply = respond(State(stub.clone()), req).await;
+    if put && stub.lose_reply.swap(false, Ordering::SeqCst) {
+        return axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response();
+    }
+    reply.into_response()
 }
 
 pub(in crate::services::guild) async fn fixture() -> (
@@ -291,6 +311,7 @@ async fn fleet_support_does_not_replace_local_configuration_or_consent() {
         !registration::get(db, &auth, &agent.id)
             .await
             .unwrap()
+            .single
             .can_describe
     );
     let edit =
@@ -303,14 +324,20 @@ async fn fleet_support_does_not_replace_local_configuration_or_consent() {
         registration::update(&offline, &auth, &agent.id, Some(choice())).await,
         Err(AppError::NotFound(_))
     ));
-    let initial = registration::get(db, &auth, &agent.id).await.unwrap();
+    let initial = registration::get(db, &auth, &agent.id)
+        .await
+        .unwrap()
+        .single;
     assert!(!initial.enabled);
     assert!(!one(&configured, &stub.runtime).await.unwrap());
     registration::update(&configured, &auth, &agent.id, Some(choice()))
         .await
         .unwrap();
     assert!(one(&configured, &stub.runtime).await.unwrap());
-    let shared = registration::get(db, &auth, &agent.id).await.unwrap();
+    let shared = registration::get(db, &auth, &agent.id)
+        .await
+        .unwrap()
+        .single;
     assert!(shared.enabled && shared.status == Status::Active);
     assert!(!shared.can_show_details);
     // An earlier decision remains stored if an older reader rejoins.
@@ -397,7 +424,10 @@ async fn held_publish() {
     registration::update(&state, &auth, id, Some(choice()))
         .await
         .unwrap();
-    let consent = registration::get(&state.db, &auth, id).await.unwrap();
+    let consent = registration::get(&state.db, &auth, id)
+        .await
+        .unwrap()
+        .single;
     assert!(consent.enabled && consent.tools == Tools::ReadAndCreate);
     assert!(stub.puts.lock().unwrap().is_empty());
     assert_eq!(state.db.collection::<bson::Document>("security_effect_intents").count_documents(doc!{
@@ -423,14 +453,9 @@ async fn held_publish() {
             !registration::get(&state.db, &auth, id)
                 .await
                 .unwrap()
+                .single
                 .enabled
         );
-        let other =
-            serde_json::from_value(json!({"workspace_id":format!("wsp_{:026}",2)})).unwrap();
-        assert!(matches!(
-            registration::update(&state, &auth, id, Some(other)).await,
-            Err(AppError::Conflict(_))
-        ));
         assert!(!one(&state, runtime).await.unwrap());
         stub.resume.notify_one();
     };
@@ -444,7 +469,10 @@ async fn held_publish() {
     replay(&state.db, runtime).await.unwrap();
     assert!(one(&state, runtime).await.unwrap());
     assert!(cleanup_clear(&state.db, &owner).await);
-    let status = registration::get(&state.db, &auth, id).await.unwrap();
+    let status = registration::get(&state.db, &auth, id)
+        .await
+        .unwrap()
+        .single;
     assert!(!status.enabled && status.status == Status::Archived);
     {
         let puts = stub.puts.lock().unwrap();
@@ -497,7 +525,7 @@ async fn restart_rechecks_remote_switch_and_retirement_revokes_the_specialist() 
             registration::update(&state, &auth, id, Some(choice()))
                 .await
                 .unwrap();
-            assert!(registration::get(db, &auth, id).await.unwrap().tools == Tools::Off);
+            assert!(registration::get(db, &auth, id).await.unwrap().single.tools == Tools::Off);
             let shares = db.collection::<Share>(COLLECTION_NAME);
             let stale = claim(db, runtime).await.unwrap().unwrap();
             shares
@@ -510,12 +538,26 @@ async fn restart_rechecks_remote_switch_and_retirement_revokes_the_specialist() 
             stub.wrong_identity.store(true, Ordering::SeqCst);
             replay(db, runtime).await.unwrap();
             assert!(one(&state, runtime).await.unwrap());
-            assert!(registration::get(db, &auth, id).await.unwrap().status == Status::Retrying);
+            assert!(
+                registration::get(db, &auth, id)
+                    .await
+                    .unwrap()
+                    .single
+                    .status
+                    == Status::Retrying
+            );
             stub.wrong_identity.store(false, Ordering::SeqCst);
             stub.enabled.store(false, Ordering::SeqCst);
             replay(db, runtime).await.unwrap();
             assert!(one(&state, runtime).await.unwrap());
-            assert!(registration::get(db, &auth, id).await.unwrap().status == Status::Disabled);
+            assert!(
+                registration::get(db, &auth, id)
+                    .await
+                    .unwrap()
+                    .single
+                    .status
+                    == Status::Disabled
+            );
             stub.enabled.store(true, Ordering::SeqCst);
             let mut tx = transaction_service::begin_journaled(db).await.unwrap();
             workspace_changed(db, &mut tx, runtime, &workspace())
@@ -563,7 +605,7 @@ async fn restart_rechecks_remote_switch_and_retirement_revokes_the_specialist() 
                     .unwrap();
                 check_local(db, runtime).await.unwrap();
                 assert!(one(&state, runtime).await.unwrap());
-                let current = registration::get(db, &auth, id).await.unwrap();
+                let current = registration::get(db, &auth, id).await.unwrap().single;
                 assert!(current.enabled);
                 assert!(
                     current.status
@@ -581,7 +623,13 @@ async fn restart_rechecks_remote_switch_and_retirement_revokes_the_specialist() 
                 .await
                 .unwrap();
             tx.abort_transaction().await.unwrap();
-            assert!(registration::get(db, &auth, id).await.unwrap().enabled);
+            assert!(
+                registration::get(db, &auth, id)
+                    .await
+                    .unwrap()
+                    .single
+                    .enabled
+            );
             let mut tx = transaction_service::begin_journaled(db).await.unwrap();
             Box::pin(team::retire_specialist_in_session(db, &mut tx, &agent))
                 .await
@@ -746,7 +794,10 @@ async fn personal_descriptions_are_separate_versioned_and_withdrawable() {
                 .unwrap();
             let second = team::ensure_nyxbot(db, &other).await.unwrap();
             let auth = test_auth_user(&owner);
-            let first = registration::get(db, &auth, &agent.id).await.unwrap();
+            let first = registration::get(db, &auth, &agent.id)
+                .await
+                .unwrap()
+                .single;
             assert!(
                 first.can_describe
                     && !first.show_skills
@@ -789,7 +840,10 @@ async fn personal_descriptions_are_separate_versioned_and_withdrawable() {
             registration::update(&state, &auth, &agent.id, Some(choice()))
                 .await
                 .unwrap();
-            let saved = registration::get(db, &auth, &agent.id).await.unwrap();
+            let saved = registration::get(db, &auth, &agent.id)
+                .await
+                .unwrap()
+                .single;
             assert_eq!(saved.generation, 2);
             assert_eq!(saved.description.as_deref(), Some("Reviews <scripts>"));
             registration::update(&state, &auth, &agent.id, Some(edit("  ", 2)))
@@ -808,7 +862,7 @@ async fn personal_descriptions_are_separate_versioned_and_withdrawable() {
                 .unwrap();
             assert!(one(&state, &stub.runtime).await.unwrap());
             assert!(
-                registration::current(db, &owner, &agent.id)
+                registration::current(db, &owner, &agent.id, &workspace())
                     .await
                     .unwrap()
                     .unwrap()
@@ -816,7 +870,7 @@ async fn personal_descriptions_are_separate_versioned_and_withdrawable() {
                     .is_none()
             );
             assert_eq!(
-                registration::current(db, &other, &second.id)
+                registration::current(db, &other, &second.id, &workspace())
                     .await
                     .unwrap()
                     .unwrap()
@@ -874,7 +928,10 @@ async fn check_publication() {
         .await
         .unwrap();
     assert!(one(&state, &stub.runtime).await.unwrap());
-    let saved = registration::get(db, &auth, &agent.id).await.unwrap();
+    let saved = registration::get(db, &auth, &agent.id)
+        .await
+        .unwrap()
+        .single;
     assert!(saved.can_show_details && saved.show_model && saved.show_skills);
     assert!(saved.status == Status::Active);
     let last = || stub.puts.lock().unwrap().last().unwrap().clone();
@@ -916,8 +973,255 @@ async fn check_publication() {
     assert_eq!(last()["state"], "active");
     assert_eq!(last()["skills"], json!([]));
     assert!(last().get("model").is_none());
-    let saved = registration::get(db, &auth, &agent.id).await.unwrap();
+    let saved = registration::get(db, &auth, &agent.id)
+        .await
+        .unwrap()
+        .single;
     assert!(!saved.show_model && !saved.show_skills);
     server.abort();
+    db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn mixed_servers_keep_both_indexes_and_refuse_the_second_workspace() {
+    use crate::services::security_readiness_service as readiness;
+    let (mut state, owner, agent) = setup().await;
+    let (stub, server) = serve(&mut state, &owner).await;
+    let db = &state.db;
+    let auth = test_auth_user(&owner);
+    let shares = db.collection::<Share>(COLLECTION_NAME);
+    let legacy = mongodb::IndexModel::builder()
+        .keys(doc! {"agent_id":1})
+        .options(
+            mongodb::options::IndexOptions::builder()
+                .unique(true)
+                .build(),
+        )
+        .build();
+    shares.create_index(legacy.clone()).await.unwrap();
+    guild::ensure_indexes(db).await.unwrap();
+    readiness::ready_test_replica(db).await;
+    let old = readiness::overlapping_test_replica(db).await;
+    readiness::remove_test_replica_capability(db, &old, guild::MULTI_SHARE_READINESS).await;
+    registration::update(&state, &auth, &agent.id, Some(choice()))
+        .await
+        .unwrap();
+    assert!(one(&state, &stub.runtime).await.unwrap());
+    let other = || serde_json::from_value(json!({"workspace_id":format!("wsp_{:026}",2)})).unwrap();
+    assert!(matches!(
+        registration::update(&state, &auth, &agent.id, Some(other())).await,
+        Err(AppError::Conflict(_))
+    ));
+    let available = registration::get(db, &auth, &agent.id).await.unwrap();
+    assert!(!available.can_share_multiple && available.shares.len() == 1);
+    let names = shares.list_index_names().await.unwrap();
+    assert!(
+        names.contains(&"agent_id_1".to_string())
+            && names.contains(&"agent_id_1_workspace_id_1".to_string())
+    );
+    db.collection::<bson::Document>(crate::models::security_replica::COLLECTION_NAME)
+        .delete_one(doc! {"_id":old.id})
+        .await
+        .unwrap();
+    registration::update(&state, &auth, &agent.id, Some(other()))
+        .await
+        .unwrap();
+    assert!(one(&state, &stub.runtime).await.unwrap());
+    assert_eq!(stub.puts.lock().unwrap().len(), 2);
+    let available = registration::get(db, &auth, &agent.id).await.unwrap();
+    assert!(
+        available.can_share_multiple
+            && available.shares.len() == 2
+            && available.single.workspace_id.is_none()
+    );
+    assert!(
+        !shares
+            .list_index_names()
+            .await
+            .unwrap()
+            .contains(&"agent_id_1".to_string())
+    );
+    assert!(shares.create_index(legacy).await.is_err());
+    guild::ensure_indexes(db).await.unwrap();
+    assert!(
+        registration::update(&state, &auth, &agent.id, None)
+            .await
+            .is_err()
+    );
+    assert!(
+        registration::withdraw(&state, &auth, &agent.id, workspace().try_into().unwrap(), 0)
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        shares.count_documents(doc! {"desired":true}).await.unwrap(),
+        2
+    );
+    server.abort();
+    readiness::stop_test_replica(db).await;
+    db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn independent_publications_retry_rename_and_retire_every_workspace() {
+    let work = async {
+        let (mut state, owner, mut agent) = setup().await;
+        let (stub, server) = serve(&mut state, &owner).await;
+        let db = &state.db;
+        let auth = test_auth_user(&owner);
+        agent.kind = assistant_agent::AgentKind::Specialist;
+        agent.id = Uuid::new_v4().to_string();
+        agent.name = "editor".into();
+        let agents = db.collection::<AssistantAgent>(assistant_agent::COLLECTION_NAME);
+        agents.insert_one(&agent).await.unwrap();
+        let id = &agent.id;
+        let other = format!("wsp_{:026}", 2);
+        let first=serde_json::from_value(json!({"workspace_id":workspace(),"description":"Review","show_model":true,"tools":"read"})).unwrap();
+        registration::update(&state, &auth, id, Some(first))
+            .await
+            .unwrap();
+        stub.hold.store(true, Ordering::SeqCst);
+        let held = async {
+            tokio::time::timeout(Duration::from_secs(8), stub.started.notified())
+                .await
+                .unwrap();
+            let second =
+                serde_json::from_value(json!({"workspace_id":other,"generation":0})).unwrap();
+            registration::update(&state, &auth, id, Some(second))
+                .await
+                .unwrap();
+            assert!(one(&state, &stub.runtime).await.unwrap());
+            let b = registration::current(db, &owner, id, &other)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(
+                b.status == Status::Active
+                    && b.tools == Tools::Off
+                    && !b.show_model
+                    && b.description.is_none()
+            );
+            stub.lose_reply.store(true, Ordering::SeqCst);
+            stub.resume.notify_one();
+        };
+        let (lost, ()) = tokio::join!(one(&state, &stub.runtime), held);
+        assert!(lost.unwrap());
+        let a = registration::current(db, &owner, id, &workspace())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            a.status == Status::Retrying
+                && a.generation == 1
+                && a.tools == Tools::Read
+                && a.show_model
+        );
+        let shares = db.collection::<Share>(COLLECTION_NAME);
+        shares
+            .update_one(doc! {"_id":a.id}, doc! {"$currentDate":{"due_at":true}})
+            .await
+            .unwrap();
+        assert!(one(&state, &stub.runtime).await.unwrap());
+        check_local(db, &stub.runtime).await.unwrap();
+        assert!(!one(&state, &stub.runtime).await.unwrap());
+        assert_eq!(stub.puts.lock().unwrap().len(), 3);
+        let audit = db.collection::<bson::Document>("security_effect_intents");
+        for ws in [workspace(), other.clone()] {
+            assert_eq!(
+                audit
+                    .count_documents(doc! {
+                        "event.event_type":"assistant.guild.consent",
+                        "event.event_data.workspace_id":ws,
+                        "event.event_data.agent_id":id
+                    })
+                    .await
+                    .unwrap(),
+                1
+            );
+        }
+        agents
+            .update_one(doc! {"_id":id}, doc! {"$set":{"name":"writer"}})
+            .await
+            .unwrap();
+        agent_changed(db, id).await.unwrap();
+        for _ in 0..2 {
+            assert!(one(&state, &stub.runtime).await.unwrap());
+            assert_eq!(stub.puts.lock().unwrap().last().unwrap()["name"], "writer");
+        }
+        for enabled in [false, true] {
+            db.collection::<bson::Document>("feature_flag_overrides")
+                .update_one(
+                    doc! {"_id":flags::ASSISTANT_GUILD_FLAG_KEY},
+                    doc! {"$set":{"enabled":enabled}},
+                )
+                .await
+                .unwrap();
+            check_local(db, &stub.runtime).await.unwrap();
+            for _ in 0..2 {
+                assert!(one(&state, &stub.runtime).await.unwrap());
+            }
+            assert_eq!(
+                shares
+                    .count_documents(doc! {"status":if enabled{"active"}else{"paused"}})
+                    .await
+                    .unwrap(),
+                2
+            );
+        }
+        let mut tx = transaction_service::begin_journaled(db).await.unwrap();
+        Box::pin(team::retire_specialist_in_session(db, &mut tx, &agent))
+            .await
+            .unwrap();
+        tx.commit_transaction().await.unwrap();
+        assert_eq!(
+            shares
+                .count_documents(doc! {"desired":false,"generation":2})
+                .await
+                .unwrap(),
+            2
+        );
+        assert!(one(&state, &stub.runtime).await.unwrap());
+        assert!(!cleanup_clear(db, &owner).await);
+        assert!(one(&state, &stub.runtime).await.unwrap());
+        assert!(cleanup_clear(db, &owner).await);
+        server.abort();
+        db.drop().await.unwrap();
+    };
+    registration::TEST_READY.scope((), Box::pin(work)).await;
+}
+
+#[tokio::test]
+async fn concurrent_first_consents_cannot_bypass_fleet_support_on_a_fresh_store() {
+    use crate::services::security_readiness_service as readiness;
+    let (mut state, owner, agent) = setup().await;
+    let (_, server) = serve(&mut state, &owner).await;
+    let db = &state.db;
+    let auth = test_auth_user(&owner);
+    readiness::ready_test_replica(db).await;
+    let old = readiness::overlapping_test_replica(db).await;
+    readiness::remove_test_replica_capability(db, &old, guild::MULTI_SHARE_READINESS).await;
+    let other = serde_json::from_value(json!({"workspace_id":format!("wsp_{:026}",2)})).unwrap();
+    let (a, b) = tokio::join!(
+        Box::pin(registration::update(
+            &state,
+            &auth,
+            &agent.id,
+            Some(choice())
+        )),
+        Box::pin(registration::update(&state, &auth, &agent.id, Some(other))),
+    );
+    assert!(matches!(
+        (a, b),
+        (Ok(()), Err(AppError::Conflict(_))) | (Err(AppError::Conflict(_)), Ok(()))
+    ));
+    assert_eq!(
+        registration::all(db, &owner, &agent.id)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    server.abort();
+    readiness::stop_test_replica(db).await;
     db.drop().await.unwrap();
 }

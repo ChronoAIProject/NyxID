@@ -1,6 +1,7 @@
 use super::*;
 mod modes;
 mod scenarios;
+mod workspaces;
 use crate::services::{
     assistant_acknowledgement_service as acks, assistant_steering as steering, guild,
 };
@@ -57,6 +58,7 @@ pub(in crate::services::guild) struct Remote {
     beats: AtomicUsize,
     heartbeat_bodies: Mutex<Vec<Value>>,
     finishes: Mutex<Vec<(String, Value)>>,
+    finish_paths: Mutex<Vec<String>>,
 }
 pub(in crate::services::guild) fn id(prefix: &str) -> String {
     format!("{prefix}_{:026}", 1)
@@ -96,6 +98,13 @@ impl Remote {
         runtime: &str,
     ) -> Response {
         let path = req.uri().path().to_string();
+        let work = || {
+            let mut w = work();
+            if let Some(ws) = path.split('/').find(|s| s.starts_with("wsp_")) {
+                w["workspace_id"] = json!(ws);
+            }
+            w
+        };
         if path.ends_with("/team") && self.team_unavailable.swap(false, SeqCst) {
             return StatusCode::SERVICE_UNAVAILABLE.into_response();
         }
@@ -316,6 +325,7 @@ impl Remote {
         if path.ends_with("/pause") {
             *self.checkpoint.lock().unwrap() = request.get("continuation").cloned();
         }
+        self.finish_paths.lock().unwrap().push(path.clone());
         self.finishes
             .lock()
             .unwrap()
@@ -343,7 +353,10 @@ pub(in crate::services::guild) async fn push(state: &AppState, n: u64, kind: &st
     signed(state, n, kind, data, false).await
 }
 async fn signed(state: &AppState, n: u64, kind: &str, data: Value, member: bool) {
-    let ws = id("wsp");
+    let ws = data["work_item"]["workspace_id"]
+        .as_str()
+        .map(str::to_owned)
+        .unwrap_or_else(|| id("wsp"));
     let subject = data["work_item"]["id"]
         .as_str()
         .or_else(|| data["work_item_id"].as_str())
@@ -1113,6 +1126,7 @@ async fn child_result_and_directed_message_resume_only_the_held_parent() {
             response(db, &thread).await;
             let operation = Uuid::new_v4();
             let request = || requester::create::Request {
+                workspace: None,
                 operation,
                 target: format!("agt_{:026}", 2).try_into().unwrap(),
                 title: "Compare".into(),
@@ -1326,6 +1340,7 @@ async fn ask_every_time_overrides_child_consent_before_dispatch() {
                 .await
                 .unwrap();
             let child = requester::create::Request {
+                workspace: None,
                 operation: Uuid::new_v4(),
                 target: format!("agt_{:026}", 2).try_into().unwrap(),
                 title: "Compare".into(),

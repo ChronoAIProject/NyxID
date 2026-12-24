@@ -130,6 +130,14 @@ async fn prior_completed_jobs_reconcile_combined_inventory_once() {
                 doc! {"_id": uuid::Uuid::new_v4().to_string(), "user_id": owner}
             })
             .collect();
+        if collection == crate::models::guild_share::COLLECTION_NAME {
+            for owner in &owners {
+                let agent = uuid::Uuid::new_v4().to_string();
+                for workspace in ["first", "second"] {
+                    rows.push(doc!{"_id":uuid::Uuid::new_v4().to_string(),"user_id":owner,"agent_id":&agent,"workspace_id":workspace,"desired":false,"may_be_live":false});
+                }
+            }
+        }
         rows.push(bystander.clone());
         db.collection::<Document>(collection)
             .insert_many(rows)

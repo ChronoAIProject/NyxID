@@ -1,4 +1,4 @@
-//! One durable slot per agent. A MongoDB change stream wakes the worker.
+//! One durable slot per agent and workspace. A MongoDB change stream wakes the worker.
 //! The local sweep also recovers abandoned leases. No Guild status polling.
 #[cfg(test)]
 pub(super) mod tests;
@@ -282,10 +282,13 @@ async fn check_local(db: &Database, runtime: &str) -> AppResult<()> {
             .await?;
         let Some(last) = rows.last() else { break };
         after.clone_from(&last.id);
-        let mut names = registration::eligible_names(db, &rows).await?;
+        let names = registration::eligible_names(db, &rows).await?;
         let mut changes = Vec::new();
         for row in &rows {
-            let card = match names.remove(&row.agent_id) {
+            let card = match names
+                .get(&(row.user_id.clone(), row.agent_id.clone()))
+                .cloned()
+            {
                 Some(name) => card::load(db, row, name).await?,
                 None => None,
             };
@@ -352,21 +355,20 @@ async fn warn_unconfigured(db: Database) {
 // registration. Compare the same public fields as the recovery sweep.
 async fn agent_changed(db: &Database, id: &str) -> AppResult<()> {
     let shares = db.collection::<Share>(COLLECTION_NAME);
-    let Some(row) = shares
-        .find_one(doc! {"agent_id":id, "desired":true, "due_at":null})
-        .await?
-    else {
-        return Ok(());
-    };
-    let card = local_card(db, &row).await?;
-    if row.handle_hash != card_hash(card.as_ref()) {
-        shares
+    let mut rows = shares
+        .find(doc! {"agent_id":id, "desired":true, "due_at":null})
+        .await?;
+    while let Some(row) = rows.try_next().await? {
+        let card = local_card(db, &row).await?;
+        if row.handle_hash != card_hash(card.as_ref()) {
+            shares
             .update_one(
                 doc! {"_id":&row.id, "generation":row.generation, "sync_revision":row.sync_revision,
                 "desired":true, "due_at":null},
                 dirty(),
             )
             .await?;
+        }
     }
     Ok(())
 }

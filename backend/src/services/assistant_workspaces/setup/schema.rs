@@ -350,7 +350,7 @@ pub(crate) fn tool_schema(name: &str) -> Value {
     let string = |max: usize| json!({"type":"string","minLength":1,"maxLength":max});
     let strings = json!({"type":"array","items":string(256),"uniqueItems":true});
     if name == "draft_workspace_share" {
-        let fields = json!({"agent_id":string(64),"workspace_id":string(30),
+        let fields = json!({"agent_id":string(64),"workspace_id":string(30),"workspace_name":string(200),
             "description":{"type":"string","maxLength":2000},
             "show_skills":{"type":"boolean"},"show_model":{"type":"boolean"}});
         return object(fields, json!(["agent_id"]));
