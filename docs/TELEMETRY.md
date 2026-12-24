@@ -135,6 +135,15 @@ failures. Total producer loss requires at least 100 eligible unmarked reads and 
 HTTP acceptances in 15 minutes, with zero marked offers and typed receipts.
 The live eligibility signal remains available throughout a sustained outage. A quiet or disabled relay and absent scrape
 series produce no traffic-based warning. Verify scrape health separately.
+An informational 24-hour alert covers lower volume. It requires positive
+eligible unmarked reads and custom accepts, zero pageview dispatches and
+accepts, and an enabled deployment both now and near the start of the
+window. The condition must hold for 30 minutes. Missing or disabled series
+and quiet deployments do not qualify. One pageview dispatch clears the
+absence signal. The warning-stage rules still cover actual delivery failures.
+An eligible read expresses permission, so the alert can also reflect
+long-lived tabs with no completed navigation. The prior-day check establishes
+earlier deployment observability, not continuity of scrapes.
 HTTP acceptance cannot establish project arrival. Reconcile aggregate project
 events after ingestion delay using a closed UTC window.
 

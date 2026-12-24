@@ -17,8 +17,13 @@ across instances, and includes replicas with initialized analytics. Pipeline
 signals and default alert thresholds are in
 [the telemetry contract](../docs/TELEMETRY.md#operational-analytics-monitoring).
 The rules cover sustained failure. Inspect actual volume and rollout windows
-before paging on them. Low-volume or newly commissioned deployments can verify
-delivery with a synthetic, consented local account and a local receiver.
+before paging on them. `NyxIDPageviewsAbsent24h` is informational for low-volume deployments.
+It requires positive eligible reads and custom delivery with no pageview
+dispatch or acceptance in the prior 24 hours and stays pending for 30 minutes.
+A previously enabled deployment and an enabled deployment now must both be
+observable. This signal can also reflect eligible browsers staying on open
+pages. A local synthetic consented account and loopback receiver can verify
+delivery for a new or quiet deployment.
 
 ## Dashboard queries
 

@@ -282,3 +282,81 @@ tests:
               stage: rejected
             exp_annotations:
               summary: "NyxID rejects typed pageviews and admits none"
+  - name: low volume sustained absence with prior enabled evidence and recovery
+    interval: 1m
+    input_series:
+      - series: 'nyxid_analytics_enabled{job="low",instance="online"}'
+        values: '1x1875'
+      - series: 'nyxid_analytics_pipeline_total{job="low",instance="online",stream="pageview",stage="eligible_preference"}'
+        values: '0x1349 1x525'
+      - series: 'nyxid_analytics_pipeline_total{job="low",instance="online",stream="custom",stage="accepted"}'
+        values: '0x1349 1x525'
+      - series: 'nyxid_analytics_pipeline_total{job="low",instance="online",stream="pageview",stage="dispatch"}'
+        values: '0x1619 1x255'
+      - series: 'nyxid_analytics_pipeline_total{job="low",instance="online",stream="pageview",stage="accepted"}'
+        values: '0x1619 1x255'
+    alert_rule_test:
+      - eval_time: 23h
+        alertname: NyxIDPageviewsAbsent24h
+        exp_alerts: []
+      - eval_time: 24h15m
+        alertname: NyxIDPageviewsAbsent24h
+        exp_alerts: []
+      - eval_time: 25h
+        alertname: NyxIDPageviewsAbsent24h
+        exp_alerts:
+          - exp_labels:
+              job: low
+              severity: info
+              stream: pageview
+              stage: eligible_preference
+            exp_annotations:
+              summary: "NyxID eligible browser traffic and custom delivery with no pageview dispatch in 24 hours"
+      - eval_time: 27h
+        alertname: NyxIDPageviewsAbsent24h
+        exp_alerts: []
+  - name: low volume alert ignores quiet disabled missing and newly enabled scrape series
+    interval: 1m
+    input_series:
+      - series: 'nyxid_analytics_enabled{job="quiet",instance="a"}'
+        values: '1x1875'
+      - series: 'nyxid_analytics_pipeline_total{job="quiet",instance="a",stream="pageview",stage="eligible_preference"}'
+        values: '0x1875'
+      - series: 'nyxid_analytics_pipeline_total{job="quiet",instance="a",stream="custom",stage="accepted"}'
+        values: '0x1875'
+      - series: 'nyxid_analytics_pipeline_total{job="quiet",instance="a",stream="pageview",stage="dispatch"}'
+        values: '0x1875'
+      - series: 'nyxid_analytics_pipeline_total{job="quiet",instance="a",stream="pageview",stage="accepted"}'
+        values: '0x1875'
+      - series: 'nyxid_analytics_enabled{job="disabled",instance="a"}'
+        values: '1x1349 0x525'
+      - series: 'nyxid_analytics_pipeline_total{job="disabled",instance="a",stream="pageview",stage="eligible_preference"}'
+        values: '0+1x1349 1349x525'
+      - series: 'nyxid_analytics_pipeline_total{job="disabled",instance="a",stream="custom",stage="accepted"}'
+        values: '0+1x1349 1349x525'
+      - series: 'nyxid_analytics_pipeline_total{job="disabled",instance="a",stream="pageview",stage="dispatch"}'
+        values: '0x1875'
+      - series: 'nyxid_analytics_pipeline_total{job="disabled",instance="a",stream="pageview",stage="accepted"}'
+        values: '0x1875'
+      - series: 'nyxid_analytics_enabled{job="missing",instance="a"}'
+        values: '1x1875'
+      - series: 'nyxid_analytics_pipeline_total{job="missing",instance="a",stream="pageview",stage="eligible_preference"}'
+        values: '0+1x1875'
+      - series: 'nyxid_analytics_pipeline_total{job="missing",instance="a",stream="custom",stage="accepted"}'
+        values: '0+1x1875'
+      - series: 'nyxid_analytics_pipeline_total{job="missing",instance="a",stream="pageview",stage="dispatch"}'
+        values: '0x1875'
+      - series: 'nyxid_analytics_enabled{job="new",instance="a"}'
+        values: '0x1350 1x524'
+      - series: 'nyxid_analytics_pipeline_total{job="new",instance="a",stream="pageview",stage="eligible_preference"}'
+        values: '0x1350 1+1x524'
+      - series: 'nyxid_analytics_pipeline_total{job="new",instance="a",stream="custom",stage="accepted"}'
+        values: '0x1350 1+1x524'
+      - series: 'nyxid_analytics_pipeline_total{job="new",instance="a",stream="pageview",stage="dispatch"}'
+        values: '0x1875'
+      - series: 'nyxid_analytics_pipeline_total{job="new",instance="a",stream="pageview",stage="accepted"}'
+        values: '0x1875'
+    alert_rule_test:
+      - eval_time: 26h
+        alertname: NyxIDPageviewsAbsent24h
+        exp_alerts: []
