@@ -9,11 +9,12 @@ export const focus = "focus-visible:outline-2 focus-visible:outline-violet-deep 
 
 // Native scroll, links and buttons keep tab order and keyboard activation
 // independent of scale. The same traversal drives the unscaled outline.
-export function Canvas({ nodes, folded, outline, team = false, toolbar, render, actions, incomplete }: {
+export function Canvas({ nodes, folded, outline, team = false, embedded = false, toolbar, render, actions, incomplete }: {
   nodes: Vertex[];
   folded?: Set<string>;
   outline: boolean;
   team?: boolean;
+  embedded?: boolean;
   toolbar?: ReactNode;
   actions?: ReactNode;
   render: (box: Box) => ReactNode;
@@ -48,7 +49,7 @@ export function Canvas({ nodes, folded, outline, team = false, toolbar, render, 
     previous.current = { width: graph.width, scale };
   }, [graph.width, outline, scale, width]);
   return <>
-    <div className="flex flex-wrap items-center gap-2 border-b border-line pb-3 md:bg-slab md:px-4 md:py-3">
+    {(!embedded || (!outline && !!width && graph.width > width / .8)) && <div className="flex flex-wrap items-center gap-2 border-b border-line pb-3 md:bg-slab md:px-4 md:py-3">
       {toolbar}
       <div className="ml-auto flex flex-wrap items-center gap-1">
         {actions}
@@ -60,7 +61,7 @@ export function Canvas({ nodes, folded, outline, team = false, toolbar, render, 
           <Button variant="text" title={t("Fit to screen")} onClick={() => setZoom("fit")}><Maximize />{t("Fit")}</Button>
         </>}
       </div>
-    </div>
+    </div>}
     {(incomplete || graph.incomplete) && <p role="status" className="p-3 text-center type-secondary text-ask">{t("This map is incomplete. Some details are missing.")}</p>}
     {outline ? <div role="list" className="space-y-2 py-3 md:px-4">
       {graph.boxes.map(box => {

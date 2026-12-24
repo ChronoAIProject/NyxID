@@ -447,6 +447,13 @@ const AGENT_LEARNING_FLAG: FeatureFlagDef = FeatureFlagDef {
     default_enabled: false,
 };
 
+pub const WORKSPACE_SETUP_FLAG_KEY: &str = "assistant:workspace-setup";
+const WORKSPACE_SETUP_FLAG: FeatureFlagDef = FeatureFlagDef {
+    key: WORKSPACE_SETUP_FLAG_KEY,
+    description: "Review and approve private workspace setup proposals in NyxBot chat.",
+    default_enabled: false,
+};
+
 pub const WORKSPACES_FLAG_KEY: &str = "assistant:workspaces";
 const WORKSPACES_FLAG: FeatureFlagDef = FeatureFlagDef {
     key: WORKSPACES_FLAG_KEY,
@@ -681,6 +688,7 @@ pub const FEATURE_FLAGS: &[FeatureFlagDef] = &[
     ASSISTANT_NOTIFICATIONS_FLAG,
     ASSISTANT_GUILD_FLAG,
     WORKSPACES_FLAG,
+    WORKSPACE_SETUP_FLAG,
     ORG_AGENTS_FLAG,
     ORG_AGENT_ACCESS_FLAG,
     COMBINED_OFFER_FLAG,
@@ -777,6 +785,7 @@ pub const FEATURE_FLAGS: &[FeatureFlagDef] = &[
     ASSISTANT_NOTIFICATIONS_FLAG,
     ASSISTANT_GUILD_FLAG,
     WORKSPACES_FLAG,
+    WORKSPACE_SETUP_FLAG,
     ORG_AGENTS_FLAG,
     ORG_AGENT_ACCESS_FLAG,
     COMBINED_OFFER_FLAG,
@@ -4082,6 +4091,7 @@ mod tests {
                 "assistant:notifications",
                 "assistant:guild",
                 "assistant:workspaces",
+                "assistant:workspace-setup",
                 "assistant:org-agents",
                 "assistant:org-agent-access-lists-v1",
                 "handovers:combined-offer",

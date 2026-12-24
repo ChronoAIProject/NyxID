@@ -899,6 +899,27 @@ the browser retries from the last position. A live stream can stay idle.
 Changes keep one key across identical retries and refresh
 the board on success or a stale revision.
 
+### Proposals in private NyxBot chat
+
+With the personal `assistant:workspace-setup`, Workspaces and NyxAgent
+features enabled, a private NyxBot thread shows its server proposals below
+the transcript. The most recent proposal opens first. Conversation changes
+and live stream resyncs refresh the open proposal without polling. Message
+text cannot supply a card or authorize an action. The card renders server
+labels, jobs and explanations as text. The Team diagram and phone tree show
+agents only. Audience and payer appear separately.
+
+A change in chat or in the editor creates a version and clears confirmations.
+Earlier versions are read-only. Review shows each agent's existing and added
+access, assigners, payer and effective mode. New specialists default to Auto.
+Existing agents retain their mode unless the person changes it. Full access
+explains the effect on incoming work before saving. An unavailable agent
+shows its reason and prevents approval. Each agent confirmation and the
+final decision (including the coordinator) bind to the displayed version
+and digest. A conflict requires fresh review. Expired and refused proposals
+cannot be used. Approval records a decision only. It creates no workspace,
+grant or agent and starts no work.
+
 ### Map
 
 The workspace opens in **List**. **Map** opens Team (`map=team`).

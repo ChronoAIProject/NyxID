@@ -10023,6 +10023,7 @@ rejected. Every read and preview uses the acting person's live source access.
 | --- | --- |
 | `GET /api/v1/assistant/nyxagent/workspaces` | [Workspaces](chat/14-guild.md#assistant-workspaces) read by `view` (mine, workspace, identity, work, members, agents, departments, connections, item, parts, runs, messages, comments, questions, invitations, team, work_tree, waits), with `workspace`, `item` and opaque `cursor` as applicable. Lists use pages of 30 except the membership snapshot. [Map snapshots](chat/14-guild.md#map-reads) use the same cursor and stream positions. |
 | `POST /api/v1/assistant/nyxagent/workspaces` | JSON with UUID `key`, `workspace` (except new workspace) and `action` (kind new_workspace, settings, create_department, edit_department, archive_department, create, comment, answer, review, decide, route, assign, start, resume, cancel, connect_nyxid, create_invitation, revoke_invitation, preview_invitation or accept_invitation). Resume takes `item` and the exact `run` from the item detail’s optional `resume_run` field. Preview and acceptance take an invitation ID and token in the request body. See [planning and invitations](chat/14-guild.md#planning-and-invitations). Each user action keeps its idempotency key across retries. Settings require the workspace revision. [Department edits and archives](chat/14-guild.md#departments) require the department revision. Each becomes the upstream `If-Match`. Body limit 96 KiB, upstream replies 2 MiB and 10 seconds. |
+| `GET` and `POST /api/v1/assistant/nyxagent/workspaces/proposals…` | [Workspace setup proposals](#workspace-setup-proposals) in a private owner chat. |
 | `GET /api/v1/assistant/nyxagent/workspaces/events` | Workspaces SSE with `workspace` and optional 19-digit `after`. Only live, changed, gap, refused and retry signals reach the page. Their data is a sequence, or `none` without one. Resume after the last sequence. |
 | `GET /api/v1/assistant/nyxagent/notifications` | Cursor-paged list, `limit` 1–50, `unread_only`, `pending_only`, comma-separated `kind` filter; returns previews, canonical links, `next_cursor` and server `as_of` fence |
 | `GET /api/v1/assistant/nyxagent/notifications/summary` | Unread and pending-decision counts plus bounded per-source markers |
@@ -10333,6 +10334,41 @@ Pass the returned `next_cursor` to the same agent query. The CLI accepts regular
 conversation cursors for ordinary history discovery and uses a guest ID with
 `nyxid nyxbot history <id>` to read the guest transcript. A server without
 guest discovery continues to serve ordinary conversations.
+
+## Workspace setup proposals
+
+All routes under `/api/v1/assistant/nyxagent/workspaces/proposals` require
+the [owner's live session and flags](chat/14-guild.md#workspace-setup-in-chat).
+Responses are private and uncached.
+
+| Method and suffix | Request and result |
+|---|---|
+| GET `/inventory` | The same agents, services with operations, skills, machines, models and organizations as the inspect tool. |
+| GET `?conversation_id=…` | `proposals` lists current references with proposal_id, conversation_id, turn_id, version, digest, status and expires_at. |
+| GET `/{id}` | Current card. Optional `?version=…` selects an immutable earlier version. |
+| POST `/{id}/edit` | Supply version, digest and complete plan. Returns the revised card. |
+| POST `/{id}/confirm` | Supply version, digest and agent_ref. Confirms access for that row. |
+| POST `/{id}/approve` | Supply version, digest and confirm_coordinator set to true. Returns the approved card. |
+
+The plan is at most 64 KiB and contains name, key_prefix, optional
+organization_id, goal, coordinator, agents and departments. An agent has
+a unique local `ref`, a one-line job and a kind. Use `id` for `nyxbot`,
+`specialist` or `connected` (parent key) and `name` for `new_specialist`
+or `cma`. Optional additions are services (id and optional endpoint_ids),
+skill_ids, machine_ids, model and mode. Omitted endpoint_ids grants all
+operations. Only the person may set `autopilot`. Model proposals can request
+`nyxmode` or `ask_every_time` for new specialists. Departments have a name,
+lead and agents. All positions use local agent refs. The lead belongs
+automatically. An agent can be in multiple departments, once per department.
+The coordinator belongs to none. Connected and CMA agents take no settings.
+Unknown fields fail.
+
+The card adds current_version, plan, agents with existing and added access,
+changes, audience, payer, confirmed_agents and can_approve to the reference.
+A stale version, digest or authority returns 412. Blocked decisions return
+409. Expired records return 410 until removal. Missing or other owners'
+records return 404. Invalid input returns 400, refusal 403 and unavailability
+503. Errors carry only an `error` code.
 
 ## Personal workspace sharing
 

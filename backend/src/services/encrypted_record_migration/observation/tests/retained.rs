@@ -39,10 +39,14 @@ async fn retained_fixture(f: &Family, k: &EncryptionKeys, current: bool) -> (Doc
                 plain = br#"{"content_type":"text/plain","text":"hello","sections":[]}"#.to_vec();
             }
             Adapter::GuildRun => {
-                let link = f.entry.collection == "guild_links";
-                row.extend(doc! {"phase":if link {"creating"} else {"held"}, "generation":1_i64});
-                absent.insert("phase", "ended");
-                path.extend([if link { "create" } else { "briefing" }, "1"]);
+                let (phase, empty, purpose) = match f.entry.collection {
+                    "workspace_proposals" => ("proposal", "head", "proposal"),
+                    "guild_links" => ("creating", "ended", "create"),
+                    _ => ("held", "ended", "briefing"),
+                };
+                row.extend(doc! {"phase":phase, "generation":1_i64});
+                absent.insert("phase", empty);
+                path.extend([purpose, "1"]);
                 plain = b"{}".to_vec();
             }
             Adapter::GeminiCallSignature => {
@@ -245,8 +249,9 @@ async fn retained_storage_registry_matrix() {
             }
         }
     }
-    assert_eq!(seen.len(), 13);
+    assert_eq!(seen.len(), 14);
     assert!(seen.contains("guild_links"));
+    assert!(seen.contains("workspace_proposals"));
 }
 
 #[tokio::test]

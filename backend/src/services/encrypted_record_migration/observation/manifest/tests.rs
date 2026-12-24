@@ -4,8 +4,9 @@ use super::*;
 fn every_deployed_registry_entry_has_an_observer_and_all_lookups_are_declared() {
     let frozen: Vec<_> = families().map(|f| f.declaration()).collect();
     let mut watched: BTreeSet<String> = REGISTRY.iter().map(|e| e.collection.to_owned()).collect();
-    assert_eq!((REGISTRY.len(), watched.len()), (54, 52));
+    assert_eq!((REGISTRY.len(), watched.len()), (55, 53));
     assert!(watched.contains("guild_links"));
+    assert!(watched.contains("workspace_proposals"));
     let mut joins = BTreeSet::new();
     let mut rescans = BTreeSet::new();
     for family in families() {

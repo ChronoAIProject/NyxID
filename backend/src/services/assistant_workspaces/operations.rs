@@ -619,6 +619,39 @@ impl Call {
 
 // Only this operation may name a person. No browser-supplied fields.
 async fn directory(state: &AppState, person: Person) -> Result<Value> {
+    directory_for(state, DirectoryCaller::Page(person)).await
+}
+
+enum DirectoryCaller<'a> {
+    Page(Person),
+    Setup(super::setup::Actor<'a>),
+}
+impl DirectoryCaller<'_> {
+    async fn check(&self, state: &AppState) -> Result<()> {
+        match self {
+            Self::Page(person) => {
+                person.check(state).await?;
+            }
+            Self::Setup(actor) => actor.check(state, false).await?,
+        }
+        Ok(())
+    }
+}
+
+pub(super) async fn setup_organizations(
+    state: &AppState,
+    actor: super::setup::Actor<'_>,
+) -> Result<Vec<Value>> {
+    let mut result = tokio::time::timeout(
+        Duration::from_secs(15),
+        directory_for(state, DirectoryCaller::Setup(actor)),
+    )
+    .await
+    .map_err(|_| Error::Unavailable)??;
+    serde_json::from_value(result["can_create_for"].take()).map_err(|_| Error::Unavailable)
+}
+
+async fn directory_for(state: &AppState, person: DirectoryCaller<'_>) -> Result<Value> {
     use crate::services::{
         organization_directory::{self, Audience},
         service_account_service,
@@ -627,7 +660,10 @@ async fn directory(state: &AppState, person: Person) -> Result<Value> {
 
     person.check(state).await?;
     let account = state.guild.as_ref().ok_or(Error::Refused)?;
-    let subject = person.user.to_string();
+    let subject = match person {
+        DirectoryCaller::Page(p) => p.user.to_string(),
+        DirectoryCaller::Setup(actor) => actor.owner(),
+    };
     let memberships = organization_directory::lookup(
         &state.db,
         bson::doc! {"member_user_id":&subject},
@@ -638,6 +674,9 @@ async fn directory(state: &AppState, person: Person) -> Result<Value> {
         .iter()
         .map(|row| row.org_user_id.as_str())
         .collect();
+    if ids.is_empty() && matches!(person, DirectoryCaller::Setup(_)) {
+        return Ok(json!({"can_create_for":[]}));
+    }
     let credential = service_account_service::authenticate_client_credentials(
         &state.db,
         &state.config,

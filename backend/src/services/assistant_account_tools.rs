@@ -333,6 +333,16 @@ pub async fn virtual_service_for(
             .extend(super::assistant_team_tools::skillset_endpoint());
     }
 
+    if Box::pin(super::assistant_workspaces::setup::visible(db, chat))
+        .await
+        .unwrap_or(false)
+    {
+        service
+            .endpoints
+            .extend(super::assistant_team_tools::endpoints_for(
+                super::assistant_workspaces::setup::TOOLS,
+            ));
+    }
     if super::assistant_group_task::proposal::visible(db, chat)
         .await
         .unwrap_or(false)
