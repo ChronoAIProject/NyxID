@@ -250,7 +250,9 @@ pub(crate) async fn get(db: &Database, auth: &AuthUser, id: &str) -> AppResult<S
     Ok(current(db, &owner, id).await?.into())
 }
 
+use crate::services::assistant_workspaces::setup::apply::Ticket;
 struct Change<'a> {
+    setup: Option<&'a Ticket>,
     db: &'a Database,
     actor: AuditActor,
     agent_id: &'a str,
@@ -277,11 +279,50 @@ pub(crate) async fn update(
     choice: Option<Choice>,
 ) -> AppResult<()> {
     require_first_party_human(auth)?;
+    update_as(state, AuditActor::from_auth_user(auth), id, choice, None).await
+}
+
+/// Use the same directory proof, owner consent, audit and publication worker as Share.
+pub(crate) async fn share_for_setup(
+    state: &AppState,
+    id: &str,
+    workspace_id: WorkspaceId,
+    ticket: &Ticket,
+    previous: Option<i64>,
+) -> AppResult<()> {
+    let actor = ticket.actor(state).await?;
+    update_as(
+        state,
+        actor,
+        id,
+        Some(Choice {
+            workspace_id,
+            tools: None,
+        }),
+        Some((ticket, previous)),
+    )
+    .await
+}
+
+async fn update_as(
+    state: &AppState,
+    actor: AuditActor,
+    id: &str,
+    choice: Option<Choice>,
+    setup: Option<(&Ticket, Option<i64>)>,
+) -> AppResult<()> {
     let db = &state.db;
-    let actor = AuditActor::from_auth_user(auth);
     let owner = &actor.user_id;
     let agent = agent(db, owner, id).await?.ok_or_else(absent)?;
     let previous = current(db, owner, id).await?;
+    if let Some((_, expected)) = setup
+        && (previous.as_ref().map(|s| s.generation) != expected
+            || previous
+                .as_ref()
+                .is_some_and(|s| s.desired || s.may_be_live))
+    {
+        return Err(changed());
+    }
     let target = if let Some(choice) = choice {
         let config = state.guild.as_ref().ok_or_else(absent)?;
         if !enabled(db, owner).await? {
@@ -327,6 +368,7 @@ pub(crate) async fn update(
         None
     };
     let change = Change {
+        setup: setup.map(|p| p.0),
         db,
         actor,
         agent_id: id,
@@ -345,6 +387,15 @@ async fn apply(tx: &mut ClientSession, change: &Change<'_>) -> AppResult<()> {
     org_membership_authority::fence_live_member(db, owner, tx).await?;
     let mut live = live_agent(owner, id);
     live.insert("name", &change.agent.name);
+    if let Some(ticket) = change.setup {
+        let current = db
+            .collection::<crate::models::assistant_agent::AssistantAgent>(AGENTS)
+            .find_one(live.clone())
+            .session(&mut *tx)
+            .await?
+            .ok_or_else(absent)?;
+        ticket.check_agent(&current)?;
+    }
     if db
         .collection::<Agent>(AGENTS)
         .update_one(live, doc! {"$inc":{"channel_link_revision":1_i64}})
@@ -437,6 +488,9 @@ async fn apply(tx: &mut ClientSession, change: &Change<'_>) -> AppResult<()> {
             "run_minutes":limits::RUN_MINUTES,
         })),
     )?;
+    if let Some(ticket) = change.setup {
+        ticket.commit(db, tx, &generation.to_string()).await?;
+    }
     security_effect_service::enqueue_in_session(db, tx, &[intent]).await
 }
 

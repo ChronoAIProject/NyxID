@@ -24,7 +24,7 @@ use std::collections::{BTreeMap, HashSet};
 
 struct Inventory {
     agents: Vec<AssistantAgent>,
-    keys: BTreeMap<String, api_key::ApiKey>,
+    keys: BTreeMap<String, PersonalKey>,
     machines: BTreeMap<String, Value>,
     skills: BTreeMap<String, SkillReference>,
     services: BTreeMap<String, mcp_service::McpToolService>,
@@ -105,17 +105,41 @@ async fn model_choices(
     Ok(result)
 }
 
-async fn connected(db: &Database, owner: &str) -> Result<BTreeMap<String, api_key::ApiKey>> {
-    let keys: Vec<_> = db
-        .collection::<api_key::ApiKey>(api_key::COLLECTION_NAME)
-        .find(
-            doc! {"user_id":owner,"is_active":true,"purpose":{"$in":["general",null]},
-            "assistant_group_id":null,"assistant_agent_owner_id":null,
-            "$or":[{"expires_at":null},{"expires_at":{"$gt":bson::DateTime::now()}}]},
-        )
-        .await?
-        .try_collect()
-        .await?;
+// Positive projection. This path cannot load a key hash, prefix or credential.
+#[derive(serde::Deserialize)]
+pub(in crate::services::assistant_workspaces) struct PersonalKey {
+    #[serde(rename = "_id")]
+    pub id: String,
+    pub name: String,
+    #[serde(default = "allow_all")]
+    allow_all_nodes: bool,
+    #[serde(default = "allow_all")]
+    allow_all_services: bool,
+    #[serde(default)]
+    allow_auto_connected_services: bool,
+    #[serde(default)]
+    allowed_node_ids: Vec<String>,
+    #[serde(default)]
+    allowed_service_ids: Vec<String>,
+    #[serde(default)]
+    allowed_platform_service_ids: Vec<String>,
+    #[serde(default)]
+    assistant_operation_scopes: crate::models::agent_operation_scope::OperationScopes,
+}
+
+fn allow_all() -> bool {
+    true
+}
+
+async fn connected(db: &Database, owner: &str) -> Result<BTreeMap<String, PersonalKey>> {
+    let keys:Vec<_>=db.collection::<PersonalKey>(api_key::COLLECTION_NAME)
+        .find(doc!{"user_id":owner,"is_active":true,"purpose":{"$in":["general",null]},
+            "assistant_group_id":null,"assistant_agent_owner_id":null,"permission_policy_id":null,
+            "$nor":[{"platform":crate::services::assistant_agent_credential_service::ASSISTANT_PLATFORM,"allow_auto_connected_services":true}],
+            "$or":[{"expires_at":null},{"expires_at":{"$gt":bson::DateTime::now()}}]})
+        .projection(doc!{"name":1,"allow_all_nodes":1,"allow_all_services":1,"allow_auto_connected_services":1,
+            "allowed_node_ids":1,"allowed_service_ids":1,"allowed_platform_service_ids":1,"assistant_operation_scopes":1})
+        .await?.try_collect().await?;
     let reserved: Vec<_> = db
         .collection::<Document>(assistant_agent_credential::COLLECTION_NAME)
         .find(doc! {"user_id":owner})
@@ -129,12 +153,17 @@ async fn connected(db: &Database, owner: &str) -> Result<BTreeMap<String, api_ke
         .collect();
     Ok(keys
         .into_iter()
-        .filter(|k| {
-            !reserved.contains(k.id.as_str())
-                && !crate::mw::auth::is_assistant_conversation_key_candidate(k)
-        })
+        .filter(|k| Uuid::parse_str(&k.id).is_ok() && !reserved.contains(k.id.as_str()))
         .map(|k| (k.id.clone(), k))
         .collect())
+}
+
+pub(in crate::services::assistant_workspaces) async fn personal_key(
+    db: &Database,
+    owner: &str,
+    id: &str,
+) -> Result<PersonalKey> {
+    connected(db, owner).await?.remove(id).ok_or(Error::Changed)
 }
 
 async fn load(state: &AppState, actor: Actor<'_>, with_orgs: bool) -> Result<Inventory> {
@@ -225,7 +254,8 @@ async fn load(state: &AppState, actor: Actor<'_>, with_orgs: bool) -> Result<Inv
     })
 }
 
-const NO_WORKER: &str = "An agent key has no verified workspace worker.";
+const NO_KEY: &str = "Choose a live personal agent key or ask NyxBot to request one.";
+const RUNNER: &str = "Starts when its runner is connected";
 const NO_CMA: &str = "CMA cannot take workspace assignments yet.";
 
 impl Inventory {
@@ -296,12 +326,16 @@ pub(super) async fn inspect(state: &AppState, actor: Actor<'_>) -> Result<Value>
             "mode":a.access_mode_override.unwrap_or(inv.mode),"model":inv.model(a),"ready":reason.is_none(),"reason":reason,
             "existing":inv.existing(a)})
     }).collect();
-    agents.extend(inv.keys.values().map(
-        |k| json!({"id":k.id,"name":k.name,"kind":"connected","ready":false,"reason":NO_WORKER}),
-    ));
-    Ok(json!({"agents":agents,"organizations":inv.organizations,
+    agents.extend(
+        inv.keys.values().map(
+            |k| json!({"id":k.id,"name":k.name,"kind":"connected","ready":true,"note":RUNNER}),
+        ),
+    );
+    Ok(
+        json!({"agents":agents,"organizations":inv.organizations,"key_request":"nyxid__create_key_request",
         "models":inv.models.values().collect::<Vec<_>>(),"skills":inv.skills.values().map(skill).collect::<Vec<_>>(),
-        "machines":inv.machines.values().collect::<Vec<_>>(),"services":inv.services.values().map(|s|service(s,None,None)).collect::<Vec<_>>()}))
+        "machines":inv.machines.values().collect::<Vec<_>>(),"services":inv.services.values().map(|s|service(s,None,None)).collect::<Vec<_>>()}),
+    )
 }
 
 pub(super) fn assigners(plan: &Plan, agent: &Agent) -> Vec<String> {
@@ -337,14 +371,27 @@ async fn resolve_agent(
         return Ok((row, Value::Null));
     }
     if a.kind == Kind::Connected {
-        let key = inv.keys.get(id).ok_or_else(|| bad("id", "unknown_agent"))?;
+        let Some(key) = inv.keys.get(id) else {
+            if !id.is_empty() {
+                return Err(bad("id", "unknown_agent"));
+            }
+            row["name"] = json!("Connected agent");
+            row["reason"] = json!(NO_KEY);
+            row["key_request"] = json!("nyxid__create_key_request");
+            return Ok((row, Value::Null));
+        };
         row["name"] = json!(key.name);
-        row["reason"] = json!(NO_WORKER);
+        row["ready"] = json!(true);
+        row["note"] = json!(RUNNER);
         row["existing"]["all_services"] = json!(key.allow_all_services);
         row["existing"]["all_nodes"] = json!(key.allow_all_nodes);
-        let allowed =
-            crate::services::key_service::effective_allowed_service_ids_with_access(db, key, None)
-                .await?;
+        let mut allowed = key.allowed_service_ids.clone();
+        allowed.extend(key.allowed_platform_service_ids.iter().cloned());
+        if key.allow_auto_connected_services && !key.allow_all_services {
+            allowed.extend(
+                crate::services::key_service::active_auto_connected_service_ids(db, owner).await?,
+            );
+        }
         row["existing"]["services"] = json!(
             inv.services
                 .values()
@@ -418,6 +465,7 @@ async fn resolve_agent(
             .collect::<BTreeMap<_,_>>()});
     let mut additions = vec![];
     let mut contracts = BTreeMap::new();
+    let mut platform_ids = Vec::new();
     for (j, grant) in a.services.iter().enumerate() {
         let field = format!("services[{j}]");
         let s = inv
@@ -426,6 +474,7 @@ async fn resolve_agent(
             .ok_or_else(|| bad(&field, "unknown_service"))?;
         let platform = matches!(s.source, mcp_service::McpToolSource::Platform { .. });
         let grants = if platform {
+            platform_ids.push(&grant.id);
             &mut agent.grants.platform_service_ids
         } else {
             &mut agent.grants.service_ids
@@ -456,6 +505,7 @@ async fn resolve_agent(
     }
     row["added"]["services"] = json!(additions);
     revision["contracts"] = json!(contracts);
+    revision["platform"] = json!(platform_ids);
     let mut pins = vec![];
     for (j, id) in a.skill_ids.iter().enumerate() {
         let field = format!("skill_ids[{j}]");
@@ -744,4 +794,221 @@ async fn source_revisions(
         Value::Null
     };
     Ok((json!(bindings), membership))
+}
+// Bind a validated live agent to the local transaction. Ignore unrelated
+// edits (such as display metadata) and never copy its prompts or memory.
+pub(super) fn authority(a: &AssistantAgent) -> String {
+    canonical_digest(&json!([
+        a.id,
+        a.user_id,
+        a.kind,
+        a.name,
+        a.grants,
+        a.operation_scopes,
+        a.machine_node_ids,
+        a.machine_access,
+        a.saved_login_ids,
+        a.skills,
+        a.system_skill_overrides,
+        a.skillsets,
+        a.model,
+        a.model_choice,
+        a.access_mode_override,
+    ]))
+}
+
+// Re-resolve in the same owner inventory as review. Earlier steps may have
+// created an agent or published it. Accept only those exact receipts.
+pub(super) async fn check_step(
+    state: &AppState,
+    person: Person,
+    plan: &Plan,
+    approved: &Value,
+    run: &crate::models::workspace_proposal::Creation,
+    required: &[usize],
+) -> Result<Option<String>> {
+    use apply::result;
+    let owner = person.user.to_string();
+    let inv = Box::pin(load(
+        state,
+        Actor::Human(person),
+        plan.organization_id.is_some(),
+    ))
+    .await?;
+    if let Some(org) = &plan.organization_id
+        && !inv
+            .organizations
+            .iter()
+            .any(|o| o["id"] == *org && o == &approved["audience"])
+    {
+        return Err(Error::Changed);
+    }
+    let mut live = json!({"agents":[],"revisions":[]});
+    let mut completed = Vec::new();
+    for &i in required {
+        let index = Some(i as i32);
+        let old = &approved["agents"][i];
+        let previous = &approved["revisions"][i];
+        let (row, rev) = if let Some(id) = result(run, "agent", index) {
+            let a = inv
+                .agents
+                .iter()
+                .find(|a| a.id == id)
+                .ok_or(Error::Changed)?;
+            if !inv.worker_available
+                || a.name != old["handle"]
+                || a.is_nyxbot() != (plan.agents[i].kind == Kind::Nyxbot)
+                || json!(a.access_mode_override.unwrap_or(inv.mode)) != old["mode"]
+                || inv.model(a) != old["model"]
+            {
+                return Err(Error::Changed);
+            }
+            let current = inv.shares.get(id);
+            if let Some(generation) = result(run, "consent", index) {
+                let share = current.ok_or(Error::Changed)?;
+                if share.generation.to_string() != generation
+                    || !share.desired
+                    || Some(share.workspace_id.as_str()) != result(run, "workspace", None)
+                    || !state
+                        .guild
+                        .as_ref()
+                        .is_some_and(|config| config.runtime_id == share.runtime_id)
+                    || result(run, "share", index).is_some_and(|remote| {
+                        share.remote_id.as_deref() != Some(remote)
+                            || share.status != guild_share::Status::Active
+                    })
+                {
+                    return Err(Error::Changed);
+                }
+            } else if inv.reason(id).is_some()
+                || json!(current.map(|s| s.generation)) != previous["share"]
+            {
+                return Err(Error::Changed);
+            }
+            team::validate_agent_model(&state.db, &owner, a, inv.model(a))
+                .await
+                .map_err(|_| Error::Changed)?;
+            if let Some(choice) = inv.models.get(inv.model(a))
+                && json!([choice["offering"], choice["authorization_revision"]])
+                    != previous["model"]
+            {
+                return Err(Error::Changed);
+            }
+            let mut expected = old["existing"].clone();
+            let access = inv.existing(a);
+            for k in ["services", "skills", "machines"] {
+                for added in old["added"][k].as_array().into_iter().flatten() {
+                    if added.get("model").is_some() {
+                        if !a
+                            .grants
+                            .platform_service_ids
+                            .iter()
+                            .any(|v| v == &added["id"])
+                        {
+                            return Err(Error::Changed);
+                        }
+                        continue;
+                    }
+                    let mut value = access[k]
+                        .as_array()
+                        .and_then(|rs| rs.iter().find(|r| r["id"] == added["id"]))
+                        .cloned()
+                        .ok_or(Error::Changed)?;
+                    if k == "machines" {
+                        value["online"] = added["online"].clone();
+                    }
+                    if &value != added {
+                        return Err(Error::Changed);
+                    }
+                    expected[k]
+                        .as_array_mut()
+                        .ok_or(Error::Changed)?
+                        .push(added.clone());
+                }
+            }
+            for (service, digest) in previous["contracts"].as_object().into_iter().flatten() {
+                if scopes::contract_digest(a.operation_scopes.get(service)) != *digest {
+                    return Err(Error::Changed);
+                }
+            }
+            let current = scope_digests(&a.operation_scopes);
+            for (service, rules) in previous["scopes"].as_object().into_iter().flatten() {
+                if access["services"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .any(|v| v["id"] == *service)
+                    && current[service].as_array().is_none_or(|now| {
+                        now.iter()
+                            .any(|v| rules.as_array().is_none_or(|r| !r.contains(v)))
+                    })
+                {
+                    return Err(Error::Changed);
+                }
+            }
+            for pin in system::read_view(a, inv.system.as_ref())
+                .skills
+                .iter()
+                .filter(|p| !p.disabled)
+            {
+                let digest = canonical_digest(&json!([pin.version, pin.sha256, pin.dependencies]));
+                if previous["skills"][&pin.skill_id] != digest
+                    && !["pins", "inherited"].iter().any(|k| {
+                        previous[*k]
+                            .as_array()
+                            .is_some_and(|v| v.contains(&json!(pin)))
+                    })
+                {
+                    return Err(Error::Changed);
+                }
+            }
+            completed.push((i, expected));
+            (json!({"existing":access}), Value::Null)
+        } else {
+            Box::pin(resolve_agent(
+                &state.db,
+                &inv,
+                &owner,
+                plan,
+                i,
+                inv.remaining == 0,
+            ))
+            .await?
+        };
+        for (k, v) in [("agents", row), ("revisions", rev)] {
+            let rows = live[k].as_array_mut().ok_or(Error::Unavailable)?;
+            if rows.len() <= i {
+                rows.resize(i + 1, Value::Null);
+            }
+            rows[i] = v;
+        }
+    }
+    let (bindings, membership) = source_revisions(
+        &state.db,
+        &owner,
+        plan,
+        live["agents"].as_array().ok_or(Error::Unavailable)?,
+    )
+    .await?;
+    live["bindings"] = bindings;
+    if approved["membership"] != membership {
+        return Err(Error::Changed);
+    }
+    for &i in required {
+        if let Some((_, expected)) = completed.iter().find(|(j, _)| *j == i) {
+            if review::grew(expected, &live["agents"][i]["existing"], approved, &live) {
+                return Err(Error::Changed);
+            }
+        } else if review::changed(approved, &live, i) {
+            return Err(Error::Changed);
+        }
+    }
+    let local = if let [i] = required {
+        result(run, "agent", Some(*i as i32)).or(plan.agents[*i].id.as_deref())
+    } else {
+        None
+    };
+    Ok(local
+        .and_then(|id| inv.agents.iter().find(|a| a.id == id))
+        .map(authority))
 }

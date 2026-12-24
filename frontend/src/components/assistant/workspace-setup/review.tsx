@@ -96,6 +96,7 @@ export function Review({ owner, card, agent, submit, edit, pending, error }: {
       <span>{agent.name}<span className="block type-secondary text-muted-foreground">{kindName(agent.kind)}</span></span>
     </SheetTitle>
     <p className="my-3 type-body">{agent.job}</p>
+    {agent.kind === "connected" && agent.ready && <p className="type-secondary">{t("Starts when its runner is connected")}</p>}
     {!agent.ready && <Blocked agent={agent} />}
     {(agent.id || agent.existing.all_nodes || agent.existing.all_services) && <>
       <h3 className="mt-5 type-section-heading">{t("Existing access")}</h3>

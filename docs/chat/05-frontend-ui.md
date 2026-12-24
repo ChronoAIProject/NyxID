@@ -917,8 +917,20 @@ explains the effect on incoming work before saving. An unavailable agent
 shows its reason and prevents approval. Each agent confirmation and the
 final decision (including the coordinator) bind to the displayed version
 and digest. A conflict requires fresh review. Expired and refused proposals
-cannot be used. Approval records a decision only. It creates no workspace,
-grant or agent and starts no work.
+cannot be used. A create-ready version shows editable daily starts and a
+checked-by-default goal choice. Explain coordinator visibility before Create.
+Older approvals stay inert. Poll progress while creating. Show blocked steps
+with reasons, a link to the workspace and an owner-only retry on the card
+and workspace page. For changed or unknown steps, explain how to check
+the result and offer retry only for other eligible steps. Offer Stop setup
+while running or paused. Explain that created work stays and remaining
+steps will not run. Show the stopped result with completed and outstanding
+steps, including how to finish on the workspace page or with NyxBot.
+A connected agent needs its runner to start work.
+Show connection instructions there without requesting any key value.
+Invalid edits keep the form open. Show localized reasons beside the affected
+field, selecting the agent and expanding access when needed. Only schema
+paths and known reason codes determine these messages.
 
 ### Activity
 

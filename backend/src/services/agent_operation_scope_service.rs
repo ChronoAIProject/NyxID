@@ -1544,6 +1544,25 @@ pub fn check_guest_approval(
     Ok(())
 }
 
+/// Install a reviewed restriction before a specialist or any of its keys is visible.
+pub(crate) async fn initial_selection(
+    db: &Database,
+    agent: &mut AssistantAgent,
+    service: &str,
+    input: &OperationSelection,
+    session: &mut ClientSession,
+) -> AppResult<()> {
+    require_configuration_enabled(db, &agent.user_id).await?;
+    let scope = Box::pin(compile(db, agent, service, input.into(), session)).await?;
+    ensure_reviewed(input, scope.as_ref())?;
+    let scope = scope.ok_or_else(|| AppError::Conflict("Missing operation selection".into()))?;
+    agent
+        .operation_scope_revisions
+        .insert(service.into(), scope.revision);
+    agent.operation_scopes.insert(service.into(), scope);
+    Ok(())
+}
+
 pub(crate) async fn apply_in_session<'a>(
     db: &Database,
     owner: &str,

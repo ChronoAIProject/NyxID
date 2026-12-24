@@ -3492,6 +3492,25 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
                 .layer(axum::extract::DefaultBodyLimit::max(68 * 1024)),
         )
         .route(
+            "/nyxagent/workspaces/proposals/pending",
+            get(handlers::assistant_workspaces::pending),
+        )
+        .route(
+            "/nyxagent/workspaces/proposals/{id}/create",
+            post(handlers::assistant_workspaces::create_proposal)
+                .layer(axum::extract::DefaultBodyLimit::max(4096)),
+        )
+        .route(
+            "/nyxagent/workspaces/proposals/{id}/resume",
+            post(handlers::assistant_workspaces::resume_proposal)
+                .layer(axum::extract::DefaultBodyLimit::max(4096)),
+        )
+        .route(
+            "/nyxagent/workspaces/proposals/{id}/stop",
+            post(handlers::assistant_workspaces::stop_proposal)
+                .layer(axum::extract::DefaultBodyLimit::max(4096)),
+        )
+        .route(
             "/nyxagent/workspaces/events",
             get(handlers::assistant_workspaces::events),
         )

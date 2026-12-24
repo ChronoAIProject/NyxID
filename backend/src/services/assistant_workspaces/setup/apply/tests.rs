@@ -1,0 +1,908 @@
+use super::super::tests::{
+    approve, confirm, directory_fixture, draft, edit, fixture, plan, proposal_id,
+};
+use super::*;
+use crate::{
+    models::{api_key, assistant_agent, service_account},
+    services::{assistant_authority_tests as fixtures, guild},
+};
+use std::sync::{Arc, Mutex};
+use wiremock::{Mock, MockServer, ResponseTemplate, matchers::any};
+
+const WS: &str = "wsp_00000000000000000000000000";
+const MEMBER: &str = "mem_00000000000000000000000000";
+const PRIVATE: &str = "rtm_00000000000000000000000002";
+const NOW: &str = "2026-12-22T10:00:00Z";
+
+#[derive(Default)]
+struct Receiver {
+    place: Value,
+    runtime: Value,
+    connections: Vec<Value>,
+    agents: Vec<Value>,
+    departments: Vec<Value>,
+    goals: Vec<Value>,
+    attempts: Vec<(String, String)>,
+    fail_workspace: bool,
+    writes: Vec<String>,
+}
+
+async fn serve(f: &mut fixtures::Fixture) -> (MockServer, Arc<Mutex<Receiver>>) {
+    let server = directory_fixture(f).await;
+    let configured = f.state.guild.as_ref().unwrap();
+    let runtime = configured.runtime_id.clone();
+    let principal = f
+        .state
+        .db
+        .collection::<Document>(service_account::COLLECTION_NAME)
+        .find_one(doc! {"client_id":&configured.service_account_id})
+        .await
+        .unwrap()
+        .unwrap()
+        .get_str("_id")
+        .unwrap()
+        .to_string();
+    let owner = f.owner.clone();
+    let records = Arc::new(Mutex::new(Receiver::default()));
+    let data = records.clone();
+    Mock::given(any())
+        .respond_with(move |req: &wiremock::Request| {
+            respond(req, &mut data.lock().unwrap(), &owner, &principal, &runtime)
+        })
+        .mount(&server)
+        .await;
+    (server, records)
+}
+
+fn respond(
+    req: &wiremock::Request,
+    r: &mut Receiver,
+    owner: &str,
+    principal: &str,
+    runtime: &str,
+) -> ResponseTemplate {
+    let path = req.url.path();
+    let method = req.method.as_str();
+    let mut body: Value = req.body_json().unwrap_or(Value::Null);
+    let mut code = 200;
+    assert!(req.headers.get("authorization").is_some());
+    if method != "GET" {
+        r.writes.push(path.into());
+        if method == "POST" || method == "PATCH" {
+            let key = req.headers["idempotency-key"].to_str().unwrap().to_string();
+            r.attempts.push((key, canonical_digest(&body)));
+        }
+    }
+    let response = match (method, path) {
+        ("GET", "/v1/me") => {
+            // Public worker uses the service identity. Private creation uses the person.
+            let person = req.headers["authorization"]
+                .to_str()
+                .unwrap()
+                .split('.')
+                .next()
+                .is_some_and(|part| {
+                    use base64::Engine;
+                    let header = base64::engine::general_purpose::URL_SAFE_NO_PAD
+                        .decode(part.trim_start_matches("Bearer "))
+                        .unwrap();
+                    String::from_utf8_lossy(&header).contains("nyxid-workspaces")
+                });
+            if person {
+                let memberships = if r.place.is_null() {
+                    vec![]
+                } else {
+                    vec![json!({"workspace_id":WS,"member_id":MEMBER,"role":"owner"})]
+                };
+                json!({"subject":owner,"person_present":true,"memberships":memberships})
+            } else {
+                json!({"subject":principal,"person_present":false,"memberships":[],"runtimes":[runtime]})
+            }
+        }
+        ("POST", "/v1/workspaces") => {
+            if r.fail_workspace {
+                return ResponseTemplate::new(503);
+            }
+            code = 201;
+            body["id"] = json!(WS);
+            body["state"] = json!("active");
+            body["revision"] = json!(1);
+            body["created_at"] = json!(NOW);
+            body["updated_at"] = json!(NOW);
+            body["escalation_contact"] = json!(MEMBER);
+            r.place = body.clone();
+            body
+        }
+        ("GET", p) if p.ends_with(WS) => r.place.clone(),
+        ("PATCH", p) if p.ends_with(WS) => {
+            assert_eq!(req.headers["if-match"], "\"1\"");
+            assert_eq!(body["coordinator_reads_all"], true);
+            r.place["coordinator"] = body["coordinator"].clone();
+            r.place["revision"] = json!(2);
+            r.place.clone()
+        }
+        ("GET", "/v1/runtimes") => {
+            json!({"items":if r.runtime.is_null(){vec![]}else{vec![&r.runtime]}})
+        }
+        ("POST", "/v1/runtimes") => {
+            code = 201;
+            body["id"] = json!(PRIVATE);
+            body["owner_subject"] = json!(owner);
+            body["state"] = json!("active");
+            r.runtime = body.clone();
+            json!({"runtime":body})
+        }
+        ("GET", p) if p.ends_with(PRIVATE) => r.runtime.clone(),
+        ("GET", p) if p.ends_with(runtime) => {
+            json!({"id":runtime,"principal":principal,"owner_subject":owner,"revision":1,"name":"Public",
+                "state":"active","visibility":"public","delivery":{"type":"push","url":"https://example.test/events"},"created_at":NOW,"updated_at":NOW})
+        }
+        ("GET", p) if p.ends_with("/connections") || p.ends_with("/runtimes") => {
+            json!({"items":r.connections})
+        }
+        ("GET", p) if p.ends_with("/members") => {
+            json!({"items":[{"id":MEMBER,"revision":1,"subject":owner,"display_name":"Test","role":"owner","active":true,"created_at":NOW}]})
+        }
+        ("PUT", p) if p.contains("/runtimes/") && !p.contains("/agents/") => {
+            let v = json!({"runtime_id":p.rsplit('/').next().unwrap(),"scopes":body["scopes"],"delivery_state":"healthy",
+                    "workspace_id":WS,"revision":1,"acknowledged":"0000000000000000000","created_at":NOW});
+            r.connections.push(v.clone());
+            v
+        }
+        ("GET", p) if p.ends_with("/agents") => json!({"items":r.agents}),
+        ("PUT", p) if p.contains("/agents/") && p.contains("/runtimes/") => {
+            let rt = req.headers["acting-as"].to_str().unwrap();
+            assert!(p.contains(rt));
+            let v = json!({"id":format!("agt_{:026}",r.agents.len()+1),"revision":1,"runtime_id":rt,"external_id":p.rsplit('/').next().unwrap(),
+                    "name":body["name"],"description":body["description"],"owner":{"type":"member","id":MEMBER},
+                    "access":"owner","state":"active","enabled":true,"max_concurrent_runs":1,"active_runs":0,
+                    "key_ids":[],"capabilities":[],"skills":[],"created_at":NOW,"updated_at":NOW});
+            r.agents.push(v.clone());
+            v
+        }
+        ("PUT", p) if p.contains("/agents/") => {
+            assert!(req.headers.get("acting-as").is_none() && req.body.is_empty());
+            let agent = r
+                .agents
+                .iter_mut()
+                .find(|a| p.contains(a["id"].as_str().unwrap()))
+                .unwrap();
+            agent["key_ids"] = json!([p.rsplit('/').next().unwrap()]);
+            agent.clone()
+        }
+        ("POST", p) if p.ends_with("/departments") => {
+            code = 201;
+            body["id"] = json!(format!("dep_{:026}", r.departments.len() + 1));
+            body["state"] = json!("active");
+            let leader = body["leader"].clone();
+            body.as_object_mut()
+                .unwrap()
+                .entry("members")
+                .or_insert(json!([]))
+                .as_array_mut()
+                .unwrap()
+                .insert(0, leader);
+            r.departments.push(body.clone());
+            body
+        }
+        ("GET", p) if p.ends_with("/departments") => json!({"items":r.departments}),
+        ("POST", p) if p.ends_with("/work-items") => {
+            code = 201;
+            assert_eq!(body["start"], true);
+            body["id"] = json!("wrk_00000000000000000000000000");
+            r.goals.push(body.clone());
+            body
+        }
+        ("GET", p) if p.ends_with("/work-items") => json!({"items":r.goals}),
+        _ => panic!("unexpected workspace operation {method} {path}"),
+    };
+    ResponseTemplate::new(code).set_body_json(response)
+}
+
+// The person can press Create after the drafting turn has finished,
+// including while a fresh, enrolled private message is in flight.
+async fn start_enrolled_turn(f: &mut fixtures::Fixture) {
+    use crate::services::execution_permission_dispatch::phase_b_tests;
+    Box::pin(f.finish_turn(&f.row)).await;
+    phase_b_tests::enroll(&f.state.db, &f.owner).await;
+    let request: assistant_nyxagent::TurnRequest = serde_json::from_value(json!({
+        "conversation_id":f.row.id,"text":"Review the workspace"
+    }))
+    .unwrap();
+    let mut start = assistant_nyxagent::TurnStart::from(&request);
+    start.origin = TurnOrigin::User;
+    // The generic test Fixture::begin_turn leaves this admission hint off.
+    start.execution_enrollment = true;
+    f.row = Box::pin(assistant_nyxagent::begin_turn(
+        &f.state.db,
+        &f.owner,
+        start,
+        &f.state.encryption_keys,
+    ))
+    .await
+    .unwrap();
+    f.chat = fixtures::chat_for_row(&f.state, &f.owner, &f.row).await;
+    assert!(f.chat.execution_task.is_some());
+}
+
+async fn reviewed(f: &fixtures::Fixture, person: Person, p: &Value) -> Value {
+    let proposal = propose(&f.state, &f.chat, "draft_workspace", &json!({"plan":p}))
+        .await
+        .unwrap();
+    let id = proposal_id(&proposal);
+    let mut card = proposal.clone();
+    for agent in p["agents"].as_array().unwrap() {
+        card = human(
+            &f.state,
+            person,
+            id,
+            confirm(&proposal, agent["ref"].as_str().unwrap()),
+        )
+        .await
+        .unwrap();
+    }
+    assert_eq!(card["can_approve"], true);
+    assert_eq!(card["create_ready"], true);
+    card
+}
+
+fn creation(card: &Value, start_goal: bool) -> Request {
+    Request::Create(Create {
+        version: card["version"].as_i64().unwrap(),
+        digest: card["digest"].as_str().unwrap().into(),
+        confirm_coordinator: true,
+        start_goal,
+    })
+}
+
+async fn prepared(f: &fixtures::Fixture, person: Person, card: &Value, start: bool) -> Proposal {
+    let head = store::current(&f.state.db, &f.owner, proposal_id(card))
+        .await
+        .unwrap();
+    let plan = serde_json::from_value(card["plan"].clone()).unwrap();
+    store::save(
+        &f.state,
+        Actor::Human(person),
+        &head,
+        Write::Create(prepare(&head, &plan, person, start)),
+    )
+    .await
+    .unwrap()
+}
+
+async fn expire(db: &Database, id: &str) {
+    db.collection::<Document>(COLLECTION_NAME)
+        .update_one(doc! {"_id":id}, doc! {"$set":{"creation.due_at":later(-1)}})
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn creation_crash_after_every_receipt_two_replicas_share_and_goal_once() {
+    use crate::{
+        models::service_endpoint,
+        test_utils::{set_agent_operation_scopes_enabled, test_service_endpoint},
+    };
+    let (mut f, person) = fixture().await;
+    let (_server, records) = serve(&mut f).await;
+    let db = &f.state.db;
+    set_agent_operation_scopes_enabled(db, &f.owner, true).await;
+    let catalog = crate::test_utils::test_auto_connected_catalog_service();
+    db.collection::<crate::models::downstream_service::DownstreamService>(
+        crate::models::downstream_service::COLLECTION_NAME,
+    )
+    .insert_one(&catalog)
+    .await
+    .unwrap();
+    let service = fixtures::connected(db, &f.owner, "publishing", "https://example.com").await;
+    db.collection::<Document>(crate::models::user_service::COLLECTION_NAME)
+        .update_one(
+            doc! {"_id":&service},
+            doc! {"$set":{"catalog_service_id":&catalog.id}},
+        )
+        .await
+        .unwrap();
+    let read = test_service_endpoint(&catalog.id, "list_posts", "GET", "/posts");
+    let write = test_service_endpoint(&catalog.id, "create_post", "POST", "/posts");
+    let endpoints =
+        db.collection::<service_endpoint::ServiceEndpoint>(service_endpoint::COLLECTION_NAME);
+    endpoints.insert_many([&read, &write]).await.unwrap();
+    let mut p = plan(&f.chat.agent_id);
+    p["agents"][1]["services"] = json!([{"id":service,"endpoint_ids":[read.id]}]);
+    let key = fixtures::ordinary_key(&f).await;
+    p["agents"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"kind":"connected","ref":"desk","id":key,"job":"Review"}));
+    p["departments"][0]["agents"] = json!(["desk"]);
+    let reviewed = reviewed(&f, person, &p).await;
+    let head = prepared(&f, person, &reviewed, true).await;
+    let id = &head.id;
+    assert!(head.expires_at > Utc::now() + chrono::Duration::days(7));
+    let (_, payload) = store::open(&f.state, &head, 1).await.unwrap();
+    let plan: Plan = serde_json::from_value(payload["plan"].clone()).unwrap();
+    let keys: std::collections::HashSet<_> = head
+        .creation
+        .as_ref()
+        .unwrap()
+        .steps
+        .iter()
+        .map(|s| &s.key)
+        .collect();
+    assert_eq!(keys.len(), head.creation.as_ref().unwrap().steps.len());
+    for (slot, step) in head.creation.as_ref().unwrap().steps.iter().enumerate() {
+        let (one, two) = tokio::join!(claim(db, Some(id)), claim(db, Some(id)));
+        let (one, two) = (one.unwrap(), two.unwrap());
+        assert_ne!(one.is_some(), two.is_some());
+        let mine = one.or(two).unwrap();
+        let run = mine.creation.as_ref().unwrap();
+        assert!(runnable(&plan, run, step), "{}", step.kind);
+        if step.kind == "share" {
+            for _ in 0..2 {
+                if !guild::publish_one(&f.state).await.unwrap() {
+                    break;
+                }
+            }
+        }
+        let w = Work {
+            state: &f.state,
+            person,
+            head: &mine,
+            payload: &payload,
+            plan: &plan,
+            run,
+        };
+        Box::pin(execute(&w, slot)).await.unwrap();
+        let saved = store::current(db, &f.owner, id).await.unwrap();
+        let receipt = &saved.creation.as_ref().unwrap().steps[slot];
+        assert!(
+            receipt.result.is_some(),
+            "{} failed {:?}",
+            step.kind,
+            receipt.reason
+        );
+        // Also simulate losing a remote reply. With the request window
+        // closed the next worker must prove success without sending a write.
+        if matches!(
+            step.kind.as_str(),
+            "workspace"
+                | "connection"
+                | "runtime"
+                | "connect_runtime"
+                | "register"
+                | "bind"
+                | "department"
+                | "coordinator"
+                | "goal"
+        ) {
+            let count = records.lock().unwrap().writes.len();
+            db.collection::<Document>(COLLECTION_NAME)
+                .update_one(
+                    doc! {"_id":id},
+                    doc! {"$set":{
+                        format!("creation.steps.{slot}.result"):null,
+                        format!("creation.steps.{slot}.attempted_at"):later(-8*86400),
+                        "creation.due_at":later(-1)
+                    }},
+                )
+                .await
+                .unwrap();
+            let next = claim(db, Some(id)).await.unwrap().unwrap();
+            let run = next.creation.as_ref().unwrap();
+            let proof = Work {
+                state: &f.state,
+                person,
+                head: &next,
+                payload: &payload,
+                plan: &plan,
+                run,
+            };
+            Box::pin(execute(&proof, slot)).await.unwrap();
+            let restored = store::current(db, &f.owner, id).await.unwrap();
+            assert_eq!(
+                restored.creation.unwrap().steps[slot].result,
+                receipt.result,
+                "{}",
+                step.kind
+            );
+            assert_eq!(records.lock().unwrap().writes.len(), count);
+        }
+        // Kill this replica after commit, before the next step or lease release.
+        expire(db, id).await;
+        assert!(
+            Ticket::new(&mine, run, slot, person)
+                .update(&f.state, doc! {"creation.paused":true})
+                .await
+                .is_err()
+        );
+    }
+    Box::pin(process(&f.state, Some(id))).await.unwrap();
+    let card = human(&f.state, person, id, creation(&reviewed, true))
+        .await
+        .unwrap();
+    assert_eq!(card["progress"]["status"], "complete");
+    assert!(claim(db, Some(id)).await.unwrap().is_none());
+    assert_eq!(
+        human(&f.state, person, id, creation(&reviewed, false))
+            .await
+            .unwrap_err(),
+        Error::Conflict
+    );
+    let writer = db
+        .collection::<assistant_agent::AssistantAgent>(assistant_agent::COLLECTION_NAME)
+        .find_one(doc! {"user_id":&f.owner,"name":"writer"})
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(json!(writer.access_mode_override), "nyxmode");
+    assert_eq!(writer.grants.service_ids, vec![service.clone()]);
+    assert!(writer.grants.platform_service_ids.is_empty() && !writer.grants.account_read);
+    let ops = &writer.operation_scopes[&service].operations;
+    assert_eq!(ops.len(), 1);
+    assert_eq!(ops[0].endpoint_id.as_deref(), Some(read.id.as_str()));
+    let home = db
+        .collection::<AssistantConversation>(assistant_conversation::COLLECTION_NAME)
+        .find_one(doc! {"_id":writer.home_conversation_id.as_deref().unwrap()})
+        .await
+        .unwrap()
+        .unwrap();
+    let issued = db
+        .collection::<Document>(api_key::COLLECTION_NAME)
+        .find_one(doc! {"_id":&home.credential_api_key_id})
+        .projection(doc! {"assistant_operation_scopes":1,"allow_all_services":1})
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!issued.get_bool("allow_all_services").unwrap());
+    assert!(
+        issued
+            .get_document("assistant_operation_scopes")
+            .unwrap()
+            .contains_key(&service)
+    );
+    assert!(!card.to_string().contains(&home.credential_api_key_id));
+    assert_eq!(
+        db.collection::<Document>(assistant_agent::COLLECTION_NAME)
+            .count_documents(doc! {"user_id":&f.owner})
+            .await
+            .unwrap(),
+        2
+    );
+    let thread = db
+        .collection::<AssistantConversation>(assistant_conversation::COLLECTION_NAME)
+        .find_one(doc! {"_id":&f.chat.conversation_id})
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        thread
+            .pending_events
+            .iter()
+            .filter(|e| e.id == format!("workspace-setup-{id}"))
+            .count(),
+        1
+    );
+    let data = records.lock().unwrap();
+    assert_eq!(data.place["limits"]["max_runs_per_period"], 30);
+    assert_eq!(data.connections.len(), 2);
+    assert_eq!(data.agents.len(), 3);
+    assert_eq!(data.agents[2]["key_ids"], json!([key]));
+    assert_eq!(data.departments.len(), 1);
+    assert_eq!(data.goals.len(), 1);
+    assert_eq!(data.goals[0]["assignee"]["id"], data.place["coordinator"]);
+}
+
+#[tokio::test]
+async fn creation_requires_new_review_and_exact_human_and_version() {
+    let (f, person) = fixture().await;
+    let card = reviewed(&f, person, &plan(&f.chat.agent_id)).await;
+    let id = proposal_id(&card);
+    assert!(
+        serde_json::from_value::<Create>(
+            json!({"version":1,"digest":card["digest"],"confirm_coordinator":true})
+        )
+        .is_err()
+    );
+    let stranger = Person {
+        user: Uuid::new_v4(),
+        sid: person.sid,
+    };
+    assert!(
+        human(&f.state, stranger, id, creation(&card, true))
+            .await
+            .is_err()
+    );
+    let second = human(&f.state, person, id, edit(&card, card["plan"].clone()))
+        .await
+        .unwrap();
+    assert_eq!(
+        human(&f.state, person, id, creation(&card, true))
+            .await
+            .unwrap_err(),
+        Error::Changed
+    );
+    for agent in ["chief", "writer"] {
+        human(&f.state, person, id, confirm(&second, agent))
+            .await
+            .unwrap();
+    }
+    human(&f.state, person, id, approve(&second, true))
+        .await
+        .unwrap();
+    assert_eq!(
+        human(&f.state, person, id, creation(&second, true))
+            .await
+            .unwrap_err(),
+        Error::Conflict
+    );
+    assert!(claim(&f.state.db, Some(id)).await.unwrap().is_none());
+    let replica = security_readiness_service::overlapping_test_replica(&f.state.db).await;
+    security_readiness_service::remove_test_replica_capability(&f.state.db, &replica, CREATE_READY)
+        .await;
+    let staged = draft(&f).await;
+    let row = human(&f.state, person, proposal_id(&staged), Request::Read(None))
+        .await
+        .unwrap();
+    assert_eq!(row["create_ready"], false);
+    assert_eq!(
+        human(
+            &f.state,
+            person,
+            proposal_id(&staged),
+            creation(&row, false)
+        )
+        .await
+        .unwrap_err(),
+        Error::Changed
+    );
+}
+
+#[tokio::test]
+async fn creation_stop_and_resume_reuses_keys_survives_draft_expiry_and_skips_goal() {
+    let (mut f, person) = fixture().await;
+    let (_server, records) = serve(&mut f).await;
+    // A private runner does not depend on the NyxID publication runtime.
+    f.state.guild = None;
+    let key = fixtures::ordinary_key(&f).await;
+    let mut p = plan(&f.chat.agent_id);
+    p["agents"] = json!([{"kind":"connected","ref":"chief","id":key,"job":"Lead"}]);
+    p["departments"] = json!([]);
+    let initial = reviewed(&f, person, &p).await;
+    let id = proposal_id(&initial);
+    let limit = |daily_starts| {
+        Request::Edit(Edit {
+            version: 1,
+            digest: initial["digest"].as_str().unwrap().into(),
+            plan: serde_json::from_value(p.clone()).unwrap(),
+            daily_starts: Some(daily_starts),
+        })
+    };
+    assert_eq!(
+        human(&f.state, person, id, limit(0)).await.unwrap_err(),
+        schema::issue("daily_starts", "invalid_count")
+    );
+    let edited = human(&f.state, person, id, limit(17)).await.unwrap();
+    assert_eq!(edited["confirmed_agents"], json!([]));
+    p["goal"] = json!("Updated goal");
+    let revised = propose(
+        &f.state,
+        &f.chat,
+        "revise_workspace",
+        &json!({"plan":p, "proposal_id":id, "version":2, "digest":edited["digest"]}),
+    )
+    .await
+    .unwrap();
+    Box::pin(start_enrolled_turn(&mut f)).await;
+    let card = human(&f.state, person, id, confirm(&revised, "chief"))
+        .await
+        .unwrap();
+    assert_eq!(card["daily_starts"], 17);
+    assert_ne!(f.chat.turn_id.as_deref(), card["turn_id"].as_str());
+    records.lock().unwrap().fail_workspace = true;
+    let accepted = human(&f.state, person, id, creation(&card, false))
+        .await
+        .unwrap();
+    assert_eq!(accepted["progress"]["start_goal"], false);
+    let f = &f;
+    let wait = |want: &'static str| async move {
+        for _ in 0..300 {
+            let row = store::current(&f.state.db, &f.owner, id).await.unwrap();
+            if progress(&row)["status"] == want {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+        let row = store::current(&f.state.db, &f.owner, id).await.unwrap();
+        panic!("missing progress {want}: {}", progress(&row));
+    };
+    wait("paused").await;
+    let resume = || {
+        Request::Resume(JobRequest {
+            version: 3,
+            digest: card["digest"].as_str().unwrap().into(),
+        })
+    };
+    assert_eq!(
+        pending(&f.state.db, &f.owner).await.unwrap()["proposals"][0]["proposal_id"],
+        id
+    );
+    let db = &f.state.db;
+    db.collection::<Document>(crate::models::session::COLLECTION_NAME)
+        .update_one(
+            doc! {"_id":person.sid.to_string()},
+            doc! {"$set":{"revoked":true}},
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        human(&f.state, person, id, resume()).await.unwrap_err(),
+        Error::Refused
+    );
+    assert!(
+        pending(db, &Uuid::new_v4().to_string()).await.unwrap()["proposals"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    let session = crate::services::token_service::create_session(db, &f.owner, None, None)
+        .await
+        .unwrap();
+    let live = Person {
+        user: person.user,
+        sid: session.session_id.parse().unwrap(),
+    };
+    assert_eq!(
+        store::current(db, &f.owner, id)
+            .await
+            .unwrap()
+            .creation
+            .unwrap()
+            .session_id,
+        ""
+    );
+    records.lock().unwrap().fail_workspace = false;
+    human(&f.state, live, id, resume()).await.unwrap();
+    wait("complete").await;
+    let data = records.lock().unwrap();
+    assert_eq!(data.attempts[0], data.attempts[1]);
+    assert!(data.goals.is_empty());
+    assert_eq!(data.place["limits"]["max_runs_per_period"], 17);
+    assert_eq!(data.agents.len(), 1);
+}
+
+#[tokio::test]
+async fn creation_revoked_key_blocks_only_its_branch_and_never_replays_after_seven_days() {
+    let (mut f, person) = fixture().await;
+    let (_server, records) = serve(&mut f).await;
+    let (good, bad) = (
+        fixtures::ordinary_key(&f).await,
+        fixtures::ordinary_key(&f).await,
+    );
+    let mut p = plan(&f.chat.agent_id);
+    p["agents"] = json!([{"kind":"connected","ref":"chief","id":good,"job":"Lead"},{"kind":"connected","ref":"writer","id":bad,"job":"Write"}]);
+    let card = reviewed(&f, person, &p).await;
+    let head = prepared(&f, person, &card, true).await;
+    let db = &f.state.db;
+    // Lose access between the workspace receipt and agent registration.
+    let first = claim(db, Some(&head.id)).await.unwrap().unwrap();
+    let (_, payload) = store::open(&f.state, &first, 1).await.unwrap();
+    let reviewed_plan = serde_json::from_value(payload["plan"].clone()).unwrap();
+    let work = Work {
+        state: &f.state,
+        person,
+        head: &first,
+        payload: &payload,
+        plan: &reviewed_plan,
+        run: first.creation.as_ref().unwrap(),
+    };
+    Box::pin(execute(&work, 0)).await.unwrap();
+    expire(db, &head.id).await;
+    db.collection::<Document>(api_key::COLLECTION_NAME)
+        .update_one(doc! {"_id":bad}, doc! {"$set":{"is_active":false}})
+        .await
+        .unwrap();
+    Box::pin(process(&f.state, Some(&head.id))).await.unwrap();
+    let saved = store::current(db, &f.owner, &head.id).await.unwrap();
+    assert_eq!(progress(&saved)["status"], "paused");
+    let run = saved.creation.as_ref().unwrap();
+    assert!(remote(run, 0).is_some(), "{}", progress(&saved));
+    assert!(remote(run, 1).is_none());
+    assert!(result(run, "coordinator", None).is_some());
+    assert!(records.lock().unwrap().goals.is_empty());
+
+    let paused = human(&f.state, person, &head.id, Request::Stop(decision(&card)))
+        .await
+        .unwrap();
+    assert_eq!(paused["progress"]["status"], "stopped");
+    assert_eq!(paused["progress"]["workspace_id"], WS);
+
+    let next = reviewed(&f, person, &plan(&f.chat.agent_id)).await;
+    let unknown = prepared(&f, person, &next, true).await;
+    let writes = records.lock().unwrap().writes.len();
+    db.collection::<Document>(COLLECTION_NAME)
+        .update_one(
+            doc! {"_id":&unknown.id},
+            doc! {"$set":{"creation.steps.0.attempted_at":later(-8*86400)}},
+        )
+        .await
+        .unwrap();
+    Box::pin(process(&f.state, Some(&unknown.id)))
+        .await
+        .unwrap();
+    let saved = store::current(db, &f.owner, &unknown.id).await.unwrap();
+    assert_eq!(progress(&saved)["steps"][0]["reason"], "unknown");
+    assert_eq!(records.lock().unwrap().writes.len(), writes);
+}
+
+fn decision(card: &Value) -> JobRequest {
+    JobRequest {
+        version: card["version"].as_i64().unwrap(),
+        digest: card["digest"].as_str().unwrap().into(),
+    }
+}
+
+#[tokio::test]
+async fn creation_stop_fences_a_leased_worker_preserves_receipts_and_never_starts_goal() {
+    let (mut f, person) = fixture().await;
+    let (_server, records) = serve(&mut f).await;
+    let card = reviewed(&f, person, &plan(&f.chat.agent_id)).await;
+    let head = prepared(&f, person, &card, true).await;
+    let db = &f.state.db;
+    let id = &head.id;
+    let first = claim(db, Some(id)).await.unwrap().unwrap();
+    let (_, payload) = store::open(&f.state, &first, 1).await.unwrap();
+    let plan = serde_json::from_value(payload["plan"].clone()).unwrap();
+    let initial = Work {
+        state: &f.state,
+        person,
+        head: &first,
+        payload: &payload,
+        plan: &plan,
+        run: first.creation.as_ref().unwrap(),
+    };
+    Box::pin(execute(&initial, 0)).await.unwrap();
+    let leased = store::current(db, &f.owner, id).await.unwrap();
+    let run = leased.creation.as_ref().unwrap();
+    let ticket = Ticket::new(&leased, run, 1, person);
+    let stranger = Person {
+        user: Uuid::new_v4(),
+        sid: person.sid,
+    };
+    assert!(
+        human(&f.state, stranger, id, Request::Stop(decision(&card)))
+            .await
+            .is_err()
+    );
+    let mut wrong_version = decision(&card);
+    wrong_version.version += 1;
+    let mut wrong_digest = decision(&card);
+    wrong_digest.digest.clear();
+    for request in [wrong_version, wrong_digest] {
+        assert_eq!(
+            human(&f.state, person, id, Request::Stop(request))
+                .await
+                .unwrap_err(),
+            Error::Changed
+        );
+    }
+    ticket.check_dispatch(&f.state).await.unwrap();
+    for _ in 0..2 {
+        let stopped = human(&f.state, person, id, Request::Stop(decision(&card)))
+            .await
+            .unwrap();
+        assert_eq!(stopped["progress"]["status"], "stopped");
+        assert_eq!(stopped["progress"]["workspace_id"], WS);
+        assert_eq!(stopped["progress"]["steps"][1]["reason"], "unknown");
+    }
+    let work = Work {
+        head: &leased,
+        run,
+        ..initial
+    };
+    // Even a worker which already persisted intent and finished its reads
+    // must pass the dispatch fence, as well as the receipt fence.
+    assert_eq!(
+        provision::execute(&work, &ticket, &run.steps[1])
+            .await
+            .unwrap_err(),
+        Error::Changed
+    );
+    assert!(
+        ticket
+            .update(&f.state, doc! {"creation.steps.1.result":WS})
+            .await
+            .is_err()
+    );
+    assert!(Box::pin(execute(&work, 1)).await.is_err());
+    assert!(claim(db, Some(id)).await.unwrap().is_none());
+    assert!(
+        pending(db, &f.owner).await.unwrap()["proposals"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        human(&f.state, person, id, Request::Resume(decision(&card)))
+            .await
+            .unwrap_err(),
+        Error::Conflict
+    );
+    let saved = store::current(db, &f.owner, id).await.unwrap();
+    let stopped = saved.creation.as_ref().unwrap();
+    assert!(stopped.epoch > run.epoch && stopped.session_id.is_empty());
+    assert!(saved.expires_at > Utc::now() + chrono::Duration::days(6));
+    assert!(saved.expires_at <= Utc::now() + chrono::Duration::days(7));
+    assert!(stopped.steps[1..].iter().all(|s| s.result.is_none()));
+    let (version, _) = store::open(&f.state, &saved, 1).await.unwrap();
+    assert_eq!(saved.expires_at, version.expires_at);
+    let inspect = propose(
+        &f.state,
+        &f.chat,
+        "inspect_workspace_setup",
+        &json!({"proposal_id":id}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(inspect["progress"], progress(&saved));
+    assert_eq!(inspect["setup_status"], "stopped");
+    let audit: Vec<_> = db
+        .collection::<Document>(crate::models::audit_log::COLLECTION_NAME)
+        .find(doc! {"user_id":&f.owner,"event_type":"workspace_creation_stopped"})
+        .await
+        .unwrap()
+        .try_collect()
+        .await
+        .unwrap();
+    assert_eq!(audit.len(), 1);
+    let details = audit[0].get_document("event_data").unwrap();
+    assert_eq!(details.get_str("proposal_id").unwrap(), id);
+    assert!(!details.contains_key("plan") && !details.contains_key("session_id"));
+    let data = records.lock().unwrap();
+    assert_eq!(data.writes, vec!["/v1/workspaces"]);
+    assert!(data.goals.is_empty());
+}
+
+#[tokio::test]
+async fn creation_idle_sweep_skips_readiness_and_worker_waits_for_share_without_sweep() {
+    let (mut f, person) = fixture().await;
+    let (_server, records) = serve(&mut f).await;
+    let mut p = plan(&f.chat.agent_id);
+    p["agents"].as_array_mut().unwrap().truncate(1);
+    p["departments"] = json!([]);
+    let card = reviewed(&f, person, &p).await;
+    let head = prepared(&f, person, &card, false).await;
+    let db = &f.state.db;
+    let worker = async {
+        Box::pin(process(&f.state, Some(&head.id))).await.unwrap();
+    };
+    let publisher = async {
+        for _ in 0..500 {
+            let row = store::current(db, &f.owner, &head.id).await.unwrap();
+            if row
+                .creation
+                .unwrap()
+                .steps
+                .iter()
+                .any(|s| s.reason.as_deref() == Some(WAIT))
+            {
+                assert!(guild::publish_one(&f.state).await.unwrap());
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+        panic!("did not wait for Share");
+    };
+    tokio::join!(Box::pin(worker), Box::pin(publisher));
+    let saved = store::current(db, &f.owner, &head.id).await.unwrap();
+    assert_eq!(progress(&saved)["status"], "complete");
+    assert_eq!(saved.creation.unwrap().epoch, 1);
+    assert_eq!(records.lock().unwrap().agents.len(), 1);
+    let replica = security_readiness_service::overlapping_test_replica(db).await;
+    security_readiness_service::remove_test_replica_capability(db, &replica, CREATE_READY).await;
+    assert!(
+        security_readiness_service::require_serving(db, CREATE_READY)
+            .await
+            .is_err()
+    );
+    sweep(&f.state).await.unwrap();
+}

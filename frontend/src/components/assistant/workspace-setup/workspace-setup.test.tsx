@@ -9,6 +9,7 @@ import { nyxAgentLiveRefresh } from "@/hooks/use-nyxagent-live";
 import { nyxAgentConversationSchema } from "@/schemas/assistant-nyxagent";
 import { proposal, type Plan, type Proposal } from "@/schemas/workspace-setup";
 import WorkspaceProposals from ".";
+import { PendingSetups } from "./progress";
 
 const owner = "owner";
 const conversation = "nyxa-" + "a".repeat(32);
@@ -48,6 +49,7 @@ function fixture(version = 1, input = structuredClone(plan)): Proposal {
 }
 let current: Proposal;
 let failure: number;
+let detail: { path: string; reason: string } | undefined;
 let refusedRead: number;
 const client = new QueryClient();
 const writes: { path: string; data: Record<string, unknown> }[] = [];
@@ -66,6 +68,7 @@ function mount() {
 beforeEach(() => {
   current = fixture();
   failure = refusedRead = 0;
+  detail = undefined;
   writes.length = reads.length = 0;
   transitionAssistantIdentity(owner);
   useAuthStore.setState({ user: { id: owner, capabilities: { enabled_features: flags } } as never });
@@ -74,6 +77,18 @@ beforeEach(() => {
     if (init.method === "POST") {
       const data = JSON.parse(String(init.body));
       writes.push({ data, path });
+      if (detail) return Response.json({error:"invalid", ...detail}, {status:400});
+      if (path.endsWith("/stop") && current.progress) current.progress.status = "stopped";
+      if (path.endsWith("/create") || path.endsWith("/resume")) {
+        current.status = "approved";
+        current.can_approve = false;
+        current.creating = true;
+        current.progress = { status: path.endsWith("/resume") ? "complete" : "paused", start_goal:false,
+          workspace_id: "wsp_00000000000000000000000000", steps: [
+            { kind: "workspace", index:null, status:"done" },
+            { kind: "agent", index:2, status:path.endsWith("/resume") ? "done" : "blocked", reason:path.endsWith("/resume") ? null : "access" },
+          ] };
+      }
       if (failure) return Response.json({ error: "untrusted response" }, { status: failure });
       if (path.endsWith("/edit")) current = fixture(current.version + 1, data.plan);
       if (path.endsWith("/confirm")) {
@@ -87,6 +102,7 @@ beforeEach(() => {
       return Response.json(current);
     }
     reads.push(path);
+    if (path === "/pending") return Response.json({ proposals: current.progress?.status === "stopped" ? [] : [current] });
     if (path.startsWith("?conversation_id=")) return Response.json({ proposals: [current] });
     if (refusedRead) return Response.json({ error: "untrusted response" }, { status: refusedRead });
     if (path === "/inventory") return Response.json({
@@ -334,4 +350,95 @@ it("expires an open review without a poll or another action", async () => {
   expect(await screen.findByText(/draft expired/)).toBeVisible();
   expect(screen.queryByRole("dialog")).toBeNull();
   expect(reads).toEqual(["?conversation_id=" + conversation, "/" + id]);
+});
+
+it("creates only the reviewed version, preserves the goal choice and resumes from the same card", async () => {
+  current.create_ready = current.can_approve = true;
+  current.confirmed_agents = ["chief", "lead", "writer"];
+  current.daily_starts = 30;
+  const u = mount();
+  await u.click(await screen.findByRole("button", { name:"Review approval" }));
+  const start = screen.getByRole("checkbox", { name:"Start the goal now" });
+  expect(start).toBeChecked();
+  await u.click(start);
+  expect(click("Create workspace")).toBeDisabled();
+  await u.click(screen.getByRole("checkbox", { name:/NyxBot as coordinator/ }));
+  await u.click(click("Create workspace"));
+  expect(await screen.findByText("Setup needs your attention")).toBeVisible();
+  expect(screen.getByText("Check your sign-in and permissions.")).toBeVisible();
+  expect(screen.getByRole("link", { name:"Open workspace" })).toHaveAttribute("href", "/assistant/workspaces?workspace=wsp_00000000000000000000000000&map=team");
+  await u.click(click("Try again"));
+  expect(await screen.findByText("Workspace created")).toBeVisible();
+  expect(writes).toEqual([
+    {path:"/"+id+"/create", data:{ version:1, digest:"server-1", confirm_coordinator:true, start_goal:false }},
+    {path:"/"+id+"/resume", data:{ version:1, digest:"server-1" }},
+  ]);
+});
+
+it("shows a safe service error on the affected agent, keeps edits and sends the daily limit", async () => {
+  current.daily_starts = 30;
+  const u = mount();
+  await u.click(await screen.findByRole("button", { name:"Edit" }));
+  const daily = await screen.findByLabelText("Starts in 24 hours");
+  await u.clear(daily);
+  await u.type(daily,"12");
+  detail = {path:"agents[2].services[0]",reason:"unknown_service"};
+  await u.click(click("Save new draft"));
+  const error = await screen.findByText("This service is unavailable. Choose another service.");
+  expect(error.closest("details")).toHaveAttribute("open");
+  expect(screen.getByLabelText("Agent handle")).toHaveValue("Writer");
+  expect(daily).toHaveValue(12);
+  expect(writes[0]?.data.daily_starts).toBe(12);
+  detail = {path:"version", reason:"version_limit"};
+  await u.click(click("Save new draft"));
+  expect(await screen.findByText(/This draft has 32 versions/)).toBeVisible();
+  detail = {path:"plan", reason:"draft_limit"};
+  await u.click(click("Save new draft"));
+  expect(await screen.findByText(/This chat already has eight open drafts/)).toBeVisible();
+  detail = {path:"private label", reason:"private text"};
+  await u.click(click("Save new draft"));
+  expect(await screen.findByText("Check the names, agents and permissions in this draft.")).toBeVisible();
+  expect(document.body.textContent).not.toContain("private text");
+});
+
+it.each(["running", "paused"] as const)("stops a %s setup and shows unfinished steps without a retry", async status => {
+  current.status = "approved";
+  current.creating = true;
+  current.progress = { status, start_goal: true, workspace_id:"wsp_00000000000000000000000000", steps: [
+    { kind: "workspace", index:null, status:"done" },
+    { kind: "agent", index:2, status:"blocked", reason:"changed" },
+    { kind: "department", index:0, status:"blocked", reason:"unknown" },
+    { kind: "goal", index:null, status:"pending" },
+  ] };
+  const u = mount();
+  expect(await screen.findByText(/The remaining steps won’t run/)).toBeVisible();
+  expect(screen.queryByRole("button", { name:"Try again" })).toBeNull();
+  await u.click(click("Stop setup"));
+  expect(await screen.findByText("Setup stopped")).toBeVisible();
+  expect(screen.getByText("Still to do")).toBeVisible();
+  expect(screen.getByText(/Check the workspace before repeating/)).toBeVisible();
+  expect(screen.getByText(/Finish these steps on the workspace page/)).toBeVisible();
+  expect(screen.getByText(/Start goal/)).toBeVisible();
+  expect(screen.queryByRole("button", {name:"Stop setup"})).toBeNull();
+  expect(screen.queryByRole("button", {name:"Try again"})).toBeNull();
+  expect(writes).toEqual([{path:"/"+id+"/stop",data:{version:1,digest:"server-1"}}]);
+});
+
+it("keeps the stop result on the workspace page and offers retry only for other steps", async () => {
+  current.status = "approved";
+  current.creating = true;
+  current.progress = { status:"paused", start_goal:true, workspace_id:null, steps:[
+    { kind:"workspace", index:null, status:"blocked", reason:"unknown" },
+    { kind:"agent", index:1, status:"blocked", reason:"unavailable" },
+  ] };
+  const u = userEvent.setup();
+  render(<QueryClientProvider client={client}>
+    <PendingSetups owner={owner} revision={getAssistantIdentityRevision()} />
+  </QueryClientProvider>);
+  expect(await screen.findByRole("button", {name:"Retry other steps"})).toBeVisible();
+  await u.click(click("Stop setup"));
+  expect(await screen.findByText("Setup stopped")).toBeVisible();
+  expect(screen.getByText(/Check your workspaces first/)).toBeVisible();
+  expect(screen.queryByRole("button", {name:"Retry other steps"})).toBeNull();
+  expect(writes).toEqual([{path:"/"+id+"/stop",data:{version:1,digest:"server-1"}}]);
 });

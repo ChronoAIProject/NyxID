@@ -13,7 +13,7 @@ fn resource_changed(old: &Value, new: &Value, id: &str) -> bool {
     old["bindings"][id] != new["bindings"][id]
 }
 
-fn grew(old: &Value, new: &Value, before: &Value, after: &Value) -> bool {
+pub(super) fn grew(old: &Value, new: &Value, before: &Value, after: &Value) -> bool {
     for key in ["account_read", "all_services", "all_nodes"] {
         if new[key] == true && old[key] != true {
             return true;
@@ -97,7 +97,14 @@ pub(super) fn changed(before: &Value, after: &Value, i: usize) -> bool {
     }
     let old = &before["revisions"][i];
     let new = &after["revisions"][i];
-    for key in ["share", "pins", "contracts", "model", "inherited"] {
+    for key in [
+        "share",
+        "pins",
+        "contracts",
+        "platform",
+        "model",
+        "inherited",
+    ] {
         if old[key] != new[key] {
             return true;
         }
