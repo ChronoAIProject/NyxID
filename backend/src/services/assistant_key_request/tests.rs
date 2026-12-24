@@ -835,7 +835,7 @@ async fn a_mounted_specification_offers_the_stored_operations_of_the_same_route(
     let key = key_service::get_api_key(db, &f.owner, &created.id)
         .await
         .unwrap();
-    assert_eq!(key.allowed_service_ids, [service.clone()]);
+    assert_eq!(key.allowed_service_ids, [service.as_str()]);
     let calls = [
         ("GET", "/posts"),
         ("POST", "/find"),
