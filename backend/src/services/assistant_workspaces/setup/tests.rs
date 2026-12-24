@@ -137,6 +137,76 @@ fn workspace_setup_closed_shape_tree_modes_and_bounds() {
 }
 
 #[tokio::test]
+async fn workspace_setup_instructions_keep_the_owners_goal_separate_from_the_plan() {
+    for rule in [
+        "Keep the goal in the owner's words and language",
+        "Put supplied timelines and first tasks in the coordinator's job",
+        "Never invent dates, budgets or rules",
+        "Leave proposal details to the card",
+        "After drafting or revising, reply in one or two short sentences",
+    ] {
+        assert!(GUIDANCE.contains(rule), "{rule}");
+    }
+    let (f, _) = fixture().await;
+    let service = assistant_account_tools::virtual_service_for(&f.state.db, &f.chat).await;
+    let tools = crate::services::mcp_service::generate_tool_definitions(&[service], None);
+    for (name, rule) in [
+        ("nyxid__draft_workspace", "Briefly say what the draft does"),
+        ("nyxid__revise_workspace", "Briefly say what changed"),
+    ] {
+        let tool = tools.iter().find(|t| t.name == name).unwrap();
+        assert!(tool.description.contains(rule), "{name}");
+        let plan = &tool.input_schema["properties"]["plan"]["properties"];
+        assert_eq!(
+            plan["goal"]["description"],
+            "Only the owner's stated goal, lightly tidied at most."
+        );
+        assert_eq!(
+            plan["agents"]["items"]["properties"]["job"]["description"],
+            "Agent's role. Put any timeline or first tasks the owner supplied in the coordinator's job."
+        );
+    }
+}
+
+#[tokio::test]
+async fn workspace_setup_draft_and_revision_prompt_a_short_reply_only_on_success() {
+    let (f, _) = fixture().await;
+    let first = draft(&f).await;
+    let mut p = plan(&f.chat.agent_id);
+    p["goal"] = json!("把每月运费降到 500 元以内");
+    p["agents"][0]["job"] = json!("周五前先比较三家快递公司的报价");
+    let args = json!({"proposal_id":proposal_id(&first),"version":first["version"],
+        "digest":first["digest"],"plan":p});
+    let (second, error) = Box::pin(crate::handlers::assistant_team::execute_tool(
+        &f.state,
+        &f.chat,
+        "nyxid__revise_workspace",
+        &args,
+    ))
+    .await;
+    assert!(!error);
+    for result in [&first, &second] {
+        assert!(result.get("plan").is_none());
+        assert_eq!(
+            result["reply_guidance"],
+            "In one or two short sentences, say what the draft does or what changed and what you still need from the owner, if anything (no tables, agent lists or repeated goal)."
+        );
+    }
+    let inspect = json!({"proposal_id":proposal_id(&second)});
+    let current = propose(&f.state, &f.chat, "inspect_workspace_setup", &inspect)
+        .await
+        .unwrap();
+    assert!(current.get("reply_guidance").is_none());
+    assert_eq!(current["plan"]["goal"], p["goal"]);
+    assert_eq!(current["plan"]["agents"][0]["job"], p["agents"][0]["job"]);
+    let (stale, error) = tool(&f.state, &f.chat, "revise_workspace", &args)
+        .await
+        .unwrap();
+    assert!(error);
+    assert_eq!(stale, json!({"error":"changed"}));
+}
+
+#[tokio::test]
 async fn workspace_setup_exact_decisions_are_private_and_never_apply() {
     let (f, person) = fixture().await;
     let proposal = draft(&f).await;

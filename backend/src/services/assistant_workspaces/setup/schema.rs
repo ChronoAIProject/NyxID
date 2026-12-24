@@ -354,10 +354,14 @@ pub(crate) fn tool_schema(name: &str) -> Value {
         json!({"id":string(256),"endpoint_ids":strings}),
         json!(["id"]),
     );
+    let mut job = string(240);
+    job["description"] = json!(
+        "Agent's role. Put any timeline or first tasks the owner supplied in the coordinator's job."
+    );
     let agent = object(
         json!({
             "ref":string(40),"kind":{"type":"string","enum":["nyxbot","specialist","new_specialist","connected","cma"]},
-            "id":string(256),"name":string(32),"job":string(240),"model":string(256),
+            "id":string(256),"name":string(32),"job":job,"model":string(256),
             "mode":{"type":"string","enum":["nyxmode","ask_every_time"]},
             "services":{"type":"array","items":service,"maxItems":32},"skill_ids":strings,"machine_ids":strings
         }),
@@ -367,9 +371,11 @@ pub(crate) fn tool_schema(name: &str) -> Value {
         json!({"name":string(100),"lead":string(40),"agents":strings}),
         json!(["name", "lead", "agents"]),
     );
+    let mut goal = string(2000);
+    goal["description"] = json!("Only the owner's stated goal, lightly tidied at most.");
     let plan = object(
         json!({
-            "name":string(100),"key_prefix":string(10),"organization_id":{"type":["string","null"],"maxLength":36},"goal":string(2000),
+            "name":string(100),"key_prefix":string(10),"organization_id":{"type":["string","null"],"maxLength":36},"goal":goal,
             "coordinator":string(40),"agents":{"type":"array","minItems":1,"maxItems":32,"items":agent},
             "departments":{"type":"array","maxItems":12,"items":department}
         }),

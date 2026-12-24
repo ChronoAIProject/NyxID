@@ -171,6 +171,11 @@ Creation requires the separate serving capability `assistant:workspace-create-v1
 and a version prepared with it active. Use the same personal flag.
 
 The [proposal routes](../API.md#workspace-setup-proposals) use a closed plan.
+NyxBot keeps `goal` in the owner's words and language, with at most light
+editing. It never invents dates, budgets or rules. Timelines and first tasks
+the owner supplies go in the coordinator agent's `job` on the card. Starting
+the goal sends only `goal` as the work request.
+
 The team contains 1–32 personal agents. The coordinator sits above up to
 12 departments. A lead belongs automatically and may join another department.
 Each agent except the coordinator can appear once in each department.
