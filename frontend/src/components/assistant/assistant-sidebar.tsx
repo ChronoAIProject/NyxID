@@ -33,8 +33,12 @@ import { rosterMoodFor, type AgentActivityMood } from "@/hooks/use-agent-activit
 import {
   AGENT_STATUS_LABEL,
   agentHandle,
+  agentOwnerSections,
+  agentSectionTitle,
   agentTitle,
   channelPlatformName,
+  crewOwnerSections,
+  crewSectionTitle,
   splitChannelThreads,
   type ChannelThreadGroup,
 } from "@/lib/assistant/nyxbot-labels";
@@ -136,21 +140,11 @@ const LABEL_ROW = "flex min-h-0 items-center px-2.5 pt-3 pb-1.5 type-group-label
 function GroupLabel({ children, action }: { readonly children: string; readonly action?: ReactNode }) {
   useUiTranslation();
   return (
-    // A label holding an action (AGENTS +) is 40 px, as in the mockup.
+    // A label holding an action (PERSONAL AGENTS +) is 40 px, as in the mockup.
     <div className={cn(LABEL_ROW, action && "pb-2.5")}>
       <span className="min-w-0 flex-1 truncate">{children}</span>
       {action}
     </div>
-  );
-}
-
-/** An owner's agents or crews: a top-level section label, flush with WORKSPACE. */
-function OwnerLabel({ children }: { readonly children: ReactNode }) {
-  useUiTranslation();
-  return (
-    <p className={LABEL_ROW}>
-      {children}
-    </p>
   );
 }
 
@@ -918,7 +912,7 @@ function AgentsSection({
   resetVersion,
 }: {
   readonly model: SidebarAgents;
-  /** The + beside the AGENTS label (personal agent, organization agent, crew). */
+  /** The + beside the first label (personal agent, organization agent, crew). */
   readonly createMenu?: ReactNode;
   readonly activeThreadId: string | undefined;
   readonly renderThread: (conversation: Conversation, showDetails?: boolean) => ReactNode;
@@ -933,25 +927,36 @@ function AgentsSection({
     setShowDestroyed(false);
   }
   const destroyed = model.agents.filter((agent) => agent.status === "destroyed");
-  const visible = model.agents
-    .filter((agent) => showDestroyed || agent.status !== "destroyed")
-    // NyxBot pinned first; the server already orders the rest.
-    .sort((a, b) => Number(b.kind === "nyxbot") - Number(a.kind === "nyxbot"));
+  const sections = agentOwnerSections(
+    model.agents.filter((agent) => showDestroyed || agent.status !== "destroyed"),
+  );
+  // The personal label holds the + menu and the load state, so it stays even
+  // while the roster loads, fails or has no personal agent.
+  const personal = sections.find((section) => section.kind === "personal");
+  const row = (agent: AssistantAgent) => (
+    <AgentRow
+      key={agent.id}
+      agent={agent}
+      selected={agent.id === model.selectedAgentId}
+      model={model}
+      activeThreadId={activeThreadId}
+      renderThread={renderThread}
+      threadColumnEnabled={threadColumnEnabled}
+      resetVersion={resetVersion}
+    />
+  );
   return (
     <div className="flex flex-col">
-      <GroupLabel action={createMenu}>{translateUi("Agents")}</GroupLabel>
-      <AgentsLoadState model={model} />
-      {visible.map((agent) => (
-        <AgentRow
-          key={agent.id}
-          agent={agent}
-          selected={agent.id === model.selectedAgentId}
-          model={model}
-          activeThreadId={activeThreadId}
-          renderThread={renderThread}
-          threadColumnEnabled={threadColumnEnabled}
-          resetVersion={resetVersion}
-        />
+      <section aria-label={translateUi("Personal agents")}>
+        <GroupLabel action={createMenu}>{translateUi("Personal agents")}</GroupLabel>
+        <AgentsLoadState model={model} />
+        {personal?.agents.map(row)}
+      </section>
+      {sections.filter((section) => section !== personal).map((section) => (
+        <section key={section.id} aria-label={agentSectionTitle(section)}>
+          <GroupLabel>{agentSectionTitle(section)}</GroupLabel>
+          {section.agents.map(row)}
+        </section>
       ))}
       {destroyed.length ? (
         <div>
@@ -1068,26 +1073,17 @@ function CreateAgentMenu({
 
 function GroupsSection({ model }: { readonly model: SidebarGroups }) {
   useUiTranslation();
-  const sections = new Map<string, typeof model.groups>();
-  for (const group of model.groups) {
-    const key = group.owner?.type === "org" ? group.owner.id : "personal";
-    sections.set(key, [...(sections.get(key) ?? []), group]);
-  }
+  const sections = crewOwnerSections(model.groups);
   // Crew creation remains available in the create menu and on the home page.
-  if (!sections.size) return null;
+  if (!sections.length) return null;
   return (
     <div className="flex flex-col">
-      {[...sections.entries()].map(([owner, groups]) => {
-        const organization = groups[0]?.owner?.name;
-        const label = owner === "personal"
-          ? translateUi("Personal crews")
-          : organization
-            ? translateUi("{{organization}} crews", { organization })
-            : translateUi("Organization crews");
+      {sections.map((section) => {
+        const label = crewSectionTitle(section);
         return (
-          <section key={owner} aria-label={label}>
-            <OwnerLabel>{label}</OwnerLabel>
-            {groups.map((group) => {
+          <section key={section.id} aria-label={label}>
+            <GroupLabel>{label}</GroupLabel>
+            {section.crews.map((group) => {
               const working = group.working_agent_ids.length;
               const selected = group.id === model.selectedGroupId;
               const unread = !group.collaboration && (model.unreadGroupIds?.has(group.id) ?? false);
@@ -1558,6 +1554,10 @@ function RenameChatInline({
 const RAIL_BUTTON =
   "ui-icon-button relative inline-flex shrink-0 items-center justify-center rounded-lg text-text-tertiary transition-colors hover:bg-overlay hover:text-foreground focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-input-focus data-[state=open]:bg-overlay data-[state=open]:text-foreground";
 
+/** One owner's agents or crews on the rail; a rule separates it from the owner above. */
+const RAIL_SECTION = "shell-nav-stack mt-2 shrink-0 items-center";
+const RAIL_SECTION_RULE = "border-t border-line pt-2";
+
 /** One rail icon with its name in a tooltip. */
 function RailItem({ label, children }: { readonly label: string; readonly children: ReactNode }) {
   useUiTranslation();
@@ -1606,7 +1606,8 @@ function SidebarRail({
     ...(workspaces ? [workspacesDestination] : []),
     { view: "plugins", to: "/assistant/plugins", label: translateUi("Plugins"), icon: PluginsGlyph },
   ] as const;
-  const liveAgents = (agents?.agents ?? []).filter((agent) => agent.status !== "destroyed");
+  const agentSections = agentOwnerSections((agents?.agents ?? []).filter((agent) => agent.status !== "destroyed"));
+  const crewSections = crewOwnerSections(groups?.groups ?? []);
   return (
     <TooltipProvider delayDuration={200}>
       <div className="flex h-full min-h-0 flex-col items-center bg-sidebar">
@@ -1664,9 +1665,9 @@ function SidebarRail({
               <LegacyRailChats conversations={conversations} activeConversationId={activeConversationId} onSelect={onSelect} />
             </>
           ) : null}
-          {liveAgents.length ? <div className="h-2 shrink-0" aria-hidden="true" /> : null}
-          {agents
-            ? liveAgents.map((agent) => (
+          {agents ? agentSections.map((section, index) => (
+            <div key={section.id} role="group" aria-label={agentSectionTitle(section)} className={cn(RAIL_SECTION, index > 0 && RAIL_SECTION_RULE)}>
+              {section.agents.map((agent) => (
                 <RailAgent
                   key={agent.id}
                   agent={agent}
@@ -1674,30 +1675,34 @@ function SidebarRail({
                   activeConversationId={activeConversationId}
                   onSelect={onSelect}
                 />
-              ))
-            : null}
-          {groups?.groups.length ? <div className="h-2 shrink-0" aria-hidden="true" /> : null}
-          {groups?.groups.map((group) => {
-            const selected = group.id === groups.selectedGroupId;
-            const unread = !group.collaboration && (groups.unreadGroupIds?.has(group.id) ?? false);
-            return (
-              <RailItem key={group.id} label={group.name}>
-                <button
-                  type="button"
-                  aria-label={translateUi("{{value1}}, group{{status}}", { value1: group.name, status: unread ? translateUi(", unread") : "" })}
-                  aria-current={selected ? "page" : undefined}
-                  onClick={() => groups.onSelectGroup(group.id)}
-                  className={linkClass(selected)}
-                >
-                  <AgentAvatarStack agents={group.members} size="xs" max={2} ring="ring-sidebar" />
-                  {unread ? (
-                    <span aria-hidden="true" data-unread-marker="" className="absolute top-0.5 right-0.5 h-1.5 w-1.5 rounded-full bg-primary" />
-                  ) : null}
-                  <GroupUnread group={group} compact />
-                </button>
-              </RailItem>
-            );
-          })}
+              ))}
+            </div>
+          )) : null}
+          {groups ? crewSections.map((section, index) => (
+            <div key={section.id} role="group" aria-label={crewSectionTitle(section)} className={cn(RAIL_SECTION, index > 0 && RAIL_SECTION_RULE)}>
+              {section.crews.map((group) => {
+                const selected = group.id === groups.selectedGroupId;
+                const unread = !group.collaboration && (groups.unreadGroupIds?.has(group.id) ?? false);
+                return (
+                  <RailItem key={group.id} label={group.name}>
+                    <button
+                      type="button"
+                      aria-label={translateUi("{{value1}}, group{{status}}", { value1: group.name, status: unread ? translateUi(", unread") : "" })}
+                      aria-current={selected ? "page" : undefined}
+                      onClick={() => groups.onSelectGroup(group.id)}
+                      className={linkClass(selected)}
+                    >
+                      <AgentAvatarStack agents={group.members} size="xs" max={2} ring="ring-sidebar" />
+                      {unread ? (
+                        <span aria-hidden="true" data-unread-marker="" className="absolute top-0.5 right-0.5 h-1.5 w-1.5 rounded-full bg-primary" />
+                      ) : null}
+                      <GroupUnread group={group} compact />
+                    </button>
+                  </RailItem>
+                );
+              })}
+            </div>
+          )) : null}
         </nav>
         <div className="shrink-0 py-2">
           <AssistantAccountMenu align="start" side="top">

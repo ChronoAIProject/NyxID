@@ -365,6 +365,11 @@ describe("AuthFlow — login", () => {
   });
 });
 
+it("leaves room for the focus outline of Forgot password", () => {
+  render(<AuthFlow initialPanel={0} />);
+  expect(screen.getByRole("link", { name: "Forgot password?" }).closest(".overflow-hidden")).toBeNull();
+});
+
 describe("AuthFlow — register", () => {
   it.each(["GitHub", "Google"])("sends the entered invite in the %s registration body", async (provider) => {
     const url = "https://provider.example/authorize?state=opaque";

@@ -3,9 +3,9 @@ import { cn } from "@/lib/utils";
 
 /**
  * Full-colour brand marks for the assistant (DESIGN.md "Assistant workspace
- * pages"). The shared catalogue glyphs stay monochrome everywhere else;
- * inside the assistant the best-known services show their own colours, as in
- * the mockup. Files live in `public/assistant/brands/`.
+ * pages"). The shared catalogue glyphs stay monochrome everywhere else, Plugins
+ * included; in chat, the New agent app picker and Approvals the best-known
+ * services show their own colours. Files live in `public/assistant/brands/`.
  *
  * `mono` marks are drawn in black only, so night mode turns them white.
  */

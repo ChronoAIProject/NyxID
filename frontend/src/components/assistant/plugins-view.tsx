@@ -12,7 +12,6 @@ import { AssistantButton } from "./ui/button";
 import { AssistantTab, AssistantTabList, AssistantTabPanel, AssistantTabs } from "./ui/tab-switcher";
 import { ASSISTANT_BOX, ASSISTANT_PAGE_WIDTH, ASSISTANT_ROW_PRESS, PLUGIN_CARD, PLUGIN_GRID } from "./ui/surfaces";
 import { ServiceIcon } from "@/components/service-icon";
-import { BrandIcon } from "./brand-icon";
 import { useCreateAssistantConnectLink } from "@/hooks/use-connect-links";
 import { useKeys } from "@/hooks/use-keys";
 import { useConnectedCatalog, useModelCatalog, usePluginCatalog } from "@/hooks/use-plugin-catalog";
@@ -38,7 +37,7 @@ const SMALL_ICON_TILE =
 const FOCUS_RING = "focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-violet-deep";
 
 function ConnectorIcon({ item, size }: { readonly item: ConnectorCardItem; readonly size: "xs" | "md" }) {
-  if (item.iconSlug || item.iconUrl) return <BrandIcon slug={item.iconSlug} iconUrl={item.iconUrl} size={size} />;
+  if (item.iconSlug || item.iconUrl) return <ServiceIcon slug={item.iconSlug} iconUrl={item.iconUrl} size={size} />;
   return <>{item.initial}</>;
 }
 
@@ -455,7 +454,7 @@ function ModelProviderRow({
       className={PROVIDER_ROW}
     >
       <span className={SMALL_ICON_TILE}>
-        <BrandIcon slug={item.iconSlug} iconUrl={item.iconUrl} size="xs" />
+        <ServiceIcon slug={item.iconSlug} iconUrl={item.iconUrl} size="xs" />
       </span>
       <span className="min-w-0 flex-1">
         <span className="block truncate text-15 text-foreground">{item.name}</span>

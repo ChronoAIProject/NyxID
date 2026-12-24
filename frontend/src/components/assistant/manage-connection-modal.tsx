@@ -9,6 +9,7 @@ import { createPortal } from "react-dom";
 import { Link } from "@tanstack/react-router";
 import { Copy, ExternalLink, Loader2 } from "lucide-react";
 import { toast } from "sonner";
+import { ServiceIcon } from "@/components/service-icon";
 import { BrandIcon } from "./brand-icon";
 import { Button } from "@/components/ui/button";
 import {
@@ -788,7 +789,7 @@ export function ManageConnectionModal({
         icon={
           <span className={PLUGIN_ICON_TILE}>
             {iconSlug || iconUrl ? (
-              <BrandIcon slug={iconSlug} iconUrl={iconUrl} size="md" />
+              <ServiceIcon slug={iconSlug} iconUrl={iconUrl} size="md" />
             ) : (
               connectorInitial(serviceName)
             )}

@@ -1673,6 +1673,87 @@ describe("NyxBot agents in the sidebar", () => {
     expect(screen.queryByText("Chat with several agents at once")).not.toBeInTheDocument();
   });
 
+  describe("by owner", () => {
+    const org = (id: string, owner_id: string, owner_name: string, fields: Partial<AssistantAgent> = {}) =>
+      agent({ id, kind: "specialist", name: id, owner_kind: "org", owner_id, owner_name, ...fields });
+    const crew = (id: string, owner?: { type: "personal" | "org"; id: string; name: string }) => ({
+      id, name: id, owner, members: [{ id: "agent-nyxbot", name: "NyxBot", avatar: null, kind: "nyxbot" as const, destroyed: false, working: false }],
+      lead_agent_id: "agent-nyxbot", working_agent_ids: [], last_message_at: null, created_at: at, updated_at: at,
+    }) as unknown as SidebarGroups["groups"][number];
+    // As the server sends them: newest activity first, owners interleaved, two organizations with one name.
+    const mixed = [
+      org("zeta-one", "org-z", "Zeta"),
+      agent({ id: "writer", kind: "specialist", name: "writer" }),
+      org("acme-b", "org-b", "Acme"),
+      org("lent", "org-x", "Elsewhere", { share_role: "user" }),
+      agents[0]!,
+      org("acme-a", "org-a", "Acme"),
+      org("zeta-two", "org-z", "Zeta"),
+      org("zeta-old", "org-z", "Zeta", { status: "destroyed", destroyed_at: at }),
+    ];
+    const groups: SidebarGroups = {
+      groups: [
+        crew("Zeta crew", { type: "org", id: "org-z", name: "Zeta" }),
+        crew("My crew", { type: "personal", id: "me", name: "Me" }),
+        crew("Acme B crew", { type: "org", id: "org-b", name: "Acme" }),
+        crew("Acme A crew", { type: "org", id: "org-a", name: "Acme" }),
+      ],
+      selectedGroupId: "Zeta crew",
+      unreadGroupIds: new Set(["Acme A crew"]),
+      onSelectGroup: vi.fn(),
+      onNewGroup: vi.fn(),
+    };
+    /** Every owner section in order, with the agents or crews in it. */
+    const sections = (role: "region" | "group") => screen.getAllByRole(role)
+      .filter((section) => /(agents|crews|Shared with me)$/.test(section.getAttribute("aria-label") ?? ""))
+      .map((section) => [
+        section.getAttribute("aria-label"),
+        within(section).getAllByRole("button")
+          .map((button) => /^(.*?)(?: — your personal agent|, specialist|, group)/.exec(button.getAttribute("aria-label") ?? "")?.[1])
+          .filter(Boolean),
+      ]);
+    const expected = [
+      ["Personal agents", ["NyxBot", "writer"]],
+      ["Acme agents", ["acme-a"]],
+      ["Acme agents", ["acme-b"]],
+      ["Zeta agents", ["zeta-one", "zeta-two"]],
+      ["Shared with me", ["lent"]],
+      ["Personal crews", ["My crew"]],
+      ["Acme crews", ["Acme A crew"]],
+      ["Acme crews", ["Acme B crew"]],
+      ["Zeta crews", ["Zeta crew"]],
+    ];
+
+    it.each([false, true])("separates personal, organization and shared rows (rail=%s)", (rail) => {
+      renderAgents({ agents: mixed, selectedAgentId: "agent-nyxbot" }, { groups, rail });
+      expect(sections(rail ? "group" : "region")).toEqual(expected);
+      const selected = screen.getByRole("button", { name: /^Zeta crew, group/ });
+      expect(selected).toHaveAttribute("aria-current", "page");
+      const unread = screen.getByRole("button", { name: /^Acme A crew, group.*unread/ });
+      expect(unread.querySelector("[data-unread-marker]")).not.toBeNull();
+    });
+
+    it("opens the right agent and shows destroyed agents under their owner", async () => {
+      const { onSelectAgent } = renderAgents({ agents: mixed }, { groups });
+      const zeta = within(screen.getByRole("region", { name: "Zeta agents" }));
+      await userEvent.click(zeta.getByRole("button", { name: /^zeta-two, specialist/ }));
+      expect(onSelectAgent).toHaveBeenCalledWith("zeta-two");
+      expect(zeta.queryByRole("button", { name: /^zeta-old, specialist/ })).not.toBeInTheDocument();
+      await userEvent.click(screen.getByRole("button", { name: /destroyed/i }));
+      expect(zeta.getByRole("button", { name: /^zeta-old, specialist/ })).toBeVisible();
+    });
+
+    it.each([
+      ["loading", { agents: [], loading: true }],
+      ["empty", { agents: [] }],
+      ["organization agents only", { agents: [org("acme-a", "org-a", "Acme")] }],
+    ])("keeps the create menu under Personal agents (%s)", (_state, model) => {
+      renderAgents({ ...model, selectedAgentId: undefined, threads: [] } as Partial<SidebarAgents>);
+      const personal = within(screen.getByRole("region", { name: "Personal agents" }));
+      expect(personal.getByRole("button", { name: "Create new agent" })).toBeVisible();
+    });
+  });
+
   it("offers no new thread for a destroyed agent", () => {
     renderAgents({ selectedAgentId: "agent-mailer", threads: [] });
     // Destroyed agents are hidden until shown, so nothing is expanded.

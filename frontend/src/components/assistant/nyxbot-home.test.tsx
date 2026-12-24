@@ -1,9 +1,9 @@
-import { cleanup, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { useState, type ComponentProps } from "react";
 import userEvent from "@testing-library/user-event";
-import { afterEach, expect, it, vi } from "vitest";
-import type { AssistantAgent } from "@/schemas/assistant-nyxagent";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import type { AssistantAgent, AssistantGroup } from "@/schemas/assistant-nyxagent";
 import { useAuthStore } from "@/stores/auth-store";
 import { AwayList, NyxBotHome } from "./nyxbot-home";
 
@@ -348,4 +348,125 @@ it.each([
     view.unmount();
     await appI18n.changeLanguage("en");
   }
+});
+
+it("groups interleaved agents and crews by owner, with creation under Personal", async () => {
+  const org = (index: number, id: string, name: string) => ({ ...specialist(index), owner_kind: "org" as const, owner_id: id, owner_name: name });
+  const crew = (name: string, owner?: AssistantGroup["owner"]) => ({
+    id: name, name, owner, members: [], lead_agent_id: "nyxbot", working_agent_ids: [], last_message_at: null, created_at: at(0), updated_at: at(0),
+  }) as unknown as AssistantGroup;
+  const { base } = home({
+    agents: [org(1, "org-z", "Zeta"), specialist(2), org(3, "org-a", "Acme"), org(4, "org-b", "Acme"), { ...specialist(5), kind: "nyxbot", name: "NyxBot" }],
+    groups: [
+      crew("Zeta crew", { type: "org", id: "org-z", name: "Zeta" }),
+      crew("My crew", { type: "personal", id: "me", name: "Me" }),
+      crew("Acme B crew", { type: "org", id: "org-b", name: "Acme" }),
+      crew("Acme A crew", { type: "org", id: "org-a", name: "Acme" }),
+    ],
+  });
+  const names = (suffix: string) => screen.getAllByRole("region", { name: new RegExp(`(Personal|Acme|Zeta) ${suffix}$`) }).map((region) => region.getAttribute("aria-label"));
+  expect(names("agents")).toEqual(["Personal agents", "Acme agents", "Acme agents", "Zeta agents"]);
+  expect(names("crews")).toEqual(["Personal crews", "Acme crews", "Acme crews", "Zeta crews"]);
+  const personal = within(screen.getByRole("region", { name: "Personal agents" }));
+  expect(personal.getByText("NyxBot").compareDocumentPosition(personal.getByText("agent-2"))).toBe(Node.DOCUMENT_POSITION_FOLLOWING);
+  expect(screen.getAllByRole("button", { name: "Create new agent" })).toHaveLength(1);
+  expect(personal.getByRole("button", { name: "Create new agent" })).toBeVisible();
+  await userEvent.click(within(screen.getByRole("region", { name: "Zeta crews" })).getByRole("button", { name: "Open crew Zeta crew" }));
+  expect(base.onOpenGroup).toHaveBeenCalledWith("Zeta crew");
+});
+
+it("puts one still, inert dither behind the greeting", () => {
+  const { container } = home();
+  const art = container.querySelector("header canvas[data-home-dither]")!;
+  expect(art).toHaveAttribute("aria-hidden", "true");
+  expect(art).toHaveClass("pointer-events-none", "-z-10", "forced-colors:hidden");
+  expect(container.querySelectorAll("canvas[data-home-dither]")).toHaveLength(1);
+});
+
+it.each([
+  // Room beside the greeting: the picture ends 24px before the widest line.
+  { layout: "wide", header: 1086, greeting: 668, date: 230, right: 1086 - 668 - 24, bottom: 150 },
+  // None: it moves up beside the date, above the greeting.
+  { layout: "narrow", header: 358, greeting: 358, date: 235, right: 358 - 235 - 24, bottom: 20 },
+])("fits the dither in the space the text leaves free, faded at every edge ($layout)", ({ header, greeting, date, right, bottom }) => {
+  const cells: [number, number][] = [];
+  const measure = (name: "clientWidth" | "clientHeight" | "offsetWidth" | "offsetHeight" | "offsetTop", value: (tag: string) => number) =>
+    vi.spyOn(HTMLElement.prototype, name, "get").mockImplementation(function (this: HTMLElement) { return value(this.tagName); });
+  const spies = [
+    vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue({ fillRect: (x: number, y: number) => cells.push([x, y]) } as never),
+    measure("clientWidth", () => header),
+    measure("clientHeight", () => 150),
+    measure("offsetWidth", (tag) => (tag === "H1" ? greeting : tag === "P" ? 300 : date)),
+    measure("offsetHeight", () => 20),
+    measure("offsetTop", (tag) => (tag === "CANVAS" ? -34 : 0)),
+  ];
+  try {
+    const { container } = home();
+    const { width, height } = container.querySelector<HTMLCanvasElement>("canvas[data-home-dither]")!;
+    expect(width * 3).toBeLessThanOrEqual(right);
+    expect(height * 3).toBeLessThanOrEqual(bottom + 34);
+    expect(cells.length).toBeGreaterThan(20);
+    expect(cells.filter(([x, y]) => x === 0 || y === 0 || x === width - 1 || y === height - 1)).toEqual([]);
+  } finally {
+    for (const spy of spies) spy.mockRestore();
+  }
+});
+
+describe("the suggestion row", () => {
+  /** Lays the row out: how wide the chips are, how wide the row and how far it is scrolled. */
+  function layout(list: HTMLElement, { content, row, scrolled = 0 }: { content: number; row: number; scrolled?: number }) {
+    const size = (element: Element, name: string, value: number) => Object.defineProperty(element, name, { configurable: true, value });
+    size(list.parentElement!, "clientWidth", row);
+    size(list, "clientWidth", row);
+    size(list, "scrollWidth", Math.max(content, row));
+    list.scrollLeft = scrolled;
+    fireEvent.scroll(list);
+  }
+
+  it("has no arrows while every chip fits", () => {
+    home();
+    layout(screen.getByRole("list", { name: "Suggested next steps" }), { content: 300, row: 300 });
+    expect(screen.queryByRole("button", { name: "More suggestions" })).not.toBeInTheDocument();
+  });
+
+  it("pages through chips that do not fit and keeps focus at each end", async () => {
+    home();
+    const list = screen.getByRole("list", { name: "Suggested next steps" });
+    const scrollBy = vi.fn();
+    list.scrollBy = scrollBy;
+    layout(list, { content: 1000, row: 400 });
+    const more = screen.getByRole("button", { name: "More suggestions" });
+    const previous = screen.getByRole("button", { name: "Previous suggestions" });
+    expect(list).toHaveAttribute("data-scroll-fade");
+    expect(previous).toHaveAttribute("aria-disabled", "true");
+    await userEvent.click(previous);
+    expect(scrollBy).not.toHaveBeenCalled();
+    await userEvent.click(more);
+    expect(scrollBy).toHaveBeenCalledWith({ left: 320 });
+
+    layout(list, { content: 1000, row: 400, scrolled: 600 });
+    expect(more).toHaveFocus();
+    expect(more).toHaveAttribute("aria-disabled", "true");
+    expect(previous).toHaveAttribute("aria-disabled", "false");
+    await userEvent.click(previous);
+    expect(scrollBy).toHaveBeenLastCalledWith({ left: -320 });
+    // Neither the arrows nor the row contain Hide: it keeps its own place.
+    expect(list.parentElement).not.toContainElement(screen.getByRole("button", { name: "Hide" }));
+
+    layout(list, { content: 1000, row: 1000 });
+    expect(screen.queryByRole("button", { name: "More suggestions" })).not.toBeInTheDocument();
+  });
+
+  it("brings the whole chip into view on keyboard focus only", () => {
+    home();
+    const chip = within(screen.getByRole("list", { name: "Suggested next steps" })).getByRole("button");
+    const reveal = vi.spyOn(chip, "scrollIntoView").mockImplementation(() => {});
+    const keyboard = vi.spyOn(chip, "matches").mockReturnValue(false);
+    fireEvent.focus(chip);
+    expect(reveal).not.toHaveBeenCalled();
+    keyboard.mockReturnValue(true);
+    fireEvent.focus(chip);
+    expect(keyboard).toHaveBeenLastCalledWith(":focus-visible");
+    expect(reveal).toHaveBeenCalledWith({ inline: "nearest", block: "nearest" });
+  });
 });

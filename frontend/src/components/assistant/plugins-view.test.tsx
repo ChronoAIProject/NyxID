@@ -576,6 +576,23 @@ describe("PluginsView", () => {
     );
   });
 
+  it("draws every service in one colour, including brands that chat shows in colour", async () => {
+    const user = userEvent.setup();
+    const branded = [
+      ...catalog.map((entry) => ({ ...entry, slug: entry.slug === "openai" ? "openai" : `api-${entry.slug}` })),
+      { ...catalog[0]!, slug: "api-discord", name: "Discord", icon_url: "https://cdn.example.com/discord.svg" },
+    ] as unknown as readonly CatalogEntry[];
+    mockLoaded({ catalogRows: branded });
+    render(<PluginsView />);
+    expect(screen.getByRole("button", { name: "Connect Discord" })).toBeVisible();
+    expect(document.querySelector("[data-brand-icon]")).toBeNull();
+    // An icon URL is drawn as a grey image until it can be a mask in the glyph colour.
+    expect(document.querySelector('img[src="https://cdn.example.com/discord.svg"]')).toHaveClass("grayscale");
+    await user.click(screen.getByRole("button", { name: "Manage OpenAI" }));
+    await screen.findByRole("dialog");
+    expect(document.querySelector("[data-brand-icon]")).toBeNull();
+  });
+
   it("filters the catalog by search", async () => {
     const user = userEvent.setup();
     render(<PluginsView />);

@@ -130,6 +130,14 @@ function focusIsParked(textarea: HTMLElement): boolean {
  */
 export const TallComposerContext = createContext(false);
 
+/**
+ * Home's composer on focus (DESIGN.md "Composer"): a soft violet edge and a
+ * slight glow added to its resting shadow. Forced colours drop both, so an
+ * outline marks focus there.
+ */
+const HOME_FOCUS =
+  "[[data-composer-inline]_&]:focus-within:border-[color-mix(in_srgb,var(--color-violet)_60%,transparent)] [[data-composer-inline]_&]:focus-within:shadow-[0_1px_2px_rgba(23,23,26,0.06),0_24px_48px_-24px_rgba(23,23,26,0.45),0_0_0_3px_color-mix(in_srgb,var(--color-violet)_10%,transparent),0_0_24px_color-mix(in_srgb,var(--color-violet)_16%,transparent)] dark:[[data-composer-inline]_&]:focus-within:shadow-[0_24px_48px_-24px_rgba(0,0,0,0.9),0_0_0_3px_color-mix(in_srgb,var(--color-violet)_14%,transparent),0_0_24px_color-mix(in_srgb,var(--color-violet)_20%,transparent)] forced-colors:[[data-composer-inline]_&]:focus-within:outline-2 forced-colors:[[data-composer-inline]_&]:focus-within:outline-offset-2 forced-colors:[[data-composer-inline]_&]:focus-within:outline-[Highlight]";
+
 export function ChatComposer({
   ownerUserId,
   draftKey,
@@ -1075,7 +1083,8 @@ function DraftedChatComposer({
             data-audio-output={voiceActivity?.output ?? 0}
             className={cn(
               // Frosted glass with a lit top edge (DESIGN.md "Composer").
-              "composer-audio-surface relative rounded-[22px] border border-t-white/70 [[data-composer-inline]_&]:rounded-[24px] [[data-composer-inline]_&]:px-5 [[data-composer-inline]_&]:pt-4 [[data-composer-inline]_&]:pb-3 bg-[color-mix(in_srgb,var(--color-surface)_82%,transparent)] px-3 py-2 shadow-[0_1px_2px_rgba(23,23,26,0.06),0_24px_48px_-24px_rgba(23,23,26,0.45)] backdrop-blur-[24px] backdrop-saturate-[1.8] transition-colors focus-within:border-violet dark:border-t-white/14 dark:bg-[color-mix(in_srgb,#15131F_78%,transparent)] dark:shadow-[0_24px_48px_-24px_rgba(0,0,0,0.9)]",
+              "composer-audio-surface relative rounded-[22px] border border-t-white/70 [[data-composer-inline]_&]:rounded-[24px] [[data-composer-inline]_&]:px-5 [[data-composer-inline]_&]:pt-4 [[data-composer-inline]_&]:pb-3 bg-[color-mix(in_srgb,var(--color-surface)_82%,transparent)] px-3 py-2 shadow-[0_1px_2px_rgba(23,23,26,0.06),0_24px_48px_-24px_rgba(23,23,26,0.45)] backdrop-blur-[24px] backdrop-saturate-[1.8] transition-[color,background-color,border-color,box-shadow] focus-within:border-violet dark:border-t-white/14 dark:bg-[color-mix(in_srgb,#15131F_78%,transparent)] dark:shadow-[0_24px_48px_-24px_rgba(0,0,0,0.9)]",
+              HOME_FOCUS,
               dragging ? "border-primary ring-1 ring-primary" : "border-line",
             )}
           >

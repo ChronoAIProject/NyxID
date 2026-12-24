@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, type RefObject } from "react";
 import { Pause, Play } from "lucide-react";
 import { translateUi, useUiTranslation } from "@/i18n/use-ui-translation";
+import { BAYER, DITHER_CELL } from "@/lib/ordered-dither";
 
 /*
  * The sign-in picture (DESIGN.md "Sign-in pages"): the NyxID mark drawn as a three-tone ordered dither in a
@@ -10,13 +11,7 @@ import { translateUi, useUiTranslation } from "@/i18n/use-ui-translation";
  * mark and leans toward the pointer, the pause button stops it, and reduced motion draws one still frame.
  */
 
-const CELL = 3;
 const MARK_SRC = "/nyxid-icon-white.svg";
-const BAYER = [
-  0, 32, 8, 40, 2, 34, 10, 42, 48, 16, 56, 24, 50, 18, 58, 26, 12, 44, 4, 36, 14, 46, 6, 38, 60, 28, 52, 20,
-  62, 30, 54, 22, 3, 35, 11, 43, 1, 33, 9, 41, 51, 19, 59, 27, 49, 17, 57, 25, 15, 47, 7, 39, 13, 45, 5, 37,
-  63, 31, 55, 23, 61, 29, 53, 21,
-].map((value) => (value + 0.5) / 64);
 
 type Rgb = readonly [number, number, number];
 
@@ -90,8 +85,8 @@ export function SigninArt({
     function prepare() {
       if (!canvas || !frame || !ctx) return;
       const box = frame.getBoundingClientRect();
-      width = Math.max(1, Math.round(box.width / CELL));
-      height = Math.max(1, Math.round(box.height / CELL));
+      width = Math.max(1, Math.round(box.width / DITHER_CELL));
+      height = Math.max(1, Math.round(box.height / DITHER_CELL));
       canvas.width = width;
       canvas.height = height;
       image = ctx.createImageData(width, height);
@@ -101,10 +96,10 @@ export function SigninArt({
       if (!markImage.complete || !markImage.naturalWidth) return;
       // centre the mark in the open space beside the card, never under it
       const open = (openRef.current ?? frame).getBoundingClientRect();
-      const fx = (open.left - box.left) / CELL;
-      const fy = (open.top - box.top) / CELL;
-      const fw = open.width / CELL;
-      const fh = open.height / CELL;
+      const fx = (open.left - box.left) / DITHER_CELL;
+      const fy = (open.top - box.top) / DITHER_CELL;
+      const fw = open.width / DITHER_CELL;
+      const fh = open.height / DITHER_CELL;
       const size = Math.round(Math.min(fw * 0.56, fh * 0.56));
       const x0 = Math.round(fx + (fw - size) / 2);
       const y0 = Math.round(fy + (fh - size) / 2);

@@ -107,8 +107,10 @@ Its header identifies the individual agent, offers New chat
 and agent details, and searches thread titles and channel chat names locally.
 Pinned threads precede Today, Yesterday, Previous 7 days, and Earlier sections;
 channel conversations retain their bot and parent-chat grouping. Rows retain
-unread, running, draft, pin, rename, and confirmed-delete behavior. Agents appear
-in one flat roster. Navigation uses the existing sidebar surface, while the
+unread, running, draft, pin, rename, and confirmed-delete behavior. Agents and
+crews group by owner: personal first, then each organization by name, then agents
+shared with the user. Organizations are matched by id, so two with one name stay
+apart. Navigation uses the existing sidebar surface, while the
 thread list and conversation share the existing content surface, with
 neutral selection highlights. Smaller screens keep threads
 inside the agent drawer; collapsed desktop navigation retains its chat popovers.

@@ -4,6 +4,7 @@ import { passReason, workspaceQuestionPath } from "./workspace-question";
 import { getProviderBrand } from "@/lib/provider-branding";
 import type {
   AssistantAgent,
+  AssistantGroup,
   AssistantGroupMember,
   AssistantAgentKind,
   NyxAgentAccessMode,
@@ -613,26 +614,89 @@ export function groupWithDisplayNames<
   return { ...group, members: group.members.map((member) => withDisplayName(member, agents)) };
 }
 
-/** Owner sections retain server order within each organization. */
-export function agentOwnerSections(agents: readonly AssistantAgent[]) {
-  const groups = new Map<
-    string,
-    { id: string; label: string; agents: AssistantAgent[] }
-  >();
-  for (const agent of agents) {
-    const id =
-      agent.share_role ? "shared" : agent.owner_kind === "org" ? (agent.owner_id ?? "org") : "personal";
-    const section = groups.get(id) ?? {
-      id,
-      label: id === "personal" ? "Personal" : id === "shared" ? "Shared with me" : (agent.owner_name ?? id),
-      agents: [],
-    };
-    section.agents.push(agent);
-    groups.set(id, section);
+/** Who owns a section of agents or crews. */
+export interface OwnerSection {
+  /** "personal", "shared", or the organization's id: stable across renames. */
+  readonly id: string;
+  readonly kind: "personal" | "org" | "shared";
+  /** The organization's name; the server can omit it. */
+  readonly name?: string;
+  /** "Personal", the organization's name, or "Shared with me". */
+  readonly label: string;
+}
+
+const OWNER_ORDER = { personal: 0, org: 1, shared: 2 } as const;
+
+/**
+ * Rows by owner: personal first, then each organization by name, then what
+ * others share. Rows keep their server order inside a section, so activity
+ * can reorder rows but never the sections. Organizations are told apart by id.
+ */
+function ownerSections<T>(
+  rows: readonly T[],
+  ownerOf: (row: T) => { readonly id: string; readonly kind: OwnerSection["kind"]; readonly name?: string | null },
+): (OwnerSection & { readonly rows: readonly T[] })[] {
+  const sections = new Map<string, { id: string; kind: OwnerSection["kind"]; name?: string; rows: T[] }>();
+  for (const row of rows) {
+    const { id, kind, name } = ownerOf(row);
+    const section = sections.get(id) ?? { id, kind, rows: [] };
+    section.name ??= name?.trim() || undefined;
+    section.rows.push(row);
+    sections.set(id, section);
   }
-  return [...groups.values()].sort(
-    (a, b) => Number(b.id === "personal") - Number(a.id === "personal"),
-  );
+  return [...sections.values()]
+    .map((section) => ({
+      ...section,
+      label: section.kind === "personal"
+        ? translateUi("Personal")
+        : section.kind === "shared" ? translateUi("Shared with me") : section.name ?? translateUi("Organization"),
+    }))
+    .sort((a, b) =>
+      OWNER_ORDER[a.kind] - OWNER_ORDER[b.kind] || a.label.localeCompare(b.label) || a.id.localeCompare(b.id));
+}
+
+/** Agents by owner, with NyxBot leading the personal section. */
+export function agentOwnerSections(
+  agents: readonly AssistantAgent[],
+): (OwnerSection & { readonly agents: readonly AssistantAgent[] })[] {
+  return ownerSections(agents, (agent) =>
+    agent.share_role
+      ? { id: "shared", kind: "shared" }
+      : agent.owner_kind === "org"
+        ? { id: agent.owner_id ?? "org", kind: "org", name: agent.owner_name }
+        : { id: "personal", kind: "personal" },
+  ).map(({ rows, ...section }) => ({
+    ...section,
+    agents: [...rows].sort((a, b) => Number(b.kind === "nyxbot") - Number(a.kind === "nyxbot")),
+  }));
+}
+
+/** Crews by owner, in the same section order as the agents. */
+export function crewOwnerSections(
+  crews: readonly AssistantGroup[],
+): (OwnerSection & { readonly crews: readonly AssistantGroup[] })[] {
+  return ownerSections(crews, (crew) =>
+    crew.owner?.type === "org"
+      ? { id: crew.owner.id, kind: "org", name: crew.owner.name }
+      : { id: "personal", kind: "personal" },
+  ).map(({ rows, ...section }) => ({ ...section, crews: rows }));
+}
+
+/** A section heading that names what it lists: "Personal agents", "Acme agents". */
+export function agentSectionTitle(section: Pick<OwnerSection, "kind" | "name" | "label">): string {
+  if (section.kind === "shared") return section.label;
+  if (section.kind === "personal") return translateUi("Personal agents");
+  return section.name
+    ? translateUi("{{organization}} agents", { organization: section.name })
+    : translateUi("Organization agents");
+}
+
+/** "Personal crews", "Acme crews". */
+export function crewSectionTitle(section: Pick<OwnerSection, "kind" | "name">): string {
+  if (section.kind === "personal") return translateUi("Personal crews");
+  return section.name
+    ? translateUi("{{organization}} crews", { organization: section.name })
+    : translateUi("Organization crews");
 }
 
 const accessModeLabelKeys = {

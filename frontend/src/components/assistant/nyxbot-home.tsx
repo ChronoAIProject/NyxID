@@ -2,7 +2,7 @@ import { useUiTranslation } from "@/i18n/use-ui-translation";
 import { translateUi } from "@/i18n/use-ui-translation";
 import { Trans } from "react-i18next";
 import { appI18n } from "@/i18n/instance";
-import { agentOwnerSections } from "@/lib/assistant/nyxbot-labels";
+import { agentOwnerSections, agentSectionTitle, crewOwnerSections, crewSectionTitle } from "@/lib/assistant/nyxbot-labels";
 import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { ArrowRight, MessageSquare, Plus, Sparkle } from "lucide-react";
 import { AgentAvatar, AgentAvatarStack } from "@/components/assistant/nyxbot-agent-avatar";
@@ -24,6 +24,7 @@ import type { NextStep } from "@/schemas/assistant-onboarding";
 import type { TriggerResponse } from "@/schemas/triggers";
 import { AssistantButton } from "./ui/button";
 import { ASSISTANT_BOX, ASSISTANT_LIST, ASSISTANT_QUIET_BOX, ASSISTANT_ROW_PRESS } from "./ui/surfaces";
+import { HomeDither } from "./home-dither";
 import { NextStepCards } from "./onboarding/next-step-cards";
 
 const MEMORY_PREVIEW = 4;
@@ -436,7 +437,6 @@ function CrewCard({
           {/* The names shorten first; the time always stays in view. */}
           <span className="flex min-w-0 type-body text-muted-foreground">
             <span className="min-w-0 truncate">
-              {group.owner?.type === "org" ? translateUi("{{name}} · ", { name: group.owner.name }) : ""}
               {group.members.map((member) => agentTitle(member)).join(", ")}
             </span>
             {group.last_message_at ? (
@@ -686,9 +686,7 @@ export function NyxBotHome({
   }, [suggestionsHidden, suggestionsPending]);
   const firstName = userName?.trim().split(/\s+/)[0];
   const nyxbot = nyxBotOf(agents);
-  const roster = agents
-    .filter((agent) => agent.status !== "destroyed")
-    .sort((a, b) => Number(b.kind === "nyxbot") - Number(a.kind === "nyxbot"));
+  const roster = agents.filter((agent) => agent.status !== "destroyed");
   const decisions = awayItems(agents).filter((item): item is Extract<AwayItem, { kind: "request" }> => item.kind === "request");
   const showSuggestionSection = Boolean(nextSteps?.length && (suggestionsHidden ? onShowNextSteps : onStartNextStep));
   const suggestionsListId = "nyxbot-home-next-steps-list";
@@ -705,18 +703,20 @@ export function NyxBotHome({
         className="mx-auto w-full max-w-[var(--chat-content-width,758px)] pt-[34px] min-[1180px]:max-w-[calc(var(--chat-content-width,758px)+328px)]"
         style={{ paddingBottom: Math.max(bottomInset + 24, 96) }}
       >
-        <header className="mb-8">
-          <div className="mb-3 flex items-center gap-2.5 type-assistant-eyebrow text-faint after:h-px after:w-7 after:bg-line-strong">
+        <header className="relative isolate mb-8">
+          {/* The text blocks hug their text (w-fit), which tells the dither what space is free. */}
+          <HomeDither />
+          <div className="mb-3 flex w-fit items-center gap-2.5 type-assistant-eyebrow text-faint after:h-px after:w-7 after:bg-line-strong">
             <AgentAvatar agent={nyxbot ?? { id: "nyxbot", name: "NyxBot", kind: "nyxbot" }} size="sm" animated mood="idle" />
             <span>{date}</span>
           </div>
-          <h1 className="max-w-[20ch] type-assistant-greeting text-foreground">
+          <h1 className="w-fit max-w-[20ch] type-assistant-greeting text-foreground">
             {firstName
               ? translateUi("{{greeting}}, {{name}}. ", { greeting: translateUi(greetingFor(now)), name: firstName })
               : translateUi("{{greeting}}. ", { greeting: translateUi(greetingFor(now)) })}
             <Trans i18n={appI18n} ns="app" i18nKey="Here is what got <em>done</em>." components={{ em: <em /> }} />
           </h1>
-          <p className="mt-3 max-w-[58ch] type-assistant-intro text-muted-foreground">
+          <p className="mt-3 w-fit max-w-[58ch] type-assistant-intro text-muted-foreground">
             {translateUi("NyxBot is your personal agent. Ask it anything below, or check in on your team.")}
           </p>
         </header>
@@ -809,15 +809,15 @@ export function NyxBotHome({
             >
               {roster.length ? (
                 <div aria-label={translateUi("Agents")} className="flex flex-col gap-4">
-                  {agentOwnerSections(roster).map((section, index) => (
-                    <section key={section.id} aria-label={section.label}>
+                  {agentOwnerSections(roster).map((section) => (
+                    <section key={section.id} aria-label={agentSectionTitle(section)}>
                       <h3 className="mb-2 type-secondary-emphasis text-faint">{section.label}</h3>
                       <ul className="grid gap-3 sm:grid-cols-2">
                         {section.agents.map((agent) => (
                           <RosterCard key={agent.id} agent={agent} mood={activityMood(agent)} onChat={onChat} />
                         ))}
-                        {/* New agents are personal, so the card closes the first (personal) section. */}
-                        {index === 0 ? <CreateAgentCard onNewAgent={onNewAgent} /> : null}
+                        {/* New agents are personal, so the card closes the personal section. */}
+                        {section.kind === "personal" ? <CreateAgentCard onNewAgent={onNewAgent} /> : null}
                       </ul>
                     </section>
                   ))}
@@ -839,11 +839,18 @@ export function NyxBotHome({
               }
             >
               {groups.length ? (
-                <ul aria-label={translateUi("Crews")} className="flex flex-col gap-2">
-                  {groups.map((group) => (
-                    <CrewCard key={group.id} group={group} onOpen={() => onOpenGroup(group.id)} />
+                <div className="flex flex-col gap-4">
+                  {crewOwnerSections(groups).map((section) => (
+                    <section key={section.id} aria-label={crewSectionTitle(section)}>
+                      <h3 className="mb-2 type-secondary-emphasis text-faint">{section.label}</h3>
+                      <ul className="flex flex-col gap-2">
+                        {section.crews.map((group) => (
+                          <CrewCard key={group.id} group={group} onOpen={() => onOpenGroup(group.id)} />
+                        ))}
+                      </ul>
+                    </section>
                   ))}
-                </ul>
+                </div>
               ) : (
                 <Quiet>{translateUi("Put several agents in one chat. Mention one with @ to ask it directly; NyxBot answers the rest.")}</Quiet>
               )}

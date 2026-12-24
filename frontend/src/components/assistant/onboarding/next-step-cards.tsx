@@ -13,6 +13,7 @@ import { OnboardingIcon } from "./onboarding-icons";
 import { cn } from "@/lib/utils";
 import type { NextStep } from "@/schemas/assistant-onboarding";
 import { ASSISTANT_LIST } from "../ui/surfaces";
+import { ChipScroller } from "./chip-scroller";
 
 /**
  * Connection suggestions open hosted setup first; other next steps send
@@ -70,12 +71,11 @@ function Cards({steps, onStart, disabled, className, variant}:Props) {
   const displayed = connecting && !steps.some((step) => step.id === connecting.id)
     ? [connecting, ...steps] : steps;
   if (variant === "chips") {
-    // Home: one row of chips under the composer. The row scrolls sideways
-    // when the chips do not fit; Tab still reaches every chip.
+    // Home: one row of chips under the composer.
     const open = displayed.find((step) => step.id === connecting?.id);
     return (
       <div className={className}>
-        <ul aria-label={translateUi("Suggested next steps")} className="flex gap-2.5 overflow-x-auto px-0.5 py-1 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
+        <ChipScroller label={translateUi("Suggested next steps")}>
           {displayed.map((step) => (
             <li key={step.id} className="shrink-0">
               <button
@@ -96,7 +96,7 @@ function Cards({steps, onStart, disabled, className, variant}:Props) {
               </button>
             </li>
           ))}
-        </ul>
+        </ChipScroller>
         {open ? <NextStepConnect key={open.id} step={open} onStart={onStart} onClose={() => setConnecting(undefined)} /> : null}
       </div>
     );
