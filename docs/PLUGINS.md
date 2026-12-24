@@ -22,7 +22,7 @@ Each package's README, LICENSE and `assets/` stay hand-written.
 
 The Claude marketplace lists two plugins:
 - `nyxid` is the package submitted to the Claude directory. Its MCP server is registered as `plugin:nyxid:nyxid`.
-- `nyxid-cli` is the CLI skill bundle at the repository root, including the Aevatar family and the service skills.
+- `nyxid-cli` is the CLI skill bundle at the repository root, with the [four skills in the install manifest](../skills/INSTALL.md#skills-available).
 
 The Codex marketplace lists only `nyxid`.
 
