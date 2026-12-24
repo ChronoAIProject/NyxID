@@ -133,7 +133,11 @@ Workspaces configuration, the personal Workspaces and NyxAgent flags, and
 [serving readiness](../SECURITY_ROLLOUT_READINESS.md) for proposal writes.
 Deploy readers first. Disable writers and drain proposals before downgrading.
 The private [NyxBot tools](09-nyxbot-orchestrator.md#7-native-tools) can
-read inventory and stage a new workspace. Only a live first-party human
+read inventory and stage a new workspace. They work in a live turn that the
+owner started with their own message. With
+[execution permissions](../EXECUTION_PERMISSIONS.md) on, that includes a turn
+whose task is the owner's private message. A task from a channel, a group or
+an invocation is refused. Only a live first-party human
 session for the owner can confirm or approve. These decisions create no
 workspace, agent, grant, department, share or goal.
 

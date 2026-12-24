@@ -10,6 +10,7 @@ use crate::{
     errors::{AppError, AppResult},
     models::{
         assistant_conversation::{self, AssistantConversation, TurnOrigin},
+        execution_permission::{Audience, TaskAdmission, TaskRootKind},
         user,
     },
     services::{
@@ -60,7 +61,10 @@ fn source_filter(chat: &ChatAuthority) -> Document {
         "active_turn.turn_id":&chat.turn_id,"active_turn.origin":"user","active_turn.stop_requested":{"$ne":true},
         "active_turn.events.0":{"$exists":false},"active_turn.guild":null,"active_turn.trigger_run_id":null,
         "active_turn.channel_context":null,"active_turn.automation_work":null,"active_turn.invocation_id":null,
-        "active_turn.execution_task":null,"active_turn.report_to":null,"active_turn.platform_origin":null,
+        "active_turn.execution_task.channel_source":null,"active_turn.execution_task.cancelled":{"$ne":true},
+        "active_turn.execution_task.task.root_kind":{"$in":[null,"message"]},
+        "active_turn.execution_task.actor_user_id":{"$in":[null,&chat.user_id]},
+        "active_turn.execution_task.audience.kind":{"$in":[null,"private"]},"active_turn.report_to":null,"active_turn.platform_origin":null,
         "active_turn.channel_adapter_origin":null,"active_turn.asked_from":null,"active_turn.channel_guest":null,
         "$or":[{"active_turn.lease_expires_at":{"$gt":bson::DateTime::now()}},
                {"active_turn.lease_expires_at":null,"active_turn.started_at":{"$gt":bson::DateTime::from_chrono(Utc::now()-chrono::Duration::seconds(assistant_nyxagent::ACTIVE_TURN_TTL_SECS))}}]
@@ -69,6 +73,16 @@ fn source_filter(chat: &ChatAuthority) -> Document {
 
 fn owner_agent(chat: &ChatAuthority) -> Document {
     doc! {"_id":&chat.agent_id, "user_id":&chat.user_id, "kind":"nyxbot", "destroyed_at":null}
+}
+
+/// With execution permissions on, every message the owner writes starts its own task. Work that
+/// came from a channel, a group or an invocation has another root or audience.
+fn own_message(task: &TaskAdmission, owner: &str) -> bool {
+    task.channel_source.is_none()
+        && !task.cancelled
+        && task.task.root_kind == TaskRootKind::Message
+        && task.actor_user_id == owner
+        && matches!(&task.audience, Audience::Private { user_id } if user_id == owner)
 }
 
 async fn enabled(db: &Database, owner: &str) -> AppResult<bool> {
@@ -98,7 +112,10 @@ pub(crate) async fn visible(db: &Database, chat: &ChatAuthority) -> AppResult<bo
         || chat.invocation_controlled
         || chat.automation_work.is_some()
         || chat.execution_voice_task
-        || chat.execution_task.is_some()
+        || !chat
+            .execution_task
+            .as_ref()
+            .is_none_or(|t| own_message(t, &chat.user_id))
         || chat.report_to.is_some()
         || !enabled(db, &chat.user_id).await?
     {
@@ -191,6 +208,7 @@ impl Actor<'_> {
                     return Err(Error::Unavailable);
                 }
                 if !visible(&state.db, chat).await? {
+                    tracing::info!(conversation_id = %chat.conversation_id, "Workspace setup is not available in this turn");
                     return Err(Error::Refused);
                 }
                 chat.ensure_live_turn(&state.db, None, None, "workspace_setup")

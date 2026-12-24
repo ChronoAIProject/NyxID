@@ -407,6 +407,62 @@ async fn workspace_setup_is_private_live_owner_only_and_gated_at_dispatch() {
     );
 }
 
+/// Execution permissions give every message its own task, so the chat must be started as a real one.
+#[tokio::test]
+async fn workspace_setup_works_with_execution_permissions_on() {
+    let (mut f, _) = fixture().await;
+    f.finish_turn(&f.row).await;
+    flag(&f, flags::EXECUTION_PERMISSIONS_FLAG_KEY, true).await;
+    f.row = f
+        .begin_turn(TurnOrigin::User, "Please set up a workspace")
+        .await;
+    f.chat = fixtures::chat_for_row(&f.state, &f.owner, &f.row).await;
+    assert!(f.chat.execution_task.is_some());
+    let db = &f.state.db;
+    let tools = assistant_account_tools::virtual_service_for(db, &f.chat).await;
+    assert!(
+        TOOLS
+            .iter()
+            .all(|name| tools.endpoints.iter().any(|e| e.name == *name))
+    );
+    let (inventory, error) = tool(&f.state, &f.chat, "inspect_workspace_setup", &json!({}))
+        .await
+        .unwrap();
+    assert!(!error, "inspect failed: {}", inventory["error"]);
+    draft(&f).await;
+
+    let own = f.chat.execution_task.clone().unwrap();
+    let mut invocation = own.clone();
+    invocation.task.root_kind = TaskRootKind::Invocation;
+    let mut other_person = own.clone();
+    other_person.actor_user_id = "someone-else".into();
+    let mut group = own.clone();
+    group.audience = Audience::Group {
+        group_id: "group".into(),
+        revision: 1,
+    };
+    let mut cancelled = own.clone();
+    cancelled.cancelled = true;
+    let rows = db.collection::<Document>(assistant_conversation::COLLECTION_NAME);
+    for task in [invocation, other_person, group, cancelled] {
+        // The call's own copy and the stored turn are each enough to refuse.
+        f.chat.execution_task = Some(task.clone());
+        assert!(!visible(db, &f.chat).await.unwrap(), "{task:?}");
+        f.chat.execution_task = Some(own.clone());
+        rows.update_one(
+            doc! {"_id":&f.row.id},
+            doc! {"$set":{"active_turn.execution_task":bson::to_bson(&task).unwrap()}},
+        )
+        .await
+        .unwrap();
+        assert!(!visible(db, &f.chat).await.unwrap(), "stored {task:?}");
+        rows.replace_one(doc! {"_id":&f.row.id}, bson::to_document(&f.row).unwrap())
+            .await
+            .unwrap();
+    }
+    assert!(visible(db, &f.chat).await.unwrap());
+}
+
 #[tokio::test]
 async fn workspace_setup_resolves_resources_and_rejects_drift_or_revocation() {
     let (f, person) = fixture().await;
