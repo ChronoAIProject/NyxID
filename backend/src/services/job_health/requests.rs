@@ -220,7 +220,7 @@ const FAMILIES: [Family; 10] = [
         "response_header_microseconds_total",
         "counter",
         "Cumulative microseconds from admission to response headers.",
-        |c| &c.headers.micros,
+        |c| &c.headers.sum,
     ),
 ];
 

@@ -835,6 +835,12 @@ const ALLOWED_FORWARD_HEADERS: &[&str] = &[
     // Write preconditions must survive both direct and node-routed HTTP.
     "if-match",
     "if-unmodified-since",
+    // A caller that holds a lease on a piece of work names the actor, the run
+    // and the lease's fence. Without them it can claim work through the proxy
+    // and not finish it. The downstream service checks all three.
+    "acting-as",
+    "acting-run",
+    "fencing-token",
     // OpenRouter app-attribution headers. `HTTP-Referer` is OpenRouter's
     // nonstandard spelling (the standard `Referer` a browser auto-sends
     // stays blocked); `X-Title` is the legacy attribution name. A caller
@@ -7261,6 +7267,13 @@ mod tests {
                 is_allowed_forward_header(header),
                 "PostgREST request header must be forwarded: {header}"
             );
+        }
+    }
+
+    #[test]
+    fn forward_allowlist_accepts_work_lease_headers() {
+        for header in ["acting-as", "acting-run", "fencing-token"] {
+            assert!(is_allowed_forward_header(header), "{header}");
         }
     }
 

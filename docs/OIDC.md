@@ -498,6 +498,9 @@ The JWKS should be cached by relying parties and refreshed periodically
 
 ## Token Introspection
 
+Rust servers can use the [Rust client](RUST_CLIENT.md) for sign-in, signatures, introspection and
+membership checks.
+
 RFC 7662 token introspection allows resource servers to validate tokens
 server-side.
 

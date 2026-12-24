@@ -494,6 +494,66 @@ sum(rate(nyxid_assistant_phase_seconds_bucket{phase="first_text",le="3"}[5m]))
   / sum(rate(nyxid_assistant_phase_seconds_count{phase="first_text"}[5m]))
 ```
 
+**MongoDB client activity.** These measurements cover the backend's main
+MongoDB client, including workers and startup. Use the collector's Pod and
+environment labels. Application labels never include hosts, database names,
+filters, replies, errors, IDs or credentials.
+
+| Family | Type | Meaning |
+| --- | --- | --- |
+| `nyxid_mongodb_command_duration_seconds{collection,command,outcome}` | Histogram | Driver send-to-reply time per completed attempt. Retries count separately. Network time is included. Server selection and connection checkout are separate. |
+| `nyxid_mongodb_commands_total{collection,command,outcome}` | Counter | Same count as the corresponding command histogram. |
+| `nyxid_mongodb_connection_checkout_duration_seconds{outcome}` | Histogram | Time to acquire a connection or fail, including opening a new connection. |
+| `nyxid_mongodb_connection_checkout_failures_total` | Counter | Failed checkouts. |
+| `nyxid_mongodb_connections_in_use` | Gauge | Checked-out connections summed across monitored pools. |
+| `nyxid_assistant_phase_mongodb_commands{phase}` | Histogram | Completed command attempts per observed phase. |
+| `nyxid_assistant_phase_mongodb_duration_seconds{phase}` | Histogram | Sum of those attempts' durations per observed phase. |
+
+`outcome` is driver command or checkout `success` or `error`. A successful
+command can still contain a write error. Command series appear on first use.
+The [fixed lists](../backend/src/services/job_health/mongo.rs) allow 20 collection
+and 11 command labels including `other`. Unknown or missing values map to
+`other`, including commands without a namespace. Separate `getMore` when
+investigating latency because change streams can wait for new data.
+There are at most 440 command combinations (17 samples each) and 274 fixed
+samples. Time buckets in milliseconds are 1, 2, 5, 10, 15, 25, 50, 100, 200,
+500, 1000, 2500 and 5000, exported in seconds. Command count buckets are 0,
+1, 2, 4, 8, 16, 32, 64, 128, 256 and 512. All include `+Inf`.
+
+Phase samples use the turn, engine and successful direct model milestones
+above. The eight labels are `turn_admission`, `engine_prepare`,
+`model_admission`, `connection_resolution`, `assistant_check`,
+`billing_admission`, `funding_transaction` and `assistant_revalidation`.
+Connection resolution covers the proxy's recorded resolution intervals.
+An observed phase with no commands contributes zero. Skipped phases and
+attempts that fail before their milestone contribute no phase sample.
+Model admission excludes authentication and freezes at the forwarding marker.
+It includes its subphases, and billing includes funding. Repeated intervals
+of the same phase accumulate into one observation per qualifying request.
+
+Attribution counts driver completions in the scoped task, including failed
+commands and futures polled together. Independently spawned work contributes
+only to client metrics unless it enters its own phase scope. Concurrent
+commands can overlap, so cumulative time can exceed wall time. Compare with
+`nyxid_assistant_phase_seconds` separately. Do not sum parent and child
+phases or infer server execution plans from these client measurements.
+
+Compare p95 milliseconds for successful reads across Pods, then check mean
+commands per observed phase. Select one environment in both queries.
+
+```promql
+1000 * histogram_quantile(0.95,
+  sum by (pod, collection, command, le) (
+    rate(nyxid_mongodb_command_duration_seconds_bucket{command=~"find|aggregate",outcome="success"}[5m])
+  )
+)
+```
+
+```promql
+sum by (pod, phase) (rate(nyxid_assistant_phase_mongodb_commands_sum[5m]))
+  / sum by (pod, phase) (rate(nyxid_assistant_phase_mongodb_commands_count[5m]))
+```
+
 The listener exposes ten scalar HTTP metrics and one classic histogram for
 requests admitted to the public and API routers. Each observed `{route,service}`
 pair produces all ten scalar samples and 17 histogram samples, even before

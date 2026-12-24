@@ -2238,7 +2238,7 @@ pub(crate) async fn execute_owner_turn(
         .await
         .map_err(|_| TurnError::internal("assistant_unavailable", "prepare"))?;
     let mut tool_images = images::ToolImages::default();
-    let outcome = Box::pin(execute_turn_inner(
+    let outcome = super::job_health::mongo::scope(Box::pin(execute_turn_inner(
         state,
         egress,
         authority,
@@ -2253,7 +2253,7 @@ pub(crate) async fn execute_owner_turn(
         &mut tool_images,
         request_key_base,
         continuation.as_deref(),
-    ))
+    )))
     .await;
     if outcome_failure(&outcome)
         .is_some_and(|error| error.disposition != engine::TurnFailureDisposition::Ordinary)
@@ -2781,6 +2781,9 @@ async fn execute_turn_inner(
         Utc::now(),
     ));
     let mut guidance = guidance.to_owned();
+    if Box::pin(super::assistant_workspaces::setup::guidance(state, row)).await {
+        guidance.push_str(super::assistant_workspaces::setup::GUIDANCE);
+    }
     if !row.is_subagent()
         && !row.guest_turn
         && !row.guest_model_setup
@@ -3625,6 +3628,12 @@ async fn execute_turn_inner(
         }
         if let Some(start) = preparing.take() {
             state.jobs.assistant.engine_prepare.observe(start.elapsed());
+            state
+                .jobs
+                .mongodb
+                .phases
+                .engine_prepare
+                .observe(super::job_health::mongo::Usage::current());
         }
         let dispatched = tokio::time::Instant::now();
         let dispatched_at = Utc::now();

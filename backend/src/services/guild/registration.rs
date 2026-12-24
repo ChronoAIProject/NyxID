@@ -206,7 +206,7 @@ pub(super) async fn eligible_names(
 #[cfg(test)]
 tokio::task_local!(pub(super) static TEST_READY: ());
 
-pub(super) async fn enabled(db: &Database, owner: &str) -> AppResult<bool> {
+pub(crate) async fn enabled(db: &Database, owner: &str) -> AppResult<bool> {
     let features = flags::personal_feature_snapshot(db, owner).await?;
     if ![
         flags::NYXAGENT_ENGINE_FLAG_KEY,

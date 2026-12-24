@@ -19,9 +19,13 @@ export const directory = z.object({
   can_create_for: z.array(z.object({ id: z.string(), name: z.string() })),
   organizations: z.record(z.string(), z.string()),
 });
+export const counter = z.string().regex(/^(0|[1-9]\d{0,19})$/);
+const limits = z.object({ period: counter.nullish(), goal: counter.nullish() }).optional();
 export const workspace = z.object({
+  limits,
   nyxid_runtime: id("rtm").nullish(), spend_unit: z.string().nullish(),
   id: workspaceId, name: z.string(), owner: actor, state: z.string(), revision: z.number().int().positive(), organization_access: access.nullish(),
+  created_at: z.iso.datetime({ offset: true }).nullish(),
 });
 export const agent = z.object({
   id: id("agt"), name: z.string(), runtime_id: id("rtm"), owner: actor,
@@ -35,6 +39,7 @@ const party = z.discriminatedUnion("type", [
   z.object({ type: z.literal("agent"), id: id("agt") }),
 ]);
 export const department = z.object({
+  limits,
   id: id("dep"), name: z.string(), description: z.string(), revision: z.number().int().positive(),
   leader: party, members: z.array(party), routing: z.enum(["leader", "open", "unknown"]),
   state: z.string(),
@@ -51,6 +56,7 @@ export const connection = z.object({ runtime_id: id("rtm"), delivery_state: z.st
 const result = z.object({ summary: z.string() }).nullish();
 const failure = z.object({ message: z.string() }).nullish();
 export const workItem = z.object({
+  limits,
   id: itemId, key: z.string(), title: z.string(), goal: z.string(), status: z.string(),
   assignee: actor.nullish(), result, failure,
   originator: memberId.optional(), leader: actor.nullish(),

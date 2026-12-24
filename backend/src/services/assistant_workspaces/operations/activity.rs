@@ -1,0 +1,399 @@
+//! History and cost projections. Keep event payloads and hidden amounts upstream.
+use guild_client::contract::{
+    ask::StopReason,
+    common::{Assignee, Party, Sequence},
+    event::{ActorType, Event, EventBody, EventSlice},
+    ids::{AgentId, DepartmentId, MemberId, WorkItemId, WorkspaceId},
+    lifecycle::{Cause, Status},
+    operation::{EventOrder, EventQuery},
+    org::{PeriodUse, PeriodUseQuery},
+    usage::{MOST_USAGE_DAYS, UsageBy, UsageQuery, UsageReport},
+};
+use serde::{Deserialize, Serialize, Serializer};
+use serde_json::{Value, json};
+
+use super::{AppState, Error, PAGE_SIZE, Person, Read, Result, View, call, map::check_page, parse};
+
+// Do not round a large integer to the nearest JavaScript number.
+fn decimal<S: Serializer>(n: &Option<u64>, s: S) -> std::result::Result<S::Ok, S::Error> {
+    n.map(|n| n.to_string()).serialize(s)
+}
+
+#[derive(Deserialize, Serialize)]
+pub(super) struct Ceilings {
+    #[serde(
+        default,
+        rename(deserialize = "max_spend_micros_per_period"),
+        serialize_with = "decimal"
+    )]
+    period: Option<u64>,
+    #[serde(
+        default,
+        rename(deserialize = "max_spend_micros_per_root"),
+        serialize_with = "decimal"
+    )]
+    goal: Option<u64>,
+}
+
+#[derive(Clone, Copy, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum Kind {
+    Created,
+    Assigned,
+    Started,
+    Asked,
+    Answered,
+    HandedOff,
+    Waiting,
+    Finished,
+    Failed,
+    Limit,
+    Access,
+}
+
+pub(super) async fn read(state: &AppState, person: Person, q: Read) -> Result<Value> {
+    let ws = q.workspace.ok_or(Error::Invalid)?;
+    let dates = (q.by, q.from, q.to);
+    let history = q.agent.is_some() || q.root.is_some() || q.kind.is_some();
+    if q.item.is_some() {
+        return Err(Error::Invalid);
+    }
+    match q.view {
+        View::Activity if dates == (None, None, None) && q.department.is_none() => {
+            let before = q
+                .cursor
+                .map(Sequence::try_from)
+                .transpose()
+                .map_err(|_| Error::Invalid)?;
+            // Only narrow by type if there is exactly one source. For example
+            // assignment can be an edit or a move, both shared with other kinds.
+            let kind = match q.kind {
+                Some(Kind::Asked) => Some("ask.created".into()),
+                Some(Kind::Answered) => Some("ask.answered".into()),
+                Some(
+                    Kind::Started | Kind::HandedOff | Kind::Waiting | Kind::Finished | Kind::Failed,
+                ) => Some("work_item.moved".into()),
+                _ => None,
+            };
+            let query = EventQuery {
+                order: Some(EventOrder::Newest),
+                before,
+                root_id: q.root,
+                agent_id: q.agent,
+                kind,
+                limit: Some(PAGE_SIZE as u32),
+                ..Default::default()
+            };
+            let mut request = call(state, "listEvents", Some(&ws), None)?;
+            request.request = request.request.query(&query);
+            events(&ws, before, q.kind, &request.send(state, person).await?)
+        }
+        View::Usage if !history && q.department.is_none() => {
+            let (Some(by), Some(from), Some(to)) = dates else {
+                return Err(Error::Invalid);
+            };
+            let days = from.0.duration_until(to.0).as_hours() / 24 + 1;
+            if !(1..=MOST_USAGE_DAYS).contains(&days) {
+                return Err(Error::Invalid);
+            }
+            let query = UsageQuery {
+                by,
+                from,
+                to,
+                id: None,
+                limit: Some(PAGE_SIZE as u32),
+                cursor: q.cursor,
+            };
+            let mut request = call(state, "getUsage", Some(&ws), None)?;
+            request.request = request.request.query(&query);
+            usage(&ws, &query, &request.send(state, person).await?)
+        }
+        View::PeriodUse if !history && dates == (None, None, None) && q.cursor.is_none() => {
+            let query = PeriodUseQuery {
+                department_id: q.department,
+            };
+            let mut request = call(state, "getPeriodUse", Some(&ws), None)?;
+            request.request = request.request.query(&query);
+            period(
+                query.department_id.as_ref(),
+                &request.send(state, person).await?,
+            )
+        }
+        _ => Err(Error::Invalid),
+    }
+}
+
+fn usage(ws: &WorkspaceId, query: &UsageQuery, bytes: &[u8]) -> Result<Value> {
+    let page: UsageReport = parse(bytes)?;
+    check_page(
+        page.items.len(),
+        page.next_cursor.as_deref(),
+        query.cursor.as_deref(),
+    )?;
+    let mut rows = Vec::new();
+    for row in page.items {
+        let valid = match query.by {
+            UsageBy::Workspace => row.id == ws.as_str() && rows.is_empty(),
+            UsageBy::Department => DepartmentId::try_from(row.id.clone()).is_ok(),
+            UsageBy::Root => WorkItemId::try_from(row.id.clone()).is_ok(),
+            UsageBy::Agent => AgentId::try_from(row.id.clone()).is_ok(),
+        };
+        if !valid {
+            return Err(Error::Unavailable);
+        }
+        rows.push(json!({
+            "id":row.id, "key":row.key, "name":row.name,
+            "spend_micros":row.spend_micros.map(|v|v.to_string()),
+            "runs":row.runs.to_string(), "runs_of_unknown_cost":row.runs_of_unknown_cost.to_string(),
+        }));
+    }
+    Ok(json!({"items":rows,"counted_since":page.counted_since,"next_cursor":page.next_cursor}))
+}
+
+fn period(department: Option<&DepartmentId>, bytes: &[u8]) -> Result<Value> {
+    let page: PeriodUse = parse(bytes)?;
+    // At most one run and one spend meter per scope.
+    if page.limits.len() > 6 {
+        return Err(Error::Unavailable);
+    }
+    let mut rows = Vec::new();
+    for meter in page.limits {
+        if meter.period_seconds == 0
+            || (meter.department_id.is_some() && meter.department_id.as_ref() != department)
+        {
+            return Err(Error::Unavailable);
+        }
+        let daily = matches!(
+            meter.reason,
+            StopReason::SpendPerDay | StopReason::RunsPerDay
+        );
+        let metric = match meter.reason {
+            StopReason::SpendPerPeriod | StopReason::SpendPerDay => "spend",
+            StopReason::RunsPerPeriod | StopReason::RunsPerDay => "runs",
+            _ => return Err(Error::Unavailable),
+        };
+        rows.push(json!({
+            "department":meter.department_id, "daily":daily, "metric":metric, "seconds":meter.period_seconds,
+            "limit":meter.limit.to_string(), "used":meter.used.map(|u|u.to_string()),
+            "left":meter.used.map(|u|meter.limit.saturating_sub(u).to_string()),
+            "used_up":meter.used_up,"next_room_at":meter.next_room_at,"resets_at":meter.resets_at,
+        }));
+    }
+    Ok(json!({"limits":rows,"used_up":page.used_up,"resets_at":page.resets_at}))
+}
+
+// An agent or member can be named from the board. A runtime ID, external
+// reference or trigger is never a person.
+fn actor(event: &Event) -> Option<Party> {
+    // Worker calls can name the product as the actor. The run or ask
+    // identifies who actually did this work.
+    match &event.body {
+        EventBody::WorkItemMoved(e)
+            if matches!(
+                e.cause,
+                Cause::Claim
+                    | Cause::Submit
+                    | Cause::SubmitForReview
+                    | Cause::HandOff
+                    | Cause::PermanentFailure
+                    | Cause::RetryableFailure
+                    | Cause::Pause
+            ) && let Some(run) = &e.run =>
+        {
+            return Some(run.holder.clone());
+        }
+        EventBody::AskAnswered(e) if e.answered_by.is_some() => return e.answered_by.clone(),
+        EventBody::AskCreated(e) => match &e.from {
+            super::Actor::Agent(id) => return Some(Party::Agent(id.clone())),
+            super::Actor::Member(id) => return Some(Party::Member(id.clone())),
+            _ => {}
+        },
+        _ => {}
+    }
+    let id = event.actorid.clone()?;
+    match event.actortype {
+        ActorType::Member => Some(Party::Member(MemberId::try_from(id).ok()?)),
+        ActorType::Agent => Some(Party::Agent(AgentId::try_from(id).ok()?)),
+        _ => None,
+    }
+}
+
+fn describe(body: &EventBody) -> Option<(Kind, Option<&WorkItemId>, Option<Assignee>)> {
+    use EventBody as B;
+    let row = match body {
+        B::WorkItemCreated(e) => (
+            Kind::Created,
+            Some(&e.work_item.id),
+            e.work_item.assignee.clone(),
+        ),
+        B::WorkItemUpdated(e) if e.fields.iter().any(|s| s == "assignee") => (
+            Kind::Assigned,
+            Some(&e.work_item.id),
+            e.work_item.assignee.clone(),
+        ),
+        B::WorkItemMoved(e) => {
+            let kind = match e.cause {
+                Cause::Claim => Kind::Started,
+                Cause::HandOff => Kind::HandedOff,
+                Cause::Reassign => Kind::Assigned,
+                Cause::LimitReached => Kind::Limit,
+                Cause::PermanentFailure | Cause::RetryableFailure => Kind::Failed,
+                _ => match e.work_item.status {
+                    Status::Waiting | Status::InReview => Kind::Waiting,
+                    Status::Completed => Kind::Finished,
+                    Status::Failed => Kind::Failed,
+                    _ => return None,
+                },
+            };
+            let target = if matches!(kind, Kind::Assigned | Kind::HandedOff) {
+                e.work_item.assignee.clone()
+            } else {
+                None
+            };
+            (kind, Some(&e.work_item.id), target)
+        }
+        B::AskCreated(e) => (
+            Kind::Asked,
+            e.work_item_id.as_ref(),
+            Some(match &e.to {
+                Party::Member(id) => Assignee::Member(id.clone()),
+                Party::Agent(id) => Assignee::Agent(id.clone()),
+            }),
+        ),
+        B::AskAnswered(e) => (Kind::Answered, e.work_item_id.as_ref(), None),
+        B::LimitReached(e) => (
+            Kind::Limit,
+            e.root_id.as_ref(),
+            e.department_id.clone().map(Assignee::Department),
+        ),
+        B::MemberUpdated(e) => (
+            Kind::Access,
+            None,
+            Some(Assignee::Member(e.change.id.clone())),
+        ),
+        B::AgentUpdated(e) if e.change.fields.iter().any(|s| s == "access") => (
+            Kind::Access,
+            None,
+            Some(Assignee::Agent(e.change.id.clone())),
+        ),
+        B::WorkspaceUpdated(e) if e.change.fields.iter().any(|s| s == "organization_access") => {
+            (Kind::Access, None, None)
+        }
+        B::ConnectionUpdated(_) => (Kind::Access, None, None),
+        B::WorkspaceCreated(_) => (Kind::Created, None, None),
+        B::DepartmentCreated(e) => (
+            Kind::Created,
+            None,
+            Some(Assignee::Department(e.change.id.clone())),
+        ),
+        _ => return None,
+    };
+    Some(row)
+}
+
+fn events(
+    ws: &WorkspaceId,
+    before: Option<Sequence>,
+    filter: Option<Kind>,
+    bytes: &[u8],
+) -> Result<Value> {
+    // EventSlice separates unknown events. Count them against the bound,
+    // and advance through the scanned range even if none can be displayed.
+    let page: EventSlice = parse(bytes)?;
+    if page.items.len() + page.unknown.len() > PAGE_SIZE
+        || page.work_items.len() > PAGE_SIZE
+        || (page.more && (page.through.get() == 0 || before.is_some_and(|at| page.through >= at)))
+    {
+        return Err(Error::Unavailable);
+    }
+    let mut rows = Vec::new();
+    let mut previous = before;
+    for event in &page.items {
+        if &event.workspaceid != ws
+            || previous.is_some_and(|at| event.sequence >= at)
+            || event.sequence < page.through
+        {
+            return Err(Error::Unavailable);
+        }
+        previous = Some(event.sequence);
+        let Some((kind, id, target)) = describe(&event.body) else {
+            continue;
+        };
+        if filter.is_some_and(|wanted| kind != wanted) {
+            continue;
+        }
+        let item = id.and_then(|id| page.work_items.iter().find(|w| &w.id == id));
+        if id.is_some() && item.is_none() {
+            continue;
+        }
+        rows.push(
+            json!({"position":event.sequence,"time":event.time,"kind":kind,
+            "actor":actor(event),"target":target,"item":item}),
+        );
+    }
+    Ok(json!({"items":rows,"next_cursor":page.more.then_some(page.through)}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::services::assistant_workspaces::tests::WS;
+
+    #[test]
+    fn translates_status_changes_and_rejects_wrong_workspaces_and_repeated_positions() {
+        let ws = WorkspaceId::try_from(WS.to_owned()).unwrap();
+        let id = "wrk_00000000000000000000000000";
+        let member = "mem_00000000000000000000000000";
+        let agent = "agt_00000000000000000000000000";
+        let event = |cause: &str, status: &str| {
+            json!({
+                "id":"evt_00000000000000000000000000", "type":"work_item.moved",
+                "specversion":"1.0","source":"","subject":id,"time":"2026-12-24T01:00:00Z",
+                "datacontenttype":"application/json","dataschema":"","workspaceid":WS,
+                "sequence":"0000000000000000002","actortype":"runtime",
+                "data":{"work_item":{"id":id,"key":"A-1","status":status,"root_id":id,"revision":1,
+                        "originator":member,"priority":"normal","assignee":{"type":"agent","id":agent}},
+                    "from":"working","cause":cause,"run":{"id":"run_00000000000000000000000000",
+                      "holder":{"type":"agent","id":agent},"fence":2,"state":"submitted",
+                      "usage":{"input_tokens":1,"output_tokens":2,"spend_micros":3}}}
+            })
+        };
+        let slice = |items: Vec<Value>| {
+            serde_json::to_vec(&json!({
+                "items":items,"through":"0000000000000000002","more":true,
+                "work_items":[{"id":id,"root_id":id,"key":"A-1","title":"Plan"}]
+            }))
+            .unwrap()
+        };
+        for (cause, status, category) in [
+            ("claim", "working", "started"),
+            ("reassign", "queued", "assigned"),
+            ("hand_off", "queued", "handed_off"),
+            ("pause", "waiting", "waiting"),
+            ("submit", "completed", "finished"),
+            ("permanent_failure", "failed", "failed"),
+            ("limit_reached", "waiting", "limit"),
+        ] {
+            let result = events(&ws, None, None, &slice(vec![event(cause, status)])).unwrap();
+            assert_eq!(result["items"][0]["kind"], category);
+            if cause == "claim" {
+                assert_eq!(result["items"][0]["actor"]["id"], agent);
+            }
+            assert!(!result.to_string().contains("spend"));
+        }
+        let mut row = event("claim", "working");
+        assert_eq!(
+            events(&ws, Sequence::new(2), None, &slice(vec![row.clone()])),
+            Err(Error::Unavailable)
+        );
+        assert_eq!(
+            events(&ws, None, None, &slice(vec![row.clone(); 31])),
+            Err(Error::Unavailable)
+        );
+        row["workspaceid"] = json!("wsp_00000000000000000000000001");
+        assert_eq!(
+            events(&ws, None, None, &slice(vec![row])),
+            Err(Error::Unavailable)
+        );
+    }
+}

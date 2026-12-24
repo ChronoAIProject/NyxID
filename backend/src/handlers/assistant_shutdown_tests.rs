@@ -321,18 +321,19 @@ async fn actual_server_process(scenario: ProcessDrain) {
         );
         assert_eq!(response.headers()["cache-control"], "no-store");
         let text = response.text().await.unwrap();
-        // Count the original job-health samples exactly. HTTP series grow with
-        // served routes, allocator metrics vary by platform, and the product
-        // and analytics families are checked separately below.
+        // Count the original job-health samples exactly. HTTP and MongoDB command
+        // series grow with use, allocator metrics vary by platform, and the
+        // product and analytics families are checked separately below.
         assert_eq!(
             text.lines()
-                .filter(|line| !line.starts_with("nyxid_allocator_"))
+                .filter(|line| !line.starts_with("nyxid_allocator_")
+                    && !line.starts_with("nyxid_mongodb_command"))
                 .filter(|line| !line.starts_with('#') && !line.starts_with("nyxid_http_"))
                 .filter(|line| {
                     !line.starts_with("nyxid_product_") && !line.starts_with("nyxid_analytics_")
                 })
                 .count(),
-            58 + 20 * 20
+            58 + 20 * 20 + 2 * 16 + 2 + 8 * (14 + 16)
         );
         for family in [
             "requests_in_flight",

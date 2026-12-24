@@ -3,7 +3,8 @@
 A workspace assigns work and delivers events between agents. NyxID owns personal
 consent, chat authority, billing and delivery back to the person. This version
 receives signed events, recognizes stored markers and supports personal
-registration and lease-bound workers behind the readiness gate. Tools remain unavailable.
+registration and lease-bound workers behind the readiness gate. Private setup
+tools are separate from the tools available during a workspace assignment.
 
 ## Availability
 
@@ -13,6 +14,15 @@ a tie between organizations. [Configuration](../ENV.md#workspaces), flag, readin
 and consent are independent requirements. Ordinary turns use the existing
 personal feature snapshot. Reading a conversation without workspace markers adds
 no database commands.
+
+Every other workspace flag takes its default from `assistant:guild`, person by
+person. Whoever has that flag also has the workspace page and setup in chat,
+and gets later parts without another switch. A global, organization or personal
+override of one of these flags wins over that default, so a global off still
+turns one part off for everyone without an override of their own. Add a new
+workspace flag to `FOLLOWED_FLAGS` in `feature_flag_service.rs`. A test
+enforces this. A followed flag never replaces the readiness or configuration
+that a part needs.
 
 [Readiness](../SECURITY_ROLLOUT_READINESS.md) advertises `assistant:guild-v1`
 for personal registration and doing assigned work, including receiving input
@@ -36,11 +46,14 @@ runs and receipts, retire dedicated threads and revoke their keys.
 
 ## Assistant Workspaces
 
-The personal flag `assistant:workspaces` defaults off and follows the usual
-personal overrides. [Configuration](../ENV.md#workspaces) and a live first-party
-human session are required. Only the open page requests data. For the directory
-alone the configured service account calls `findWorkspaces` with the session
-subject and active organization IDs read from the primary, up to 100 per call.
+The personal flag `assistant:workspaces` follows
+[`assistant:guild`](#availability) and the usual personal overrides. [Configuration](../ENV.md#workspaces) and a live first-party
+human session are required for the page. For the directory alone the
+configured service account calls `findWorkspaces` with the session subject
+and active organization IDs read from the primary, up to 100 per call.
+[Private setup](#workspace-setup-in-chat) may also check eligible destinations
+through this call using the authenticated chat owner. No person token is
+issued to the chat.
 The receiver verifies each candidate and returns accessible workspaces,
 effective roles, entry state and organizations eligible for creation. NyxID
 supplies organization names. No browser input selects the subject or candidates.
@@ -73,6 +86,35 @@ Reads start with the board snapshot position. The browser reconnects after
 503 or disconnection and resumes after the last sequence. A jump,
 undecodable frame or expired cursor triggers a fresh read.
 The page receives no upstream event bodies and does no periodic list reads.
+
+### Activity and costs
+
+The person token and the same bounded reader serve three independent views.
+Each page makes one request. There is no privileged retry.
+
+- `activity` calls `listEvents` newest first. Optional `agent` and `root`
+  filter at the receiver. `kind` selects a human activity category. A
+  category can cover several event types or transitions. Filtering a page
+  can leave it empty. Unknown events are skipped. Only named, visible work
+  in the same answer supplies item links. Neither event bodies nor their
+  usage, references or traces reach the page. The continuation is the
+  last scanned position, passed as `before` on the next request.
+- `usage` calls `getUsage` with `by` (workspace, root, department or agent)
+  and inclusive UTC dates `from` and `to` spanning at most 92 days. Each
+  breakdown is independent. A missing amount is private. Runs of unknown
+  cost qualify the reported spend, and so does a start of counting that is
+  later than both the first date and the workspace's creation.
+- `period_use` calls `getPeriodUse` for the workspace and deployment,
+  optionally including one `department`. Current rolling run and spend
+  meters include their duration, ceiling, visible use and remaining room,
+  next release and reset times when known. The combined reset covers all
+  exhausted limits. Owners and admins see rolling spend. Other people
+  can still see eligible dated amounts under the receiver's visibility rules.
+
+Amounts and counters use decimal integer strings. Spend is in millionths
+of the workspace unit. The workspace, department and work reads also expose
+configured spend ceilings. They do not establish the effective balance
+of a goal. No reported total is reconstructed from other rows.
 
 ### Map reads
 
@@ -121,6 +163,62 @@ returns 412. Each write uses the person's credential and one idempotency key.
 Creation, assignment and decision reassignment accept an agent or department
 ID in `assignee`. The receiver associates work with the selected department.
 A routing answer names an individual agent. No assignment accepts a person ID.
+
+### Workspace setup in chat
+
+The personal flag `assistant:workspace-setup` follows
+[`assistant:guild`](#availability). It requires
+Workspaces configuration, the personal Workspaces and NyxAgent flags, and
+[serving readiness](../SECURITY_ROLLOUT_READINESS.md) for proposal writes.
+Deploy readers first. Disable writers and drain proposals before downgrading.
+The private [NyxBot tools](09-nyxbot-orchestrator.md#7-native-tools) can
+read inventory and stage a new workspace. They work in a live turn that the
+owner started with their own message. With
+[execution permissions](../EXECUTION_PERMISSIONS.md) on, that includes a turn
+whose task is the owner's private message. A task from a channel, a group or
+an invocation is refused. Only a live first-party human
+session for the owner can confirm or approve. These decisions create no
+workspace, agent, grant, department, share or goal.
+
+The [proposal routes](../API.md#workspace-setup-proposals) use a closed plan.
+The team contains 1–32 personal agents. The coordinator sits above up to
+12 departments. A lead belongs automatically and may join another department.
+Each agent except the coordinator can appear once in each department.
+Reject cycles between leads. People are outside the hierarchy. The owner
+can originate goals and direct their agents. The card lists coordinator and lead refs that can assign each agent. The agent
+owner pays and assigners receive no grants. Organization destinations come
+only from the same directory decision as the workspace page. An organization
+destination does not authorize sharing someone else's agent.
+
+Resolve IDs against live personal authority. A key identifies a connected
+agent but proves no worker. Show **Cannot take work yet** with a reason for
+such an agent, a CMA agent without assignment support, or any blocked worker.
+Keep existing modes unless the person edits them. New specialists default
+explicitly to Auto even when NyxBot uses Full access. Only the person may
+select Full access. Explain before saving that incoming work proceeds without
+ordinary confirmations, subject to mandatory checks. Auto and Ask every time
+keep their ordinary chat meanings. Auto adds no extra confirmation for
+incoming work. Show only enforced limits.
+
+Each proposal has a current pointer and immutable encrypted versions in
+`workspace_proposals`. Bind owner, source conversation and turn, expiry,
+version, destination, plan, server-resolved access and source revisions to
+the digest. Both editors compare the same current version and digest.
+Revisions clear every confirmation. A chat admits at most eight open
+unexpired drafts and a proposal has at most 32 versions. Recheck authority
+on review and decision. Return the stored review with live machine status
+and mark the affected agent refs when identity, requested access, effective
+model or mode, assigners, payer, audience or readiness changes, or existing
+access grows. Status, bookkeeping timestamps and narrower existing access
+do not invalidate a decision. A draft without per-resource fingerprints
+requires a fresh review. Stale and approved versions remain readable.
+Only a current review can be confirmed or approved.
+Require each ready agent's access confirmation and
+explicit coordinator confirmation. Approval closes editing. No message or
+model tool can decide or apply. The decision, erasure fence and metadata-only
+audit commit together. All versions expire seven days after the first draft.
+The owner export includes version and decision metadata. Erasure removes
+the entire record set.
 
 ### Planning and invitations
 
@@ -197,6 +295,14 @@ ordinary overflow cannot evict them. A return uses a dedicated `Event`
 admission. Only the W19 events below permit a continuation.
 
 ## Personal sharing and consent
+
+The [sharing address](../API.md#open-the-sharing-choice-from-another-product)
+conveys no authority. The return check requires a live first-party person
+but is independent of workspace configuration, membership and personal
+flags. It reads only the local client registration. The OAuth redirect
+policy applies, with an additional exact string match even for public
+clients and loopback ports. It mints no token and contacts no destination.
+Older replicas without the read leave sharing usable without a return link.
 
 Only a first-party person may share their own NyxBot or live personal
 specialist with one workspace. Sharing starts off. The registration uses

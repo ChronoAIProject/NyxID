@@ -1700,8 +1700,12 @@ async fn execute_authorized_tool_impl(
             let mut schema = assistant_team_tools::schema(name);
             crate::services::skill_outline::extend_schema(name, &mut schema);
             assistant_team_tools::validate_against(name, args, &schema)?;
-        } else {
-            assistant_team_tools::validate(name, args)?;
+        } else if let Err(error) = assistant_team_tools::validate(name, args) {
+            use crate::services::assistant_workspaces::setup;
+            if setup::TOOLS.contains(&name) {
+                return Ok((setup::invalid_shape(name, args), true));
+            }
+            return Err(error);
         }
         let recovery = if name == "remember" && args.get("recovery").is_some() {
             let Some(part) = memory_recovery::part(args) else {
@@ -1872,7 +1876,7 @@ async fn execute_authorized_tool_impl(
                 | "request_agent_skills"
                 | "record_group_task_receipt"
                 | "propose_group_task"
-        ) {
+        ) && !crate::services::assistant_workspaces::setup::TOOLS.contains(&name) {
             let class = acks::classify_owner_action(tool_name, args);
             let facts = if group_delegation || sharing_preview
                 .as_ref()
@@ -2082,6 +2086,9 @@ fn dispatch<'a>(
     delegation_approved: bool,
 ) -> futures::future::BoxFuture<'a, AppResult<(Value, bool)>> {
     match name {
+        name if crate::services::assistant_workspaces::setup::TOOLS.contains(&name) => Box::pin(
+            crate::services::assistant_workspaces::setup::tool(state, chat, name, args),
+        ),
         "propose_group_task" => Box::pin(async move {
             let input = serde_json::from_value(args.clone())
                 .map_err(|_| AppError::ValidationError("Invalid group task proposal".into()))?;

@@ -5,6 +5,7 @@ pub(crate) mod capacity;
 mod histogram;
 mod memory;
 pub(crate) mod metrics;
+pub(crate) mod mongo;
 pub(crate) mod product;
 pub(crate) mod requests;
 
@@ -197,6 +198,7 @@ pub(crate) fn checkpoint(ok: bool) {
 }
 
 pub(crate) struct Jobs {
+    pub(crate) mongodb: Arc<mongo::Metrics>,
     pub(crate) requests: Arc<requests::Requests>,
     pub(crate) analytics: Arc<analytics::Analytics>,
     pub(crate) capacity: capacity::Capacity,
@@ -209,8 +211,14 @@ pub(crate) struct Jobs {
 }
 
 impl Jobs {
+    #[cfg(test)]
     pub(crate) fn new(config: &AppConfig) -> Self {
+        Self::with_mongodb(config, Default::default())
+    }
+
+    pub(crate) fn with_mongodb(config: &AppConfig, mongodb: Arc<mongo::Metrics>) -> Self {
         Self {
+            mongodb,
             requests: Default::default(),
             analytics: Default::default(),
             capacity: Default::default(),

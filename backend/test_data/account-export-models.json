@@ -2300,6 +2300,33 @@
       "updated_by": "fixture-value"
     }
   ],
+  "workspace_proposals": [
+    {
+      "_id": "fixture-value",
+      "user_id": "fixture-value",
+      "proposal_id": "fixture-value",
+      "conversation_id": "fixture-value",
+      "turn_id": "fixture-value",
+      "digest": "fixture-value",
+      "phase": "head",
+      "generation": 1,
+      "created_at": {
+        "$date": {
+          "$numberLong": "1700000000000"
+        }
+      },
+      "expires_at": {
+        "$date": {
+          "$numberLong": "1700000000000"
+        }
+      },
+      "approved_at": {
+        "$date": {
+          "$numberLong": "1700000000000"
+        }
+      }
+    }
+  ],
   "guild_links": [
     {
       "_id": "fixture-value",

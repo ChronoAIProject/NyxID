@@ -3453,10 +3453,48 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
                 .put(handlers::assistant_team::update_settings),
         )
         .route(
+            "/nyxagent/key-requests/{id}",
+            get(handlers::assistant_key_request::review)
+                .post(handlers::assistant_key_request::issue)
+                .layer(axum::extract::DefaultBodyLimit::max(1024)),
+        )
+        .route(
             "/nyxagent/workspaces",
             get(handlers::assistant_workspaces::read)
                 .post(handlers::assistant_workspaces::change)
                 .layer(axum::extract::DefaultBodyLimit::max(96 * 1024)),
+        )
+        .route(
+            "/nyxagent/workspaces/share-return",
+            post(handlers::assistant_workspaces::share_return)
+                .layer(DefaultBodyLimit::max(16 * 1024)),
+        )
+        .route(
+            "/nyxagent/workspaces/proposals",
+            get(handlers::assistant_workspaces::proposals),
+        )
+        .route(
+            "/nyxagent/workspaces/proposals/inventory",
+            get(handlers::assistant_workspaces::inventory),
+        )
+        .route(
+            "/nyxagent/workspaces/proposals/{id}",
+            get(handlers::assistant_workspaces::read_proposal),
+        )
+        .route(
+            "/nyxagent/workspaces/proposals/{id}/edit",
+            post(handlers::assistant_workspaces::edit_proposal)
+                .layer(axum::extract::DefaultBodyLimit::max(68 * 1024)),
+        )
+        .route(
+            "/nyxagent/workspaces/proposals/{id}/confirm",
+            post(handlers::assistant_workspaces::confirm_proposal)
+                .layer(axum::extract::DefaultBodyLimit::max(68 * 1024)),
+        )
+        .route(
+            "/nyxagent/workspaces/proposals/{id}/approve",
+            post(handlers::assistant_workspaces::approve_proposal)
+                .layer(axum::extract::DefaultBodyLimit::max(68 * 1024)),
         )
         .route(
             "/nyxagent/workspaces/events",

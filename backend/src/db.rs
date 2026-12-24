@@ -544,6 +544,7 @@ async fn ensure_core_indexes(db: &Database) -> Result<(), mongodb::error::Error>
     .map_err(|_| mongodb::error::Error::custom("Attachment retention index migration failed"))?;
     crate::services::assistant_channel_media::ensure_indexes(db).await?;
     crate::services::guild::ensure_indexes(db).await?;
+    crate::services::assistant_workspaces::setup::ensure_indexes(db).await?;
     crate::services::service_history::relay::ensure_indexes(db).await?;
     crate::services::security_effect_service::ensure_indexes(db).await?;
     crate::services::identity_event_service::ensure_indexes(db).await?;
@@ -721,6 +722,22 @@ async fn ensure_core_indexes(db: &Database) -> Result<(), mongodb::error::Error>
             IndexModel::builder()
                 .keys(doc! { "user_id": 1, "action": 1, "action_request_id": 1 })
                 .options(IndexOptions::builder().unique(true).build())
+                .build(),
+        )
+        .await?;
+
+    // Only pending NyxBot key requests carry this field. Completed receipts retain
+    // their idempotency record without keeping a pending plan.
+    action_receipts
+        .create_index(
+            IndexModel::builder()
+                .keys(doc! {"key_request_expires_at": 1})
+                .options(
+                    IndexOptions::builder()
+                        .sparse(true)
+                        .expire_after(std::time::Duration::ZERO)
+                        .build(),
+                )
                 .build(),
         )
         .await?;

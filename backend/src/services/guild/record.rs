@@ -24,6 +24,12 @@ pub(crate) fn material<'a>(collection: &str, row: &'a Document) -> AppResult<Opt
     let invalid = || AppError::AssistantTurnRequired;
     let phase = row.get_str("phase").map_err(|_| invalid())?;
     let purpose = match (collection, phase) {
+        (crate::models::workspace_proposal::COLLECTION_NAME, "head")
+            if row.get("sealed").is_none() =>
+        {
+            return Ok(None);
+        }
+        (crate::models::workspace_proposal::COLLECTION_NAME, "proposal") => "proposal",
         (guild_link::COLLECTION_NAME, "creating") => "create",
         (guild_link::COLLECTION_NAME, "linked" | "ended")
             if matches!(row.get("sealed"), None | Some(Bson::Null)) =>

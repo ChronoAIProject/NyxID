@@ -377,6 +377,10 @@ pub(crate) fn inventory(owner: &str) -> Vec<(&'static str, Document)> {
             doc! {"user_id":owner},
         ),
         (m::assistant_voice::REQUESTS, doc! {"user_id":owner}),
+        (
+            m::workspace_proposal::COLLECTION_NAME,
+            doc! {"user_id":owner},
+        ),
         (m::guild_link::COLLECTION_NAME, doc! {"user_id":owner}),
         (m::guild_run::COLLECTION_NAME, doc! {"user_id":owner}),
         (m::guild_share::COLLECTION_NAME, doc! {"user_id":owner}),

@@ -1,0 +1,179 @@
+import { useEffect, useRef, useState } from "react";
+import { ArrowRight, CheckCircle2, ChevronRight, Coins, Pencil, ShieldCheck, Users } from "lucide-react";
+import { Label } from "@/components/ui/label";
+import { NativeSelect } from "@/components/ui/native-select";
+import { Sheet, SheetContent, SheetTitle } from "@/components/ui/sheet";
+import { useProposal, useProposalChange, useProposals, type Change, type Scope } from "@/hooks/use-workspace-setup";
+import { translateUi as t, useUiTranslation } from "@/i18n/use-ui-translation";
+import type { Proposal, Reference } from "@/schemas/workspace-setup";
+import { AssistantButton as Button } from "../ui/button";
+import { draft, payerName } from "./labels";
+import { Blocked, Problem } from "./common";
+import { Changes, Diagram } from "./diagram";
+import { Editor } from "./edit";
+import { Review } from "./review";
+
+export default function WorkspaceProposals(scope: Scope) {
+  useUiTranslation();
+  const list = useProposals(scope);
+  const [selected, select] = useState<string>();
+  if (list.error) return <Problem error={list.error} retry={() => void list.refetch()} />;
+  const rows = list.data ?? [];
+  const current = rows.find(row => row.proposal_id === selected) ?? rows[0];
+  if (!current) return null;
+  return <div className="shrink-0 space-y-2 [overflow-wrap:anywhere]">
+    {rows.length > 1 && <NativeSelect aria-label={t("Workspace proposals")} className="rounded-xl border-line bg-box"
+      value={current.proposal_id} onChange={e => select(e.target.value)}>
+      {rows.map((row, i) => <option key={row.proposal_id} value={row.proposal_id}>
+        {t("Proposal {{number}}", { number: rows.length - i })} · {draft(row.version)}
+      </option>)}
+    </NativeSelect>}
+    <Current key={current.proposal_id} reference={current} scope={scope} reload={() => void list.refetch()} />
+  </div>;
+}
+
+function Current({ reference, scope, reload }: { reference: Reference; scope: Scope; reload: () => void }) {
+  const [version, view] = useState<number>();
+  const query = useProposal(scope, reference, version);
+  const expires = Date.parse(reference.expires_at);
+  const [reloading, setReloading] = useState(false);
+  const [expired, expire] = useState(() => Date.now() >= expires);
+  useEffect(() => {
+    const timer = setTimeout(() => expire(true), Math.max(0, expires - Date.now()));
+    return () => clearTimeout(timer);
+  }, [expires]);
+  function refresh() {
+    view(undefined);
+    reload();
+    if (!version) {
+      setReloading(true);
+      void query.refetch().finally(() => setReloading(false));
+    }
+  }
+  if (expired) return <Problem error={new Error("410")} />;
+  if (query.error) return <>
+    <Problem error={query.error} retry={refresh} />
+    {version && <Button variant="quiet" onClick={() => view(undefined)}>{t("Latest draft")}</Button>}
+  </>;
+  if (reloading || !query.data) return <p role="status" className="type-secondary">{t("Loading proposal…")}</p>;
+  return <Card key={query.data.version + query.data.status} card={query.data} scope={scope} view={view} refresh={refresh} />;
+}
+
+type Panel = { type: "edit"; ref?: string } | { type: "review"; ref: string } | { type: "approve" };
+
+function Card({ card, scope, view, refresh }: {
+  card: Proposal; scope: Scope; view: (version?: number) => void; refresh: () => void;
+}) {
+  const [panel, show] = useState<Panel>();
+  const [coordinator, confirm] = useState(false);
+  const opener = useRef<HTMLElement | null>(null);
+  const lock = useRef(false);
+  const sheet = useRef<HTMLDivElement>(null);
+  // Keep each agent's identity and permissions in view when advancing
+  // from the bottom of a long review, including for keyboard users.
+  useEffect(() => {
+    if (!panel || !sheet.current) return;
+    sheet.current.scrollTop = 0;
+    sheet.current.focus({ preventScroll: true });
+  }, [panel]);
+  const change = useProposalChange(scope, card);
+  const { plan, version } = card;
+  const older = card.current_version !== version;
+  const approved = card.status === "approved";
+  const chief = card.agents.find(a => a.ref === plan.coordinator)!;
+  const agent = panel?.type === "review" ? card.agents.find(a => a.ref === panel.ref) : undefined;
+  const blocked = card.agents.filter(a => !a.ready);
+  const next = card.agents.find(a => a.ready && !card.confirmed_agents.includes(a.ref));
+  const editable = !older && !approved;
+  const canApprove = !next && !blocked.length && card.can_approve && editable;
+  const pending = change.isPending;
+  function open(next: Panel) {
+    opener.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    confirm(false);
+    show(next);
+  }
+  function submit(body: Change) {
+    if (!editable || lock.current || pending) return;
+    lock.current = true;
+    change.mutate(body, {
+      onSuccess(result) {
+        const remaining = result.agents.find(a => a.ready && !result.confirmed_agents.includes(a.ref));
+        show("agent_ref" in body && remaining ? { type: "review", ref: remaining.ref } : undefined);
+      },
+      onSettled() { lock.current = false; },
+    });
+  }
+  if (change.error && change.error.message !== "400") return <Problem error={change.error} retry={() => {
+    show(undefined);
+    refresh();
+    change.reset();
+  }} />;
+  const error = change.error && <Problem error={change.error} />;
+  return <article aria-label={t("Workspace proposal")} className="overflow-hidden rounded-[20px] border border-line bg-box shadow-box">
+    <header className="px-3.5 py-3 sm:px-5 sm:py-4">
+      <div className="flex flex-wrap items-center gap-2 type-secondary">
+        <span role="status" className="rounded-md bg-lilac-soft px-2 py-0.5 type-group-label text-violet-deep">{draft(version)}</span>
+        <span className="min-w-20 flex-1">{plan.organization_id ? <>{card.audience.name} · {t("Organization workspace")}</> : t("Personal workspace")}</span>
+        {editable && <Button variant="text" onClick={() => open({ type: "edit" })}><Pencil />{t("Edit")}</Button>}
+      </div>
+      <div className="mb-1 mt-3 flex flex-wrap items-center justify-between gap-2">
+        <h2 className="type-section-heading">{plan.name}</h2>
+        <span className="type-secondary text-text-tertiary">{t("Key prefix")} · {plan.key_prefix}</span>
+      </div>
+      <p className="type-body text-muted-foreground">{plan.goal}</p>
+      {version > 1 && <Changes card={card} scope={scope} view={() => view(version - 1)} />}
+      {older && <div className="mt-2 flex flex-wrap items-center justify-between gap-2 type-secondary">
+        {t("Older drafts are read-only.")}<Button variant="quiet" onClick={() => view()}>{t("Latest draft")}</Button>
+      </div>}
+    </header>
+    <Diagram card={card} review={ref => open({ type: "review", ref })} />
+    <footer className="space-y-3 px-3.5 py-4 type-secondary text-muted-foreground sm:px-5">
+      <p className="flex items-center gap-2"><Users className="size-4 shrink-0" /><span>{t("People with access")} · {plan.organization_id
+        ? card.audience.name : t("Only you")}</span></p>
+      <p className="flex items-center gap-2"><Coins className="size-4 shrink-0" />{t("Who pays")} · {payerName(card, scope.owner, card.payer)}</p>
+      {blocked.map(a => <div className="flex flex-wrap items-center gap-3" key={a.ref}>
+        <Blocked agent={a} />
+        {editable && <Button variant="quiet" onClick={() => open({ type: "edit", ref: a.ref })}>{t("Replace agent")}</Button>}
+      </div>)}
+      {approved && <p role="status" className="flex items-center gap-2 type-body-strong text-foreground">
+        <CheckCircle2 className="size-5 shrink-0 text-done" />
+        {t("Approval recorded. Nothing has been created and no work has started.")}
+      </p>}
+      {editable && <div className="flex flex-wrap items-center justify-between gap-2">
+        <span className="min-w-36 flex-1">{t("Nothing created yet.")} {version > 1 && t("Older drafts are read-only.")}</span>
+        {canApprove ? <Button onClick={() => open({ type: "approve" })}>{t("Review approval")}<ArrowRight /></Button>
+          : <Button disabled={!next} onClick={() => next && open({ type: "review", ref: next.ref })}>
+            {t("Review access")}{!!card.confirmed_agents.length && <span>{card.confirmed_agents.length}/{card.agents.length}</span>}<ArrowRight />
+          </Button>}
+      </div>}
+    </footer>
+    <Sheet open={!!panel} onOpenChange={open => {
+      if (!open && !pending) { show(undefined); change.reset(); }
+    }}>
+      <SheetContent ref={sheet} tabIndex={-1} side="panel" className="flex w-[min(496px,calc(100vw-24px))] flex-col gap-0 overflow-y-auto p-4 [overflow-wrap:anywhere] sm:p-6"
+        aria-describedby={undefined} onCloseAutoFocus={e => { e.preventDefault(); opener.current?.focus(); }}>
+        <p className="mb-4 flex flex-wrap items-center gap-2 pr-8 type-secondary text-muted-foreground">
+          <span className="min-w-0 truncate">{plan.name}</span><ChevronRight className="size-3" />{draft(version)}
+          {agent && <><ChevronRight className="size-3" />{t("Agent {{index}} of {{total}}", { index: card.agents.indexOf(agent) + 1, total: card.agents.length })}</>}
+        </p>
+        {panel?.type === "edit" && editable &&
+          <Editor card={card} scope={scope} initial={panel.ref} save={plan => submit({ plan })} pending={pending} error={error} />}
+        {agent && <Review key={agent.ref} agent={agent} owner={scope.owner} card={card} pending={pending} error={error}
+          submit={editable ? submit : undefined} edit={() => show({ type: "edit", ref: agent.ref })} />}
+        {panel?.type === "approve" && canApprove && <>
+          <SheetTitle>{t("Review approval")}</SheetTitle>
+          <p className="mt-4 type-body">{plan.goal}</p>
+          <p className="my-4 type-body">{t("This records your decision for draft {{version}} only. It will not create anything or start work.", { version })}</p>
+          <Label className="mb-5 flex items-start gap-2">
+            <input type="checkbox" className="mt-1 accent-violet-deep" checked={coordinator} onChange={e => confirm(e.target.checked)} />
+            {t("I confirm {{name}} as coordinator.", { name: chief.name })}
+          </Label>
+          {error}
+          <Button disabled={!coordinator || pending} onClick={() => submit({ confirm_coordinator: true })}>
+            <ShieldCheck />{t("Approve draft {{version}}", { version })}
+          </Button>
+        </>}
+      </SheetContent>
+    </Sheet>
+  </article>;
+}

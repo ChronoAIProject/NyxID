@@ -46,8 +46,7 @@ const PLUGIN_MARKETPLACE_SOURCE: &str =
 const PLUGIN_MARKETPLACE_NAME: &str = "nyxid";
 
 /// `<plugin>@<marketplace>` spec for the CLI edition of the NyxID plugin,
-/// which ships every repo skill (nyxid, the aevatar family,
-/// github/firecrawl-via-nyxid, the Ornn manual, ...), not just `skills/nyxid`.
+/// which ships every skill package under `skills/`.
 /// The marketplace's `nyxid` plugin is the hosted-MCP package submitted to the
 /// Claude directory; this command installs the CLI skills instead.
 const PLUGIN_SPEC: &str = "nyxid-cli@nyxid";
@@ -531,7 +530,7 @@ fn print_post_install(tool: AiToolTarget, content: &SkillContent) {
             );
             if claude_cli_plugin_present() {
                 eprintln!(
-                    "Installed via the plugin marketplace: every bundled skill (nyxid, the aevatar family, github-via-nyxid, ...) is available, and `nyxid ai-setup update --tool claude-code` selects the bundle for this CLI release."
+                    "Installed the NyxID skill bundle via the plugin marketplace. Run `nyxid ai-setup update --tool claude-code` to select the bundle for this CLI release."
                 );
             }
         }
@@ -1501,7 +1500,12 @@ mod command_tests {
         };
         for root in &roots {
             write_file(&root.join("personal/SKILL.md"), "user-owned skill").unwrap();
-            install_all_skills(root, &[package("initial fixture")], &content).unwrap();
+            let retired = RepoSkill {
+                name: "retired-skill".into(),
+                ..package("previously managed")
+            };
+            install_all_skills(root, &[package("initial fixture"), retired], &content).unwrap();
+            assert!(root.join("retired-skill/SKILL.md").is_file());
         }
         assert!(
             skill_paths(AiToolTarget::Codex)
@@ -1511,6 +1515,12 @@ mod command_tests {
         );
         for root in &roots {
             install_all_skills(root, &[package("updated fixture")], &content).unwrap();
+            assert!(!root.join("retired-skill").exists());
+            let manifest: serde_json::Value = serde_json::from_str(
+                &std::fs::read_to_string(root.join(SKILLS_MANIFEST_FILE)).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(manifest["skills"], serde_json::json!(["nyxid"]));
             assert_eq!(
                 std::fs::read_to_string(root.join("nyxid/SKILL.md")).unwrap(),
                 "updated fixture"

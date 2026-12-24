@@ -1,0 +1,337 @@
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { act, cleanup, render, screen, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { afterEach, beforeEach, expect, it } from "vitest";
+import { getAssistantIdentityRevision, transitionAssistantIdentity } from "@/lib/assistant/identity";
+import { useAuthStore } from "@/stores/auth-store";
+import { workspaceSetupEnabled } from "@/hooks/use-workspace-setup";
+import { nyxAgentLiveRefresh } from "@/hooks/use-nyxagent-live";
+import { nyxAgentConversationSchema } from "@/schemas/assistant-nyxagent";
+import { proposal, type Plan, type Proposal } from "@/schemas/workspace-setup";
+import WorkspaceProposals from ".";
+
+const owner = "owner";
+const conversation = "nyxa-" + "a".repeat(32);
+const id = "66973522-e335-4028-98a3-ebeb9f9ee537";
+const base = "/assistant/nyxagent/workspaces/proposals";
+const flags = ["assistant:nyxagent-engine", "assistant:workspaces", "assistant:workspace-setup"];
+const empty = { services: [], machines: [], skills: [] };
+const access = {
+  services: [{ id: "docs", name: "Documents", operations: [{ id: "read", name: "Read", method: "GET", path: "/docs" }], all_operations: false }],
+  machines: [{ id: "mac", name: "My Mac", online: true, capabilities: { files: true, shell: false }, mode: "separated" }],
+  skills: [{ id: "voice", name: "Brand voice", version: "1.1", disabled: false }],
+};
+const plan: Plan = {
+  name: "Studio", goal: "Launch", key_prefix: "ST", coordinator: "chief", organization_id: null,
+  agents: [
+    { ref: "chief", kind: "nyxbot", id: "own", job: "Coordinate", services: [], skill_ids: [], machine_ids: [] },
+    { ref: "lead", kind: "specialist", id: "art", job: "Lead design", services: [], skill_ids: [], machine_ids: [] },
+    { ref: "writer", kind: "new_specialist", name: "Writer", job: "Write", services: [{ id: "docs", endpoint_ids: ["read"] }], skill_ids: ["voice"], machine_ids: ["mac"] },
+  ],
+  departments: [{ name: "Design", lead: "lead", agents: ["writer"] }],
+};
+
+function fixture(version = 1, input = structuredClone(plan)): Proposal {
+  return proposal.parse({
+    proposal_id: id, conversation_id: conversation, turn_id: "first", version, current_version: version,
+    digest: "server-" + version, status: "draft", expires_at: new Date(Date.now() + 60_000).toISOString(),
+    plan: input, can_approve: false, changes: ["name", "agents"], confirmed_agents: [],
+    audience: { id: owner, name: "Only you" }, payer: owner,
+    agents: input.agents.map(a => ({
+      ref: a.ref, kind: a.kind, id: a.id ?? null, job: a.job, name: a.name ?? (a.id === "own" ? "NyxBot" : "Pixel"),
+      mode: a.mode ?? (a.id === "own" ? "ask_every_time" : "nyxmode"), model: "Mini", ready: true,
+      existing: a.id ? { ...empty, account_read: true } : empty,
+      added: a.ref === "writer" ? access : empty, payer: owner,
+      assigners: a.ref === "writer" ? ["chief", "lead"] : a.ref === "lead" ? ["chief"] : [],
+    })),
+  });
+}
+let current: Proposal;
+let failure: number;
+let refusedRead: number;
+const client = new QueryClient();
+const writes: { path: string; data: Record<string, unknown> }[] = [];
+const reads: string[] = [];
+const click = (name: string) => screen.getByRole("button", { name });
+const user = () => useAuthStore.getState().user!;
+
+function mount() {
+  const actor = userEvent.setup();
+  render(<QueryClientProvider client={client}>
+    <WorkspaceProposals owner={owner} conversation={conversation} revision={getAssistantIdentityRevision()} />
+  </QueryClientProvider>);
+  return actor;
+}
+
+beforeEach(() => {
+  current = fixture();
+  failure = refusedRead = 0;
+  writes.length = reads.length = 0;
+  transitionAssistantIdentity(owner);
+  useAuthStore.setState({ user: { id: owner, capabilities: { enabled_features: flags } } as never });
+  globalThis.__nyxidAssistantHttpMock = ({ endpoint, init }) => {
+    const path = endpoint.slice(base.length);
+    if (init.method === "POST") {
+      const data = JSON.parse(String(init.body));
+      writes.push({ data, path });
+      if (failure) return Response.json({ error: "untrusted response" }, { status: failure });
+      if (path.endsWith("/edit")) current = fixture(current.version + 1, data.plan);
+      if (path.endsWith("/confirm")) {
+        current.confirmed_agents.push(data.agent_ref);
+        current.can_approve = current.confirmed_agents.length === current.agents.length;
+      }
+      if (path.endsWith("/approve")) {
+        current.status = "approved";
+        current.can_approve = false;
+      }
+      return Response.json(current);
+    }
+    reads.push(path);
+    if (path.startsWith("?conversation_id=")) return Response.json({ proposals: [current] });
+    if (refusedRead) return Response.json({ error: "untrusted response" }, { status: refusedRead });
+    if (path === "/inventory") return Response.json({
+      ...access, agents: current.agents.filter(a => a.id), organizations: [], models: [{ id: "mini", name: "Mini" }],
+    });
+    return Response.json(path.endsWith("?version=1") ? { ...fixture(), current_version: current.version } : current);
+  };
+});
+
+afterEach(() => {
+  cleanup();
+  client.clear();
+  useAuthStore.setState({ user: null });
+  globalThis.__nyxidAssistantHttpMock = undefined;
+  transitionAssistantIdentity(null);
+});
+
+it("requires all three flags and a private owner NyxBot thread", () => {
+  const thread = nyxAgentConversationSchema.parse({
+    id: conversation, title: "", model: "mini", created_at: "", last_message_at: "", message_count: 0,
+    active_turn: null, context_reset_at: null, agent: { id: "own", kind: "nyxbot", name: "NyxBot", destroyed: false },
+  });
+  expect(workspaceSetupEnabled(user(), thread)).toBe(true);
+  for (const key of flags) expect(workspaceSetupEnabled({ ...user(), capabilities: {
+    ...user().capabilities!, enabled_features: flags.filter(f => f !== key),
+  } }, thread)).toBe(false);
+  expect(workspaceSetupEnabled(user(), { ...thread, role: "subagent" })).toBe(false);
+  expect(workspaceSetupEnabled(user(), { ...thread, agent: { ...thread.agent!, kind: "specialist" } })).toBe(false);
+  expect(workspaceSetupEnabled(user(), { ...thread, channel: { platform: "telegram" } as never })).toBe(false);
+});
+
+it("shows only the organization name after People with access", async () => {
+  current.plan.organization_id = "org";
+  current.audience = { id: "org", name: "Northwind" };
+  mount();
+  expect(await screen.findByText("People with access · Northwind")).toBeVisible();
+});
+
+it("confirms the displayed access one agent at a time and requires explicit coordinator approval", async () => {
+  const u = mount();
+  await u.click(await screen.findByRole("button", { name: /Writer.*Write/ }));
+  const dialog = within(screen.getByRole("dialog"));
+  for (const text of ["GET /docs", "Brand voice · 1.1", "File tools", "NyxBot (coordinator)", "Pixel (lead)", "You · Personal credits"])
+    expect(dialog.getByText(text, { exact: false })).toBeVisible();
+  expect(dialog.getByRole("radio", { name: "Auto" })).toBeChecked();
+  await u.click(click("Confirm access"));
+  expect(await screen.findByText("Read account information")).toBeVisible();
+  expect(screen.getByRole("radio", { name: "Ask every time" })).toBeChecked();
+  await u.click(click("Confirm access"));
+  await screen.findByRole("dialog", { name: /Pixel/ });
+  await u.click(click("Confirm access"));
+  await u.click(await screen.findByRole("button", { name: "Review approval" }));
+  expect(click("Approve draft 1")).toBeDisabled();
+  await u.click(screen.getByRole("checkbox", { name: /NyxBot as coordinator/ }));
+  await u.click(click("Approve draft 1"));
+  expect(await screen.findByText(/Approval recorded. Nothing has been created/)).toBeVisible();
+  expect(screen.queryByText("Edit")).toBeNull();
+  expect(writes).toEqual([
+    ...["writer", "chief", "lead"].map(agent_ref => ({ path: "/" + id + "/confirm", data: { version: 1, digest: "server-1", agent_ref } })),
+    { path: "/" + id + "/approve", data: { version: 1, digest: "server-1", confirm_coordinator: true } },
+  ]);
+});
+
+it("explains incoming Full access before saving, preserves all other settings and resets review", async () => {
+  current.confirmed_agents = ["chief"];
+  const u = mount();
+  await u.click(await screen.findByRole("button", { name: /Writer.*Write/ }));
+  await u.click(screen.getByRole("radio", { name: "Full access" }));
+  expect(screen.getByText(/incoming workspace work/)).toBeVisible();
+  expect(writes).toHaveLength(0);
+  expect(screen.queryByText("Confirm access")).toBeNull();
+  await u.click(click("Save new draft"));
+  expect(await screen.findByText("Draft 2")).toBeVisible();
+  expect(writes[0]?.data.plan).toEqual({ ...plan, agents: plan.agents.map(a => a.ref === "writer" ? { ...a, mode: "autopilot" } : a) });
+  expect(current.confirmed_agents).toEqual([]);
+  expect(screen.getByText("Full access")).toBeVisible();
+});
+
+it("edits the closed plan, adding a specialist and department with only agent choices", async () => {
+  const u = mount();
+  await u.click(await screen.findByRole("button", { name: "Edit" }));
+  const field = (name: string) => within(screen.getByRole("dialog")).getByLabelText(name);
+  await u.type(await screen.findByLabelText("Workspace name"), " North");
+  await u.type(field("Goal"), " today");
+  await u.selectOptions(field("Add agent"), "new");
+  await u.type(field("Agent handle"), "Editor");
+  await u.type(field("Agent job"), "Review");
+  await u.selectOptions(field("Model"), "mini");
+  expect(screen.getByRole("radio", { name: "Auto" })).toBeChecked();
+  await u.click(click("Add department"));
+  const dept = within(screen.getByRole("group", { name: "Department 2" }));
+  await u.type(dept.getByLabelText("Department name"), "Editorial");
+  expect(within(dept.getByLabelText("Lead")).queryByText("NyxBot")).toBeNull();
+  await u.selectOptions(dept.getByLabelText("Lead"), within(dept.getByLabelText("Lead")).getByText("Editor"));
+  await u.click(dept.getByLabelText("Writer"));
+  await u.click(click("Save new draft"));
+  expect(await screen.findByText("Draft 2")).toBeVisible();
+  const updated = writes[0]?.data.plan as Plan;
+  expect(updated).toMatchObject({ name: "Studio North", goal: "Launch today" });
+  expect(updated.agents[3]).toMatchObject({ kind: "new_specialist", name: "Editor", job: "Review", model: "mini" });
+  expect(updated.departments[1]).toEqual({ name: "Editorial", lead: updated.agents[3]!.ref, agents: ["writer"] });
+  expect(updated.agents[0]).toEqual(plan.agents[0]);
+});
+
+it("follows conversation notices without polling, closes stale edits and keeps old versions read-only", async () => {
+  const u = mount();
+  await u.click(await screen.findByRole("button", { name: "Edit" }));
+  await screen.findByLabelText("Goal");
+  current = fixture(2, { ...plan, name: "Studio North" });
+  const event = nyxAgentLiveRefresh(owner, { type: "conversation", group_id: null, id: conversation, messages: 4, turn_id: null }, new Map());
+  await act(async () => { for (const key of event.now) await client.invalidateQueries({ queryKey: key }); });
+  expect(await screen.findByText("Draft 2")).toBeVisible();
+  expect(screen.queryByRole("dialog")).toBeNull();
+  await u.click(click("View draft 1"));
+  expect(await screen.findByText("Draft 1")).toBeVisible();
+  expect(screen.queryByText("Edit")).toBeNull();
+  await u.click(screen.getByRole("button", { name: /Writer.*Write/ }));
+  expect(screen.queryByText("Confirm access")).toBeNull();
+  expect(screen.getByRole("radio", { name: "Auto" })).toBeDisabled();
+  await u.keyboard("{Escape}");
+  await u.click(click("Latest draft"));
+  expect(await screen.findByText("Draft 2")).toBeVisible();
+  expect(writes).toEqual([]);
+  expect(reads.filter(p => p.startsWith("?conversation_id="))).toHaveLength(2);
+});
+
+it("renders names, jobs and refusal reasons as text and never offers a blocked agent confirmation", async () => {
+  const row = current.agents[2]!;
+  row.name = "<b>Writer</b>";
+  row.job = current.plan.agents[2]!.job = "<img src=x>";
+  row.reason = "<script>unsafe</script>";
+  row.ready = false;
+  const u = mount();
+  expect(await screen.findByText("<script>unsafe</script>")).toBeVisible();
+  expect(screen.getByText("<img src=x>")).toBeVisible();
+  expect(document.querySelector("article img[src=x], article script, article b")).toBeNull();
+  await u.click(screen.getByRole("button", { name: /Writer/ }));
+  expect(screen.queryByText("Confirm access")).toBeNull();
+  expect(click("Replace agent")).toBeEnabled();
+});
+
+it.each([[412, /permissions changed/], [409, /Approval is blocked/], [410, /draft expired/], [403, /no longer have access/], [503, /temporarily unavailable/]] as const)(
+  "does not replay an unsuccessful confirmation (%s)", async (status, message) => {
+    failure = status;
+    const u = mount();
+    await u.click(await screen.findByRole("button", { name: "Review access" }));
+    await u.click(click("Confirm access"));
+    expect(await screen.findByText(message)).toBeVisible();
+    expect(screen.queryByText(/untrusted response/)).toBeNull();
+    if (![403, 410].includes(status)) {
+      await u.click(click("Reload"));
+      await screen.findByRole("button", { name: "Review access" });
+    }
+    expect(writes).toHaveLength(1);
+  });
+
+it("hides unreadable cards and refuses writes across login changes", async () => {
+  refusedRead = 503;
+  const u = mount();
+  await screen.findByText(/temporarily unavailable/);
+  refusedRead = 0;
+  await u.click(click("Reload"));
+  await u.click(await screen.findByRole("button", { name: "Review access" }));
+  transitionAssistantIdentity(null);
+  transitionAssistantIdentity(owner);
+  await u.click(click("Confirm access"));
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  expect(writes).toEqual([]);
+});
+
+it("keeps limited operations separate from all operations and never edits an existing grant implicitly", async () => {
+  const u = mount();
+  await u.click(await screen.findByRole("button", { name: "Edit" }));
+  await screen.findByLabelText("Goal");
+  const dialog = within(screen.getByRole("dialog"));
+  await u.click(dialog.getByRole("button", { name: /Writer · New specialist/ }));
+  await u.click(dialog.getByText("Additional access"));
+  expect(dialog.getByLabelText(/Read · GET/)).toBeChecked();
+  expect(dialog.getByLabelText("All operations")).not.toBeChecked();
+  await u.click(dialog.getByLabelText("All operations"));
+  expect(dialog.getByLabelText(/Read · GET/)).toBeDisabled();
+  await u.click(dialog.getByLabelText("My Mac"));
+  await u.click(dialog.getByLabelText(/Brand voice/));
+  await u.click(click("Save new draft"));
+  await screen.findByText("Draft 2");
+  expect((writes[0]!.data.plan as Plan).agents[2]).toEqual({
+    ...plan.agents[2], machine_ids: [], skill_ids: [], services: [{ id: "docs" }],
+  });
+});
+
+it("keeps leads implicit, blocks reporting cycles and clears removed references", async () => {
+  const u = mount();
+  await u.click(await screen.findByRole("button", { name: "Edit" }));
+  await screen.findByLabelText("Goal");
+  await u.click(click("Add department"));
+  const second = within(screen.getByRole("group", { name: "Department 2" }));
+  await u.type(second.getByLabelText("Department name"), "Copy");
+  await u.selectOptions(second.getByLabelText("Lead"), "writer");
+  expect(second.queryByRole("checkbox", { name: "Writer" })).toBeNull();
+  await u.click(second.getByLabelText("Pixel"));
+  expect(screen.getByText(/report to each other/)).toBeVisible();
+  expect(click("Save new draft")).toBeDisabled();
+  await u.click(second.getByLabelText("Pixel"));
+  await u.click(second.getByText("Remove department"));
+  await u.click(click("Remove Writer"));
+  await u.click(click("Save new draft"));
+  await screen.findByText("Draft 2");
+  expect((writes[0]!.data.plan as Plan).departments).toEqual([{ name: "Design", lead: "lead", agents: [] }]);
+});
+
+it("replaces an unavailable CMA agent without carrying over settings or losing the department", async () => {
+  const cma = current.agents[2]!;
+  cma.kind = current.plan.agents[2]!.kind = "cma";
+  cma.ready = false;
+  cma.mode = cma.model = null;
+  cma.reason = "CMA cannot take workspace assignments yet.";
+  const u = mount();
+  await u.click(await screen.findByRole("button", { name: /Writer.*Write/ }));
+  expect(screen.queryByRole("radio")).toBeNull();
+  await u.click(click("Replace agent"));
+  await u.selectOptions(await screen.findByLabelText("Replace agent"), "new");
+  await u.type(screen.getByLabelText("Agent handle"), "Publisher");
+  await u.click(click("Save new draft"));
+  await screen.findByText("Draft 2");
+  const saved = writes[0]!.data.plan as Plan;
+  expect(saved.agents[2]).toEqual({
+    ref: "writer", kind: "new_specialist", name: "Publisher", job: "Write", services: [], skill_ids: [], machine_ids: [],
+  });
+  expect(saved.departments[0]!.agents).toEqual(["writer"]);
+});
+
+it("rejects a response belonging to a different chat before rendering or requesting details", async () => {
+  current.conversation_id = "other";
+  mount();
+  expect(await screen.findByText(/temporarily unavailable/)).toBeVisible();
+  expect(screen.queryByText("Launch")).toBeNull();
+  expect(reads).toEqual(["?conversation_id=" + conversation]);
+});
+
+it("expires an open review without a poll or another action", async () => {
+  current.expires_at = new Date(Date.now() + 600).toISOString();
+  const u = mount();
+  await u.click(await screen.findByRole("button", { name: "Review access" }));
+  expect(click("Confirm access")).toBeVisible();
+  expect(await screen.findByText(/draft expired/)).toBeVisible();
+  expect(screen.queryByRole("dialog")).toBeNull();
+  expect(reads).toEqual(["?conversation_id=" + conversation, "/" + id]);
+});

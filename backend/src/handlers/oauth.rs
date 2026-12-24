@@ -3662,6 +3662,14 @@ async fn directory_response(
     Json(serde_json::json!({"memberships":memberships})).into_response()
 }
 
+/// A read that failed says nothing about the token. "Inactive" would sign its owner out.
+fn is_unanswered(error: &AppError) -> bool {
+    matches!(
+        error,
+        AppError::DatabaseError(_) | AppError::OAuthAuthorityUnavailable | AppError::Internal(_)
+    )
+}
+
 /// POST /oauth/introspect
 ///
 /// RFC 7662 Token Introspection. Authenticates the calling client before
@@ -3811,6 +3819,9 @@ pub async fn introspect(
         .await
         {
             Ok(binding) if !binding.revoked => binding,
+            Err(error) if is_unanswered(&error) => {
+                return AppError::OAuthAuthorityUnavailable.into_response();
+            }
             _ => return Json(inactive).into_response(),
         };
 
@@ -3900,12 +3911,16 @@ pub async fn introspect(
         }
     }
 
-    if claims.sa == Some(true)
-        && crate::services::service_account_service::validate_access_token(&state.db, &claims)
+    if claims.sa == Some(true) {
+        match crate::services::service_account_service::validate_access_token(&state.db, &claims)
             .await
-            .is_err()
-    {
-        return Json(inactive).into_response();
+        {
+            Ok(_) => {}
+            Err(error) if is_unanswered(&error) => {
+                return AppError::OAuthAuthorityUnavailable.into_response();
+            }
+            Err(_) => return Json(inactive).into_response(),
+        }
     }
 
     // Fetch user email for username field
@@ -3925,7 +3940,7 @@ pub async fn introspect(
     let rbac = match crate::services::rbac_helpers::resolve_user_rbac(&state.db, &claims.sub).await
     {
         Ok(rbac) => rbac,
-        Err(_) => return Json(inactive).into_response(),
+        Err(_) => return AppError::OAuthAuthorityUnavailable.into_response(),
     };
 
     let creator_permissions =
@@ -5291,6 +5306,7 @@ mod tests {
                 };
             }
             assert_eq!(result, json!({"memberships":checks}));
+            crate::client_contract::assert_matches("/memberships", &result);
             assert_eq!(
                 directory(&state, &basic, json!(vec![valid.clone(); 100]))
                     .await
@@ -5458,6 +5474,9 @@ mod tests {
                 .unwrap();
             let tokens = exchange(&state, &client, &code).await.unwrap();
             let token = &tokens.access_token;
+            use crate::client_contract::{assert_matches, claims_in};
+            assert_matches("/grant/sign_in", &serde_json::to_value(&tokens).unwrap());
+            assert_matches("/access/person", &claims_in(token));
             for jwt in [token, tokens.id_token.as_ref().unwrap()] {
                 let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
                     .decode(jwt.split('.').nth(1).unwrap())
@@ -5494,6 +5513,8 @@ mod tests {
                 )
                 .await
                 .unwrap();
+            let all: Value = serde_json::from_slice(&info(&state, token).await.unwrap()).unwrap();
+            crate::client_contract::assert_matches("/userinfo", &all);
             assert_eq!(
                 memberships(&state, token).await,
                 json!([
@@ -5565,6 +5586,22 @@ mod tests {
             .await
             .unwrap();
             assert_eq!(info(&state, token).await.unwrap(), original);
+            let body = serde_json::from_value(json!({
+                "grant_type": "refresh_token", "client_id": client,
+                "refresh_token": ordinary.refresh_token,
+            }))
+            .unwrap();
+            let Json(renewed) = token_inner(
+                None,
+                &state,
+                &TelemetryContext::default(),
+                &HeaderMap::new(),
+                body,
+            )
+            .await
+            .unwrap();
+            assert_matches("/grant/refresh", &serde_json::to_value(&renewed).unwrap());
+            assert_matches("/access/person", &claims_in(&renewed.access_token));
             consent_service::revoke_consent(&db, &user, &client)
                 .await
                 .unwrap();

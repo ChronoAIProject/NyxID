@@ -899,6 +899,43 @@ the browser retries from the last position. A live stream can stay idle.
 Changes keep one key across identical retries and refresh
 the board on success or a stale revision.
 
+### Proposals in private NyxBot chat
+
+With the personal `assistant:workspace-setup`, Workspaces and NyxAgent
+features enabled, a private NyxBot thread shows its server proposals below
+the transcript. The most recent proposal opens first. Conversation changes
+and live stream resyncs refresh the open proposal without polling. Message
+text cannot supply a card or authorize an action. The card renders server
+labels, jobs and explanations as text. The Team diagram and phone tree show
+agents only. Audience and payer appear separately.
+
+A change in chat or in the editor creates a version and clears confirmations.
+Earlier versions are read-only. Review shows each agent's existing and added
+access, assigners, payer and effective mode. New specialists default to Auto.
+Existing agents retain their mode unless the person changes it. Full access
+explains the effect on incoming work before saving. An unavailable agent
+shows its reason and prevents approval. Each agent confirmation and the
+final decision (including the coordinator) bind to the displayed version
+and digest. A conflict requires fresh review. Expired and refused proposals
+cannot be used. Approval records a decision only. It creates no workspace,
+grant or agent and starts no work.
+
+### Activity
+
+**Activity** (`activity=1`) shows [costs and events](14-guild.md#activity-and-costs)
+for the open workspace. The board stream refreshes both. The page keeps
+List and Map available if a reader lacks these views. Filters by agent,
+goal and event category apply to history. Load older continues even after
+a page with no matching entries. Work links open the ordinary detail page.
+
+Costs separate dated spending from live rolling limits. Changing the date
+range leaves current room and event history alone. Department meters load
+on request. A hidden amount says **Not visible to you**. A missing report
+is unknown and a partial report identifies incomplete costs. The page
+identifies who pays by agent ownership. Group rows describe the rule
+without inferring a payer split. Goal ceilings and shared limits do not
+imply an individual balance or a reset date.
+
 ### Map
 
 The workspace opens in **List**. **Map** opens Team (`map=team`).
@@ -941,6 +978,14 @@ and who pays for organization and personal agents. Routing questions
 offer individual agents only. Historical assignments to people stay readable.
 
 ### Assigning work and inviting people
+
+The [sharing address](../API.md#open-the-sharing-choice-from-another-product)
+opens **Share my agent** after sign-in and the usual access and connection
+checks. It never preselects an agent or tool level. Closing the dialog
+leaves the choice available to reopen. The optional return link uses
+only the server-verified address and shows its host separately from
+the untrusted application name. It remains available when personal sharing
+is disabled or the workspace cannot be opened.
 
 Create, assign, routing and decision dialogs share the workspace agent
 picker. It shows the payer before submission and loads additional pages

@@ -468,7 +468,8 @@ row vanished while its credential stayed stored. It now correctly shows up as
 ### Delete leaves a tombstone
 
 `Delete` soft-deletes the `UserService` row (`is_active = false`) and hard-deletes
-the credential and endpoint. The tombstone is invisible everywhere, including
+the credential and endpoint. The credential stays when another active service
+of the same owner uses it. The tombstone is invisible everywhere, including
 the management listing, because `list_keys` drops any row whose endpoint is
 missing.
 

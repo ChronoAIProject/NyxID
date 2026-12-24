@@ -8,6 +8,7 @@ export const ASSISTANT_SHELL_ROUTES = [
   "/assistant/automations",
   "/assistant/machines",
   "/assistant/workspaces",
+  "/assistant/workspaces/share",
   "/assistant/machines/new",
   "/assistant/machines/pair",
 ] as const;

@@ -1,0 +1,359 @@
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::collections::HashSet;
+
+use super::{Error, Result};
+use crate::{models::assistant_settings::AccessMode, services::assistant_team_service as team};
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Plan {
+    pub name: String,
+    pub key_prefix: String,
+    #[serde(default)]
+    pub organization_id: Option<String>,
+    pub goal: String,
+    pub coordinator: String,
+    pub(super) agents: Vec<Agent>,
+    pub(super) departments: Vec<Department>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Department {
+    pub name: String,
+    pub lead: String,
+    pub agents: Vec<String>,
+}
+
+#[derive(Serialize, Deserialize, PartialEq, Eq, Clone, Copy)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum Kind {
+    Nyxbot,
+    Specialist,
+    NewSpecialist,
+    Connected,
+    Cma,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Agent {
+    #[serde(rename = "ref")]
+    pub reference: String,
+    pub kind: Kind,
+    pub job: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<AccessMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub services: Vec<Service>,
+    #[serde(default)]
+    pub skill_ids: Vec<String>,
+    #[serde(default)]
+    pub machine_ids: Vec<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Service {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub endpoint_ids: Option<Vec<String>>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Edit {
+    pub version: i64,
+    pub digest: String,
+    pub plan: Plan,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Confirm {
+    pub version: i64,
+    pub digest: String,
+    pub agent_ref: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Approve {
+    pub version: i64,
+    pub digest: String,
+    pub confirm_coordinator: bool,
+}
+
+fn label(text: &str, max: usize) -> bool {
+    !text.is_empty()
+        && text == text.trim()
+        && text.chars().count() <= max
+        && !text.chars().any(char::is_control)
+}
+
+fn distinct(items: &[String]) -> bool {
+    let mut seen = HashSet::new();
+    items.iter().all(|id| label(id, 256) && seen.insert(id))
+}
+
+// Paths contain only schema labels and array indices, never input keys or values.
+pub(super) fn issue(path: impl Into<String>, reason: &'static str) -> Error {
+    Error::Plan {
+        path: path.into(),
+        reason,
+    }
+}
+
+// Walk only the failed branch of the same schema used by native dispatch.
+pub(crate) fn invalid_shape(name: &str, args: &Value) -> Value {
+    fn locate(value: &Value, spec: &Value, path: &str) -> (String, &'static str) {
+        use crate::services::assistant_team_tools::matches_spec;
+        let field = |key: &str| {
+            if path.is_empty() {
+                key.into()
+            } else {
+                format!("{path}.{key}")
+            }
+        };
+        if let (Some(fields), Some(object)) = (spec["properties"].as_object(), value.as_object()) {
+            for key in spec["required"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+            {
+                if !object.contains_key(key) {
+                    return (field(key), "missing_field");
+                }
+            }
+            for (key, s) in fields {
+                if let Some(v) = object.get(key)
+                    && !matches_spec(v, s)
+                {
+                    return locate(v, s, &field(key));
+                }
+            }
+            if object.keys().any(|k| !fields.contains_key(k)) {
+                return (path.into(), "unknown_field");
+            }
+        }
+        if let Some(items) = value.as_array()
+            && spec.get("items").is_some()
+        {
+            for (i, v) in items.iter().enumerate() {
+                if !matches_spec(v, &spec["items"]) {
+                    return locate(v, &spec["items"], &format!("{path}[{i}]"));
+                }
+            }
+        }
+        (path.into(), "invalid_value")
+    }
+    let (path, reason) = locate(args, &tool_schema(name), "");
+    json!({"error":"invalid","path":path.strip_prefix("plan.").unwrap_or(&path),"reason":reason})
+}
+
+impl Plan {
+    pub(super) fn validate(&self, human: bool) -> Result<()> {
+        if serde_json::to_vec(self).map_err(|_| Error::Invalid)?.len() > 65536 {
+            return Err(issue("plan", "too_large"));
+        }
+        if !label(&self.name, 100) {
+            return Err(issue("name", "invalid_name"));
+        }
+        if !label(&self.goal, 2000) {
+            return Err(issue("goal", "invalid_goal"));
+        }
+        if !(2..=10).contains(&self.key_prefix.len())
+            || !self.key_prefix.as_bytes()[0].is_ascii_uppercase()
+            || !self
+                .key_prefix
+                .bytes()
+                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+        {
+            return Err(issue("key_prefix", "invalid_prefix"));
+        }
+        if !(1..=32).contains(&self.agents.len()) {
+            return Err(issue("agents", "invalid_count"));
+        }
+        if self.departments.len() > 12 {
+            return Err(issue("departments", "invalid_count"));
+        }
+        let mut refs = HashSet::new();
+        let mut ids = HashSet::new();
+        let mut names = HashSet::new();
+        for (i, a) in self.agents.iter().enumerate() {
+            let bad = |field: &str, reason| issue(format!("agents[{i}].{field}"), reason);
+            if !label(&a.reference, 40)
+                || !a
+                    .reference
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))
+            {
+                return Err(bad("ref", "invalid_ref"));
+            }
+            if !refs.insert(&a.reference) {
+                return Err(bad("ref", "duplicate_ref"));
+            }
+            if !label(&a.job, 240) {
+                return Err(bad("job", "invalid_job"));
+            }
+            if !distinct(&a.skill_ids) {
+                return Err(bad("skill_ids", "invalid_selection"));
+            }
+            if !distinct(&a.machine_ids) {
+                return Err(bad("machine_ids", "invalid_selection"));
+            }
+            if a.services.len() > team::MAX_GRANT_TARGETS {
+                return Err(bad("services", "invalid_count"));
+            }
+            let mut service_ids = HashSet::new();
+            for (j, s) in a.services.iter().enumerate() {
+                if !label(&s.id, 256) || !service_ids.insert(&s.id) {
+                    return Err(bad(&format!("services[{j}]"), "invalid_selection"));
+                }
+                if s.endpoint_ids
+                    .as_ref()
+                    .is_some_and(|ops| ops.is_empty() || !distinct(ops))
+                {
+                    return Err(bad(
+                        &format!("services[{j}].endpoint_ids"),
+                        "invalid_selection",
+                    ));
+                }
+            }
+            if !human && a.mode == Some(AccessMode::Autopilot) {
+                return Err(bad("mode", "person_only"));
+            }
+            match a.kind {
+                Kind::NewSpecialist | Kind::Cma => {
+                    let name = a.name.as_deref().unwrap_or_default().to_ascii_lowercase();
+                    if a.id.is_some() {
+                        return Err(bad("id", "unexpected_field"));
+                    }
+                    if !team::valid_name(&name) || !names.insert(name) {
+                        return Err(bad("name", "invalid_name"));
+                    }
+                }
+                _ => {
+                    let id = a.id.as_deref().unwrap_or_default();
+                    if a.name.is_some() {
+                        return Err(bad("name", "unexpected_field"));
+                    }
+                    if !label(id, 256) || !ids.insert(id) {
+                        return Err(bad("id", "invalid_selection"));
+                    }
+                    if !human && a.mode.is_some() {
+                        return Err(bad("mode", "person_only"));
+                    }
+                }
+            }
+            let external = matches!(a.kind, Kind::Connected | Kind::Cma);
+            if (external && (a.mode.is_some() || a.model.is_some() || !a.skill_ids.is_empty()))
+                || ((external || a.kind == Kind::Nyxbot)
+                    && (!a.services.is_empty() || !a.machine_ids.is_empty()))
+            {
+                return Err(issue(format!("agents[{i}]"), "unsupported_settings"));
+            }
+        }
+        if !refs.contains(&self.coordinator) {
+            return Err(issue("coordinator", "unknown_ref"));
+        }
+        let mut departments = HashSet::new();
+        for (i, d) in self.departments.iter().enumerate() {
+            if !label(&d.name, 100) || !departments.insert(d.name.to_lowercase()) {
+                return Err(issue(format!("departments[{i}].name"), "invalid_name"));
+            }
+            let mut assigned = HashSet::new();
+            for (j, r) in std::iter::once(&d.lead).chain(&d.agents).enumerate() {
+                let path = || {
+                    if j == 0 {
+                        format!("departments[{i}].lead")
+                    } else {
+                        format!("departments[{i}].agents[{}]", j - 1)
+                    }
+                };
+                if *r == self.coordinator {
+                    return Err(issue(path(), "is_coordinator"));
+                }
+                if !refs.contains(r) {
+                    return Err(issue(path(), "unknown_ref"));
+                }
+                if !assigned.insert(r) {
+                    return Err(issue(path(), "duplicate_ref"));
+                }
+            }
+        }
+        // Leads can report to other leads. Remove each layer with no
+        // remaining incoming edge. A nonempty fixed point is a cycle.
+        while !refs.is_empty() {
+            let reports: HashSet<_> = self
+                .departments
+                .iter()
+                .filter(|d| refs.contains(&d.lead))
+                .flat_map(|d| &d.agents)
+                .collect();
+            let before = refs.len();
+            refs.retain(|r| reports.contains(r));
+            if before == refs.len() {
+                return Err(issue("departments", "cycle"));
+            }
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn tool_schema(name: &str) -> Value {
+    let object = |properties: Value, required: Value| json!({"type":"object","properties":properties,"required":required,"additionalProperties":false});
+    let string = |max: usize| json!({"type":"string","minLength":1,"maxLength":max});
+    let strings = json!({"type":"array","items":string(256),"uniqueItems":true});
+    if name == "inspect_workspace_setup" {
+        return object(json!({"proposal_id":string(36)}), json!([]));
+    }
+    let service = object(
+        json!({"id":string(256),"endpoint_ids":strings}),
+        json!(["id"]),
+    );
+    let agent = object(
+        json!({
+            "ref":string(40),"kind":{"type":"string","enum":["nyxbot","specialist","new_specialist","connected","cma"]},
+            "id":string(256),"name":string(32),"job":string(240),"model":string(256),
+            "mode":{"type":"string","enum":["nyxmode","ask_every_time"]},
+            "services":{"type":"array","items":service,"maxItems":32},"skill_ids":strings,"machine_ids":strings
+        }),
+        json!(["ref", "kind", "job"]),
+    );
+    let department = object(
+        json!({"name":string(100),"lead":string(40),"agents":strings}),
+        json!(["name", "lead", "agents"]),
+    );
+    let plan = object(
+        json!({
+            "name":string(100),"key_prefix":string(10),"organization_id":{"type":["string","null"],"maxLength":36},"goal":string(2000),
+            "coordinator":string(40),"agents":{"type":"array","minItems":1,"maxItems":32,"items":agent},
+            "departments":{"type":"array","maxItems":12,"items":department}
+        }),
+        json!([
+            "name",
+            "key_prefix",
+            "goal",
+            "coordinator",
+            "agents",
+            "departments"
+        ]),
+    );
+    if name == "draft_workspace" {
+        object(json!({"plan":plan}), json!(["plan"]))
+    } else {
+        object(
+            json!({"proposal_id":string(36),"version":{"type":"integer","minimum":1},"digest":string(64),"plan":plan}),
+            json!(["proposal_id", "version", "digest", "plan"]),
+        )
+    }
+}

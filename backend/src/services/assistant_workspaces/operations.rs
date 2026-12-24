@@ -25,6 +25,7 @@ use serde_json::{Value, json};
 use super::{AppState, Person, Uuid};
 use crate::errors::AppError;
 
+mod activity;
 mod connection;
 mod invitations;
 mod map;
@@ -36,6 +37,7 @@ const MAX_REPLY: usize = 2 * 1024 * 1024;
 pub(crate) enum Error {
     Reason(StatusCode, &'static str),
     Invalid,
+    Plan { path: String, reason: &'static str },
     Refused,
     Missing,
     Conflict,
@@ -95,6 +97,9 @@ impl Error {
 #[derive(Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum View {
+    Activity,
+    Usage,
+    PeriodUse,
     Mine,
     Workspace,
     Identity,
@@ -122,6 +127,13 @@ pub(crate) struct Read {
     workspace: Option<WorkspaceId>,
     item: Option<WorkItemId>,
     cursor: Option<String>,
+    agent: Option<AgentId>,
+    root: Option<WorkItemId>,
+    kind: Option<activity::Kind>,
+    by: Option<guild_client::contract::usage::UsageBy>,
+    from: Option<guild_client::contract::usage::Date>,
+    to: Option<guild_client::contract::usage::Date>,
+    department: Option<DepartmentId>,
 }
 
 #[derive(Deserialize)]
@@ -339,6 +351,8 @@ struct Place {
 
 #[derive(Deserialize, Serialize)]
 struct Workspace {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    limits: Option<activity::Ceilings>,
     id: WorkspaceId,
     name: String,
     owner: Owner,
@@ -346,6 +360,8 @@ struct Workspace {
     revision: Revision,
     organization_access: Option<Access>,
     spend_unit: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    created_at: Option<Timestamp>,
     #[serde(skip_deserializing)]
     nyxid_runtime: Option<String>,
 }
@@ -363,6 +379,8 @@ struct Agent {
 
 #[derive(Deserialize, Serialize)]
 struct Department {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    limits: Option<activity::Ceilings>,
     id: DepartmentId,
     revision: Revision,
     name: String,
@@ -389,6 +407,8 @@ struct Connection {
 
 #[derive(Deserialize, Serialize)]
 struct Item {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    limits: Option<activity::Ceilings>,
     id: WorkItemId,
     key: String,
     title: String,
@@ -619,6 +639,39 @@ impl Call {
 
 // Only this operation may name a person. No browser-supplied fields.
 async fn directory(state: &AppState, person: Person) -> Result<Value> {
+    directory_for(state, DirectoryCaller::Page(person)).await
+}
+
+enum DirectoryCaller<'a> {
+    Page(Person),
+    Setup(super::setup::Actor<'a>),
+}
+impl DirectoryCaller<'_> {
+    async fn check(&self, state: &AppState) -> Result<()> {
+        match self {
+            Self::Page(person) => {
+                person.check(state).await?;
+            }
+            Self::Setup(actor) => actor.check(state, false).await?,
+        }
+        Ok(())
+    }
+}
+
+pub(super) async fn setup_organizations(
+    state: &AppState,
+    actor: super::setup::Actor<'_>,
+) -> Result<Vec<Value>> {
+    let mut result = tokio::time::timeout(
+        Duration::from_secs(15),
+        directory_for(state, DirectoryCaller::Setup(actor)),
+    )
+    .await
+    .map_err(|_| Error::Unavailable)??;
+    serde_json::from_value(result["can_create_for"].take()).map_err(|_| Error::Unavailable)
+}
+
+async fn directory_for(state: &AppState, person: DirectoryCaller<'_>) -> Result<Value> {
     use crate::services::{
         organization_directory::{self, Audience},
         service_account_service,
@@ -627,7 +680,10 @@ async fn directory(state: &AppState, person: Person) -> Result<Value> {
 
     person.check(state).await?;
     let account = state.guild.as_ref().ok_or(Error::Refused)?;
-    let subject = person.user.to_string();
+    let subject = match person {
+        DirectoryCaller::Page(p) => p.user.to_string(),
+        DirectoryCaller::Setup(actor) => actor.owner(),
+    };
     let memberships = organization_directory::lookup(
         &state.db,
         bson::doc! {"member_user_id":&subject},
@@ -638,6 +694,9 @@ async fn directory(state: &AppState, person: Person) -> Result<Value> {
         .iter()
         .map(|row| row.org_user_id.as_str())
         .collect();
+    if ids.is_empty() && matches!(person, DirectoryCaller::Setup(_)) {
+        return Ok(json!({"can_create_for":[]}));
+    }
     let credential = service_account_service::authenticate_client_credentials(
         &state.db,
         &state.config,
@@ -737,19 +796,34 @@ async fn detail(state: &AppState, ws: &WorkspaceId, id: &WorkItemId, bytes: &[u8
 
 pub(crate) async fn read(state: &AppState, person: Person, query: Read) -> Result<Value> {
     person.admit(state).await?;
-    let Read {
-        view,
-        workspace,
-        item,
-        cursor,
-    } = query;
-    if cursor
+    if query
+        .cursor
         .as_ref()
         .is_some_and(|c| c.is_empty() || c.len() > 512)
     {
         return Err(Error::Invalid);
     }
+    if matches!(query.view, View::Activity | View::Usage | View::PeriodUse) {
+        return Box::pin(activity::read(state, person, query)).await;
+    }
+    let Read {
+        view,
+        workspace,
+        item,
+        cursor,
+        agent: None,
+        root: None,
+        department: None,
+        by: None,
+        from: None,
+        to: None,
+        kind: None,
+    } = query
+    else {
+        return Err(Error::Invalid);
+    };
     let name = match view {
+        View::Activity | View::Usage | View::PeriodUse => return Err(Error::Invalid),
         View::Invitations => {
             if item.is_some() {
                 return Err(Error::Invalid);
@@ -810,7 +884,9 @@ pub(crate) async fn read(state: &AppState, person: Person, query: Read) -> Resul
     }
     let bytes = request.send(state, person).await?;
     match view {
-        View::Mine | View::Invitations => Err(Error::Invalid),
+        View::Activity | View::Usage | View::PeriodUse | View::Mine | View::Invitations => {
+            Err(Error::Invalid)
+        }
         View::Identity => {
             let me: Me = parse(&bytes)?;
             if me.subject != person.user.to_string() {
