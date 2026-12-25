@@ -230,6 +230,7 @@ fn directory_error(e: super::super::directory::DirectoryError) -> AppError {
 }
 
 pub(super) struct Access {
+    pub share: Share,
     pub directory: Directory,
     pub client: Client,
     pub workspace: WorkspaceId,
@@ -287,6 +288,7 @@ impl Access {
             b.names.organization(&state.db, owner, &b.info.owner).await;
         }
         let access = Self {
+            share: share.clone(),
             names: b.names,
             profiles: Default::default(),
             directory,

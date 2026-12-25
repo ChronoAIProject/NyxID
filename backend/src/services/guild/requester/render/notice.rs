@@ -31,6 +31,17 @@ fn quoted(raw: &str) -> String {
     text
 }
 
+fn sentence(raw: &str) -> String {
+    let mut text = quoted(raw);
+    if !text
+        .trim_end_matches('”')
+        .ends_with(['.', '!', '?', '。', '！', '？'])
+    {
+        text.push('.');
+    }
+    text
+}
+
 fn agent(name: Option<&str>) -> String {
     match name.filter(|s| !s.trim().is_empty() && !team::looks_secret(s)) {
         Some("Workspace agent" | "[withheld]") | None => "A workspace agent".into(),
@@ -180,7 +191,7 @@ async fn work(a: &Access, title: &str, data: &Value) -> Notice {
                 notice.speaker(a, &who, data["assignee"]["id"].as_str());
                 notice
                     .text
-                    .push_str(&format!(" reported {}.", quoted(text)));
+                    .push_str(&format!(" reported {}", sentence(text)));
             }
             notice
         }

@@ -1104,7 +1104,10 @@ inner curly double quotes with straight ones, and remove control characters
 and direction overrides. Use a role when a name is unavailable. The reason
 automatic replies paused comes last on its own unindented line.
 Keep the secret check and the 24,096-character bound on the final notice.
-Only model input uses the quoted JSON projection.
+Only model input uses the quoted JSON projection. Outside that projection
+give the turn the current workspace selection for its chat, because a
+return can start without the list the chat read before. Say that the update
+is current and that the work needs another read only for missing details.
 
 W20 covers turns started by an event and turns receiving one while running.
 Record the source before delivery. A follow-up root requires live
