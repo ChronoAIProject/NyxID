@@ -250,22 +250,38 @@ impl Windows<'_> {
         self.notify_at(db, tx, 0).await
     }
 
+    /// Whether every full window already has its notice.
+    pub async fn notified(&self, db: &Database, tx: &mut ClientSession) -> AppResult<bool> {
+        for (reason, scope) in self.with_left(0) {
+            if !notices::exists(db, tx, self.owner, self.budget, reason, scope).await? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
     async fn notify_at(
         &self,
         db: &Database,
         tx: &mut ClientSession,
         remaining: u32,
     ) -> AppResult<()> {
-        for (left, reason, scope) in [
+        for (reason, scope) in self.with_left(remaining) {
+            notices::enqueue(db, tx, self.owner, self.budget, reason, scope).await?;
+        }
+        Ok(())
+    }
+
+    fn with_left(&self, remaining: u32) -> Vec<(Reason, Option<(&str, &str)>)> {
+        [
             (self.hour.0, Reason::Hour, None),
             (self.day.0, Reason::Day, None),
             (self.root.0, Reason::Root, self.goal),
-        ] {
-            if left == remaining {
-                notices::enqueue(db, tx, self.owner, self.budget, reason, scope).await?;
-            }
-        }
-        Ok(())
+        ]
+        .into_iter()
+        .filter(|(left, ..)| *left == remaining)
+        .map(|(_, reason, scope)| (reason, scope))
+        .collect()
     }
 }
 

@@ -438,6 +438,128 @@ async fn a_single_hourly_start_goes_to_the_waiting_workspace_before_a_new_offer(
     db.drop().await.unwrap();
 }
 
+async fn owner_writes(db: &Database) -> i64 {
+    db.collection::<Document>(crate::services::erasure_admission::COLLECTION)
+        .find_one(doc! {"_id":"owner"})
+        .await
+        .unwrap()
+        .map_or(0, |fence| fence.get_i64("revision").unwrap())
+}
+
+#[tokio::test]
+async fn a_long_line_is_served_once_and_leaves_the_owners_write_row_alone() {
+    let line = ["a", "b"].repeat(20);
+    let db = offered(&line).await;
+    for n in 0..line.len() {
+        jobs(&db)
+            .update_one(
+                doc! {"_id":n.to_string()},
+                doc! {"$set":{"agent_id":format!("agent-{}", n % 10)}},
+            )
+            .await
+            .unwrap();
+    }
+    let take = async || {
+        let row = store::acquire(&db, "runtime").await.unwrap()?;
+        if store::keeps_waiting(&db, &row).await.unwrap() {
+            return Some(None);
+        }
+        Some(store::reserve(&db, &row).await.unwrap())
+    };
+    // Three servers take the whole line at once.
+    let first = futures::future::join_all((0..48).map(|_| async {
+        let mut running = vec![];
+        while let Some(done) = take().await {
+            running.extend(done);
+        }
+        running
+    }))
+    .await;
+    let running = first.into_iter().flatten().collect::<Vec<_>>();
+    assert_eq!(running.len(), 3);
+    assert!(owner_writes(&db).await <= 12);
+    assert_eq!(
+        jobs(&db)
+            .count_documents(doc! {"local_wait.reason":"busy","capacity_wait":true})
+            .await
+            .unwrap(),
+        37
+    );
+    // Every release passes its slot on. A lost wake would need the retry,
+    // which comes later than this limit.
+    let served = std::sync::Mutex::new(vec![]);
+    let finish = async |run: Run| {
+        served.lock().unwrap().push(run.id.clone());
+        store::end(&db, &run, "finished").await.unwrap();
+    };
+    for run in running {
+        finish(run).await;
+    }
+    let work = futures::future::join_all((0..12).map(|_| async {
+        while served.lock().unwrap().len() < line.len() {
+            match take().await {
+                Some(Some(run)) => finish(run).await,
+                Some(None) => {}
+                None => tokio::time::sleep(Duration::from_millis(5)).await,
+            }
+        }
+    }));
+    tokio::time::timeout(Duration::from_secs(40), work)
+        .await
+        .unwrap();
+    let mut served = served.into_inner().unwrap();
+    served.sort();
+    served.dedup();
+    assert_eq!(served.len(), line.len());
+    db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn only_the_first_offer_past_a_full_hour_needs_the_owners_write_row() {
+    let db = offered(&["a", "a", "b"]).await;
+    history(&db, limits::STARTS_PER_HOUR, DateTime::now()).await;
+    let first = next_offer(&db).await;
+    assert!(!store::keeps_waiting(&db, &first).await.unwrap());
+    assert!(store::reserve(&db, &first).await.unwrap().is_none());
+    for _ in 0..2 {
+        let row = next_offer(&db).await;
+        assert!(store::keeps_waiting(&db, &row).await.unwrap());
+    }
+    assert_eq!(owner_writes(&db).await, 1);
+    let told = doc! {"user_id":"owner","reason":"hour"};
+    let notices =
+        db.collection::<Document>(crate::services::assistant_service_execution::COLLECTION);
+    assert_eq!(notices.count_documents(told).await.unwrap(), 1);
+    let waiting = doc! {"local_wait.reason":"hour","capacity_wait":true};
+    assert_eq!(jobs(&db).count_documents(waiting).await.unwrap(), 3);
+    db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn an_item_still_held_by_another_person_passes_the_slot_on() {
+    let db = offered(&["a", "b"]).await;
+    db.collection::<Document>(COLLECTION_NAME)
+        .insert_one(
+            doc! {"_id":"held","user_id":"other","agent_id":"theirs","workspace_id":"a",
+            "item":"0","active":true},
+        )
+        .await
+        .unwrap();
+    db.collection::<Document>(crate::models::assistant_settings::COLLECTION_NAME)
+        .insert_one(doc! {"_id":"owner","max_concurrent_subagent_turns":1})
+        .await
+        .unwrap();
+    let held = next_offer(&db).await;
+    let next = next_offer(&db).await;
+    assert!(store::keeps_waiting(&db, &next).await.unwrap());
+    assert!(store::keeps_waiting(&db, &held).await.unwrap());
+    let row = next_offer(&db).await;
+    assert_eq!(row.id, next.id);
+    assert!(!store::keeps_waiting(&db, &row).await.unwrap());
+    assert!(store::reserve(&db, &row).await.unwrap().is_some());
+    db.drop().await.unwrap();
+}
+
 async fn history(db: &Database, n: u32, time: DateTime) {
     let entries = (0..n).map(|i| {
         doc! {"_id":format!("old-{i}"),"workspace_id":"a","user_id":"owner",

@@ -37,6 +37,39 @@ fn text(budget: Budget, reason: Reason) -> &'static str {
     }
 }
 
+// A stable ID keeps delivery retries and multiple replicas in the
+// same rolling window, including after the person reads the notice.
+fn id(owner: &str, budget: Budget, reason: Reason, root: Option<(&str, &str)>) -> String {
+    let scope = match budget {
+        Budget::Work => "starts",
+        Budget::Questions => "questions",
+    };
+    let (workspace, item) = root.unwrap_or_default();
+    let key = format!(
+        "{KIND}:{owner}:{scope}:{}:{workspace}:{item}",
+        reason.code()
+    );
+    Uuid::new_v5(&Uuid::NAMESPACE_URL, key.as_bytes()).to_string()
+}
+
+pub(super) async fn exists(
+    db: &Database,
+    tx: &mut ClientSession,
+    owner: &str,
+    budget: Budget,
+    reason: Reason,
+    root: Option<(&str, &str)>,
+) -> AppResult<bool> {
+    let id = id(owner, budget, reason, root);
+    Ok(db
+        .collection::<Document>(COLLECTION)
+        .find_one(doc! {"_id":id,"expires_at":{"$gt":DateTime::now()}})
+        .projection(doc! {"_id":1})
+        .session(tx)
+        .await?
+        .is_some())
+}
+
 pub(super) async fn enqueue(
     db: &Database,
     tx: &mut ClientSession,
@@ -50,32 +83,16 @@ pub(super) async fn enqueue(
         Reason::Hour => TimeDelta::hours(1),
         Reason::Day | Reason::Root => TimeDelta::days(1),
     };
-    let scope = match budget {
-        Budget::Work => "starts",
-        Budget::Questions => "questions",
-    };
-    let (workspace, item) = root.unwrap_or_default();
-    let key = format!(
-        "{KIND}:{owner}:{scope}:{}:{workspace}:{item}",
-        reason.code()
-    );
-    let id = Uuid::new_v5(&Uuid::NAMESPACE_URL, key.as_bytes()).to_string();
+    if exists(db, tx, owner, budget, reason, root).await? {
+        return Ok(());
+    }
     let now = Utc::now();
-    // A stable ID keeps delivery retries and multiple replicas in the
-    // same rolling window, including after the person reads the notice.
-    let queue = db.collection::<Document>(COLLECTION);
-    if queue
-        .find_one(doc! {"_id":&id,"expires_at":{"$gt":DateTime::from_chrono(now)}})
-        .projection(doc! {"_id":1})
-        .session(&mut *tx)
-        .await?
-        .is_none()
-    {
-        queue.update_one(doc!{"_id":id,"user_id":owner,"kind":KIND}, doc!{"$set":{
+    let id = id(owner, budget, reason, root);
+    db.collection::<Document>(COLLECTION)
+        .update_one(doc!{"_id":id,"user_id":owner,"kind":KIND}, doc!{"$set":{
             "pending":true,"questions":matches!(budget,Budget::Questions),"reason":reason.code(),
             "created_at":DateTime::from_chrono(now),"expires_at":DateTime::from_chrono(now+duration)
         }}).upsert(true).session(tx).await?;
-    }
     Ok(())
 }
 
