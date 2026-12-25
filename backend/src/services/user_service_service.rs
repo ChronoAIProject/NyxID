@@ -4417,8 +4417,8 @@ mod tests {
                 ("privileged".into(), false),
                 ("older".into(), false),
                 ("view".into(), false),
-                ("admin".into(), true),
                 ("hidden".into(), false),
+                ("admin".into(), true),
                 ("denied".into(), false)
             ]
         );
