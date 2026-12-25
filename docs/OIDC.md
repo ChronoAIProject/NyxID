@@ -236,6 +236,8 @@ Response:
 
 The `id_token` is only returned when the `openid` scope is requested.
 
+Hosted NyxID requires clients to send [their own `User-Agent`](site/web/guides/developer-apps.md#3-exchange-code-for-tokens).
+
 ### Step 5: Refresh Tokens
 
 ```bash

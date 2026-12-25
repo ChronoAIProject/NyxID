@@ -94,6 +94,16 @@ Response:
 
 The `id_token` is an RS256-signed JWT containing user claims (`sub`, `email`, `name`, `picture`). The access token expires after 15 minutes; use the refresh token to get new ones.
 
+Send your own `User-Agent`, such as `my-app/1.0`, with every request your server or native app makes to NyxID. The edge protection in front of hosted NyxID refuses the default name of Python's `urllib` with HTTP 403 and `error code: 1010` before the request reaches NyxID:
+
+```python
+request = urllib.request.Request(
+    "https://api.nyxid.ai/oauth/token",
+    data=urllib.parse.urlencode(form).encode(),
+    headers={"User-Agent": "my-app/1.0"},
+)
+```
+
 ### 4. Verify tokens
 
 All tokens are RS256-signed. Fetch the public keys from:
