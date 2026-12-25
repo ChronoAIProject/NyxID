@@ -15,7 +15,7 @@ use guild_client::contract::{
         CreateDepartment, CreateWorkspace, FindWorkspaces, Lifecycle, OrganizationAccess, Owner,
         Role, Routing, UpdateDepartment, UpdateWorkspace,
     },
-    runtime::{AgentAccess, AgentOwner, AgentState, DeliveryState, Scope},
+    runtime::{AgentAccess, AgentOwner, AgentState, DeliveryState, MayStart, Scope, StartFor},
     work::{Assign, Close, CloseAs, CreateComment, CreateWorkItem, Hold, Resume, RunState},
 };
 use reqwest::{RequestBuilder, StatusCode, header};
@@ -128,6 +128,7 @@ enum View {
 #[serde(deny_unknown_fields)]
 pub(crate) struct Read {
     view: View,
+    may_start_for: Option<StartFor>,
     workspace: Option<WorkspaceId>,
     item: Option<WorkItemId>,
     cursor: Option<String>,
@@ -384,6 +385,10 @@ struct SkillName {
 #[derive(Deserialize, Serialize)]
 struct Agent {
     #[serde(skip_serializing_if = "Option::is_none")]
+    may_start: Option<MayStart>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    last_seen_at: Option<Timestamp>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     model: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     skills: Vec<SkillName>,
@@ -507,6 +512,8 @@ struct Comment {
 struct Message {
     id: GuidanceId,
     from: Actor,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    to: Option<AgentId>,
     text: String,
     created_at: Timestamp,
 }
@@ -890,11 +897,15 @@ pub(crate) async fn read(state: &AppState, person: Person, query: Read) -> Resul
     {
         return Err(Error::Invalid);
     }
+    if query.may_start_for.is_some() && !matches!(query.view, View::Agents) {
+        return Err(Error::Invalid);
+    }
     if matches!(query.view, View::Activity | View::Usage | View::PeriodUse) {
         return Box::pin(activity::read(state, person, query)).await;
     }
     let Read {
         view,
+        may_start_for,
         workspace,
         item,
         cursor,
@@ -952,6 +963,13 @@ pub(crate) async fn read(state: &AppState, person: Person, query: Read) -> Resul
     )?;
     if !matches!(view, View::Identity | View::Workspace | View::Item) {
         request.request = request.request.query(&[("limit", PAGE_SIZE)]);
+        // The team view needs the service's explicit offline obstacle.
+        // It has no specific assignment to make and needs no second read.
+        if matches!(view, View::Team) {
+            request.request = request.request.query(&[("may_start_for", StartFor::New)]);
+        } else if let Some(work) = may_start_for {
+            request.request = request.request.query(&[("may_start_for", work)]);
+        }
         if matches!(view, View::Waits) {
             request.request = request.request.query(&[("state", AskState::Open)]);
         }

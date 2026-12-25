@@ -86,7 +86,7 @@ impl Case {
             "runtime_id":self.runtime(),"runtime_name":"local","external_id":format!("worker-{i}"),
             "owner":{"type":"member","id":id("mem")},"access":"owner","name":format!("Worker {i}"),
             "description":"","enabled":true,"connected":true,"state":"active","active_runs":0,
-            "max_concurrent_runs":1,"capabilities":["write"],"skills":[],"department_count":0,"department_ids":[],
+            "may_start":{"allowed":true,"obstacles":[]},"max_concurrent_runs":1,"capabilities":["write"],"skills":[],"department_count":0,"department_ids":[],
             "created_at":now,"updated_at":now})).collect();
         self.set("agents", json!({"items":agents}));
         self.set("departments",json!({"items":[{"id":dep,"revision":1,"name":"Primary","description":"Test",

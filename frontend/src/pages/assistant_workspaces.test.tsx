@@ -28,6 +28,7 @@ const position = "0000000000000000001";
 const next = "0000000000000000002";
 const place = { id: workspace, name: "Release team", state: "active", role: "member", entered: false, revision: 5, organization_access: "members", owner: { type: "organization", id: "org" } };
 const agent = { id: "agt_00000000000000000000000000", name: "Editor", state: "active", enabled: true,
+  may_start: { allowed: true, obstacles: [] },
   owner: { type: "workspace" }, runtime_id: "rtm_00000000000000000000000000" };
 const entry = { id: item, title: "Prepare notes", key: "PR-42", goal: "<img src='https://example.invalid/test'>", status: "queued",
   holds: [], blocked_by: [], acceptance_criteria: [] };
@@ -1117,16 +1118,21 @@ it.each([
   expect(actions).toEqual([{kind:"start", item}]);
 });
 
-it("filters owner-only agents and shows the payer for a personal or external worker", async () => {
+it("uses the service decision for new work and shows the payer and waits", async () => {
   const request = globalThis.__nyxidAssistantHttpMock!;
   globalThis.__nyxidAssistantHttpMock = (args) => {
     if (!args.endpoint.includes("view=agents")) return request(args);
-    const own = {...agent, name:"My NyxBot", owner:{type:"member", id:member}, access:"owner"};
+    const old = new Date(Date.now() - 3.5 * 3_600_000).toISOString();
+    const own = {...agent, last_seen_at:old, name:"My NyxBot", owner:{type:"member", id:member}, access:"owner"};
     return Response.json({items:[
       own,
-      {...own, id:agent.id.slice(0,-1)+"1", owner:{type:"member", id:member.slice(0,-1)+"1"}, name:"Private"},
+      {...own, id:agent.id.slice(0,-1)+"1", owner:{type:"member", id:member.slice(0,-1)+"1"}, name:"Private", may_start:{allowed:false,obstacles:["giver"]}},
       {...agent, id:agent.id.slice(0,-1)+"2", runtime_id:agent.runtime_id.slice(0,-1)+"2", name:"Translator", access:"workspace"},
-      {...agent, id:agent.id.slice(0,-1)+"3", access:"workspace", state:"paused", name:"Paused"},
+      {...agent, id:agent.id.slice(0,-1)+"3", access:"workspace", state:"paused", name:"Artist", may_start:{allowed:true,obstacles:["paused"]}},
+      {...agent, id:agent.id.slice(0,-1)+"4", access:"workspace", name:"Reviewer", may_start:{allowed:false,obstacles:["reviewer"]}},
+      {...agent, id:agent.id.slice(0,-1)+"5", access:"department", name:"Research", may_start:{allowed:true,obstacles:["disconnected"]}},
+      {...agent, id:agent.id.slice(0,-1)+"6", access:"department", name:"Writer", may_start:{allowed:true,obstacles:["future"]}},
+      {...agent, id:agent.id.slice(0,-1)+"7", last_seen_at:old, name:"Editor", may_start:{allowed:true,obstacles:["offline"]}},
     ]});
   };
   const user = userEvent.setup();
@@ -1134,7 +1140,12 @@ it("filters owner-only agents and shows the payer for a personal or external wor
   await user.click(await screen.findByRole("button", {name:"Create work"}));
   const dialog = within(screen.getByRole("dialog"));
   expect(await dialog.findByRole("option", {name:/My NyxBot.*NyxID/})).toBeVisible();
-  expect(dialog.queryByRole("option", {name:/Private|Paused/})).toBeNull();
+  expect(dialog.queryByRole("option", {name:/Private|Reviewer/})).toBeNull();
+  expect(dialog.getByRole("option", {name:/Artist.*Paused/})).toBeVisible();
+  expect(dialog.getByRole("option", {name:/Research.*Waiting for a workspace connection/})).toBeVisible();
+  expect(dialog.getByRole("option", {name:/Writer.*Work may have to wait/})).toBeVisible();
+  expect(dialog.getByRole("option", {name:/Editor.*Offline.*Last seen 3 hours ago/})).toBeEnabled();
+  expect(dialog.queryByRole("option", {name:/My NyxBot.*Offline/})).toBeNull();
   expect(dialog.getByRole("option", {name:/Translator.*Other product/})).toBeVisible();
   await user.selectOptions(dialog.getByLabelText("Assign to"), agent.id);
   expect(dialog.getByText(/You pay for this agent/)).toBeVisible();
@@ -1408,6 +1419,7 @@ it.each(["create", "assign", "decide", "route"])("offers departments only for a 
   const dialog = within(screen.getByRole("dialog"));
   if (kind === "decide") await user.selectOptions(dialog.getByLabelText("Decision"), "reassign");
   const picker = dialog.getByLabelText("Assign to") as HTMLSelectElement;
+  expect(seen.some((url) => url.includes("view=agents") && url.includes("may_start_for=" + (kind === "create" ? "new" : item)))).toBe(true);
   expect(Array.from(picker.options, (o) => o.value)).toEqual(kind === "route"
     ? ["", agent.id, pixel.id] : ["", second.id, agent.id, pixel.id]);
   if (kind === "route") {
@@ -1472,6 +1484,19 @@ it("shows only agents below the coordinator and opens owned chats and work from 
   expect(document.querySelector("script")).toBeNull();
   expect(seen.some(u => /view=(work_tree|agents|departments|runs)/.test(u))).toBe(false);
   expect(actions).toEqual([]);
+});
+
+it("shows the service offline mark only and reads the team once on opening", async () => {
+  location.map = "team";
+  const last_seen_at = new Date(Date.now() - 3.5 * 3_600_000).toISOString();
+  mapResponses(view => view === "team" ? { ...mapTeam, agents: [
+    { ...chief, last_seen_at, offline: true }, { ...mapLead, last_seen_at }, { ...mapAgent, connected: false },
+  ] } : undefined);
+  show();
+  expect(await screen.findByText("Offline · Last seen 3 hours ago")).toBeVisible();
+  expect(screen.getAllByText(/Offline/)).toHaveLength(1);
+  expect(screen.getAllByText("Disconnected")[0]).toBeVisible();
+  expect(seen.filter(u => u.includes("view=team"))).toHaveLength(1);
 });
 
 it("marks missing team pages, keeps the cursor after a failure and handles a live update without another stream", async () => {
@@ -1606,6 +1631,32 @@ it("shows the actual holder on a department assignment and links only readable b
   expect(await screen.findByText(/Waiting for you/)).toHaveTextContent("Decision needed");
   expect(screen.getByText("Confirm date").closest("a")?.search).toContain("item=" + outside);
   expect(screen.queryByText(/map is incomplete/)).toBeNull();
+});
+
+it("opens the conversation on the Map only after selecting its item", async () => {
+  location.map = "work";
+  mapResponses(view => view === "work_tree" ? { as_of: position, partial: false, left_out: 0,
+    root_id: item, agents: [mapLead, mapAgent], outside: [],
+    items: [{ ...entry, status: "working", holder: lead, asks: [], handoffs: 0 }] }
+    : view === "messages" ? { items: [{ id: "gdn_00000000000000000000000000", from: editor, to: lead.id, text: "Compare the two drafts.", created_at: "2026-12-24T00:00:00Z" }] }
+    : undefined);
+  show();
+  const open = await screen.findByRole("button", { name: "Messages on PR-42" });
+  expect(seen.some(url => url.includes("view=messages"))).toBe(false);
+  await userEvent.click(open);
+  expect(await screen.findByText("Compare the two drafts.")).toBeVisible();
+  expect(screen.getByRole("dialog")).toHaveTextContent("Pixel");
+  expect(seen.some(url => url.includes("view=messages") && url.includes(item))).toBe(true);
+});
+
+it("keeps conversation text behind a fresh item check from activity", async () => {
+  const calls = activityPage(view => view === "activity" ? Response.json({
+    items: [{ position, time: "2026-12-24T00:00:00Z", kind: "message", actor: editor, target: lead, item: { ...entry, root_id: item } }],
+  }) : view === "messages" ? Response.json({ detail: "private" }, { status: 403 }) : undefined);
+  await userEvent.click(await screen.findByRole("button", { name: "Messages on PR-42" }));
+  expect(await screen.findByText("Couldn’t load these messages.")).toBeVisible();
+  expect(calls("messages")[0]?.get("item")).toBe(item);
+  expect(screen.queryByText("private")).toBeNull();
 });
 
 function activityPage(change?: (v: string, params: URLSearchParams) => Response | undefined) {

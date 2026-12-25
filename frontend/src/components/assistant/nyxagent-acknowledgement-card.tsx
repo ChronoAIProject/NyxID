@@ -90,6 +90,10 @@ export function NyxAgentAcknowledgementCard({
   const confirmationsBypassed = ownerConfirmationBypassed(acknowledgement, accessMode);
   if (acknowledgement.authored_skill) return <AuthoredSkillCard acknowledgement={acknowledgement} confirmationsBypassed={confirmationsBypassed} deciding={deciding} onDecision={onDecision} />;
   const key = acknowledgement.confirmation?.key_request;
+  const message = acknowledgement.confirmation?.workspace_message?.text;
+  const messagePreview = message && (
+    <blockquote dir="auto" className="my-3 whitespace-pre-wrap break-words border-l-2 border-line pl-3 type-body text-foreground">{message}</blockquote>
+  );
   const label = title(translateUi, acknowledgement);
   const routed = acknowledgement.decider === "orchestrator";
   if (acknowledgement.status !== "pending" || confirmationsBypassed || expired) {
@@ -100,6 +104,7 @@ export function NyxAgentAcknowledgementCard({
     return <section lang={language} className={`${STATUS_CARD_MAX_W} ml-[30px] space-y-2`}>
       <DecisionReceipt acknowledgement={row} summary={receiptSummary}
         retired={confirmationsBypassed && acknowledgement.status === "pending"} />
+      {messagePreview}
       {key?.services.length ? <KeyServiceAccess services={key.services} t={translateUi} /> : null}
       {row.status === "allowed" && row.automation_update?.stale ? (
         <p role="alert" className="text-13 text-stop">
@@ -154,6 +159,7 @@ export function NyxAgentAcknowledgementCard({
         <TimeLeft label={remainingLabel(translateUi, remainingMs)} urgent={remainingMs < URGENT_THRESHOLD_MS} />
       </div>
       <h3 className="mt-2.5 break-words type-assistant-request-title-compact text-foreground">{label}</h3>
+      {messagePreview}
       {acknowledgement.confirmation?.image_publication ? <div className="mt-3"><PublicationPreview preview={acknowledgement.confirmation.image_publication} /></div> : null}
       {acknowledgement.confirmation ? (
         <p className="mt-1.5 break-words text-15 text-muted-foreground">
@@ -217,7 +223,8 @@ export function NyxAgentAcknowledgementCard({
         <div className="mb-3.5 space-y-2"><ConnectOwnAction slug={acknowledgement.connect_own.service_slug} /></div>
       ) : null}
   </>;
-  if (pinned && (key?.services.length || acknowledgement.kind === "account" || label.length > 200 || label.split("\n").length > 3)) {
+  const reviewText = message ? [label, message].join("\n") : label;
+  if (pinned && (key?.services.length || acknowledgement.kind === "account" || reviewText.length > 200 || reviewText.split("\n").length > 3)) {
     return <DecisionReview title={translateUi("Review action")} busy={deciding} onDeny={() => void decide("deny")} actions={actions}
       summary={<><p className="line-clamp-2 break-words">{label}</p>{error ? <p role="alert" className="text-destructive">{translateUi(error)}</p> : null}</>}
     ><div>{content}</div></DecisionReview>;

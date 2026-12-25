@@ -9,9 +9,12 @@ import { Canvas, card, focus } from "./canvas";
 import type { Vertex } from "./layout";
 import { finishedParts, waiting } from "./model";
 import { Capacity } from "../workspace-capacity";
+import type { Board } from "@/hooks/use-assistant-workspaces";
+import { WorkspaceMessages } from "../workspace-messages";
 import { Avatar } from "./team";
 
-export function WorkDiagram({ pages, workspace, outline, incomplete, toolbar, actions, label, me, who, chat }: {
+export function WorkDiagram({ pages, board, workspace, outline, incomplete, toolbar, actions, label, me, who, chat }: {
+  board: Board;
   pages: WorkTree[];
   workspace: string;
   outline: boolean;
@@ -100,7 +103,10 @@ export function WorkDiagram({ pages, workspace, outline, incomplete, toolbar, ac
       <div className="flex min-w-0 items-center gap-1.5 type-secondary text-muted-foreground">
         {agent && <Avatar agent={{ ...agent, kind: agent.chat?.kind }} small />}
         <span className={outline ? "" : "truncate"} title={by}>{by}</span>
-        {agent && <span className="relative ml-auto shrink-0">{chat(agent)}</span>}
+        <span className="relative ml-auto flex shrink-0 items-center">
+          <WorkspaceMessages compact board={board} item={item} who={who} />
+          {agent && chat(agent)}
+        </span>
       </div>
       {markers && <div className="flex min-w-0 items-center gap-1.5 border-t border-line pt-1.5 type-secondary text-text-tertiary">
         <Mark className="size-3.5 shrink-0" /><span className={outline ? "" : "truncate"} title={markers}>{markers}</span>

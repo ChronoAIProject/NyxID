@@ -56,7 +56,7 @@ export default function WorkspaceMap({ board, workspace, work, role, mode, tree,
   const item = selected ?? first?.root_id ?? first?.id;
   const identity = useWorkspaceRead({ ...board, view: "identity" }, schema.memberId.nullable());
   const members = useWorkspacePages({ ...board, view: "members" }, schema.member);
-  const groups = useWorkspaceSnapshot({ ...board, view: "team" }, team, isTeam);
+  const groups = useWorkspaceSnapshot({ ...board, view: "team" }, team, isTeam, { staleTime: 0 });
   const waits = useWorkspaceSnapshot({ ...board, view: "waits" }, schema.page(wait), isTeam);
   const plans = useWorkspaceSnapshot({ ...board, view: "work_tree", item }, workTree, !isTeam && !!item);
   const departments = useWorkspaceSnapshot({ ...board, view: "departments" }, schema.page(schema.department), !isTeam && !!item);
@@ -165,7 +165,7 @@ export default function WorkspaceMap({ board, workspace, work, role, mode, tree,
       {!ready || (main?.isError && !main.isFetchNextPageError) ? <div className="flex flex-wrap items-center gap-3 p-4">
         {toolbar}{!ready && <span role="status">{t("Loading…")}</span>}
       </div> : isTeam ? hierarchy() :
-        <WorkDiagram key={item} workspace={id} who={who} me={identity.data} label={label} pages={pages} chat={chat}
+        <WorkDiagram key={item} board={board} workspace={id} who={who} me={identity.data} label={label} pages={pages} chat={chat}
           outline={outline} toolbar={toolbar} actions={actions} incomplete={incomplete || loading} />}
       {!!more.length && <div className="flex justify-center py-3">
         <Button variant="quiet" disabled={more.some(q => q.isFetching)}

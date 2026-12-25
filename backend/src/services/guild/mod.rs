@@ -36,6 +36,7 @@ pub(crate) async fn ensure_indexes(db: &mongodb::Database) -> mongodb::error::Re
 use crate::models::assistant_conversation::AssistantConversation;
 
 pub const ASSIGNMENT_READINESS: &str = "assistant:workspace-assignment-v1";
+pub const LIVE_READINESS: &str = "assistant:workspace-live-v1";
 pub const GOALS_READINESS: &str = "assistant:guild-goals-v1";
 pub const REQUESTER_READINESS: &str = "assistant:guild-requester-v1";
 

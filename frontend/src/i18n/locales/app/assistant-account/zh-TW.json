@@ -242,6 +242,8 @@
   "Select fewer items.": "請減少所選項目。",
   "Selected filter": "選取的篩選條件",
   "Send this code in a private message (DM) to the bot, then return here. Never send it to a group. This code expires in 10 minutes.": "請透過私訊（DM）將此代碼傳送給機器人，然後返回此處。切勿將其傳送到群組。此代碼將在 10 分鐘後過期。",
+  "Sent a message to the worker": "傳送訊息給執行任務的代理程式",
+  "Sent a message to {{name}}": "傳送訊息給 {{name}}",
   "Set up agent": "設定代理程式",
   "Set up organization billing to serve guests.": "設定組織帳單以為訪客提供服務。",
   "Set up private runner": "設定私人執行器",

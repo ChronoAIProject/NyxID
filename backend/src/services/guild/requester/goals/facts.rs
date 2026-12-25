@@ -4,13 +4,13 @@ use crate::crypto::aes::RecordContext;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use guild_client::contract::{
     ask::{Ask, AskBody, AskQuery, AskState},
-    common::PageQuery,
     lifecycle::Status,
+    runtime::AgentQuery,
     view::Team,
 };
 use serde::{Deserialize, Serialize};
 
-pub(super) fn text(s: &str, max: usize) -> String {
+pub(in crate::services::guild) fn text(s: &str, max: usize) -> String {
     if team::looks_secret(s) {
         return "[withheld]".into();
     }
@@ -113,27 +113,18 @@ pub(super) async fn read(
     let limit = args["limit"].as_u64().unwrap_or(10).min(25) as u32;
     let mut more = false;
     let mut data = if name == "guild_list_agents" {
-        let beneficiary = Box::pin(a.beneficiary(&state.db, share, c.guild.as_ref())).await?;
-        let policy = Box::pin(a.eligibility()).await?;
-        // Page the eligible, ordered roster. Sorting each service page in isolation
-        // can hide an online worker behind a page of sleeping ones.
-        let mut agents = super::super::super::assignment::Eligibility::agents(
-            &a.client,
-            &a.workspace,
-            |e| a.error(e),
-            deferred,
-        )
-        .await?;
-        agents.sort_by_key(|v| !policy.connected(&v.id));
+        use crate::services::guild::assignment;
+        let work = Box::pin(a.start_for(&state.db, share, c.guild.as_ref())).await?;
+        let mut agents =
+            assignment::agents(&a.client, &a.workspace, work, |e| a.error(e), deferred).await?;
+        agents.sort_by_key(|v| (!assignment::connected(v), assignment::wait(v).is_some()));
         let mut candidates = agents
             .iter()
             .filter_map(|v| {
                 let reason = if v.id == a.creator {
                     Some("This is the assigning agent.")
                 } else {
-                    a.allowed(&policy, v, &beneficiary)
-                        .err()
-                        .map(|r| r.message())
+                    a.allowed(v).err().map(|r| r.message())
                 };
                 (reason.is_none() || args["include_unavailable"] == true).then_some((v, reason))
             })
@@ -146,7 +137,8 @@ pub(super) async fn read(
             json!({"id":v.id,"name":text(&v.name,80),"description":text(&v.description,200),
                 "capabilities":v.capabilities.iter().take(12).map(|s|text(s,48)).collect::<Vec<_>>(),
                 "capabilities_incomplete":v.capabilities.len()>12,
-                "active_runs":v.active_runs,"capacity":v.max_concurrent_runs,"connected":policy.connected(&v.id),
+                "active_runs":v.active_runs,"capacity":v.max_concurrent_runs,"connected":assignment::connected(v),"waiting":assignment::wait(v),
+                "last_seen_at":v.last_seen_at,
                 "state":v.state,"enabled":v.enabled,"eligible":reason.is_none(),"reason":reason})
         }).collect();
         pos.state += rows.len();
@@ -330,9 +322,9 @@ async fn describe(a: &Access, share: &Share, items: &[WorkItem], detail: bool) -
         limit: Some(200),
         ..Default::default()
     };
-    let page = PageQuery {
+    let page = AgentQuery {
         limit: Some(200),
-        cursor: None,
+        ..Default::default()
     };
     let (team, asks) = tokio::join!(
         a.client.get_team(&a.workspace, &page),

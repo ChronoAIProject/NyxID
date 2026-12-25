@@ -29,17 +29,28 @@ pub(in crate::services::guild) struct Remote {
     pub agent: Mutex<String>,
     pub coordinator: Mutex<Option<String>>,
     pub shared: std::sync::atomic::AtomicBool,
+    pub disconnected_target: std::sync::atomic::AtomicBool,
     pub offline_target: std::sync::atomic::AtomicBool,
     pub stopped_target: std::sync::atomic::AtomicBool,
     pub fail_read: Mutex<Option<(String, u16)>>,
     pub create_status: AtomicUsize,
     pub stored: Mutex<std::collections::HashMap<String, Value>>,
     pub team_reads: AtomicUsize,
+    pub contact_reads: AtomicUsize,
+    pub label_reads: AtomicUsize,
+    pub omit_decision: std::sync::atomic::AtomicBool,
+    pub target_reads: AtomicUsize,
+    pub guidance_sequence: AtomicUsize,
+    pub start_queries: Mutex<Vec<String>>,
+    pub paused_target: std::sync::atomic::AtomicBool,
     pub team_throttled: std::sync::atomic::AtomicBool,
     pub open_target: std::sync::atomic::AtomicBool,
     pub organization_target: std::sync::atomic::AtomicBool,
     pub foreign_target: std::sync::atomic::AtomicBool,
     pub work_queries: Mutex<Vec<String>>,
+    pub messages: Mutex<Vec<(String, Value)>>,
+    pub peers: Mutex<Vec<Value>>,
+    pub refused: AtomicUsize,
     pub ask_writes: Mutex<Vec<Value>>,
     pub ask_status: AtomicUsize,
     pub stopped: std::sync::atomic::AtomicBool,
@@ -111,7 +122,9 @@ impl Remote {
     pub(in crate::services::guild) fn handles(&self, req: &Request) -> bool {
         let path = req.uri().path();
         self.ask_data.lock().unwrap().contains_key(path)
+            || path.ends_with("/coordinator/asks")
             || path.ends_with("/team")
+            || path.ends_with("/agents")
             || path.ends_with("/departments")
             || path.ends_with("/work-items")
             || path.contains("/asks/")
@@ -126,6 +139,18 @@ impl Remote {
         runtime: &str,
     ) -> Response {
         let path = req.uri().path().to_string();
+        if req.method() == reqwest::Method::GET {
+            if path
+                .rsplit('/')
+                .next()
+                .is_some_and(|s| s.starts_with("wrk_"))
+            {
+                self.contact_reads.fetch_add(1, SeqCst);
+            }
+            if path.ends_with(&format!("agt_{:026}", 2)) {
+                self.label_reads.fetch_add(1, SeqCst);
+            }
+        }
         let work = || {
             let mut w = work();
             if let Some(ws) = path.split('/').find(|s| s.starts_with("wsp_")) {
@@ -133,8 +158,26 @@ impl Remote {
             }
             w
         };
-        if path.ends_with("/team") {
-            self.team_reads.fetch_add(1, SeqCst);
+        let target_query = path.contains("/agents/")
+            && req
+                .uri()
+                .query()
+                .is_some_and(|q| q.contains("may_start_for="));
+        if path.ends_with("/agents") || target_query {
+            let query = req.uri().query().unwrap();
+            assert!(!query.contains("originator_subject"));
+            let work = url::form_urlencoded::parse(query.as_bytes())
+                .find(|(k, _)| k == "may_start_for")
+                .unwrap()
+                .1
+                .into_owned();
+            self.start_queries.lock().unwrap().push(work);
+            if target_query {
+                assert!(!query.contains("cursor") && !query.contains("limit"));
+                self.target_reads.fetch_add(1, SeqCst);
+            } else {
+                self.team_reads.fetch_add(1, SeqCst);
+            }
             if self.team_unavailable.swap(false, SeqCst) {
                 return StatusCode::SERVICE_UNAVAILABLE.into_response();
             }
@@ -146,12 +189,48 @@ impl Remote {
             assert_eq!(req.headers()["acting-as"], id("agt"));
             return Json(value.clone()).into_response();
         }
+        if path.ends_with("/agents") || target_query {
+            assert_eq!(req.headers()["acting-as"], id("agt"));
+            let now = Utc::now().to_rfc3339();
+            let agents:Vec<_>=(1..=2).map(|i|{
+                let foreign=i==2 && self.foreign_target.load(SeqCst);
+                let open=if i==2 {self.open_target.load(SeqCst)}else{self.shared.load(SeqCst)};
+                let owner = if i==2 && self.organization_target.load(SeqCst){json!({"type":"workspace"})}
+                    else{json!({"type":"member","id":if foreign{format!("mem_{:026}",2)}else{id("mem")}})};
+                let archived = i==2 && self.stopped_target.load(SeqCst);
+                let paused = i==2 && self.paused_target.load(SeqCst);
+                let disconnected = i==2 && self.disconnected_target.load(SeqCst);
+                let offline = i==2 && self.offline_target.load(SeqCst);
+                let obstacles=if archived{vec!["archived"]}else if foreign && !open {vec!["giver"]}
+                    else if paused {vec!["paused"]}else if disconnected {vec!["disconnected"]}else if offline {vec!["offline"]}else{vec![]};
+                json!({"id":format!("agt_{i:026}"),"revision":1,"runtime_id":runtime,"external_id":"private",
+                    "owner":owner,"access":if open{"workspace"}else{"owner"},"enabled":!paused && !archived,
+                    "state":if archived{"archived"}else if paused{"paused"}else{"active"},
+                    "name":"agent","description":"","active_runs":0,"max_concurrent_runs":1,
+                    "capabilities":[],"skills":[],"created_at":now,"updated_at":now,
+                    "last_seen_at":"2023-01-01T12:00:00Z",
+                    "may_start":{"allowed":!archived && (!foreign || open),"obstacles":obstacles}})
+            }).collect();
+            if target_query {
+                let Some(mut agent) = agents
+                    .into_iter()
+                    .find(|a| path.ends_with(a["id"].as_str().unwrap()))
+                else {
+                    return StatusCode::NOT_FOUND.into_response();
+                };
+                if self.omit_decision.load(SeqCst) {
+                    agent.as_object_mut().unwrap().remove("may_start");
+                }
+                return Json(agent).into_response();
+            }
+            return Json(json!({"items":agents})).into_response();
+        }
         if path.ends_with("/departments") {
             return Json(json!({"items":[]})).into_response();
         }
         if path.ends_with("/team") {
             let agents:Vec<_>=(1..=25).map(|i| json!({"id":format!("agt_{i:026}"),"name":"Agent","revision":1,"runtime_id":runtime,
-            "runtime_name":"local","external_id":"private","state":"active","enabled":true,"connected":i!=2 || !self.offline_target.load(SeqCst),
+            "runtime_name":"local","external_id":"private","state":"active","enabled":true,"connected":i!=2 || !self.disconnected_target.load(SeqCst),
             "department_count":0,"department_ids":[],"capabilities":[],"active_runs":1,"max_concurrent_runs":1})).collect();
             return Json(json!({"agents":agents,"departments":[],"as_of":"0000000000000000001","partial":false})).into_response();
         }
@@ -203,6 +282,51 @@ impl Remote {
         let key = headers
             .get("idempotency-key")
             .map(|v| v.to_str().unwrap().to_string());
+        if req.method() == reqwest::Method::POST
+            && (path.ends_with("/asks") || path.ends_with("/guidance"))
+        {
+            let run = headers
+                .get("acting-run")
+                .map(|x| x.to_str().unwrap().to_string());
+            let item = path.split('/').find(|s| s.starts_with("wrk_"));
+            let mut body: Value =
+                serde_json::from_slice(&axum::body::to_bytes(req.into_body(), 8192).await.unwrap())
+                    .unwrap();
+            body["held"] = json!(run);
+            body["item"] = json!(item);
+            self.messages
+                .lock()
+                .unwrap()
+                .push((key.unwrap(), body.clone()));
+            match self.refused.swap(0,SeqCst) {
+                503=>return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+                status @ (403|409)=>return (StatusCode::from_u16(status as u16).unwrap(),Json(json!({
+                    "type":"about:blank","title":"Refused","status":status,"detail":"","code":if status==403{"forbidden"}else{"limit_reached"},"request_id":"test","run_ended":false}))).into_response(),
+                _=>{}
+            }
+            if path.ends_with("/guidance") {
+                let to = if body["to"] == "requester" {
+                    json!(format!("agt_{:026}", 2))
+                } else {
+                    Value::Null
+                };
+                return (
+                    StatusCode::CREATED,
+                    Json(
+                        json!({"id":id("gdn"),"work_item_id":item,"from":party(),"to":to,
+                    "text":body["text"],"state":"pending","created_at":Utc::now().to_rfc3339()}),
+                    ),
+                )
+                    .into_response();
+            }
+            let question = json!({"id":id("ask"),"revision":1,"work_item_id":item,"from":party(),
+                "to":{"type":"agent","id":format!("agt_{:026}",2)},"state":"open","body":{"kind":"question","text":body["text"],"choices":[]},"created_at":Utc::now().to_rfc3339()});
+            self.ask_data.lock().unwrap().insert(
+                format!("/v1/workspaces/{}/asks/{}", id("wsp"), id("ask")),
+                question.clone(),
+            );
+            return (StatusCode::CREATED, Json(question)).into_response();
+        }
         if path.ends_with("/work-items") && req.method() == reqwest::Method::GET {
             self.lists.fetch_add(1, SeqCst);
             let query = req.uri().query().unwrap();
@@ -253,9 +377,25 @@ impl Remote {
                 return StatusCode::SERVICE_UNAVAILABLE.into_response();
             }
             let mut item = work();
+            if request["follows_id"].is_string()
+                && self.created.lock().unwrap().len() > limits::FOLLOW_UPS as usize + 1
+            {
+                return (
+                    StatusCode::CONFLICT,
+                    Json(json!({"type":"about:blank","title":"Refused","status":409,
+                    "detail":"","code":"limit_reached","request_id":"test","run_ended":false})),
+                )
+                    .into_response();
+            }
             item["created_by"] = party();
             item["creator_ref"] = request["creator_ref"].clone();
             item["assignee"] = request["assignee"].clone();
+            if let Some(source) = request["follows_id"].as_str() {
+                item["follows_id"] = json!(source);
+                let n = self.created.lock().unwrap().len();
+                item["id"] = json!(format!("wrk_{n:026}"));
+                item["root_id"] = item["id"].clone();
+            }
             item["status"] = json!("queued");
             if let Some(parent) = request.get("parent_id").filter(|v| !v.is_null()) {
                 assert_eq!(acting_run.unwrap(), run_id);
@@ -333,7 +473,11 @@ impl Remote {
                 "to":{"type":"member","id":id("mem")},"body":{"kind":"question","text":"Which option?","choices":["left","right"]},
                 "state":"open","created_at":Utc::now().to_rfc3339()})).into_response();
         }
-        if path.ends_with(&id("wrk")) || path.ends_with(&format!("wrk_{:026}", 2)) {
+        if path
+            .rsplit('/')
+            .next()
+            .is_some_and(|s| s.starts_with("wrk_"))
+        {
             return Json(self.returned.lock().unwrap().clone().unwrap_or_else(work))
                 .into_response();
         }
@@ -360,12 +504,14 @@ impl Remote {
                 item["created_by"] = actor;
             }
             return (status,Json(json!({"run":active,"work_item":item,"inherited_resources":[],
-                "skills":[],"agent_resources":[],"related":[],"asks":[],"comments":[],
+                "skills":[],"peers":self.peers.lock().unwrap().clone(),"agent_resources":[],"related":[],"asks":[],"comments":[],
                 "continuation":self.checkpoint.lock().unwrap().clone(),"guidance":self.briefing.lock().unwrap().clone(),"earlier_runs":self.earlier.lock().unwrap().clone()}))).into_response();
         }
         let mut message = json!({"id":id("gdn"),"from":{"type":"member","id":id("mem")},"work_item_id":id("wrk"),
             "text":"Additional data","state":"pending","created_at":Utc::now().to_rfc3339()});
         if self.addressed.load(SeqCst) {
+            let n = self.guidance_sequence.load(SeqCst).max(1);
+            message["id"] = json!(format!("gdn_{n:026}"));
             message["to"] = json!(id("agt"));
             message["from"] = json!({"type":"agent","id":format!("agt_{:026}",2)});
             if path.contains(&format!("wrk_{:026}", 2)) {
@@ -1232,7 +1378,7 @@ async fn child_result_and_directed_message_resume_only_the_held_parent() {
             let (row, thread) = start(&state, &driver, &held, &session).await;
             response(db, &thread).await;
             let operation = Uuid::new_v4();
-            stub.offline_target.store(true, SeqCst);
+            stub.disconnected_target.store(true, SeqCst);
             let request = || requester::create::Request {
                 workspace: None,
                 operation,
@@ -1267,7 +1413,14 @@ async fn child_result_and_directed_message_resume_only_the_held_parent() {
                 .unwrap();
             assert_eq!(child.phase, "linked");
             assert_eq!(stub.created.lock().unwrap()[0].1["parent_id"], id("wrk"));
-            stub.offline_target.store(false, SeqCst);
+            assert!(
+                stub.start_queries
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .all(|q| q == &id("wrk"))
+            );
+            stub.disconnected_target.store(false, SeqCst);
             let result = engine::TurnResult {
                 text: "Draft".into(),
                 session_id: None,

@@ -1422,6 +1422,10 @@ async fn channel_connect_preview(
 pub(super) fn action_title(name: &str, decision: Option<&str>) -> &'static str {
     match name {
         "guild_create_work" => "Start workspace work",
+        "guild_list_contacts" => "List workspace contacts",
+        "guild_send_message" => "Send a workspace message",
+        "guild_ask_agent" => "Ask a workspace agent",
+        "guild_ask_coordinator" => "Ask the workspace coordinator",
         "spawn_subagent" => "Create a specialist",
         "grant_subagent" => "Grant a specialist more access",
         "revoke_subagent" => "Remove access from a specialist",
@@ -1817,6 +1821,9 @@ async fn execute_authorized_tool_impl(
         let mut auto_allowed = None;
         let mut delegation_approved = false;
         let mut approved_memory = false;
+        let mut approved_message = false;
+        let held_message = name == goals::SEND
+            && matches!(&chat.guild, Some(crate::services::guild::Authority::Worker(_)));
         let sharing_preview = if name == "set_agent_sharing" {
             let target =
                 team::specialist(&state.db, &chat.user_id, text_arg(args, "agent")).await?;
@@ -1883,7 +1890,7 @@ async fn execute_authorized_tool_impl(
                 | "request_agent_skills"
                 | "record_group_task_receipt"
                 | "propose_group_task"
-        ) && !crate::services::assistant_workspaces::setup::TOOLS.contains(&name) {
+        ) && !held_message && !crate::services::assistant_workspaces::setup::TOOLS.contains(&name) {
             let class = acks::classify_owner_action(tool_name, args);
             let facts = if group_delegation || sharing_preview
                 .as_ref()
@@ -1893,7 +1900,9 @@ async fn execute_authorized_tool_impl(
             } else {
                 acks::ActionFacts::of(class)
             };
-            let gate = acks::confirmation_needed(&state.db, chat, facts, false).await?;
+            let gate = if chat.workspace_report() && goal.is_some(){
+                acks::workspace_confirmation(&state.db,chat,facts,tool_name).await?
+            }else{acks::confirmation_needed(&state.db, chat, facts, false).await?};
             auto_allowed = gate.auto_allowed();
             let mut summary = sharing_preview
                 .as_ref()
@@ -1908,6 +1917,10 @@ async fn execute_authorized_tool_impl(
                 Some(facts)
             } else { None };
             if let Some(need) = gate.ask() {
+                if name == goals::SEND && args.get("acknowledgement_id").is_none() {
+                    let prepared = goal.as_ref().ok_or(AppError::AssistantTurnRequired)?;
+                    summary = Box::pin(prepared.message_preview(&state.db,args)).await?;
+                }
                 if let Some(part) = &recovery
                     && args.get("acknowledgement_id").is_none()
                     && !Box::pin(memory_recovery::eligible(state, chat, args, part)).await
@@ -1954,9 +1967,17 @@ async fn execute_authorized_tool_impl(
                         return Ok((refusal, true));
                     }
                 }
+                approved_message = name == goals::SEND && args["acknowledgement_id"].is_string();
                 if recovery.is_some() {
                     // Reaching here consumed the exact action confirmation.
                     approved_memory = args["acknowledgement_id"].is_string();
+                }
+            } else if name == goals::SEND && let Some(id) = args["acknowledgement_id"].as_str() {
+                // A mode change cannot make a stale, changed or spent card a
+                // valid way to carry a contact across the turn boundary.
+                approved_message = Box::pin(acks::consume_action(&state.db, chat, id, tool_name, args)).await?;
+                if !approved_message {
+                    return Ok((json!({"error":"acknowledgement_invalid","message":"No usable confirmation exists for this exact message."}), true));
                 }
             } else if recovery.is_some()
                 && let Some(id) = args["acknowledgement_id"].as_str()
@@ -1970,7 +1991,7 @@ async fn execute_authorized_tool_impl(
         }
         let features = engine::require_enabled_features(&state.db, &chat.user_id).await?;
         let mut outcome = if let Some(prepared)=goal {
-            Box::pin(prepared.execute(state,chat,name,args)).await?
+            Box::pin(prepared.execute(state,chat,name,args,approved_message)).await?
         } else if let Some(part) = recovery {
             Box::pin(memory_recovery::run(
                 state, chat, args, part, approved_memory,

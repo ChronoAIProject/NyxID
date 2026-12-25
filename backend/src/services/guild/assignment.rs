@@ -1,16 +1,13 @@
-//! One display and preflight rule for work, routing and questions.
-//! The service checks both identities again when it accepts a write.
+//! Only the service decides who may receive work. Read the decision for
+//! the exact work item (or a new goal) as the assigning agent.
 use crate::models::guild_share::Assignment;
 use guild_client::{
     Client,
     contract::{
-        common::{PageQuery, Party},
-        ids::{AgentId, MemberId, WorkspaceId},
-        org::{Department, Lifecycle, Member, Role},
-        runtime::{Agent, AgentAccess, AgentOwner, AgentState},
+        ids::{AgentId, WorkspaceId},
+        runtime::{Agent, AgentAccess, AgentQuery, StartFor, StartObstacle},
     },
 };
-use std::collections::{HashMap, HashSet};
 
 pub(crate) fn remote(access: Assignment) -> AgentAccess {
     match access {
@@ -23,6 +20,8 @@ pub(crate) fn remote(access: Assignment) -> AgentAccess {
 #[derive(Clone, Copy)]
 pub(super) enum Refusal {
     Stopped,
+    Reviewer,
+    Workspace,
     Giver,
     Requester,
     Unavailable,
@@ -32,6 +31,8 @@ impl Refusal {
     pub fn message(self) -> &'static str {
         match self {
             Self::Stopped => "This agent is stopped.",
+            Self::Reviewer => "This agent reviews the work and cannot also do it.",
+            Self::Workspace => "This workspace is stopped or archived.",
             Self::Giver => "This agent does not accept work from the assigning agent.",
             Self::Requester => "This agent does not accept work for the original requester.",
             Self::Unavailable => "Assignment to this agent is unavailable.",
@@ -39,199 +40,138 @@ impl Refusal {
     }
 }
 
-pub(super) struct Eligibility {
-    pub departments: Vec<Department>,
-    connected: HashSet<AgentId>,
-    members: HashMap<MemberId, Role>,
-    pub coordinator: Option<AgentId>,
+pub(super) fn check(agent: &Agent) -> Result<(), Refusal> {
+    let Some(start) = &agent.may_start else {
+        return Err(Refusal::Unavailable);
+    };
+    if start.allowed {
+        return Ok(());
+    }
+    Err(start
+        .obstacles
+        .iter()
+        .find_map(|o| {
+            Some(match o {
+                StartObstacle::Giver => Refusal::Giver,
+                StartObstacle::Originator => Refusal::Requester,
+                StartObstacle::Archived => Refusal::Stopped,
+                StartObstacle::Reviewer => Refusal::Reviewer,
+                StartObstacle::Workspace => Refusal::Workspace,
+                _ => return None,
+            })
+        })
+        .unwrap_or(Refusal::Unavailable))
 }
 
-fn page() -> PageQuery {
-    PageQuery {
-        limit: Some(200),
-        cursor: None,
+pub(super) fn connected(agent: &Agent) -> bool {
+    agent
+        .may_start
+        .as_ref()
+        .is_some_and(|s| !s.obstacles.contains(&StartObstacle::Disconnected))
+}
+
+pub(super) fn wait(agent: &Agent) -> Option<&'static str> {
+    let s = agent.may_start.as_ref()?;
+    if !s.allowed {
+        return None;
+    }
+    if s.obstacles.contains(&StartObstacle::Paused) {
+        Some("This agent is paused. Work waits until it resumes.")
+    } else if s.obstacles.contains(&StartObstacle::Offline) {
+        Some("The agent's computer is offline. Work waits for it to come back.")
+    } else if !connected(agent) {
+        Some("Work waits for a workspace connection that can run this agent.")
+    } else if !s.obstacles.is_empty() {
+        Some("This agent can take the work, but it may have to wait.")
+    } else {
+        None
     }
 }
 
-impl Eligibility {
-    pub async fn load<E>(
-        client: &Client,
-        runtime: &Client,
-        workspace: &WorkspaceId,
-        error: impl Fn(guild_client::Error) -> E,
-        partial: impl Fn() -> E,
-    ) -> Result<Self, E> {
-        // Never infer that a lead is alone from a partial roster.
-        let mut query = page();
-        let mut connected = HashSet::new();
-        let mut coordinator = None;
-        for _ in 0..16 {
-            let team = client.get_team(workspace, &query).await.map_err(&error)?;
-            coordinator = team.coordinator;
-            connected.extend(
-                team.agents
-                    .into_iter()
-                    .filter(|v| v.enabled && v.connected && v.state == AgentState::Active)
-                    .map(|v| v.id),
-            );
-            query.cursor = team.next_cursor;
-            if query.cursor.is_none() {
-                break;
-            }
-        }
-        if query.cursor.is_some() {
+// The assignment still decides. Older services can return a normal
+// agent without a decision, which is inconclusive even for its owner.
+pub(super) async fn target(
+    client: &Client,
+    workspace: &WorkspaceId,
+    work: StartFor,
+    id: &AgentId,
+) -> Result<Option<Agent>, guild_client::Error> {
+    let query = AgentQuery {
+        may_start_for: Some(work),
+        ..Default::default()
+    };
+    let agent = client.get_agent(workspace, id, &query).await?;
+    Ok((agent.id == *id && agent.may_start.is_some()).then_some(agent))
+}
+
+pub(super) async fn agents<E>(
+    client: &Client,
+    workspace: &WorkspaceId,
+    work: StartFor,
+    error: impl Fn(guild_client::Error) -> E,
+    partial: impl Fn() -> E,
+) -> Result<Vec<Agent>, E> {
+    // A personal agent acts for its owner on new roots. As on createWorkItem,
+    // no originator_subject can be supplied by the model.
+    let mut agents = Vec::new();
+    let mut query = AgentQuery {
+        limit: Some(200),
+        may_start_for: Some(work),
+        ..Default::default()
+    };
+    for _ in 0..16 {
+        let result = client
+            .list_agents(workspace, &query)
+            .await
+            .map_err(&error)?;
+        if result.items.iter().any(|a| a.may_start.is_none()) {
             return Err(partial());
         }
-        macro_rules! pages {
-            ($client:expr, $list:ident) => {{
-                let mut query = page();
-                let mut rows = Vec::new();
-                for _ in 0..16 {
-                    let response = $client.$list(workspace, &query).await.map_err(&error)?;
-                    rows.extend(response.items);
-                    query.cursor = response.next_cursor;
-                    if query.cursor.is_none() {
-                        break;
-                    }
-                }
-                if query.cursor.is_some() {
-                    return Err(partial());
-                }
-                rows
-            }};
-        }
-        let mut departments: Vec<Department> = pages!(client, list_departments);
-        departments.retain(|d| d.state == Lifecycle::Active);
-        let members: Vec<Member> = pages!(runtime, list_members);
-        let members = members
-            .into_iter()
-            .filter(|m| m.active)
-            .map(|m| (m.id, m.role))
-            .collect();
-
-        Ok(Self {
-            departments,
-            connected,
-            members,
-            coordinator,
-        })
-    }
-
-    pub async fn agents<E>(
-        client: &Client,
-        workspace: &WorkspaceId,
-        error: impl Fn(guild_client::Error) -> E,
-        partial: impl Fn() -> E,
-    ) -> Result<Vec<Agent>, E> {
-        let mut agents = Vec::new();
-        let mut query = page();
-        for _ in 0..16 {
-            let result = client
-                .list_agents(workspace, &query)
-                .await
-                .map_err(&error)?;
-            agents.extend(result.items);
-            query.cursor = result.next_cursor;
-            if query.cursor.is_none() {
-                return Ok(agents);
-            }
-        }
-        Err(partial())
-    }
-
-    fn permits(&self, agent: &Agent, id: &MemberId) -> bool {
-        let Some(role) = self.members.get(id) else {
-            return false;
-        };
-        let owner = match &agent.owner {
-            AgentOwner::Member(m) => m == id,
-            AgentOwner::Workspace => *role >= Role::Admin,
-        };
-        match agent.access {
-            AgentAccess::Workspace => true,
-            AgentAccess::Owner => owner,
-            AgentAccess::Department => {
-                owner
-                    || self.departments.iter().any(|d| {
-                        d.members.contains(&Party::Agent(agent.id.clone()))
-                            && d.members.contains(&Party::Member(id.clone()))
-                    })
-            }
-            AgentAccess::Unknown => false,
+        agents.extend(result.items);
+        query.cursor = result.next_cursor;
+        if query.cursor.is_none() {
+            return Ok(agents);
         }
     }
-
-    pub fn connected(&self, id: &AgentId) -> bool {
-        self.connected.contains(id)
-    }
-
-    pub fn check(
-        &self,
-        agent: &Agent,
-        giver: &AgentOwner,
-        originator: &MemberId,
-    ) -> Result<(), Refusal> {
-        if !agent.enabled || agent.state != AgentState::Active {
-            return Err(Refusal::Stopped);
-        }
-        let allowed = match giver {
-            AgentOwner::Member(id) => self.permits(agent, id),
-            AgentOwner::Workspace => {
-                agent.access != AgentAccess::Unknown
-                    && (agent.access == AgentAccess::Workspace
-                        || agent.owner == AgentOwner::Workspace)
-            }
-        };
-        if !allowed {
-            return Err(Refusal::Giver);
-        }
-        if !self.permits(agent, originator) {
-            return Err(Refusal::Requester);
-        }
-        Ok(())
-    }
+    Err(partial())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
-
     #[test]
-    fn both_people_must_qualify_even_for_a_local_worker_or_a_different_runtime() {
-        let member = |n: u32| MemberId::try_from(format!("mem_{n:026}")).unwrap();
+    fn service_alone_decides_including_department_and_waiting_assignments() {
         let now = chrono::Utc::now();
         let mut agent: Agent = serde_json::from_value(json!({
             "id":format!("agt_{:026}",1),"revision":1,"runtime_id":format!("rtm_{:026}",1),
-            "external_id":"agent","owner":{"type":"member","id":member(1)},"access":"owner",
-            "name":"Worker","description":"","enabled":true,"state":"active","active_runs":0,
+            "external_id":"agent","owner":{"type":"member","id":format!("mem_{:026}",1)},"access":"department",
+            "name":"Worker","description":"","enabled":false,"state":"paused","active_runs":0,
             "max_concurrent_runs":1,"capabilities":[],"skills":[],"created_at":now,"updated_at":now
-        }))
-        .unwrap();
-        let owner = AgentOwner::Member(member(1));
-        let other = AgentOwner::Member(member(2));
-        let org = AgentOwner::Workspace;
-        let mut policy = Eligibility {
-            departments: vec![],
-            connected: HashSet::from([agent.id.clone()]),
-            members: HashMap::from([(member(1), Role::Member), (member(2), Role::Admin)]),
-            coordinator: None,
-        };
-        assert!(policy.check(&agent, &owner, &member(1)).is_ok());
-        assert!(policy.check(&agent, &other, &member(1)).is_err());
-        assert!(policy.check(&agent, &owner, &member(2)).is_err());
-        assert!(policy.check(&agent, &org, &member(1)).is_err());
-        agent.owner = org.clone();
-        assert!(policy.check(&agent, &other, &member(2)).is_ok());
-        assert!(policy.check(&agent, &org, &member(1)).is_err());
-        agent.access = AgentAccess::Workspace;
-        assert!(policy.check(&agent, &other, &member(1)).is_ok());
-        assert!(policy.check(&agent, &other, &member(3)).is_err());
-        agent.enabled = false;
-        assert!(policy.check(&agent, &other, &member(1)).is_err());
-        agent.enabled = true;
-        policy.connected.clear();
-        assert!(!policy.connected(&agent.id));
-        assert!(policy.check(&agent, &other, &member(1)).is_ok());
+        })).unwrap();
+        assert!(check(&agent).is_err());
+        for (allowed, obstacle) in [
+            (true, "paused"),
+            (true, "disconnected"),
+            (true, "offline"),
+            (false, "reviewer"),
+            (false, "workspace"),
+            (false, "originator"),
+            (false, "giver"),
+            (false, "archived"),
+            (true, "future"),
+            (false, "future"),
+        ] {
+            agent.may_start = Some(
+                serde_json::from_value(json!({"allowed":allowed,"obstacles":[obstacle]})).unwrap(),
+            );
+            assert_eq!(check(&agent).is_ok(), allowed);
+            assert_eq!(wait(&agent).is_some(), allowed);
+            assert_eq!(
+                wait(&agent).is_some_and(|s| s.contains("offline")),
+                obstacle == "offline"
+            );
+            assert_eq!(connected(&agent), obstacle != "disconnected");
+        }
     }
 }

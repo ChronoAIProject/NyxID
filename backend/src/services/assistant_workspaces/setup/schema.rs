@@ -352,7 +352,7 @@ pub(crate) fn tool_schema(name: &str) -> Value {
     let object = |properties: Value, required: Value| json!({"type":"object","properties":properties,"required":required,"additionalProperties":false});
     let string = |max: usize| json!({"type":"string","minLength":1,"maxLength":max});
     let strings = json!({"type":"array","items":string(256),"uniqueItems":true});
-    let access = json!({"type":"string","enum":["owner","workspace"],"description":"Who can assign work. Default owner. Workspace lets other people use this agent's services at the owner's expense. Only the owner can confirm."});
+    let access = json!({"type":"string","enum":["owner","department","workspace"],"description":"Who can assign work. Default owner. Department includes people with an agent in the same department. Wider audiences can use this agent's access at its owner's expense. Only the owner can confirm."});
     if name == "draft_workspace_share" {
         let fields = json!({"access":access,"agent_id":string(64),"workspace_id":string(30),"workspace_name":string(200),
             "description":{"type":"string","maxLength":2000},

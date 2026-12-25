@@ -1,6 +1,6 @@
 import { Capacity, CapacityVisible } from "@/components/assistant/workspace-capacity";
 import { WorkspaceStop } from "@/components/assistant/workspace-stop";
-import { passReason } from "@/components/assistant/workspace-map/model";
+import { offlineLabel, passReason } from "@/components/assistant/workspace-map/model";
 import { PendingSetups } from "@/components/assistant/workspace-setup/progress";
 import { lazy, Suspense, useState, type ReactNode } from "react";
 import { InvitationLanding, InvitationManager } from "@/components/assistant/workspace-invitations";
@@ -348,7 +348,10 @@ function BoardView({ board, work, item, initial, workspace, role, places, activi
   const writable = participant && !workspace.stopped;
   const live = useWorkspaceStream(board, initial);
   const identity = useWorkspaceRead({ ...board, view: "identity" }, schema.memberId.nullable());
-  const agents = useWorkspacePages({ ...board, view: "agents" }, schema.agent);
+  // Keep the full directory for names and sharing. Only assignment options
+  // use the service's decision for this person and the exact work item.
+  const agents = useWorkspacePages({ ...board, view: "agents",
+    filters: writable && !activity ? { may_start_for: item ?? "new" } : undefined }, schema.agent, { staleTime: 0 });
   const members = useWorkspacePages({ ...board, view: "members" }, schema.member);
   const departments = useWorkspacePages({ ...board, view: "departments" }, schema.department);
   const connections = useWorkspacePages({ ...board, view: "connections" }, schema.connection);
@@ -546,7 +549,6 @@ type Picker = {
   member: string | null;
   manage: boolean;
   runtime?: string | null;
-  originator?: string;
 };
 
 function Detail({ board, id, picker, writable }: { board: Board; id: string; picker: Picker; writable: boolean }) {
@@ -562,7 +564,6 @@ function Detail({ board, id, picker, writable }: { board: Board; id: string; pic
   const item = detail.data;
   const canPlan = writable && (picker.manage || (!!member && (member === item.originator ||
     (item.leader?.type === "member" && item.leader.id === member))));
-  const assign = { ...picker, originator: item.originator };
   const canStart = item.status === "backlog" || (item.status === "failed" && (!item.parent_id || item.parent_open));
   const open = ["backlog", "queued", "working", "waiting", "in_review"].includes(item.status);
   return <>
@@ -577,9 +578,9 @@ function Detail({ board, id, picker, writable }: { board: Board; id: string; pic
       {waitFor(item, picker) && <p className="mt-2 type-secondary text-primary-text">{waitFor(item, picker)}</p>}
       <Capacity wait={item.local_wait} />
       {canPlan && <div className="mt-3 flex flex-wrap gap-2">
-        {canStart && <Change board={board} kind="start" target={id} restart={item.status === "failed"} picker={assign} current={item.assignee} />}
+        {canStart && <Change board={board} kind="start" target={id} restart={item.status === "failed"} picker={picker} current={item.assignee} />}
         {["queued", "backlog", "working"].includes(item.status) &&
-          <Change board={board} kind="assign" target={id} picker={assign} current={item.assignee} working={item.status === "working"} />}
+          <Change board={board} kind="assign" target={id} picker={picker} current={item.assignee} working={item.status === "working"} />}
       </div>}
       {writable && item.status === "waiting" && item.waiting_for?.type === "authorization" && item.resume_run &&
         <ResumeWork key={item.resume_run} board={board} item={id} run={item.resume_run} />}
@@ -598,7 +599,7 @@ function Detail({ board, id, picker, writable }: { board: Board; id: string; pic
           <p className={prose}>{item.result?.summary ?? item.failure?.message}</p>
         </section>}
         <Section title={translateUi("Questions and reviews")} query={questions} empty={translateUi("No questions yet.")}>
-          {questions.rows.map((q) => <Ask key={q.id} board={board} question={q} picker={assign}
+          {questions.rows.map((q) => <Ask key={q.id} board={board} question={q} picker={picker}
             answerable={writable && open && !!member && q.state === "open" && q.to.type === "member" && q.to.id === member} />)}
         </Section>
         <Section title={translateUi("Comments")} query={comments} empty={translateUi("No comments yet.")}>
@@ -668,20 +669,19 @@ function Ask({ board, question: q, picker, answerable }: { board: Board; questio
 
 type Command = "start" | "assign" | "route" | "decide" | "create" | "comment" | "cancel" | "answer" | "accept" | "revise";
 function agentChoices(picker: Picker, current?: Actor | null) {
-  return picker.agents.rows.filter((a) => {
-    if (!a.enabled || a.state !== "active" || current?.id === a.id) return false;
-    if (a.access === "owner") {
-      if (a.owner.type === "workspace") return picker.manage;
-      return !!picker.member && picker.member === a.owner.id && (!picker.originator || picker.originator === picker.member);
-    }
-    return a.access !== "unknown";
-  });
+  return picker.agents.rows.filter((a) => a.may_start?.allowed && current?.id !== a.id)
+    .sort((a, b) => Number(!!a.may_start?.obstacles.length) - Number(!!b.may_start?.obstacles.length));
 }
 
 function agentLabel(agent: Agent, picker: Picker, duplicate: boolean) {
   const owner = agent.owner.type === "workspace" ? translateUi("Organization") : picker.who(agent.owner);
   const product = agent.runtime_id === picker.runtime ? translateUi("NyxID") : translateUi("Other product");
-  return [agent.name, product, owner, duplicate && agent.id.slice(-6)].filter(Boolean).join(" · ");
+  const obstacles = agent.may_start?.obstacles;
+  const wait = obstacles?.includes("paused") ? translateUi("Paused")
+    : obstacles?.includes("offline") ? offlineLabel(agent.last_seen_at)
+    : obstacles?.includes("disconnected") ? translateUi("Waiting for a workspace connection")
+      : obstacles?.length ? translateUi("Work may have to wait") : null;
+  return [agent.name, product, owner, duplicate && agent.id.slice(-6), wait].filter(Boolean).join(" · ");
 }
 
 function decisionLabel(choice: Decision) {

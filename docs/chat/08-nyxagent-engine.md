@@ -747,7 +747,11 @@ conversation and credential generation. Service and account requests come only
 from specialist threads and carry `decider: "orchestrator"` (NyxBot decides) and a
 bounded `request_excerpt` of the message that started the requesting work (the
 user's own words when the user spoke to the specialist). Action confirmations
-keep `decider: "user"`. Decided rows record `decided_by` (`user`, `orchestrator`, or `access_mode`)
+keep `decider: "user"`. For a [workspace message](14-guild.md),
+the private card includes the exact text in `confirmation.workspace_message`.
+The summary identifies the work, recipient and workspace. Message text
+stays out of summaries, notifications, audit and automatic receipts.
+Decided rows record `decided_by` (`user`, `orchestrator`, or `access_mode`)
 and NyxBot's bounded `reason`.
 
 The first-party human Approvals view reads `kind: action` cards for the

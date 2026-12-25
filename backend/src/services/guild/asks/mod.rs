@@ -140,7 +140,7 @@ impl Access {
         let agent = self
             .directory
             .client
-            .get_agent(&self.workspace, &self.agent)
+            .get_agent(&self.workspace, &self.agent, &Default::default())
             .await
             .map_err(|e| self.error(e))?;
         Ok((agent.id == self.agent

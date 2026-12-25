@@ -405,6 +405,8 @@ async fn card(state: &AppState, actor: Actor<'_>, id: &str, request: Request) ->
     for key in ["agents", "payer", "audience"] {
         card[key] = resolved[key].clone();
     }
+    card["can_choose_department"] =
+        json!(crate::services::guild::requester::live(&state.db).await?);
     card["can_choose_access"] =
         json!(crate::services::guild::registration::assignment_ready(&state.db).await?);
     card["daily_starts"] = json!(payload["daily_starts"].as_u64().unwrap_or(30));

@@ -165,6 +165,7 @@ impl Effect {
                 .await?;
         }
         if let Some(ask) = &self.ask {
+            super::requester::answers::signal(db, tx, &row.identity, ask).await?;
             super::asks::project(db, tx, row, ask).await?;
             if matches!(ask.to, Party::Agent(_)) {
                 return Ok(());

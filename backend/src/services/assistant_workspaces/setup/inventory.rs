@@ -707,6 +707,7 @@ async fn resolve_inner(
         let agent = &plan.agents[index];
         if let Some(choice) = agent.access {
             if choice == guild_share::Assignment::Department
+                && !crate::services::guild::requester::live(&state.db).await?
                 || agent.kind == Kind::Cma
                 || !crate::services::guild::registration::assignment_ready(&state.db).await?
             {

@@ -12,12 +12,13 @@ import type { Actor } from "@/schemas/assistant_workspaces";
 import { history, type Entry } from "@/schemas/workspace-activity";
 import { type Context, Feedback, More } from "./common";
 import { Capacity } from "../workspace-capacity";
+import { WorkspaceMessages } from "../workspace-messages";
 import { Costs } from "./costs";
 
 function categories() {
   return new Map([
     ["created", t("Created")], ["assigned", t("Assigned")], ["started", t("Started")],
-    ["asked", t("Asked")], ["answered", t("Answered")], ["handed_off", t("Handed off")],
+    ["message", t("Messages")], ["asked", t("Asked")], ["answered", t("Answered")], ["handed_off", t("Handed off")],
     ["waiting", t("Waiting")], ["finished", t("Finished")], ["failed", t("Failed")],
     ["limit", t("Limit reached")], ["access", t("Access changed")],
   ]);
@@ -31,6 +32,7 @@ function description(e: Entry, target: string) {
     case "assigned": return target ? t("Assigned work to {{name}}", { name: target }) : t("Removed the assignment");
     case "started": return t("Started work");
     case "asked": return target ? t("Asked {{name}} for a response", { name: target }) : t("Asked a question");
+    case "message": return target ? t("Sent a message to {{name}}", { name: target }) : t("Sent a message to the worker");
     case "answered": return t("Answered a request");
     case "handed_off": return target ? t("Handed work to {{name}}", { name: target }) : t("Handed off work");
     case "waiting": return t("Work is waiting");
@@ -44,7 +46,7 @@ function description(e: Entry, target: string) {
 
 const glyphs: Record<string, typeof Plus> = {
   created: Plus, assigned: ArrowRightLeft, started: CircleDot,
-  asked: MessageCircleQuestion, answered: MessageCircleReply, handed_off: ArrowRightLeft,
+  message: MessageCircleReply, asked: MessageCircleQuestion, answered: MessageCircleReply, handed_off: ArrowRightLeft,
   waiting: Clock3, finished: CircleCheck, failed: CircleAlert, limit: Gauge, access: ShieldCheck,
 };
 
@@ -140,7 +142,11 @@ export default function WorkspaceActivity(ctx: Context) {
           return <li key={e.position}>{e.item
             ? <Link className={`${style} hover:bg-overlay focus-visible:outline-2 focus-visible:outline-violet-deep`}
                 to="/assistant/workspaces" search={{ workspace: board.workspace, item: e.item.id }}>{body}</Link>
-            : <div className={style}>{body}</div>}</li>;
+            : <div className={style}>{body}</div>}
+            {e.kind === "message" && e.item && <div className="pb-2 pl-5 sm:pl-40">
+              <WorkspaceMessages board={board} item={e.item} who={name} />
+            </div>}
+          </li>;
         })}
       </ol>
       <More query={query} label={t("Load older events")} />

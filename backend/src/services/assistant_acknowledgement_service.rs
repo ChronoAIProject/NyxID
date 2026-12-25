@@ -78,8 +78,8 @@ pub async fn enforce_turn_gate(
     if let Some(guild) = &fence.guild {
         fence.require_live()?;
         let super::guild::Authority::Worker(guild) = guild else {
-            // A report enters only as a proxied model call. The other names are
-            // later steps of that call, which check its turn again.
+            // A report enters only as a proxied model call or a workspace tool. The
+            // other names are later steps of the model call, which check its turn again.
             if !matches!(
                 route,
                 "proxy.uuid"
@@ -88,7 +88,8 @@ pub async fn enforce_turn_gate(
                     | "assistant.service_execution"
                     | "assistant.service_egress"
                     | "assistant.service_failure"
-            ) {
+            ) && !(route == "mcp.tools.call" && super::guild::requester::live(db).await?)
+            {
                 return Err(AppError::AssistantTurnRequired);
             }
             let row = super::assistant_nyxagent::get(db, user_id, &fence.conversation_id).await?;
@@ -724,7 +725,7 @@ pub async fn confirmation_needed_with_org(
     policy_floor: bool,
     org_instruction: OrgInstructionRequirement,
 ) -> AppResult<Gate> {
-    confirmation_gate(db, chat, facts, policy_floor, org_instruction, false).await
+    confirmation_gate(db, chat, facts, policy_floor, org_instruction, false, false).await
 }
 
 /// Preserve a Full access receipt for an ordinary change without making
@@ -740,6 +741,30 @@ pub(super) async fn confirmation_for_recorded_change(
         false,
         OrgInstructionRequirement::None,
         true,
+        false,
+    )
+    .await
+}
+
+/// Only the already prepared workspace operation can use normal mode on a
+/// workspace return. External services and all other actions stay closed.
+pub(crate) async fn workspace_confirmation(
+    db: &Database,
+    chat: &ChatAuthority,
+    facts: ActionFacts,
+    tool: &str,
+) -> AppResult<Gate> {
+    if !super::guild::requester::goals::native(tool) || !super::guild::requester::live(db).await? {
+        return Err(AppError::ApprovalUnsupported);
+    }
+    confirmation_gate(
+        db,
+        chat,
+        facts,
+        false,
+        OrgInstructionRequirement::None,
+        false,
+        true,
     )
     .await
 }
@@ -751,9 +776,11 @@ async fn confirmation_gate(
     policy_floor: bool,
     org_instruction: OrgInstructionRequirement,
     receipt_for_change: bool,
+    workspace: bool,
 ) -> AppResult<Gate> {
     let webhook = webhook_confirmation_required(chat, facts.read_only, facts.destructive);
     if chat.workspace_report()
+        && !workspace
         && (!facts.read_only
             || webhook
             || policy_floor
@@ -950,6 +977,7 @@ async fn record_auto_allowed_from_origin(
             crate::models::assistant_acknowledgement::ActionConfirmation {
                 mandatory: None,
                 key_request: super::assistant_key_request::card(tool, args),
+                workspace_message: None,
                 image_publication: None,
                 risk: auto.class.as_str().into(),
                 access_mode: Some(auto.mode),
@@ -1088,8 +1116,18 @@ async fn confirm_action_inner(
     automation_update: Option<crate::models::assistant_acknowledgement::AutomationUpdateReview>,
 ) -> AppResult<Option<Value>> {
     super::assistant_everyday::checks::require_interactive()?;
-    if chat.workspace_report() {
+    if chat.workspace_report()
+        && !(super::guild::requester::goals::native(tool)
+            && super::guild::requester::live(db).await?)
+    {
         return Err(AppError::ApprovalUnsupported);
+    }
+    let message = tool == "nyxid__guild_send_message";
+    let mut approval = chat.approval_options();
+    if message && chat.workspace_report() && !chat.execution_voice_task {
+        // Only the live workspace message above may create this private
+        // review on a return. Generic tools keep their report restriction.
+        approval.allow_request = true;
     }
     if let Some(id) = args["acknowledgement_id"].as_str() {
         if let Some(expected) = automation_update.as_ref()
@@ -1138,7 +1176,7 @@ async fn confirm_action_inner(
         if consume_action(db, chat, id, tool, args).await? {
             return Ok(None);
         }
-        if let Err(error) = chat.approval_options().require_request_support() {
+        if let Err(error) = approval.require_request_support() {
             return Ok(Some(json!(error.response_body())));
         }
         if on_invalid == InvalidCard::Refuse {
@@ -1182,7 +1220,7 @@ async fn confirm_action_inner(
             })));
         }
     }
-    if let Err(error) = chat.approval_options().require_request_support() {
+    if let Err(error) = approval.require_request_support() {
         return Ok(Some(json!(error.response_body())));
     }
     let summary = if need.webhook {
@@ -1190,7 +1228,7 @@ async fn confirm_action_inner(
     } else {
         summary.to_owned()
     };
-    let (card, _) = request_tracked_with_options(
+    let (card, _) = request_tracked_with_origin(
         db,
         chat,
         Request {
@@ -1207,6 +1245,11 @@ async fn confirm_action_inner(
                 mandatory: (tool == super::zoho_lark_transfer::chat::TOOL)
                     .then_some(crate::models::assistant_acknowledgement::MandatoryConfirmation::ZohoLarkArchive),
                 key_request: super::assistant_key_request::card(tool, args),
+                workspace_message: if message {
+                    Some(crate::models::assistant_acknowledgement::WorkspaceMessageReview {
+                        text: args["text"].as_str().ok_or(AppError::AssistantTurnRequired)?.to_owned(),
+                    })
+                } else { None },
                 image_publication: if tool == "nyxid.service_execution" {
                     args["operation"]["image_publication_review"]
                         .as_object()
@@ -1237,6 +1280,8 @@ async fn confirm_action_inner(
             },
         ),
         automation_update,
+        None,
+        approval,
     )
     .await?;
     Ok(Some(refusal(&card)))
@@ -3386,7 +3431,13 @@ async fn prepare_request_candidate(
     confirmation: Option<crate::models::assistant_acknowledgement::ActionConfirmation>,
     automation_update: Option<crate::models::assistant_acknowledgement::AutomationUpdateReview>,
 ) -> AppResult<AssistantAcknowledgement> {
-    if chat.workspace_report() {
+    if chat.workspace_report()
+        && !(request.kind == "action"
+            && request
+                .tool
+                .is_some_and(super::guild::requester::goals::native)
+            && super::guild::requester::live(db).await?)
+    {
         return Err(AppError::ApprovalUnsupported);
     }
     if request.kind != "action" && !chat.is_orchestrator() && !chat.guest && !chat.involved() {
@@ -5249,7 +5300,7 @@ mod reply_selection_tests {
             if typed {
                 archive.confirmation = Some(crate::models::assistant_acknowledgement::ActionConfirmation {
                     mandatory: Some(crate::models::assistant_acknowledgement::MandatoryConfirmation::ZohoLarkArchive),
-                    key_request: None, image_publication: None, risk: "sensitive".into(), access_mode: None,
+                    key_request: None, workspace_message: None, image_publication: None, risk: "sensitive".into(), access_mode: None,
                     reason: "policy".into(),
                 });
             }

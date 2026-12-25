@@ -14,6 +14,7 @@ export const wait = ask.extend({ item: itemId });
 const work = z.object({ id: itemId, key: z.string(), title: z.string(), root_id: itemId });
 const agent = named.extend({
   local_wait: localWait,
+  offline: z.boolean().optional(), last_seen_at: z.string().nullish(),
   department_ids: z.array(id("dep")).max(10), department_count: count,
   capabilities: z.array(z.string()), state: z.string(), enabled: z.boolean(), connected: z.boolean(),
   active_runs: count, work: z.array(work).max(10).nullish(),

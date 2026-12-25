@@ -277,7 +277,10 @@ async fn dispatch(State(stub): State<Arc<Stub>>, req: Request) -> axum::response
         if let Some((suffix, status)) = fault.as_ref()
             && req.uri().path().ends_with(suffix)
             && (suffix == "/connections"
-                || req.headers()["acting-as"] == guild::worker::tests::id("agt"))
+                || req
+                    .headers()
+                    .get("acting-as")
+                    .is_some_and(|actor| actor == &guild::worker::tests::id("agt")))
         {
             let status = *status;
             *fault = None;

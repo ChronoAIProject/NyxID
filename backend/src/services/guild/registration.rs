@@ -93,6 +93,7 @@ pub(crate) struct Entry {
     pub tools: Tools,
     pub access: Assignment,
     pub can_choose_access: bool,
+    pub can_choose_department: bool,
     pub status: Status,
     pub generation: i64,
     pub description: Option<String>,
@@ -322,6 +323,7 @@ pub(crate) async fn get(db: &Database, auth: &AuthUser, id: &str) -> AppResult<S
     let rows = all(db, &owner, id).await?;
     let can_describe = capability_ready(db, super::CARD_READINESS).await?;
     let can_choose_access = assignment_ready(db).await?;
+    let can_choose_department = can_choose_access && super::requester::live(db).await?;
     let entry = |row: Option<&Share>| {
         let active = row.filter(|s| s.desired);
         Entry {
@@ -329,6 +331,7 @@ pub(crate) async fn get(db: &Database, auth: &AuthUser, id: &str) -> AppResult<S
             workspace_id: row.map(|s| s.workspace_id.clone()),
             access: active.map_or(Assignment::Owner, |s| s.access),
             can_choose_access,
+            can_choose_department,
             tools: active.map_or(Tools::Off, |s| s.tools),
             status: row.map_or(Status::Archived, |s| s.status),
             generation: row.map_or(0, |s| s.generation),
@@ -578,7 +581,7 @@ async fn update_as(
         let access = choice
             .access
             .unwrap_or_else(|| same.map_or(Assignment::Owner, |s| s.access));
-        if access == Assignment::Department
+        if access == Assignment::Department && !super::requester::live(db).await?
             || access != Assignment::Owner
                 && (choice.generation.is_none() && setup.is_none() || !assignment_ready(db).await?)
         {

@@ -1,10 +1,13 @@
 //! The signed push supplies references, never an address or authority.
 //! One leased link owns creation, steering and idle admission across replicas.
 mod access;
+pub(super) mod answers;
 mod children;
+mod contacts;
 pub(crate) mod create;
 mod delivery;
 pub(crate) mod goals;
+mod outgoing;
 mod render;
 mod store;
 #[cfg(test)]
@@ -51,6 +54,7 @@ pub(crate) use access::report_only;
 pub(crate) use children::Batch;
 pub(super) use children::{consume, resume};
 pub(crate) use delivery::{Admission, admit, before_publish, check_turn, settled, steering};
+pub(super) use render::directed;
 pub(super) use store::{acquire, ensure_indexes, signal};
 
 fn invalid() -> AppError {
@@ -60,6 +64,9 @@ fn deferred() -> AppError {
     AppError::Internal("Workspace delivery deferred".into())
 }
 
+pub(crate) async fn live(db: &Database) -> AppResult<bool> {
+    registration::capability_ready(db, super::LIVE_READINESS).await
+}
 async fn ready(db: &Database) -> AppResult<()> {
     #[cfg(test)]
     if registration::TEST_READY.try_with(|_| ()).is_ok() {
@@ -72,6 +79,17 @@ async fn ready(db: &Database) -> AppResult<()> {
 pub(super) async fn drive(state: &AppState, db: &Database, row: Link, engine: &dyn worker::Engine) {
     let work = async {
         ready(db).await?;
+        if row.communication.is_some() {
+            if !live(db).await? {
+                return Err(deferred());
+            }
+            if row.phase == "sending" {
+                return Box::pin(outgoing::send(state, db, &row)).await;
+            }
+            if row.check_answer {
+                return Box::pin(answers::refresh(state, db, &row)).await;
+            }
+        }
         if row.phase == "creating" {
             return Box::pin(create::send(state, db, &row, false))
                 .await
@@ -95,7 +113,7 @@ pub(super) async fn drive(state: &AppState, db: &Database, row: Link, engine: &d
             let outcome=match result{
                 Ok(next)=>release(db,&row,next).await,
                 Err(AppError::AssistantTurnRequired | AppError::NotFound(_))=>store::close(db,&row,"access_lost").await,
-                Err(_) if row.phase=="creating"=>release(db,&row,Some(create::retry(&row,Duration::ZERO))).await,
+                Err(_) if matches!(row.phase.as_str(),"creating"|"sending")=>release(db,&row,Some(create::retry(&row,Duration::ZERO))).await,
                 Err(_)=>release(db,&row,Some(limits::RETURN_RETRY)).await
             };
             if outcome.is_err(){tracing::warn!("Workspace delivery checkpoint deferred")}

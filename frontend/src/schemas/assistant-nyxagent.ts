@@ -326,6 +326,7 @@ export const nyxAgentActionConfirmationSchema = z.object({
     name: z.string().min(1),
     services: z.array(keyServiceReviewSchema).max(8),
   }).nullish(),
+  workspace_message: z.object({ text: z.string().min(1) }).nullish(),
   image_publication: z.object({
     draft_id: z.string().uuid(), company: z.string(), company_url: z.string().url().nullish(), caption: z.string(),
     attachment_id: z.string().uuid(), conversation_id: z.string(),

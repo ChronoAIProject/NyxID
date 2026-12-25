@@ -37,6 +37,8 @@ export const localWait = z.object({
 export type LocalWait = NonNullable<z.infer<typeof localWait>>;
 export const agent = z.object({
   local_wait: localWait,
+  last_seen_at: z.string().nullish(),
+  may_start: z.object({ allowed: z.boolean(), obstacles: z.array(z.string()) }).optional(),
   id: id("agt"), name: z.string(), description: z.string().optional(), runtime_id: id("rtm"), owner: actor,
   model: z.string().optional(), skills: z.array(z.object({ name: z.string() })).optional(),
   state: z.string(), enabled: z.boolean(), access: z.string().optional(),
@@ -81,7 +83,7 @@ export const run = z.object({
   progress: z.object({ message: z.string(), percent: z.number().nullish() }).nullish(),
   note: z.string().nullish(), result, failure,
 });
-export const message = z.object({ id: id("gdn"), from: actor, text: z.string(), created_at: z.string() });
+export const message = z.object({ id: id("gdn"), from: actor, to: id("agt").nullish(), text: z.string(), created_at: z.string() });
 export const comment = z.object({ id: id("cmt"), author: actor, text: z.string(), created_at: z.string() });
 export const question = z.object({
   local_wait: localWait,

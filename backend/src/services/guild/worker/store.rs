@@ -145,7 +145,7 @@ async fn finish(db: &Database, row: &Run, reason: &str) -> AppResult<()> {
         }
         return Ok(());
     }
-    if !row.has_children && row.round == 0 {
+    if !row.has_children && row.round == 0 && row.communication_revision == 0 {
         change(db, row, set).await?;
         return Ok(());
     }

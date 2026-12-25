@@ -88,6 +88,9 @@ impl Case {
         json!({"workspace":listed["workspaces"][0]["workspace"],"title":"Compare","goal":"Compare both approaches","criteria":["Give evidence"]})
     }
     async fn settle(&self) {
+        self.finish(&self.thread).await;
+    }
+    async fn finish(&self, thread: &AssistantConversation) {
         let result = chat::TurnResult {
             text: "Accepted".into(),
             session_id: None,
@@ -96,13 +99,24 @@ impl Case {
         };
         Box::pin(chat::finish_turn(
             &self.state.db,
-            &self.thread,
+            thread,
             &self.chat.api_key_id,
             &Uuid::new_v4().to_string(),
             &result,
         ))
         .await
         .unwrap();
+    }
+    async fn mode(&self, mode: &str) {
+        self.state
+            .db
+            .collection::<Document>(crate::models::assistant_agent::COLLECTION_NAME)
+            .update_one(
+                doc! {"_id":&self.chat.agent_id},
+                doc! {"$set":{"access_mode_override":mode}},
+            )
+            .await
+            .unwrap();
     }
     fn set(&self, path: &str, data: Value) {
         self.remote
@@ -131,7 +145,7 @@ impl Case {
 }
 
 #[test]
-fn native_contract_is_closed_and_only_creation_changes_work() {
+fn workspace_tool_contract_is_closed_and_records_communication_writes() {
     use acks::OwnerActionClass::{Change, Read};
     assert!(
         crate::services::security_readiness_service::CAPABILITIES.contains(&guild::GOALS_READINESS)
@@ -139,7 +153,7 @@ fn native_contract_is_closed_and_only_creation_changes_work() {
     for name in TOOLS {
         let full = format!("nyxid__{name}");
         assert!(tools::is_team_tool(&full) && tools::is_agent_tool(name));
-        let read = *name != CREATE;
+        let read = !matches!(*name, CREATE | SEND | ASK | COORDINATOR);
         assert_eq!(
             acks::known_action_class(&full, &json!({})),
             Some(if read { Read } else { Change })
@@ -290,10 +304,69 @@ async fn two_workspaces_route_only_to_the_selection_and_withdraw_independently()
 }
 
 #[tokio::test]
-async fn offline_coordinator_accepts_queued_work_but_stopped_coordinator_cannot() {
+async fn paused_coordinator_is_an_allowed_waiting_target_for_new_work() {
     scenario(async |c| {
         *c.remote.coordinator.lock().unwrap() = Some(other());
-        c.remote.offline_target.store(true, SeqCst);
+        c.remote.paused_target.store(true, SeqCst);
+        let args = c.goal().await;
+        let agents = c
+            .ok("guild_list_agents", &json!({"workspace":args["workspace"]}))
+            .await;
+        assert_eq!(agents["agents"][0]["eligible"], true);
+        assert!(
+            agents["agents"][0]["waiting"]
+                .as_str()
+                .unwrap()
+                .contains("paused")
+        );
+        let result = c.ok(CREATE, &args).await;
+        assert_eq!(result["waiting_for_agent"], true);
+        assert!(result["availability"].as_str().unwrap().contains("paused"));
+        let queries = c.remote.start_queries.lock().unwrap();
+        assert!(!queries.is_empty() && queries.iter().all(|q| q == "new"));
+    })
+    .await
+}
+
+#[tokio::test]
+async fn only_an_explicit_offline_obstacle_makes_a_connected_coordinator_wait() {
+    scenario(async |c| {
+        *c.remote.coordinator.lock().unwrap() = Some(other());
+        let args = c.goal().await;
+        let query = json!({"workspace":args["workspace"]});
+        for offline in [false, true] {
+            c.remote.offline_target.store(offline, SeqCst);
+            let list = c.ok("guild_list_agents", &query).await;
+            let agent = &list["agents"][0];
+            assert_eq!(agent["connected"], true);
+            assert_eq!(agent["eligible"], true);
+            assert!(agent["last_seen_at"].as_str().unwrap().starts_with("2023-"));
+            assert_eq!(
+                agent["waiting"]
+                    .as_str()
+                    .is_some_and(|s| s.contains("offline")),
+                offline
+            );
+        }
+        let result = c.ok(CREATE, &args).await;
+        assert_eq!(result["created"], true);
+        assert_eq!(result["waiting_for_agent"], true);
+        assert!(
+            result["availability"]
+                .as_str()
+                .unwrap()
+                .contains("computer is offline")
+        );
+        assert_eq!(c.remote.created.lock().unwrap().len(), 1);
+    })
+    .await
+}
+
+#[tokio::test]
+async fn disconnected_coordinator_accepts_queued_work_but_stopped_coordinator_cannot() {
+    scenario(async |c| {
+        *c.remote.coordinator.lock().unwrap() = Some(other());
+        c.remote.disconnected_target.store(true, SeqCst);
         let args = c.goal().await;
         c.remote.stopped_target.store(true, SeqCst);
         assert!(c.call(CREATE, &args).await.1);
@@ -302,6 +375,12 @@ async fn offline_coordinator_accepts_queued_work_but_stopped_coordinator_cannot(
         let result = c.ok(CREATE, &args).await;
         assert_eq!(result["created"], true);
         assert_eq!(result["waiting_for_agent"], true);
+        assert!(
+            result["availability"]
+                .as_str()
+                .unwrap()
+                .contains("connection")
+        );
         assert_eq!(result["status"], "queued");
         assert_eq!(c.remote.created.lock().unwrap().len(), 1);
     })
@@ -330,7 +409,7 @@ async fn reserved_assignment_refused_once_and_explained_in_the_creating_chat() {
             let db = &c.state.db;
             let runtime = &c.state.guild.as_ref().unwrap().runtime_id;
             let job = acquire(db, runtime).await.unwrap().unwrap();
-            let reads = c.remote.team_reads.load(SeqCst);
+            let reads = c.remote.target_reads.load(SeqCst);
             Box::pin(drive(&c.state, db, job.clone(), &Driver::default())).await;
             let row = links(db)
                 .find_one(doc! {"_id":link})
@@ -349,7 +428,7 @@ async fn reserved_assignment_refused_once_and_explained_in_the_creating_chat() {
             assert!(row.sealed.is_none());
             assert!(acquire(db, runtime).await.unwrap().is_none());
             assert!(c.remote.created.lock().unwrap().is_empty());
-            assert_eq!(c.remote.team_reads.load(SeqCst), reads + 1);
+            assert_eq!(c.remote.target_reads.load(SeqCst), reads + 1);
             let message = create::refusal(row.reason.as_deref()).unwrap();
             store::refuse(db, &job, row.reason.as_deref().unwrap(), false)
                 .await
@@ -540,7 +619,10 @@ async fn discovery_and_calls_reject_revocation_foreign_assignment_and_other_thre
         let db = &c.state.db;
         let inventory = Box::pin(assistant_account_tools::virtual_service_for(db, &c.chat)).await;
         for name in TOOLS {
-            assert!(inventory.endpoints.iter().any(|e| e.name == *name));
+            assert_eq!(
+                inventory.endpoints.iter().any(|e| e.name == *name),
+                *name != ASK
+            );
         }
         for i in 0..9 {
             let mut other = c.chat.clone();
@@ -582,13 +664,7 @@ async fn discovery_and_calls_reject_revocation_foreign_assignment_and_other_thre
 async fn private_create_card_is_specific_to_the_destination_and_arguments() {
     scenario(async |c| {
         let db = &c.state.db;
-        db.collection::<Document>(crate::models::assistant_agent::COLLECTION_NAME)
-            .update_one(
-                doc! {"_id":&c.chat.agent_id},
-                doc! {"$set":{"access_mode_override":"ask_every_time"}},
-            )
-            .await
-            .unwrap();
+        c.mode("ask_every_time").await;
         let mut args = c.goal().await;
         let (reply, error) = c.call(CREATE, &args).await;
         assert!(error);
@@ -669,12 +745,13 @@ async fn roster_redacts_capabilities_and_a_guessed_unrelated_key_fails_closed() 
         let agents:Vec<_>=(1..=25).map(|i|json!({
             "id":format!("agt_{i:026}"),"revision":1,"runtime_id":c.state.guild.as_ref().unwrap().runtime_id,
             "external_id":"private-reference","owner":{"type":"member","id":id("mem")},"access":"owner",
+            "may_start":{"allowed":true,"obstacles":if i==2{vec!["disconnected"]}else{vec![]}},
             "name":format!("Worker {i}"),"description":"Long text".repeat(160),"enabled":true,
             "state":"active","active_runs":0,"max_concurrent_runs":1,"capabilities":vec!["a".repeat(60);13],
             "skills":[],"created_at":now,"updated_at":now
         })).collect();
         c.set("agents",json!({"items":agents}));
-        c.remote.offline_target.store(true,SeqCst);
+        c.remote.disconnected_target.store(true,SeqCst);
         let roster=c.ok("guild_list_agents",&json!({"workspace":args["workspace"],"limit":25,"include_unavailable":true})).await;
         assert!(roster.to_string().len()<=MAX_BYTES);
         assert_eq!(roster["details_incomplete"],true);
@@ -765,13 +842,607 @@ async fn specialist_grants_and_workspace_selections_do_not_transfer() {
         let listed = prepare(&c.state, &specialist, LIST, &json!({}))
             .await
             .unwrap()
-            .execute(&c.state, &specialist, LIST, &json!({}))
+            .execute(&c.state, &specialist, LIST, &json!({}), false)
             .await
             .unwrap()
             .0;
         let mut root = private;
         root["workspace"] = listed["workspaces"][0]["workspace"].clone();
         assert!(prepare(&c.state, &specialist, CREATE, &root).await.is_ok());
+    })
+    .await
+}
+
+#[tokio::test]
+async fn target_lookup_requests_one_agent_without_reading_the_roster() {
+    scenario(async |c| {
+        *c.remote.coordinator.lock().unwrap() = Some(other());
+        let args = c.goal().await;
+        let before = c.remote.target_reads.load(SeqCst);
+        assert!(prepare(&c.state, &c.chat, CREATE, &args).await.is_ok());
+        assert_eq!(c.remote.target_reads.load(SeqCst) - before, 1);
+        assert_eq!(c.remote.team_reads.load(SeqCst), 0);
+
+        c.remote.omit_decision.store(true, SeqCst);
+        let ask = json!({"workspace":args["workspace"],"text":"What is waiting?"});
+        for (tool, input) in [(CREATE, &args), (COORDINATOR, &ask)] {
+            assert!(matches!(prepare(&c.state, &c.chat, tool, input).await,
+                Err(AppError::ValidationError(message)) if message.contains("Try again later")));
+        }
+        assert_eq!(c.remote.team_reads.load(SeqCst), 0);
+        assert!(c.remote.created.lock().unwrap().is_empty());
+        assert!(c.remote.messages.lock().unwrap().is_empty());
+    })
+    .await
+}
+
+async fn linked_contacts(c: &Case) -> Value {
+    *c.remote.coordinator.lock().unwrap() = Some(other());
+    let args = c.goal().await;
+    c.ok(CREATE, &args).await;
+    let db = &c.state.db;
+    let runtime = &c.state.guild.as_ref().unwrap().runtime_id;
+    let job = acquire(db, runtime).await.unwrap().unwrap();
+    Box::pin(drive(&c.state, db, job, &Driver::default())).await;
+    let mut link = links(db)
+        .find_one(doc! {"item":id("wrk")})
+        .await
+        .unwrap()
+        .unwrap();
+    let mut item = c.remote.returned.lock().unwrap().clone().unwrap();
+    let second = format!("wrk_{:026}", 2);
+    link.id = Uuid::new_v4().to_string();
+    link.operation = Uuid::new_v4().to_string();
+    link.creator_ref = Uuid::new_v4().to_string();
+    link.item = Some(second.clone());
+    link.root = Some(second.clone());
+    link.turn_id = Uuid::new_v4().to_string();
+    item["id"] = json!(second);
+    item["key"] = json!("T-2");
+    item["root_id"] = json!(second);
+    item["creator_ref"] = json!(link.creator_ref);
+    let mut doc = bson::to_document(&link).unwrap();
+    doc.insert("creator_hash", digest(&link.creator_ref));
+    db.collection::<Document>(guild_link::COLLECTION_NAME)
+        .insert_one(doc)
+        .await
+        .unwrap();
+    c.set(&format!("work-items/{second}"), item);
+    json!({"workspace":args["workspace"]})
+}
+
+#[tokio::test]
+async fn auto_and_full_access_send_checks_only_the_selected_part() {
+    scenario(async |c| {
+        let args = linked_contacts(c).await;
+        let listed = c.ok(CONTACTS, &args).await;
+        let contacts = listed["contacts"].as_array().unwrap();
+        assert_eq!(contacts.len(), 2);
+        for (contact, mode) in contacts.iter().zip(["nyxmode", "autopilot"]) {
+            c.mode(mode).await;
+            c.remote.contact_reads.store(0, SeqCst);
+            c.remote.label_reads.store(0, SeqCst);
+            let data =
+                json!({"workspace":args["workspace"],"contact":contact["contact"],"text":"Ready?"});
+            assert_eq!(c.ok(SEND, &data).await["sent"], true);
+            assert_eq!(c.remote.contact_reads.load(SeqCst), 1);
+            assert_eq!(c.remote.label_reads.load(SeqCst), 0);
+        }
+        assert_eq!(c.remote.messages.lock().unwrap().len(), 2);
+        assert_eq!(
+            c.state
+                .db
+                .collection::<Document>(crate::models::assistant_acknowledgement::COLLECTION_NAME)
+                .count_documents(doc! {"conversation_id":&c.thread.id,"status":"pending"})
+                .await
+                .unwrap(),
+            0
+        );
+    })
+    .await
+}
+
+#[tokio::test]
+async fn chat_and_return_cards_show_and_authorize_one_exact_message() {
+    use crate::models::assistant_acknowledgement::{AssistantAcknowledgement, COLLECTION_NAME};
+    for returned in [false, true] {
+        scenario(async |c| {
+            let db = &c.state.db;
+            let query = linked_contacts(c).await;
+            if returned {
+                c.settle().await;
+                let mut item = c.remote.returned.lock().unwrap().clone().unwrap();
+                item["status"] = json!("waiting");
+                item["waiting_for"] = json!({"type":"asks","ask_ids":[id("ask")]});
+                item["revision"] = json!(3);
+                *c.remote.returned.lock().unwrap() = Some(item.clone());
+                push(
+                    &c.state,
+                    3,
+                    "work_item.moved",
+                    json!({"work_item":item,"from":"working","cause":"pause"}),
+                )
+                .await;
+                let runtime = &c.state.guild.as_ref().unwrap().runtime_id;
+                let job = acquire(db, runtime).await.unwrap().unwrap();
+                Box::pin(drive(&c.state, db, job, &Driver::default())).await;
+            }
+            c.mode("ask_every_time").await;
+            let current = chat::get(db, &c.chat.user_id, &c.thread.id).await.unwrap();
+            let auth = acks::chat_for_conversation(db, &current)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(auth.workspace_report(), returned);
+            let (listed, err) = Box::pin(assistant_team::execute_tool(
+                &c.state,
+                &auth,
+                "nyxid__guild_list_contacts",
+                &query,
+            ))
+            .await;
+            assert!(!err, "{}", listed["error"]);
+            let contacts = listed["contacts"].as_array().unwrap();
+            let first = contacts
+                .iter()
+                .find(|c| c["name"] == "agent · T-1")
+                .unwrap();
+            let second = contacts
+                .iter()
+                .find(|c| c["name"] == "agent · T-2")
+                .unwrap();
+            let text = "Check the title.\nKeep  both spaces.";
+            let mut args =
+                json!({"workspace":query["workspace"],"contact":first["contact"],"text":text});
+            let send = async |auth: &ChatAuthority, data: &Value| {
+                Box::pin(assistant_team::execute_tool(
+                    &c.state,
+                    auth,
+                    "nyxid__guild_send_message",
+                    data,
+                ))
+                .await
+            };
+            let (reply, error) = send(&auth, &args).await;
+            assert!(
+                error && reply["error"] == "acknowledgement_required",
+                "{} {}",
+                reply["error"],
+                reply["message"]
+            );
+            assert!(send(&auth, &args).await.1);
+            let cards = db.collection::<AssistantAcknowledgement>(COLLECTION_NAME);
+            assert_eq!(
+                cards
+                    .count_documents(doc! {"conversation_id":&c.thread.id,"status":"pending"})
+                    .await
+                    .unwrap(),
+                1
+            );
+            let card = cards
+                .find_one(doc! {"conversation_id":&c.thread.id,"status":"pending"})
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(card.summary.contains("agent · T-1") && card.summary.contains("Test"));
+            assert!(!card.summary.contains("title"));
+            let review = card.confirmation.unwrap();
+            assert_eq!(review.risk, "change");
+            assert!(!format!("{review:?}").contains("title"));
+            assert!(review.workspace_message.unwrap().text == text);
+            assert!(c.remote.messages.lock().unwrap().is_empty());
+            c.finish(&current).await;
+            Box::pin(acks::decide(
+                db,
+                &c.chat.user_id,
+                &c.thread.id,
+                &card.id,
+                true,
+            ))
+            .await
+            .unwrap();
+            let request = chat::TurnRequest {
+                conversation_id: Some(c.thread.id.clone()),
+                acknowledgement_id: Some(card.id.clone()),
+                retry_of: None,
+                attachment_ids: vec![],
+                agent_id: None,
+                text: "Continue".into(),
+                model: None,
+                access_mode: None,
+            };
+            let next = Box::pin(chat::begin_turn(
+                db,
+                &c.chat.user_id,
+                &request,
+                &c.state.encryption_keys,
+            ))
+            .await
+            .unwrap();
+            let owner = acks::chat_for_conversation(db, &next)
+                .await
+                .unwrap()
+                .unwrap();
+            if returned {
+                assert_eq!(next.guild_continuation.as_ref().unwrap().starts, 1);
+                assert_eq!(visible(db, &owner).await.unwrap(), vec![SEND]);
+                assert!(prepare(&c.state, &owner, CREATE, &args).await.is_err());
+                c.mode("autopilot").await;
+            }
+            assert!(send(&owner, &args).await.1);
+            args["acknowledgement_id"] = json!(card.id);
+            let mut changed = args.clone();
+            changed["text"] = json!("Send a different answer");
+            assert!(send(&owner, &changed).await.1);
+            changed = args.clone();
+            changed["contact"] = second["contact"].clone();
+            assert!(send(&owner, &changed).await.1);
+            assert!(c.remote.messages.lock().unwrap().is_empty());
+            let (result, err) = send(&owner, &args).await;
+            assert!(
+                !err && result["sent"] == true,
+                "returned={returned} {} {}",
+                result["error"],
+                result["message"]
+            );
+            assert!(send(&owner, &args).await.1);
+            let messages = c.remote.messages.lock().unwrap();
+            assert_eq!(messages.len(), 1);
+            assert_eq!(messages[0].1["item"], id("wrk"));
+            assert!(messages[0].1["text"] == text);
+        })
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn live_cross_owner_contacts_and_retry_keep_one_key_and_refuse_unrelated_targets() {
+    scenario(async |c| {
+        *c.remote.coordinator.lock().unwrap() = Some(other());
+        c.remote.foreign_target.store(true, SeqCst);
+        c.remote.open_target.store(true, SeqCst);
+        let args = c.goal().await;
+        c.ok(CREATE, &args).await;
+        let db = &c.state.db;
+        let runtime = &c.state.guild.as_ref().unwrap().runtime_id;
+        let created = acquire(db, runtime).await.unwrap().unwrap();
+        Box::pin(drive(&c.state, db, created, &Driver::default())).await;
+        let workspace = &args["workspace"];
+        let listed = c.ok(CONTACTS, &json!({"workspace":workspace})).await;
+        let contact = &listed["contacts"][0]["contact"];
+        assert_eq!(listed["contacts"][0]["relationship"], "delegated_part");
+        assert!(
+            c.call(
+                SEND,
+                &json!({"workspace":workspace,"contact":"a".repeat(64),"text":"Which part?"})
+            )
+            .await
+            .1
+        );
+        let data = json!({"workspace":workspace,"contact":contact,"text":"Which part?"});
+        c.remote.refused.store(503, SeqCst);
+        let (one, two) = tokio::join!(Box::pin(c.ok(SEND, &data)), Box::pin(c.ok(SEND, &data)));
+        assert!(one["status"] == "pending" && two["status"] == "pending");
+        assert_eq!(c.remote.messages.lock().unwrap().len(), 1);
+        let filter = doc! {"conversation_id":&c.thread.id,"communication.kind":"part"};
+        let saved = db
+            .collection::<Document>(guild_link::COLLECTION_NAME)
+            .find_one(filter.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(saved.get_binary_generic("sealed").is_ok());
+        assert!(!saved.to_string().contains("Which part?"));
+        links(db)
+            .update_one(filter.clone(), doc! {"$currentDate":{"due_at":true}})
+            .await
+            .unwrap();
+        let runtime = &c.state.guild.as_ref().unwrap().runtime_id;
+        let job = acquire(db, runtime).await.unwrap().unwrap();
+        assert!(acquire(db, runtime).await.unwrap().is_none());
+        Box::pin(drive(&c.state, db, job, &Driver::default())).await;
+        let row = links(db).find_one(filter).await.unwrap().unwrap();
+        assert_eq!(row.reason.as_deref(), Some("sent"));
+        assert!(row.sealed.is_none() && row.item.is_none());
+        assert_eq!(c.ok(SEND, &data).await["sent"], true);
+        let calls = c.remote.messages.lock().unwrap();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].0, calls[1].0);
+        assert_eq!(calls[0].1["item"], id("wrk"));
+        assert!(calls[0].1["held"].is_null());
+        assert!(!calls[0].1.to_string().contains("Private request"));
+    })
+    .await
+}
+
+#[tokio::test]
+async fn two_agents_exchanging_messages_stop_at_the_chat_limit_with_a_visible_reason() {
+    scenario(async |c| {
+        *c.remote.coordinator.lock().unwrap() = Some(other());
+        c.remote.foreign_target.store(true, SeqCst);
+        c.remote.open_target.store(true, SeqCst);
+        let args = c.goal().await;
+        c.ok(CREATE, &args).await;
+        c.settle().await;
+        let db = &c.state.db;
+        let driver = Driver::default();
+        let runtime = &c.state.guild.as_ref().unwrap().runtime_id;
+        let drain = async || {
+            for _ in 0..5 {
+                let Some(job) = acquire(db, runtime).await.unwrap() else {
+                    return;
+                };
+                Box::pin(drive(&c.state, db, job, &driver)).await;
+            }
+            panic!("delivery did not settle");
+        };
+        drain().await;
+        let item = c.remote.returned.lock().unwrap().clone().unwrap();
+        assert_eq!(item["assignee"]["id"], other());
+        c.remote.addressed.store(true, SeqCst);
+        let limit = limits::CHAT_CONTINUATIONS as usize;
+        for n in 1..=limit + 1 {
+            // The other agent sends again only in response to our last reply.
+            assert_eq!(c.remote.messages.lock().unwrap().len(), n - 1);
+            c.remote.guidance_sequence.store(n, SeqCst);
+            let event = json!({"id":format!("gdn_{n:026}"),"work_item_id":item["id"],
+                "to":id("agt"),"state":"pending","creator_ref":item["creator_ref"]});
+            push(&c.state, n as u64, "guidance.sent", event.clone()).await;
+            drain().await;
+            let current = chat::get(db, &c.chat.user_id, &c.thread.id).await.unwrap();
+            assert_eq!(current.event_streak, 0);
+            assert_eq!(
+                current.guild_continuation.as_ref().unwrap().starts as usize,
+                n.min(limit)
+            );
+            if n > limit {
+                assert!(current.active_turn.is_none());
+                push(&c.state, n as u64, "guidance.sent", event).await;
+                drain().await;
+                break;
+            }
+            let auth = acks::chat_for_conversation(db, &current)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(auth.workspace_report());
+            let call = async |tool: &str, input: Value| {
+                let (result, err) =
+                    Box::pin(assistant_team::execute_tool(&c.state, &auth, tool, &input)).await;
+                assert!(!err, "{}", result["error"]);
+                result
+            };
+            let list = call("nyxid__guild_list_workspaces", json!({})).await;
+            let workspace = &list["workspaces"][0]["workspace"];
+            let contacts = call("nyxid__guild_list_contacts", json!({"workspace":workspace})).await;
+            let reply = call(
+                "nyxid__guild_send_message",
+                json!({"workspace":workspace,
+                "contact":contacts["contacts"][0]["contact"], "text":format!("Reply {n}")}),
+            )
+            .await;
+            assert_eq!(reply["sent"], true);
+            assert_eq!(
+                c.remote.messages.lock().unwrap()[n - 1].1["item"],
+                item["id"]
+            );
+            c.finish(&current).await;
+            drain().await;
+        }
+        assert_eq!(driver.starts.load(SeqCst), limit);
+        assert_eq!(c.remote.messages.lock().unwrap().len(), limit);
+        assert_eq!(c.remote.taken.load(SeqCst), limit + 1);
+        let notices = db.collection::<Document>(crate::models::assistant_message::COLLECTION_NAME);
+        let filter = doc! {"conversation_id":&c.thread.id,"role":"event",
+        "text":{"$regex":"limit for automatic workspace replies"}};
+        assert_eq!(notices.count_documents(filter.clone()).await.unwrap(), 1);
+        let notice = notices.find_one(filter).await.unwrap().unwrap();
+        let text = notice.get_str("text").unwrap();
+        assert!(text.contains("Additional data") && !text.contains("Only advance"));
+        for collection in [
+            crate::models::guild_run::COLLECTION_NAME,
+            crate::models::guild_answer::COLLECTION_NAME,
+        ] {
+            assert_eq!(
+                db.collection::<Document>(collection)
+                    .count_documents(doc! {"user_id":&c.chat.user_id})
+                    .await
+                    .unwrap(),
+                0
+            );
+        }
+    })
+    .await
+}
+
+#[tokio::test]
+async fn coordinator_questions_use_the_agent_and_answer_by_signed_push_after_restart() {
+    scenario(async |c|{
+        *c.remote.coordinator.lock().unwrap()=Some(other());
+        c.remote.foreign_target.store(true,SeqCst);
+        c.remote.open_target.store(true,SeqCst);
+        let db=&c.state.db;
+        let args=c.goal().await;
+        let workspace=&args["workspace"];
+        c.remote.refused.store(403,SeqCst);
+        let denied=c.call(COORDINATOR,&json!({"workspace":workspace,"text":"How is the workspace?"})).await;
+        assert!(denied.1);
+        assert_eq!(denied.0["error"],"workspace_read_required");
+        let request=json!({"workspace":workspace,"text":"What is waiting?"});
+        c.remote.offline_target.store(true,SeqCst);
+        let accepted=c.ok(COORDINATOR,&request).await;
+        assert_eq!(accepted["asked"],true);
+        assert_eq!(accepted["waiting_for_agent"],true);
+        assert!(accepted["availability"].as_str().unwrap().contains("computer is offline"));
+        c.remote.offline_target.store(false,SeqCst);
+        assert!(c.call(COORDINATOR,&json!({"workspace":workspace,"text":"Anyone busy?"})).await.1);
+        let driver=Driver::default();
+        let runtime=&c.state.guild.as_ref().unwrap().runtime_id;
+        let step=async ||{
+            let job=acquire(db,runtime).await.unwrap().unwrap();
+            assert!(acquire(db,runtime).await.unwrap().is_none());
+            Box::pin(drive(&c.state,db,job,&driver)).await;
+        };
+        step().await;
+        assert!(acquire(db,runtime).await.unwrap().is_none());
+        c.settle().await;
+        let to=json!({"type":"member","id":id("mem")});
+        let first=json!({"type":"agent","id":other()});
+        for (rev,status) in [(2_u64,"open"),(3,"answered")]{
+            let mut event=json!({"id":id("ask"),"kind":"question","revision":rev,"from":party(),"state":status,"to":to,"escalated_from":first});
+            let mut snapshot=event.clone();
+            snapshot["body"]=json!({"kind":"question","text":"What is waiting?","choices":[]});
+            snapshot["created_at"]=json!(Utc::now().to_rfc3339());
+            if status=="answered"{
+                snapshot["answer"]=json!({"kind":"question","text":"One review remains."});
+                snapshot["answered_by"]=to.clone();
+                event["answered_by"]=to.clone();
+            }
+            c.set(&format!("asks/{}",id("ask")),snapshot);
+            let kind=if status=="open"{"ask.escalated"}else{"ask.answered"};
+            push(&c.state,rev,kind,event.clone()).await;
+            push(&c.state,rev,kind,event).await;
+            step().await;
+            step().await;
+        }
+        assert_eq!(driver.starts.load(SeqCst),0);
+        assert_eq!(db.collection::<Document>(crate::models::assistant_message::COLLECTION_NAME)
+           .count_documents(doc!{"conversation_id":&c.thread.id,"text":{"$regex":"One review remains"},"role":"event"}).await.unwrap(),1);
+    }).await
+}
+
+#[test]
+fn workspace_return_only_accepts_exact_workspace_operations() {
+    for tool in [
+        "nyxid__guild_create_work",
+        "nyxid__guild_send_message",
+        "nyxid__guild_list_workspaces",
+        "nyxid__guild_ask_coordinator",
+        "nyxid__guild_ask_agent",
+        "nyxid__guild_list_contacts",
+        "nyxid__machine_command",
+        "nyxid__guild_unlisted",
+        "nyx__call_tool",
+        "service__list",
+    ] {
+        let allowed = native(tool);
+        assert_eq!(call(&json!({"name":tool})), allowed);
+        assert_eq!(
+            call(&json!({"name":"nyx__call_tool","arguments":{"tool_name":tool}})),
+            allowed
+        );
+    }
+    assert!(
+        tools::validate(
+            SEND,
+            &json!({"workspace":"a".repeat(64),"contact":"b".repeat(64),"text":"Hi","to":id("agt")})
+        )
+        .is_err()
+    );
+}
+
+#[tokio::test]
+async fn follow_up_goal_uses_only_the_source_of_the_continued_chat_until_the_limit() {
+    scenario(async |c| {
+        let db = &c.state.db;
+        let runtime = &c.state.guild.as_ref().unwrap().runtime_id;
+        let driver = Driver::default();
+        let args = c.goal().await;
+        c.ok(CREATE, &args).await;
+        c.settle().await;
+        for index in 1..=limits::FOLLOW_UPS as i32 + 1 {
+            let mut item = c.remote.returned.lock().unwrap().clone().unwrap();
+            item["status"] = json!("completed");
+            item["revision"] = json!(3);
+            item["result"] = json!({"summary":"Verified result"});
+            *c.remote.returned.lock().unwrap() = Some(item.clone());
+            push(
+                &c.state,
+                index as u64 + 2,
+                "work_item.moved",
+                json!({"work_item":item,"from":"working","cause":"submit"}),
+            )
+            .await;
+            for _ in 0..4 {
+                let Some(job) = acquire(db, runtime).await.unwrap() else {
+                    break;
+                };
+                Box::pin(drive(&c.state, db, job, &driver)).await;
+            }
+            let current = chat::get(db, &c.chat.user_id, &c.thread.id).await.unwrap();
+            assert_eq!(current.event_streak, 0);
+            *c.remote.coordinator.lock().unwrap() = (index % 2 == 1).then(other);
+            assert_eq!(current.guild_continuation.as_ref().unwrap().starts, index);
+            let auth = acks::chat_for_conversation(db, &current)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(auth.workspace_report());
+            let (list, err) = Box::pin(assistant_team::execute_tool(
+                &c.state,
+                &auth,
+                "nyxid__guild_list_workspaces",
+                &json!({}),
+            ))
+            .await;
+            assert!(!err, "{}", list["error"]);
+            assert_eq!(list["workspaces"][0]["can_start_goal"], true);
+            assert!(
+                list["communication"]
+                    .as_str()
+                    .unwrap()
+                    .contains("nyxid__guild_list_contacts")
+            );
+            let mut next = args.clone();
+            next["workspace"] = list["workspaces"][0]["workspace"].clone();
+            let (started, err) = Box::pin(assistant_team::execute_tool(
+                &c.state,
+                &auth,
+                "nyxid__guild_create_work",
+                &next,
+            ))
+            .await;
+            if index > limits::FOLLOW_UPS as i32 {
+                assert!(err);
+                assert_eq!(started["error"], "limit_reached");
+                break;
+            }
+            assert!(!err && started["created"] == true, "{}", started["error"]);
+            let mut new_item = work();
+            {
+                let calls = c.remote.created.lock().unwrap();
+                let (_, request) = calls.last().unwrap();
+                assert_eq!(request["follows_id"], item["id"]);
+                assert_eq!(request["limits"]["max_follow_ups"], limits::FOLLOW_UPS);
+                assert_eq!(
+                    request["assignee"]["id"],
+                    if index % 2 == 1 { other() } else { id("agt") }
+                );
+                new_item["assignee"] = request["assignee"].clone();
+                let id = format!("wrk_{:026}", calls.len());
+                new_item["id"] = json!(id);
+                new_item["root_id"] = json!(id);
+                new_item["created_by"] = party();
+                new_item["creator_ref"] = request["creator_ref"].clone();
+                new_item["follows_id"] = request["follows_id"].clone();
+            }
+            Box::pin(chat::finish_turn(
+                db,
+                &current,
+                &auth.api_key_id,
+                &Uuid::new_v4().to_string(),
+                &chat::TurnResult {
+                    text: "Follow-up".into(),
+                    session_id: None,
+                    response_id: None,
+                    error: None,
+                },
+            ))
+            .await
+            .unwrap();
+            *c.remote.returned.lock().unwrap() = Some(new_item);
+        }
+        assert_eq!(driver.starts.load(SeqCst), limits::FOLLOW_UPS as usize + 1);
     })
     .await
 }

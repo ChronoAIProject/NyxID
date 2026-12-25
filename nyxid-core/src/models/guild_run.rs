@@ -20,6 +20,14 @@ pub struct Run {
     pub remote_id: String,
     pub item: String,
     pub root: String,
+    /// Only the adjacent work references supplied at claim, never their text.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub peers: Vec<(String, Option<String>)>,
+    #[serde(default)]
+    pub live_messages: bool,
+    /// Serializes outgoing sends with run closure and tracks work to retire.
+    #[serde(default)]
+    pub communication_revision: i64,
     pub offer: i64,
     pub event_id: String,
     pub sequence: i64,
