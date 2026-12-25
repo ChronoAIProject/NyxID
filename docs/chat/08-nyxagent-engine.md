@@ -2255,7 +2255,7 @@ next-send and shutdown recovery described above.
 
 ## Session instructions and per-turn context
 
-The local 6 KiB cost guard covers the stable owner role and scheduling
+The local 6.5 KiB cost guard covers the stable owner role and scheduling
 instructions including their separator. Additional context and the durable
 recap have separate budgets.
 
