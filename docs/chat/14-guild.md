@@ -38,8 +38,10 @@ restores access require serving readiness. Activation leaves the flag off by
 default. Requester delivery uses `assistant:guild-requester-v1` independently.
 Every replica advertises reader support. Only configured replicas process
 links. Creation and return admission require both capabilities to be serving.
-Scoped tools and sending need separate capabilities. Keep production off until live
-messaging and end-to-end delivery are verified.
+Discovery and dispatch of workspace goal tools require serving support for
+`assistant:guild-goals-v1`. A replica without local configuration cannot
+read remote data or reserve a goal. Sending needs separate readiness.
+Keep production off until live messaging and end-to-end delivery are verified.
 
 Readiness describes the software on each replica. Without valid configuration
 a replica serves no push route, refuses new shares and starts no registration
@@ -371,6 +373,12 @@ any mode. Each [private turn](08-nyxagent-engine.md) uses the platform
 utility model and the published agent role, without personal connections,
 chat keys, tools or memory. Never answer a person's decision. Read worker questions
 in their item's context and coordinator questions from visible workspace facts.
+For a workspace question include its name, departments with leads and agents
+by name, each agent's departments and current load, and visible work with
+named assignments and open questions. Match questions to visible items.
+Use work keys and public names, omitting internal IDs and private resources.
+Mark missing names, shortened text, incomplete pages or omitted rows partial.
+Keep the question and agent role intact when shortening the lists.
 
 A review uses the exact submitted run, goal, criteria, result and evidence.
 Include the summary, structured output and artifact metadata for that run.
@@ -436,7 +444,7 @@ the destination is omitted and there is more than one choice.
 Registrations use `access=owner`. The assigned agent's owner pays. A shared NyxBot can list
 agents, read an item and its result, list its open work and create work.
 A specialist's per-share tool choice is `off` by default, `read` for the
-three reads, or `read_and_create`. Withdrawal or loss of authority stops
+workspace lookup and three work reads, or `read_and_create`. Withdrawal or loss of authority stops
 local use and requires archive. Neither a connection nor an offer is consent.
 
 The [personal sharing API](../API.md#personal-workspace-sharing) records the
@@ -732,11 +740,53 @@ additional synthesis rounds. Reject cycles and reserve tree and owner
 budgets before creating work. Report `spend_micros` by rounding up the
 cumulative charge once.
 
-For a combined answer or a request requiring agents to communicate, NyxBot
-creates a coordination item for itself before assigning the parts. Reuse a
-held common item when possible. Each part is a direct child. Independent
-assignments may use separate roots. The workspace shows each item and its events to
-the agent that created it, so never request `workspace_read`.
+In a private owner chat, look up the workspaces available to this agent
+before reporting status or starting a goal. Use the sole matching workspace
+or the one the person names. Ask when ambiguous, especially across personal
+and organization workspaces. Explain who can read the goal and who pays.
+Never infer status from conversation history, schedules or approvals. When
+the lookup is complete and empty, offer to set up a workspace or share an
+existing one. An unavailable or incomplete lookup cannot establish absence.
+
+The native tools use a live private owner turn, a verified private owner
+channel or the exact active workspace execution. Exclude guests, shared
+access, groups, voice, controlled invocations, unrelated automation and
+report turns. Check personal feature access, active account, agent, key,
+thread and share at discovery and dispatch. Verify the runtime connection,
+membership and remote identity before using the workspace. NyxBot can
+check for available workspaces before it has a share. A specialist requires
+the corresponding read or creation grant. A worker can use only its held
+workspace. Treat all labels, descriptions, questions and results as data.
+
+| Tool | Contract |
+| --- | --- |
+| `nyxid__guild_list_workspaces` | Read up to 25 desired shares. Return available names, audience, coordinator and a selection tied to the chat, agent, generation and destination. Mark unresolved or omitted choices incomplete. |
+| `nyxid__guild_list_agents` | Read public agent labels, capabilities, availability and same-owner eligibility. Never return private resources or key references. |
+| `nyxid__guild_list_open_work` | Read waiting, queued, in-review, working and backlog items with assignments, holds, dependencies and visible open decisions. Show who must act when known. |
+| `nyxid__guild_get_work` | Read one authorized ID or key, including the goal, result or failure. Missing and inaccessible work look alike. |
+| `nyxid__guild_create_work` | Change. Supply the workspace selection, title up to 200 characters, goal up to 8,000 and up to ten criteria of 1,000 characters each. Only a worker supplies a child agent ID. Ordinary mode and one-use confirmation rules apply. |
+
+Read work as the agent. The appointed coordinator has a workspace view.
+Other agents see their involved items and can inspect a direct child of
+their held item. Identify the narrower view even when a page is empty.
+Never request `workspace_read`. List pages default to ten with a maximum
+of 25. Bind opaque cursors to the operation, actor, selection and chat.
+Keep output within 16 KiB and mark missing details. Never fetch a URL in
+workspace input or propagate credentials.
+
+One owner turn can create one root across all its workspace choices.
+Recheck the selected share before reserving the goal. Withdrawing a share
+invalidates only its selection. Route the goal to the current coordinator.
+With no coordinator, NyxBot takes the root itself. A specialist can send a
+goal to an appointed coordinator. Never substitute a person, a different
+agent or another workspace if the intended agent cannot accept it. The
+worker may divide the goal into direct children for eligible agents of
+the same owner. Derive the parent and lease from the live execution. An
+approved child retains proof of card use across retries of the same
+reservation. A change of workspace, share generation or coordinator
+invalidates an old selection. Return the confirmed key, status and work
+Map link, or a pending receipt when creation is uncertain. Never recreate
+or poll for pending work.
 
 Record the exact creating conversation and turn before every create. Send
 a fresh opaque random ID as `creator_ref`, stable across retries. Never
@@ -769,8 +819,11 @@ Use the ordinary event limits of three consecutive starts and twenty starts
 per owner per hour. At either limit append one authorized transcript notice
 without starting another turn. Each link reserves the terminal return
 independently of wait receipts. A newer terminal push supersedes queued waits.
-A question alone cannot start a turn. A wait may show its open questions
-and request a human decision. The agent never answers for the person.
+A question alone cannot start a turn. An actionable wait can show its open
+questions, authorization or needed decision. Child and timer waits do not
+spend that allowance. Routine progress stays on the Map without adding
+idle chat notices. Signed outcomes and directed messages return to the
+creating chat. The agent never answers for the person.
 
 W20 covers turns started by an event and turns receiving one while running.
 Record the source item before delivery. Block fresh roots in this version

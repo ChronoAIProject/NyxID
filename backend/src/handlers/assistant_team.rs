@@ -1421,6 +1421,7 @@ async fn channel_connect_preview(
 /// Fixed titles are also safe for the Approvals list, which has no arguments.
 pub(super) fn action_title(name: &str, decision: Option<&str>) -> &'static str {
     match name {
+        "guild_create_work" => "Start workspace work",
         "spawn_subagent" => "Create a specialist",
         "grant_subagent" => "Grant a specialist more access",
         "revoke_subagent" => "Remove access from a specialist",
@@ -1807,7 +1808,12 @@ async fn execute_authorized_tool_impl(
         } else {
             None
         };
-        let describe = || action_summary(name, args, model_label.as_deref());
+        use crate::services::guild::requester::goals;
+        let goal = if goals::TOOLS.contains(&name) {
+            Some(Box::pin(goals::prepare(state,chat,name,args)).await?)
+        } else { None };
+        let workspace_summary = goal.as_ref().and_then(|p|p.summary.clone());
+        let describe = || workspace_summary.clone().unwrap_or_else(||action_summary(name, args, model_label.as_deref()));
         let mut auto_allowed = None;
         let mut delegation_approved = false;
         let mut approved_memory = false;
@@ -1963,7 +1969,9 @@ async fn execute_authorized_tool_impl(
             }
         }
         let features = engine::require_enabled_features(&state.db, &chat.user_id).await?;
-        let mut outcome = if let Some(part) = recovery {
+        let mut outcome = if let Some(prepared)=goal {
+            Box::pin(prepared.execute(state,chat,name,args)).await?
+        } else if let Some(part) = recovery {
             Box::pin(memory_recovery::run(
                 state, chat, args, part, approved_memory,
                 || async {

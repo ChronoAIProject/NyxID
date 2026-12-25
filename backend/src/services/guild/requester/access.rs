@@ -17,7 +17,19 @@ pub(super) fn matches(row: &Link, thread: &AssistantConversation) -> bool {
         && thread.agent_id.as_deref() == Some(&row.agent_id)
         && thread.credential_api_key_id == row.credential_id
         && !row.credential_id.is_empty()
-        && thread.agent_owner_id.is_none()
+        && private(thread, row.parent.is_some())
+        && thread.guild_run_id.as_ref() == row.parent.as_ref().map(|p| &p.run)
+        && thread.channel.as_ref().is_none_or(|c| {
+            row.destination.as_ref().is_some_and(|d| {
+                d.origin.nyxbot_channel_id == c.nyxbot_channel_id
+                    && d.origin.platform == c.platform
+                    && d.origin.partition == c.partition
+            })
+        })
+}
+
+pub(super) fn private(thread: &AssistantConversation, worker: bool) -> bool {
+    thread.agent_owner_id.is_none()
         && !thread.shared_agent_thread
         && !thread.guest_turn
         && !thread.guest_model_setup
@@ -28,17 +40,11 @@ pub(super) fn matches(row: &Link, thread: &AssistantConversation) -> bool {
         && thread.collaboration.is_none()
         && thread.voice_parent_conversation_id.is_none()
         && thread.meta_grant.is_none()
-        && thread.guild_run_id.as_ref() == row.parent.as_ref().map(|p| &p.run)
-        && thread.automation_thread == row.parent.is_some()
-        && thread.channel.as_ref().is_none_or(|c| {
-            row.destination.as_ref().is_some_and(|d| {
-                d.origin.nyxbot_channel_id == c.nyxbot_channel_id
-                    && d.origin.platform == c.platform
-                    && d.origin.partition == c.partition
-                    && c.thread.is_none()
-                    && c.org_execution.is_none()
-            })
-        })
+        && thread.automation_thread == worker
+        && thread
+            .channel
+            .as_ref()
+            .is_none_or(|c| c.thread.is_none() && c.org_execution.is_none())
 }
 
 /// Capture the private transport binding independently of a mutable home
@@ -194,33 +200,68 @@ pub(super) struct Access {
     pub client: Client,
     pub workspace: WorkspaceId,
     pub creator: AgentId,
+    pub info: guild_client::contract::org::Workspace,
 }
 impl Access {
     pub async fn load(state: &AppState, row: &Link) -> AppResult<Self> {
+        Self::connect(
+            state,
+            &row.user_id,
+            &row.agent_id,
+            &row.runtime_id,
+            &row.workspace_id,
+            &row.remote_id,
+            &row.member_id,
+        )
+        .await
+    }
+
+    pub async fn for_share(state: &AppState, share: &Share) -> AppResult<Self> {
+        Self::connect(
+            state,
+            &share.user_id,
+            &share.agent_id,
+            &share.runtime_id,
+            &share.workspace_id,
+            share.remote_id.as_deref().ok_or_else(invalid)?,
+            &share.member_id,
+        )
+        .await
+    }
+
+    async fn connect(
+        state: &AppState,
+        owner: &str,
+        agent: &str,
+        runtime: &str,
+        workspace: &str,
+        remote: &str,
+        member: &str,
+    ) -> AppResult<Self> {
         if state
             .guild
             .as_ref()
-            .is_none_or(|cfg| cfg.runtime_id != row.runtime_id)
+            .is_none_or(|cfg| cfg.runtime_id != runtime)
         {
             return Err(invalid());
         }
         let directory = Directory::connect(state).await.map_err(|_| deferred())?;
-        let workspace = WorkspaceId::try_from(row.workspace_id.clone()).map_err(|_| invalid())?;
-        let creator = AgentId::try_from(row.remote_id.clone()).map_err(|_| invalid())?;
+        let workspace = WorkspaceId::try_from(workspace.to_owned()).map_err(|_| invalid())?;
+        let creator = AgentId::try_from(remote.to_owned()).map_err(|_| invalid())?;
         let client = directory.client.as_agent(&creator);
+        let b = directory
+            .binding(workspace.clone(), owner)
+            .await
+            .map_err(|_| deferred())?
+            .filter(|b| b.publish && b.member.as_str() == member)
+            .ok_or_else(invalid)?;
         let access = Self {
             directory,
             workspace,
             creator,
             client,
+            info: b.info,
         };
-        let b = access
-            .directory
-            .binding(access.workspace.clone(), &row.user_id)
-            .await
-            .map_err(|_| deferred())?
-            .filter(|b| b.publish && b.member.as_str() == row.member_id)
-            .ok_or_else(invalid)?;
         let a = access
             .directory
             .client
@@ -228,8 +269,8 @@ impl Access {
             .await
             .map_err(|e| access.error(e))?;
         if a.id != access.creator
-            || a.external_id != row.agent_id
-            || a.runtime_id.as_str() != row.runtime_id
+            || a.external_id != agent
+            || a.runtime_id.as_str() != runtime
             || !a.enabled
             || a.state != AgentState::Active
             || a.owner != AgentOwner::Member(b.member)

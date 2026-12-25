@@ -34,6 +34,7 @@ pub(crate) fn native_activity_names() -> &'static std::collections::HashSet<Stri
                     &crate::services::assistant_group_task::proposal::TOOL,
                 ))
                 .chain(super::assistant_workspaces::setup::TOOLS)
+                .chain(super::guild::requester::goals::TOOLS)
                 .chain(std::iter::once(&super::agent_skillset_service::TOOL))
             {
                 names.insert(format!("nyxid__{name}"));

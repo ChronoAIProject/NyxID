@@ -178,7 +178,8 @@ async fn respond(State(stub): State<Arc<Stub>>, req: Request) -> Json<Value> {
                 .collect();
             json!({"items":items})
         } else if path == format!("/v1/workspaces/{wsp}") {
-            json!({"id":wsp,"revision":1,"name":"Test","owner":{"type":"person","id":stub.owner},
+            json!({"id":wsp,"revision":1,"name":if wsp==other{"Studio"}else{"Test"},"owner":{"type":"person","id":stub.owner},
+                "coordinator":*stub.worker.coordinator.lock().unwrap(),
                 "state":"active","key_prefix":"T","escalation_contact":member,"spend_unit":"credit",
                 "limits":{},"created_at":now,"updated_at":now})
         } else if path == format!("/v1/workspaces/{wsp}/members") {

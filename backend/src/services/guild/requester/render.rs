@@ -116,7 +116,16 @@ pub(super) async fn text(a: &Access, row: &Link, d: &Delivery) -> AppResult<Opti
         {
             return Ok(None);
         }
-        Some(outcome(a, &w).await?)
+        let data = outcome(a, &w).await?;
+        if row.parent.is_none()
+            && d.kind == "wait"
+            && data["questions"].as_array().is_none_or(Vec::is_empty)
+            && data["authorization_needed"].is_null()
+            && data["decision_needed"].is_null()
+        {
+            return Ok(None);
+        }
+        Some(data)
     };
     Ok(data.map(|data| quote(&data)))
 }

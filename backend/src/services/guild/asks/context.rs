@@ -1,10 +1,13 @@
 //! Build a bounded, positive list of facts with the addressed agent's visibility.
+use super::super::requester::goals::facts::{agent_name, label, work_rows};
 use super::*;
 use guild_client::contract::{
+    ask::AskQuery,
     ids::MemberId,
     lifecycle::Status,
     org::{Department, Lifecycle, Member, Role},
     runtime::Agent,
+    view::Team,
     work::{ReviewPolicy, RunState, WorkItem, WorkItemQuery},
 };
 use serde_json::{Value, json};
@@ -153,6 +156,7 @@ pub(super) async fn load(
     a: &Access,
     ask: &Ask,
     agent: &Agent,
+    workspace: &str,
     deadline: DateTime,
 ) -> Result<Plan, Reason> {
     let remaining = (deadline.to_chrono() - Utc::now())
@@ -183,11 +187,77 @@ pub(super) async fn load(
     input.payload = json!({"agent":card(agent, "name"),"facts":input.payload});
     if let Kind::Routing(options) = &mut input.kind {
         fit_routing(&mut input.payload, options)?;
+    } else if ask.work_item_id.is_none() {
+        let mut partial = input.payload["facts"]["partial"] == true;
+        input.payload["facts"]["workspace"] = json!(label(workspace, 100, &mut partial));
+        input.payload["facts"]["partial"] = json!(partial);
+        fit_coordinator(&mut input.payload);
     }
     if input.payload.to_string().chars().count() > input.kind.max_chars() {
         return Err(Reason::CannotJudge);
     }
     Ok(Plan::Turn(input))
+}
+
+// Keep the question and role intact. Drop trailing rows, keeping a
+// sample of each group and preferring the department roster.
+fn fit_coordinator(data: &mut Value) {
+    let mut excess = data
+        .to_string()
+        .chars()
+        .count()
+        .saturating_sub(limits::ANSWER_CHARS);
+    if excess == 0 {
+        return;
+    }
+    let facts = &mut data["facts"];
+    facts["partial"] = json!(true);
+    for keep in [1, 0] {
+        for key in ["visible_work", "agents", "departments"] {
+            let Some(group) = facts[key].as_array_mut() else {
+                continue;
+            };
+            while excess > 0 && group.len() > keep {
+                if let Some(row) = group.pop() {
+                    excess = excess.saturating_sub(
+                        row.to_string().chars().count() + usize::from(!group.is_empty()),
+                    );
+                }
+            }
+        }
+    }
+}
+
+fn roster(team: &Team, partial: &mut bool) -> (Vec<Value>, Vec<Value>) {
+    let mut departments = Vec::new();
+    for dept in &team.departments {
+        let lead = match &dept.leader {
+            Some(id) => agent_name(team, id, partial),
+            None => Some("a person".into()),
+        };
+        let agents: Vec<_> = team
+            .agents
+            .iter()
+            .filter(|a| a.department_ids.contains(&dept.id) || Some(&a.id) == dept.leader.as_ref())
+            .map(|a| label(&a.name, 80, partial))
+            .collect();
+        *partial |= !dept.person && agents.len() < dept.member_count as usize;
+        departments
+            .push(json!({"name": label(&dept.name,80,partial), "lead":lead,"agents":agents}));
+    }
+    let mut agents = Vec::new();
+    for a in &team.agents {
+        let names: Vec<_> = team
+            .departments
+            .iter()
+            .filter(|d| a.department_ids.contains(&d.id) || d.leader.as_ref() == Some(&a.id))
+            .map(|d| label(&d.name, 80, partial))
+            .collect();
+        *partial |=
+            names.len() < a.department_count as usize || names.len() < a.department_ids.len();
+        agents.push(json!({"name":label(&a.name,80,partial),"active_runs":a.active_runs,"departments":names}));
+    }
+    (departments, agents)
 }
 
 async fn facts(db: &Database, row: &Job, a: &Access, ask: &Ask) -> Facts<Plan> {
@@ -203,31 +273,34 @@ async fn facts(db: &Database, row: &Job, a: &Access, ask: &Ask) -> Facts<Plan> {
         if team.coordinator.as_ref() != Some(&a.agent) {
             return Err(Reason::Stopped.into());
         }
-        let items = a
-            .client
-            .list_work_items(
-                &a.workspace,
-                &WorkItemQuery {
-                    limit: Some(40),
-                    ..Default::default()
-                },
-            )
-            .await
-            .map_err(|e| a.unavailable(e))?;
-        let rows:Vec<_>=items.items.iter().filter(|w|w.workspace_id==a.workspace).map(|w|json!({
-            "key":w.key,"title":w.title,"status":w.status,"holds":w.holds,"assignee":w.assignee,
-            "blocked_by":w.blocked_by,"waiting_for":w.waiting_for.as_ref().map(|v|serde_json::to_value(v).unwrap_or_default()["type"].clone())
-        })).collect();
-        let agents: Vec<_> = team
-            .agents
-            .iter()
-            .map(|v| json!({"id":v.id,"name":v.name,"active_runs":v.active_runs}))
-            .collect();
+        let query = WorkItemQuery {
+            limit: Some(40),
+            ..Default::default()
+        };
+        let open = AskQuery {
+            state: Some(AskState::Open),
+            limit: Some(200),
+            ..Default::default()
+        };
+        let (items, asks) = tokio::join!(
+            a.client.list_work_items(&a.workspace, &query),
+            a.client.list_asks(&a.workspace, &open)
+        );
+        let mut items = items.map_err(|e| a.unavailable(e))?;
+        let asks = asks.map_err(|e| a.unavailable(e))?;
+        let mut partial = team.partial
+            || team.next_cursor.is_some()
+            || items.next_cursor.is_some()
+            || asks.next_cursor.is_some()
+            || items.items.iter().any(|w| w.workspace_id != a.workspace);
+        items.items.retain(|w| w.workspace_id == a.workspace);
+        let (departments, agents) = roster(&team, &mut partial);
+        let rows = work_rows(&team, &asks.items, &items.items, None, false, &mut partial);
         return input(
             Kind::Question,
             None,
             json!({"question":text,"choices":choices,"visible_work":rows,
-            "agents":agents,"partial":team.partial || team.next_cursor.is_some()||items.next_cursor.is_some()}),
+            "departments":departments,"agents":agents,"partial":partial}),
         );
     };
     let w = a.item(item.as_str()).await?;

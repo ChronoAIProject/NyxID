@@ -27,6 +27,9 @@ use uuid::Uuid;
 #[derive(Default)]
 pub(in crate::services::guild) struct Remote {
     pub agent: Mutex<String>,
+    pub coordinator: Mutex<Option<String>>,
+    pub foreign_target: std::sync::atomic::AtomicBool,
+    pub work_queries: Mutex<Vec<String>>,
     pub ask_writes: Mutex<Vec<Value>>,
     pub ask_status: AtomicUsize,
     pub team_unavailable: std::sync::atomic::AtomicBool,
@@ -124,9 +127,14 @@ impl Remote {
         let other = format!("agt_{:026}", 2);
         if path.ends_with(&id("agt")) || path.ends_with(&other) {
             let now = Utc::now().to_rfc3339();
+            let owner = if path.ends_with(&other) && self.foreign_target.load(SeqCst) {
+                format!("mem_{:026}", 2)
+            } else {
+                id("mem")
+            };
             return Json(json!({"id":if path.ends_with(&other){other}else{id("agt")},"runtime_id":runtime,"revision":1,
                 "external_id":self.agent.lock().unwrap().clone(),"name":"agent","description":"",
-                "owner":{"type":"member","id":id("mem")},"access":"owner","state":"active","enabled":true,
+                "owner":{"type":"member","id":owner},"access":"owner","state":"active","enabled":true,
                 "max_concurrent_runs":1,"active_runs":0,"capabilities":[],"skills":[],"created_at":now,"updated_at":now})).into_response();
         }
         if path.ends_with("/resume") {
@@ -145,7 +153,24 @@ impl Remote {
             .map(|v| v.to_str().unwrap().to_string());
         if path.ends_with("/work-items") && req.method() == reqwest::Method::GET {
             self.lists.fetch_add(1, SeqCst);
-            assert!(req.uri().query().unwrap().contains("parent_id="));
+            let query = req.uri().query().unwrap();
+            if !query.contains("parent_id=") {
+                self.work_queries.lock().unwrap().push(query.into());
+                let status = url::form_urlencoded::parse(query.as_bytes())
+                    .find(|(name, _)| name == "status")
+                    .map(|(_, s)| s)
+                    .unwrap_or_default();
+                return Json(
+                    self.ask_data
+                        .lock()
+                        .unwrap()
+                        .get(&format!("{path}/{status}"))
+                        .cloned()
+                        .unwrap_or_else(|| json!({"items":[]})),
+                )
+                .into_response();
+            }
+            assert!(query.contains("parent_id="));
             let mut child = work();
             child["id"] = json!(format!("wrk_{:026}", 2));
             child["parent_id"] = json!(id("wrk"));
@@ -154,9 +179,12 @@ impl Remote {
         }
         if path.ends_with("/work-items") {
             let acting_run = headers.get("acting-run").cloned();
-            let request: Value =
-                serde_json::from_slice(&axum::body::to_bytes(req.into_body(), 8192).await.unwrap())
-                    .unwrap();
+            let request: Value = serde_json::from_slice(
+                &axum::body::to_bytes(req.into_body(), 128 * 1024)
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
             self.created
                 .lock()
                 .unwrap()
@@ -170,10 +198,16 @@ impl Remote {
             item["assignee"] = request["assignee"].clone();
             item["status"] = json!("queued");
             if let Some(parent) = request.get("parent_id").filter(|v| !v.is_null()) {
-                assert_eq!(acting_run.unwrap(), id("run"));
+                assert_eq!(acting_run.unwrap(), run_id);
                 item["id"] = json!(format!("wrk_{:026}", 2));
                 item["parent_id"] = parent.clone();
                 item["depth"] = json!(1);
+            }
+            if request.get("parent_id").is_none_or(Value::is_null) {
+                self.returned
+                    .lock()
+                    .unwrap()
+                    .get_or_insert_with(|| item.clone());
             }
             return (StatusCode::CREATED, Json(item)).into_response();
         }

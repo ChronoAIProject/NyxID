@@ -4,6 +4,7 @@ mod access;
 mod children;
 pub(crate) mod create;
 mod delivery;
+pub(crate) mod goals;
 mod render;
 mod store;
 #[cfg(test)]
@@ -72,7 +73,9 @@ pub(super) async fn drive(state: &AppState, db: &Database, row: Link, engine: &d
     let work = async {
         ready(db).await?;
         if row.phase == "creating" {
-            return Box::pin(create::send(state, db, &row)).await;
+            return Box::pin(create::send(state, db, &row))
+                .await
+                .map(|(retry, _)| retry);
         }
         Box::pin(delivery::process(state, db, &row, engine)).await
     };

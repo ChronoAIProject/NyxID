@@ -346,33 +346,82 @@ async fn unavailable_credit_and_unreviewable_evidence_pass_on_once() {
 #[tokio::test]
 async fn coordinator_and_worker_questions_use_authorized_facts_and_distinct_revisions() {
     scenario(async |mut c| {
+        c.routing(2,true);
         c.event["kind"] = json!("question");
         c.event["work_item_id"] = Value::Null;
-        c.ask(json!({"kind":"question","text":"How is it going?","choices":[]}));
-        c.set("work-items", json!({"items":[work()]}));
+        c.ask(json!({"kind":"question","text":"Which departments are there? Who is waiting?","choices":[]}));
+        let mut team = c.stub.ask_data.lock().unwrap()[&format!("/v1/workspaces/{}/team",id("wsp"))].clone();
+        team["departments"]=json!([{"id":id("dep"),"revision":1,"name":"Editing","leader":id("agt"),
+            "person":false,"member_count":2,"max_concurrent_runs":2}]);
+        for agent in team["agents"].as_array_mut().unwrap() {
+            agent["department_ids"]=json!([id("dep")]);
+            agent["department_count"]=json!(1);
+        }
+        c.set("team",team);
+        let question = format!("ask_{:026}",2);
+        let mut w = work();
+        w["status"]=json!("waiting");
+        w["assignee"]=json!({"type":"agent","id":other()});
+        w["waiting_for"]=json!({"type":"asks","ask_ids":[question]});
+        c.set("work-items", json!({"items":[w]}));
+        c.set("asks",json!({"items":[{"id":question,"work_item_id":id("wrk"),"revision":1,
+            "state":"open","from":{"type":"agent","id":other()},"to":party(),"created_at":Utc::now().to_rfc3339(),
+            "body":{"kind":"question","text":"Which draft?","choices":[]}},
+            {"id":format!("ask_{:026}",3),"revision":1,"state":"open","from":party(),"to":party(),
+             "created_at":Utc::now().to_rfc3339(),"body":{"kind":"question","text":"Unrelated","choices":[]}}]}));
         answer(json!({"kind":"question","text":"Work is in progress."}));
         c.push(1).await;
         c.run().await;
         assert_eq!(sent(&c)[0]["answer"]["text"], "Work is in progress.");
-        assert_eq!(generated()[0]["visible_work"][0]["key"], "T-1");
+        let facts = &generated()[0];
+        assert_eq!(facts["workspace"], "Test");
+        assert_eq!(facts["partial"], false);
+        assert_eq!(facts["departments"],json!([{"name":"Editing","lead":"Worker 1","agents":["Worker 2","Worker 1"]}]));
+        assert_eq!(facts["agents"][0]["departments"],json!(["Editing"]));
+        let item = &facts["visible_work"][0];
+        assert_eq!(item["key"], "T-1");
+        assert_eq!(item["assigned_to"]["name"], "Worker 2");
+        assert_eq!(item["asks"][0]["waiting_for"]["name"],"Worker 1");
+        assert_eq!(item["asks"][0]["question"],"Which draft?");
+        for hidden in ["Unrelated","worker-1","agt_","dep_","wrk_","ask_"] {
+            assert!(!facts.to_string().contains(hidden));
+        }
         let row = store::jobs(&c.state.db)
             .find_one(doc! {})
             .await
             .unwrap()
             .unwrap();
         assert!(row.item.is_none() && row.root.is_none());
+        // The bounded input keeps the department list and marks the cut.
+        let many: Vec<_> = (1..=40).map(|n| {
+            let mut item = work();
+            item["id"]=json!(format!("wrk_{n:026}"));
+            item["key"]=json!(format!("T-{n}"));
+            item["title"]=json!("\"".repeat(180));
+            item
+        }).collect();
+        c.set("work-items",json!({"items":many}));
+        c.event["revision"]=json!(2);
+        c.ask(json!({"kind":"question","text":"What is visible?","choices":[]}));
+        c.push(2).await;
+        c.run().await;
+        let cut = &generated()[1];
+        assert_eq!(cut["partial"],true);
+        assert_eq!(cut["departments"],facts["departments"]);
+        assert!((1..40).contains(&cut["visible_work"].as_array().unwrap().len()));
+
         c.event["work_item_id"] = json!(id("wrk"));
-        c.event["revision"] = json!(2);
+        c.event["revision"] = json!(3);
         c.ask(json!({"kind":"question","text":"What is required?","choices":[]}));
         c.set(
             &format!("work-items/{}/tree", id("wrk")),
             json!({"root_id":id("wrk"),"items":[],"agents":[],"outside":[],
             "left_out":0,"partial":false,"as_of":"0000000000000000002"}),
         );
-        c.push(2).await;
+        c.push(3).await;
         c.run().await;
-        assert_eq!(generated()[1]["work"]["key"], "T-1");
-        assert_eq!(sent(&c).len(), 2);
+        assert_eq!(generated()[2]["work"]["key"], "T-1");
+        assert_eq!(sent(&c).len(), 3);
         c.close().await;
     })
     .await;

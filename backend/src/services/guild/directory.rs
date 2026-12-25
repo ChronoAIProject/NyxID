@@ -53,6 +53,7 @@ pub(super) struct Directory {
 pub(super) struct Binding {
     workspace: WorkspaceId,
     pub member: MemberId,
+    pub info: guild_client::contract::org::Workspace,
     pub manage: bool,
     pub publish: bool,
 }
@@ -203,6 +204,7 @@ impl Directory {
         Ok(Some(Binding {
             workspace,
             member,
+            info,
             manage,
             publish,
         }))
