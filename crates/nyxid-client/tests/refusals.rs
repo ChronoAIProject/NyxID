@@ -386,6 +386,52 @@ async fn made_up_agent_keys_hold_up_nobody_else() {
     assert!(stand_in.asked("/oauth/introspect").len() <= 32);
 }
 
+/// Whoever finds no room hears it soon, and NyxID never sees their question.
+#[tokio::test]
+async fn a_question_without_room_is_never_sent() {
+    let stand_in = StandIn::start().await;
+    let nyxid = stand_in.nyxid();
+    stand_in.slow("/oauth/token", Duration::from_secs(60));
+    let ask = || {
+        let nyxid = nyxid.clone();
+        tokio::spawn(async move { nyxid.refresh(&client(), &"token".into()).await.map(|_| ()) })
+    };
+    let first: Vec<_> = (0..32).map(|_| ask()).collect();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(ask().await.unwrap(), Err(Error::Busy));
+    for asked in first {
+        assert_eq!(asked.await.unwrap(), Err(Error::Unavailable));
+    }
+    assert_eq!(stand_in.asked("/oauth/token").len(), 32);
+}
+
+/// Four times as many questions come as NyxID can answer in time. It still answers as many as before, and
+/// nobody hears that it is silent.
+#[tokio::test]
+async fn a_crowd_that_lasts_still_gets_answers() {
+    let stand_in = StandIn::start().await;
+    let nyxid = stand_in.nyxid();
+    stand_in.slow("/oauth/token", Duration::from_millis(250));
+    stand_in.answer("/oauth/token", 200, example("/grant/refresh"));
+    let mut all = Vec::new();
+    let mut tick = tokio::time::interval(Duration::from_millis(2));
+    for _ in 0..1500 {
+        tick.tick().await;
+        let nyxid = nyxid.clone();
+        all.push(tokio::spawn(async move {
+            nyxid.refresh(&client(), &"token".into()).await.map(|_| ())
+        }));
+    }
+    let mut said = Vec::new();
+    for one in all {
+        said.push(one.await.unwrap());
+    }
+    assert!(!said.contains(&Err(Error::Unavailable)));
+    // Those who came last, when others had waited for seconds.
+    let last = &said[1000..];
+    assert!(last.contains(&Ok(())) && last.contains(&Err(Error::Busy)));
+}
+
 #[tokio::test]
 async fn a_token_may_name_many_services() {
     let nyxid = StandIn::start().await.nyxid();

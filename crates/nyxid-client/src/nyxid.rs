@@ -3,13 +3,16 @@ use std::{sync::Arc, time::Duration};
 use reqwest::{RequestBuilder, StatusCode, redirect::Policy};
 use serde::{Deserialize, Deserializer};
 use serde_json::Value;
-use tokio::sync::Semaphore;
+use tokio::{sync::Semaphore, time::Instant};
 use url::Url;
 
 use crate::{Error, Secret, SettingsError, keys::Keys};
 
 /// How long one question to NyxID may take in all.
 const QUESTION: Duration = Duration::from_secs(5);
+/// How much of that it may wait for room. A question that waits longer would be sent with too little time
+/// left. In a crowd that lasts, it would be so for every question, and none would get an answer.
+const WAIT: Duration = Duration::from_secs(2);
 /// How many questions of one kind run at once.
 const QUESTIONS_AT_ONCE: usize = 32;
 /// No answer of NyxID is close to this size.
@@ -207,11 +210,16 @@ impl Inner {
             About::SignIn => Some(&self.sign_ins),
             About::Other => Some(&self.others),
         };
+        let end = Instant::now() + QUESTION;
+        let _room = match room {
+            Some(room) => match tokio::time::timeout(WAIT, room.acquire()).await {
+                Ok(Ok(room)) => Some(room),
+                // Nobody closes it, so only the wait can end without room.
+                _ => return Err(Error::Busy),
+            },
+            None => None,
+        };
         let question = async {
-            let _room = match room {
-                Some(room) => Some(room.acquire().await.map_err(|_| Error::Unavailable)?),
-                None => None,
-            };
             let mut response = request.send().await.map_err(|_| Error::Unavailable)?;
             let mut body = Vec::new();
             while let Some(part) = response.chunk().await.map_err(|_| Error::Unavailable)? {
@@ -223,7 +231,7 @@ impl Inner {
             Ok((response.status(), body))
         };
         // The wait for room counts too.
-        tokio::time::timeout(QUESTION, question)
+        tokio::time::timeout_at(end, question)
             .await
             .unwrap_or(Err(Error::Unavailable))
     }

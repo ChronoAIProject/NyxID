@@ -166,7 +166,7 @@ impl NyxId {
     /// Finishes a sign-in when the browser comes back. Forget the memory whatever the result is.
     ///
     /// [`Refusal::Declined`] means that the person or NyxID ended it, or that it took too long. After
-    /// [`Error::Unavailable`], let the person begin again.
+    /// [`Error::Unavailable`] or [`Error::Busy`], let the person begin again.
     pub async fn finish_sign_in(
         &self,
         client: &Client,
@@ -241,7 +241,7 @@ impl NyxId {
     /// an old one comes back more than two minutes later.
     ///
     /// [`Error::Refused`] means that the person is signed out. After [`Error::Unavailable`], keep the old
-    /// tokens and try again.
+    /// tokens and try again. Do the same after [`Error::Busy`]. NyxID has not seen the token then.
     pub async fn refresh(&self, client: &Client, refresh: &Secret) -> Result<Tokens, Error> {
         let fields = [
             ("grant_type", "refresh_token"),

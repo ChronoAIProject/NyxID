@@ -23,8 +23,8 @@
 //!    [`Accepted`].
 //! 2. **An agent is never taken for its owner.** For an agent, `subject` is the person whose account it
 //!    uses. Only [`Identity::person`] and [`AccessToken::person`] say that a person called.
-//! 3. **No answer is not a no, and never a yes.** [`Error::Unavailable`] means that NyxID did not say.
-//!    Answer 503 and keep the person signed in.
+//! 3. **No answer is not a no, and never a yes.** [`Error::Unavailable`] means that NyxID did not say, and
+//!    [`Error::Busy`] that it was not asked. Answer 503 and keep the person signed in.
 
 #[cfg(not(any(feature = "aws-lc-rs", feature = "rust-crypto")))]
 compile_error!("choose one of the features `aws-lc-rs` and `rust-crypto` to check signatures with");
