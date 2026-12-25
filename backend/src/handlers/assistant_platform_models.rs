@@ -170,9 +170,41 @@ pub(crate) async fn execute(
     // This is the exact conversation's original acting person, including shared
     // and org-member lanes; never the agent owner or private credential account.
     let person = admitted.user_id.clone();
-    let request = execution::Request::parse_async(method, path, value, &person)
+    let mut request = execution::Request::parse_async(method, path, value, &person)
         .await?
         .with_ingress_limit(state.config.llm_max_body_size);
+    if live
+        .assistant_chat
+        .as_deref()
+        .is_some_and(|chat| chat.workspace_report())
+    {
+        // The platform executor can send directly, without the proxy callback.
+        // Project only after strict Chat validation. Keep the original bytes
+        // for occurrence identity, input checks and approvals.
+        let workspace = crate::services::guild::requester::live(&state.db).await?;
+        let object = request
+            .body
+            .as_object_mut()
+            .ok_or(AppError::AssistantTurnRequired)?;
+        if workspace && let Some(tools) = object.get_mut("tools").and_then(Value::as_array_mut) {
+            crate::services::assistant_guest_model_setup::retain_workspace_tools(
+                tools,
+                "chat/completions",
+            );
+        }
+        if workspace
+            && object
+                .get("tools")
+                .and_then(Value::as_array)
+                .is_some_and(|tools| !tools.is_empty())
+        {
+            object.insert("tool_choice".into(), json!("auto"));
+        } else {
+            object.remove("tools");
+            object.remove("tool_choice");
+            object.remove("parallel_tool_calls");
+        }
+    }
     if adapter::own::is_own(&admitted.model) {
         return Box::pin(personal::execute(
             &state,

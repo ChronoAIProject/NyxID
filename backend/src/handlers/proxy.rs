@@ -5114,7 +5114,9 @@ async fn execute_resolved_proxy_inner<'a>(
         && (is_ws_candidate
             || shared_connect
             || is_pool_attempt
-            || node_route.is_some()
+            // Only the server-built model bridge proof can authorize a
+            // personal connection on its exact, rechecked node.
+            || (node_route.is_some() && personal_model.is_none())
             || streaming_body.is_some()
             || target.service.inference.is_none()
             || !crate::services::channel_guest_access::guest_tools::stateless_report_request(

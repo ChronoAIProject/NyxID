@@ -78,12 +78,13 @@ pub async fn enforce_turn_gate(
     if let Some(guild) = &fence.guild {
         fence.require_live()?;
         let super::guild::Authority::Worker(guild) = guild else {
-            // A report enters only as a proxied model call or a workspace tool. The
-            // other names are later steps of the model call, which check its turn again.
+            // Only model callbacks (including the turn-bound model bridge) and
+            // workspace tools. Model egress checks the same live receipt again.
             if !matches!(
                 route,
                 "proxy.uuid"
                     | "proxy.slug"
+                    | "assistant.platform_model"
                     | "assistant.model_resolution"
                     | "assistant.service_execution"
                     | "assistant.service_egress"
@@ -1686,6 +1687,15 @@ pub struct ChatAuthority {
 impl ChatAuthority {
     pub(crate) fn workspace_report(&self) -> bool {
         matches!(self.guild, Some(super::guild::Authority::Report))
+    }
+
+    pub(crate) fn report_model_route(&self, method: &http::Method, path: &str) -> bool {
+        self.platform_model_context.is_some()
+            && matches!(
+                (method, path),
+                (&http::Method::GET, "assistant-model-context")
+                    | (&http::Method::POST, "chat/completions")
+            )
     }
 
     pub(crate) fn is_org_channel_guest(&self) -> bool {

@@ -198,17 +198,23 @@ impl AuthUser {
         method: &Method,
         path: &str,
     ) -> AppResult<()> {
-        if self
+        if let Some(chat) = self
             .assistant_chat
-            .as_ref()
-            .is_some_and(|chat| chat.workspace_report())
-            && (*method != Method::POST
-                || !path
-                    .strip_prefix("/api/v1")
-                    .unwrap_or(path)
-                    .starts_with("/proxy/"))
+            .as_deref()
+            .filter(|chat| chat.workspace_report())
         {
-            return Err(AppError::AssistantTurnRequired);
+            let path = path.strip_prefix("/api/v1").unwrap_or(path);
+            // The selected bridge performs its own exact-connection dispatch.
+            // It never needs the report key to pick another provider by proxy.
+            let allowed = if chat.platform_model_context.is_some() {
+                path.strip_prefix("/llm/gateway/v1/")
+                    .is_some_and(|route| chat.report_model_route(method, route))
+            } else {
+                *method == Method::POST && path.starts_with("/proxy/")
+            };
+            if !allowed {
+                return Err(AppError::AssistantTurnRequired);
+            }
         }
         if self.assistant_turn_fence.is_some()
             && path

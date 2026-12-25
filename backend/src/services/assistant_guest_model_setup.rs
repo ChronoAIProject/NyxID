@@ -1496,6 +1496,19 @@ pub(crate) fn restrict_generation(
     scoped_generation(report, false, inference, method, path, body)
 }
 
+pub(crate) fn retain_workspace_tools(tools: &mut Vec<serde_json::Value>, path: &str) {
+    tools.retain(|tool| {
+        let name = match path {
+            "chat/completions" => tool["function"]["name"].as_str(),
+            _ => tool["name"].as_str(),
+        };
+        matches!(tool["type"].as_str(), None | Some("function"))
+            && name.is_some_and(|name| {
+                name == "nyx__call_tool" || super::guild::requester::goals::native(name)
+            })
+    });
+}
+
 fn scoped_generation(
     report: bool,
     workspace: bool,
@@ -1527,16 +1540,7 @@ fn scoped_generation(
         ));
     }
     if workspace && let Some(tools) = parsed["tools"].as_array_mut() {
-        tools.retain(|tool| {
-            let name = match path {
-                "chat/completions" => tool["function"]["name"].as_str(),
-                _ => tool["name"].as_str(),
-            };
-            matches!(tool["type"].as_str(), None | Some("function"))
-                && name.is_some_and(|name| {
-                    name == "nyx__call_tool" || super::guild::requester::goals::native(name)
-                })
-        });
+        retain_workspace_tools(tools, path);
         if !tools.is_empty() {
             parsed["tool_choice"] = if path == "messages" {
                 json!({"type":"auto"})

@@ -27,6 +27,38 @@ struct Case {
     link: String,
 }
 
+/// Admit a late result on an actual model-selected conversation.
+pub(crate) async fn late_report(
+    mut state: AppState,
+    initial: AssistantConversation,
+) -> (AppState, AssistantConversation, tokio::task::JoinHandle<()>) {
+    super::super::ensure_indexes(&state.db).await.unwrap();
+    let (remote, server) = super::super::sync::tests::publish_fixture(
+        &mut state,
+        &initial.user_id,
+        initial.agent_id.as_deref().unwrap(),
+    )
+    .await;
+    let link = Box::pin(create::reserve(&state, &initial, task(Uuid::new_v4())))
+        .await
+        .unwrap();
+    let c = Case {
+        state,
+        initial,
+        remote,
+        server,
+        link,
+        driver: Driver::default(),
+    };
+    c.step().await;
+    c.settle().await;
+    c.moved(3, "completed").await;
+    c.step().await;
+    let row = c.current().await;
+    assert!(report_only(&row));
+    (c.state, row, c.server)
+}
+
 impl Case {
     async fn open() -> Self {
         let (state, user, remote, server) = fixture().await;

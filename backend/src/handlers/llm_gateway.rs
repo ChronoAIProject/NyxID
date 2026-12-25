@@ -1146,8 +1146,22 @@ async fn gateway_request_inner(
     let gateway_extensions = request.extensions().clone();
     llm_gateway_service::require_ordinary_purpose(auth_user.api_key_purpose)?;
     auth_user.ensure_llm_proxy_access()?;
+    // A report may reach only its admitted assistant bridge. Both endpoints
+    // revalidate the exact turn handle, actor, model and offering/connection.
+    let report = auth_user
+        .assistant_chat
+        .as_deref()
+        .filter(|chat| chat.workspace_report());
+    let route = if let Some(chat) = report {
+        if !chat.report_model_route(request.method(), &path) {
+            return Err(AppError::AssistantTurnRequired);
+        }
+        "assistant.platform_model"
+    } else {
+        "llm.gateway"
+    };
     auth_user
-        .ensure_live_assistant_turn(&state.db, "llm.gateway")
+        .ensure_live_assistant_turn(&state.db, route)
         .await?;
     if path == "assistant-model-context" {
         return super::assistant_platform_models::context(&state, &auth_user, request).await;
@@ -1210,6 +1224,9 @@ async fn gateway_request_inner(
             AppError::ValidationError("'model' field is required in request body".to_string())
         })?;
 
+    if report.is_some() && !model.starts_with("nyxid/") {
+        return Err(AppError::AssistantTurnRequired);
+    }
     // Reserved platform IDs must never fall through to provider-name heuristics.
     if model.starts_with("nyxid/") {
         return Box::pin(super::platform_model_gateway::execute(
