@@ -8,6 +8,21 @@ use crate::{
 
 pub(crate) struct Engine;
 
+use crate::services::assistant_workspaces::setup::reconnect;
+#[async_trait::async_trait]
+impl reconnect::Driver for Engine {
+    async fn resume(&self, state: &AppState, ticket: reconnect::Resume) -> AppResult<()> {
+        let owner = ticket.owner().to_owned();
+        let pool = team::Pool::Team {
+            owner: &owner,
+            limit: team::team_pool_limit(state, &owner).await,
+        };
+        // A busy pool or chat leaves the ticket for the next setup sweep.
+        Box::pin(team::start_server_turn(state, &owner, ticket.start(), pool)).await?;
+        Ok(())
+    }
+}
+
 #[async_trait::async_trait]
 impl worker::Engine for Engine {
     async fn deliver(

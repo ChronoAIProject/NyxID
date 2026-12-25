@@ -22,7 +22,13 @@ struct Case {
     server: tokio::task::JoinHandle<()>,
 }
 
+mod reconnect;
+
 async fn scenario(f: impl AsyncFnOnce(&Case)) {
+    scenario_with("Private request", async |c| f(c).await).await;
+}
+
+async fn scenario_with(request: &str, f: impl AsyncFnOnce(&mut Case)) {
     registration::TEST_READY
         .scope((), async {
             crate::test_utils::init_test_audit_chain_hmac_key();
@@ -30,7 +36,7 @@ async fn scenario(f: impl AsyncFnOnce(&Case)) {
             let mut input = crate::handlers::assistant_team::event_turn("");
             input.origin = TurnOrigin::User;
             input.conversation_id = None;
-            input.text = "Private request".into();
+            input.text = request.into();
             input.owner_instruction_source = Some(chat::OwnerInstructionSource::FirstPartyOwner);
             let thread = Box::pin(chat::begin_turn(
                 &state.db,
@@ -44,14 +50,14 @@ async fn scenario(f: impl AsyncFnOnce(&Case)) {
                 .await
                 .unwrap()
                 .unwrap();
-            let c = Case {
+            let mut c = Case {
                 state,
                 thread,
                 chat,
                 remote,
                 server,
             };
-            Box::pin(f(&c)).await;
+            Box::pin(f(&mut c)).await;
             c.server.abort();
             c.state.db.drop().await.unwrap();
         })

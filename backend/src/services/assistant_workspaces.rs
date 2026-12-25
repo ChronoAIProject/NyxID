@@ -54,6 +54,11 @@ impl Config {
         )
     }
 
+    #[cfg(test)]
+    pub(crate) fn for_test(base: &str) -> Self {
+        Self::new(base, "nyxid-workspaces-web".into(), "receiver".into()).unwrap()
+    }
+
     fn new(base: &str, client_id: String, introspector: String) -> Option<Self> {
         let valid = |id: &str| {
             !id.is_empty()

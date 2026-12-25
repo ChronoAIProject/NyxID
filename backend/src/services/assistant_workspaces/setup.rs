@@ -2,6 +2,7 @@
 pub(crate) mod apply;
 pub(crate) use apply::spawn;
 pub(super) mod inventory;
+pub(crate) mod reconnect;
 mod review;
 pub(super) mod schema;
 mod store;
@@ -44,6 +45,7 @@ pub(crate) const TOOLS: &[&str] = &[
     "revise_workspace",
 ];
 pub(crate) const SHARING_GUIDANCE: &str = "
+For a matching workspace with reconnect available, explain why and use nyxid__draft_workspace_share with reconnect=true and the listed agent_id and workspace_id only. End the turn for owner review. After saving, continue the original request once without asking the owner to repeat it. Normal approvals still apply.
 When asked to share a personal agent or edit what members see, use nyxid__draft_workspace_share. Supply only text the owner wants members to see. Assignment access defaults to owner. Propose workspace only when the owner wants others to give work using this agent’s services at the owner’s expense. Omit show_skills and show_model unless requested. Use the workspace ID or unique name from the agent’s inventory. Ask the owner if the destination is unclear. This prepares a private card. Only the owner can save it. Never claim the agent was shared.
 ";
 pub(crate) const GUIDANCE: &str = "

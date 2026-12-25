@@ -27,6 +27,11 @@ use uuid::Uuid;
 #[derive(Default)]
 pub(in crate::services::guild) struct Remote {
     pub agent: Mutex<String>,
+    pub departed: std::sync::atomic::AtomicBool,
+    pub new_member: std::sync::atomic::AtomicBool,
+    pub organization_lost: std::sync::atomic::AtomicBool,
+    pub viewer: std::sync::atomic::AtomicBool,
+    pub archived_workspace: std::sync::atomic::AtomicBool,
     pub coordinator: Mutex<Option<String>>,
     pub shared: std::sync::atomic::AtomicBool,
     pub disconnected_target: std::sync::atomic::AtomicBool,
@@ -111,6 +116,14 @@ pub(in crate::services::guild) fn work() -> Value {
 }
 
 impl Remote {
+    pub(in crate::services::guild) fn owner_member(&self) -> String {
+        if self.new_member.load(SeqCst) {
+            format!("mem_{:026}", 3)
+        } else {
+            id("mem")
+        }
+    }
+
     fn stopped_response(&self) -> Response {
         self.stopped.store(true, SeqCst);
         (
@@ -157,6 +170,8 @@ impl Remote {
         }
         let work = || {
             let mut w = work();
+            w["originator"] = json!(self.owner_member());
+            w["created_by"]["id"] = w["originator"].clone();
             if let Some(ws) = path.split('/').find(|s| s.starts_with("wsp_")) {
                 w["workspace_id"] = json!(ws);
             }
@@ -207,7 +222,7 @@ impl Remote {
                 let foreign=i==2 && self.foreign_target.load(SeqCst);
                 let open=if i==2 {self.open_target.load(SeqCst)}else{self.shared.load(SeqCst)};
                 let owner = if i==2 && self.organization_target.load(SeqCst){json!({"type":"workspace"})}
-                    else{json!({"type":"member","id":if foreign{format!("mem_{:026}",2)}else{id("mem")}})};
+                    else{json!({"type":"member","id":if foreign{format!("mem_{:026}",2)}else{self.owner_member()}})};
                 let archived = i==2 && self.stopped_target.load(SeqCst);
                 let paused = i==2 && self.paused_target.load(SeqCst);
                 let disconnected = i==2 && self.disconnected_target.load(SeqCst);
@@ -265,7 +280,7 @@ impl Remote {
             let owner = if path.ends_with(&other) && self.foreign_target.load(SeqCst) {
                 format!("mem_{:026}", 2)
             } else {
-                id("mem")
+                self.owner_member()
             };
             let external = path.ends_with(&other);
             let open = if external {

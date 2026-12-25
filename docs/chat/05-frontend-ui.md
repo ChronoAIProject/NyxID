@@ -895,6 +895,14 @@ Only an unbound draft offers a destination picker. The owner reviews the
 same sharing dialog as the board and explicitly saves it. Chat text cannot open
 this dialog or change sharing by itself.
 
+A disconnected personal agent shows the owner the reason on its workspace
+board. **Reconnect** opens the existing settings for that agent and workspace
+if the owner can publish again. Only **Reconnect and continue** on the
+current private chat card also resumes the original request. Keep all saved
+choices visible and allow confirmation without editing them. Refuse a stale
+generation. Show membership or permission problems without a reconnect
+button. An archived or stopped workspace offers no reconnect action.
+
 A change in chat or in the editor creates a version and clears confirmations.
 Earlier versions are read-only. Review shows each agent's existing and added
 access, assigners, payer and effective mode. New specialists default to Auto.

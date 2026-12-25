@@ -877,7 +877,7 @@ pub(super) fn kick(state: &AppState, id: &str) {
     });
 }
 
-pub(crate) fn spawn(state: AppState) {
+pub(crate) fn spawn(state: AppState, driver: impl reconnect::Driver + 'static) {
     if state.workspaces.is_none() {
         return;
     }
@@ -887,6 +887,7 @@ pub(crate) fn spawn(state: AppState) {
         timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         while let Some(_work) = state.shutdown.tick(&mut timer).await {
             let _ = Box::pin(sweep(&state)).await;
+            let _ = Box::pin(reconnect::sweep(&state, &driver)).await;
         }
     });
 }

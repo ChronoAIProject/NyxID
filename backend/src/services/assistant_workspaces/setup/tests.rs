@@ -149,6 +149,9 @@ async fn workspace_setup_instructions_keep_the_owners_goal_separate_from_the_pla
     ] {
         assert!(GUIDANCE.contains(rule), "{rule}");
     }
+    assert!(SHARING_GUIDANCE.contains("reconnect=true"));
+    assert!(SHARING_GUIDANCE.contains("continue the original request once"));
+    assert!(SHARING_GUIDANCE.len() < 1024);
     let (f, _) = fixture().await;
     let service = assistant_account_tools::virtual_service_for(&f.state.db, &f.chat).await;
     let tools = crate::services::mcp_service::generate_tool_definitions(&[service], None);

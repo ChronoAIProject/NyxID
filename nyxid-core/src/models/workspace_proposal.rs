@@ -38,6 +38,16 @@ pub struct Proposal {
     pub draft_expires_at: Option<DateTime<Utc>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub creation: Option<Creation>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reconnect: Option<Reconnect>,
+}
+
+#[derive(Serialize, Deserialize, Clone)]
+pub struct Reconnect {
+    pub session_id: String,
+    pub share_id: String,
+    pub generation: i64,
+    pub due_at: bson::DateTime,
 }
 
 #[derive(Clone, Serialize, Deserialize)]

@@ -150,6 +150,7 @@ fn eligible(c: &ChatAuthority) -> bool {
 struct Scope {
     thread: Box<AssistantConversation>,
     shares: Vec<Share>,
+    unavailable: Vec<Share>,
     incomplete: bool,
     message_card: Option<String>,
 }
@@ -311,7 +312,7 @@ async fn scope(db: &Database, c: &ChatAuthority) -> AppResult<Scope> {
         .await?;
     let count = shares.len();
     shares.truncate(25);
-    shares.retain(|s| {
+    let (shares, unavailable): (Vec<_>, Vec<_>) = shares.into_iter().partition(|s| {
         s.status == guild_share::Status::Active
             && s.observed_generation == Some(s.generation)
             && s.remote_id.is_some()
@@ -323,6 +324,7 @@ async fn scope(db: &Database, c: &ChatAuthority) -> AppResult<Scope> {
     Ok(Scope {
         message_card,
         incomplete: shares.len() != count,
+        unavailable,
         shares,
         thread: Box::new(thread),
     })
@@ -382,25 +384,65 @@ fn unavailable() -> AppError {
 }
 
 async fn workspaces(state: &AppState, c: &ChatAuthority, s: &Scope) -> AppResult<Value> {
+    use crate::services::assistant_workspaces::setup;
     let mut rows = vec![];
     let mut partial = s.incomplete;
+    let mut missing: Vec<_> = s.unavailable.iter().collect();
+    let mut organizations = vec![];
     for share in &s.shares {
         let Ok(a) = Access::for_share(state, share).await else {
             partial = true;
+            missing.push(share);
             continue;
         };
-        rows.push(json!({"workspace":selection(c,share,&a),"name":facts::text(&a.info.name,64),"key_prefix":a.info.key_prefix,
-            "audience":if matches!(a.info.owner,Owner::Organization(_)){"organization"}else{"personal"},
+        let organization = matches!(a.info.owner, Owner::Organization(_));
+        if organization {
+            organizations.push(share);
+        }
+        let stopped = a.info.stopped.is_some();
+        let create = share.tools == Tools::ReadAndCreate
+            && !stopped
+            && !matches!(&c.guild, Some(Authority::Worker(_)))
+            && (c.is_orchestrator() || a.info.coordinator.is_some());
+        let mut row = json!({"workspace":selection(c,share,&a),"name":facts::text(&a.info.name,64),
+            "key_prefix":a.info.key_prefix, "audience":if organization {"organization"}else{"personal"},
             "coordinator":a.info.coordinator,"this_agent":a.creator,
             "creation_granted":share.tools==Tools::ReadAndCreate,
-            "can_start_goal":share.tools==Tools::ReadAndCreate && !matches!(&c.guild,Some(Authority::Worker(_))) && (c.is_orchestrator()||a.info.coordinator.is_some()),
-            "visibility":visibility(&a)}));
+            "can_start_goal":create,"visibility":visibility(&a)});
+        if stopped {
+            row["stopped"] = json!(true);
+            row["message"] = json!(crate::services::guild::sharing::Reason::Stopped.message());
+        }
+        rows.push((&share.workspace_id, row));
     }
+    let mut issues = vec![];
+    if setup::private_owner(c)
+        && s.thread.channel.is_none()
+        && (!missing.is_empty() || !organizations.is_empty())
+        && let Ok(found) =
+            Box::pin(setup::reconnect::issues(state, c, missing, organizations)).await
+    {
+        issues = found;
+        rows.retain(|(ws, _)| !issues.iter().any(|issue| issue["workspace_id"] == **ws));
+        partial |= !issues.is_empty();
+    }
+    let mut rows: Vec<_> = rows.into_iter().map(|(_, row)| row).collect();
     while rows.len() > 1 && json!(rows).to_string().len() > MAX_BYTES - 512 {
         rows.pop();
         partial = true;
     }
     let mut result = workspace_choices(rows, partial);
+    if !issues.is_empty() {
+        result["instructions"] = json!(
+            "Match the requested workspace by name. Ask which one if unclear. Explain the sharing issue and use draft_workspace_share only for a matching reconnect. Never switch destinations."
+        );
+        while !issues.is_empty()
+            && result.to_string().len() + json!(issues).to_string().len() > MAX_BYTES - 512
+        {
+            issues.pop();
+        }
+        result["sharing_issues"] = json!(issues);
+    }
     if s.shares
         .iter()
         .any(|share| share.tools == Tools::ReadAndCreate)
@@ -501,6 +543,13 @@ pub(crate) async fn prepare(
     .map_err(|_| unavailable())?;
     if key != selection(c, share, &a) {
         return Err(unavailable());
+    }
+    if a.info.stopped.is_some() && writes(name) {
+        return Err(AppError::ValidationError(
+            crate::services::guild::sharing::Reason::Stopped
+                .message()
+                .into(),
+        ));
     }
     if collaboration(name) {
         if !live(&state.db).await?
@@ -661,6 +710,12 @@ impl Prepared {
             .await
             .map_err(|_| unavailable())?;
         if current.shares.len() != self.scope.shares.len()
+            || current.unavailable.len() != self.scope.unavailable.len()
+            || current
+                .unavailable
+                .iter()
+                .zip(&self.scope.unavailable)
+                .any(|(x, y)| selector(c, x) != selector(c, y))
             || current.incomplete != self.scope.incomplete
             || current
                 .shares

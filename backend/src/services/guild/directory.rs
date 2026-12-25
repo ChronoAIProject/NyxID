@@ -225,7 +225,7 @@ impl Directory {
             pages += 1;
             for m in page.items.into_iter().filter(|m| m.active) {
                 if m.subject == owner && member.is_none() {
-                    member = Some(m.id.clone());
+                    member = Some((m.id.clone(), m.role));
                 }
                 if labels && pages <= 3 {
                     names.add(m.id.as_str(), &m.display_name);
@@ -244,11 +244,12 @@ impl Directory {
                 }
             }
         }
-        let Some(member) = member else {
+        let Some((member, role)) = member else {
             return Ok(None);
         };
         let manage = connection.scopes.contains(&Scope::AgentsManage);
-        let publish = manage
+        let publish = role != guild_client::contract::org::Role::Viewer
+            && manage
             && connection.scopes.contains(&Scope::WorkPerform)
             && connection.scopes.contains(&Scope::WorkCreate)
             && matches!(
@@ -284,7 +285,7 @@ impl Directory {
         if !binding.manage
             || binding.workspace.as_str() != row.workspace_id
             || self.runtime.as_str() != row.runtime_id
-            || binding.member.as_str() != row.member_id
+            || (row.desired && binding.member.as_str() != row.member_id)
         {
             return Err(Unavailable);
         }

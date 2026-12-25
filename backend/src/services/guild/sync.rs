@@ -149,6 +149,13 @@ async fn reconcile(state: &AppState, row: &Share) -> Result<Outcome, DirectoryEr
         return Ok(inactive);
     };
     if binding.member.as_str() != row.member_id {
+        // A missed leave can leave a cleanup duty against a former member.
+        // DELETE targets only this runtime's external agent. Never PUT a
+        // new member on the strength of the previous member's consent.
+        if !row.desired {
+            directory.archive(row, &binding).await?;
+            return Ok(inactive);
+        }
         return Err(Unavailable);
     }
     let publish = card.is_some() && binding.publish;

@@ -471,13 +471,15 @@ it("keeps the stop result on the workspace page and offers retry only for other 
   expect(writes).toEqual([{path:"/"+id+"/stop",data:{version:1,digest:"server-1"}}]);
 });
 
-it.each([0, 1])("requires review of the current sharing generation (%i) before saving a private suggestion", async generation => {
+it.each([0, 1, 2])("requires review of the current sharing generation (%i) before saving a private suggestion", async generation => {
+  const reconnect = generation === 2;
   useAuthStore.setState({ user: { ...user(), capabilities: { ...user().capabilities!, enabled_features: [...flags, "assistant:guild"] } } });
   const workspace = "wsp_00000000000000000000000000";
   const description = "Edits <scripts>";
-  const draft = { id, agent_id: id, agent_name: "NyxBot", description, workspace_id: workspace,
-    show_model: true, show_skills: true, generation: 0, expires_at: new Date(Date.now()+60000).toISOString() };
-  const choice = { enabled: false, workspace_id: null, generation, can_describe: true, can_show_details: true, status: "archived", tools: "off" };
+  const draft = { id, agent_id: id, agent_name: "NyxBot", description: reconnect ? null : description, workspace_id: workspace,
+    ...(reconnect ? { reconnect } : { show_model: true, show_skills: true }), generation: reconnect ? generation : 0, expires_at: new Date(Date.now()+60000).toISOString() };
+  const choice = { enabled: reconnect, workspace_id: reconnect ? workspace : null, generation, can_describe: true,
+    can_show_details: true, status: reconnect ? "retrying" : "archived", tools: "off", ...(reconnect && { description, show_model: true }) };
   globalThis.__nyxidAssistantHttpMock = ({ endpoint, init }) => {
     if (init.method === "PUT") {
       writes.push({ path: endpoint, data: JSON.parse(String(init.body)) });
@@ -494,6 +496,16 @@ it.each([0, 1])("requires review of the current sharing generation (%i) before s
     return Response.json({ proposals: [], sharing: draft });
   };
   const actor = mount();
+  if (reconnect) {
+    await actor.click(await screen.findByRole("button", { name: "Review reconnection" }));
+    expect(await screen.findByLabelText("Workspace description")).toHaveValue(description);
+    expect(screen.getByText(/After you reconnect/)).toBeVisible();
+    expect(writes).toEqual([]);
+    await actor.click(click("Reconnect and continue"));
+    await waitFor(() => expect(writes).toEqual([{ path: "/assistant/nyxagent/agents/" + id + "/guild",
+      data: { workspace_id: workspace, generation, reconnect_draft: id, description, show_model: true, show_skills: false } }]));
+    return;
+  }
   expect(await screen.findByText(description)).toBeVisible();
   await waitFor(() => expect(click("Review sharing")).toBeEnabled());
   expect(screen.getByRole("combobox", {name: "Workspace"})).toBeDisabled();

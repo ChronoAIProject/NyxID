@@ -149,12 +149,33 @@ async fn respond(State(stub): State<Arc<Stub>>, req: Request) -> Json<Value> {
         workspace()
     };
     let runtime = &stub.runtime;
-    let member = format!("mem_{:026}", 1);
+    let member = stub.worker.owner_member();
+    let active = stub.active.load(Ordering::SeqCst) && !stub.worker.departed.load(Ordering::SeqCst);
+    let role = if stub.worker.viewer.load(Ordering::SeqCst) {
+        "viewer"
+    } else {
+        "member"
+    };
+    let state = if stub.worker.archived_workspace.load(Ordering::SeqCst) {
+        "archived"
+    } else {
+        "active"
+    };
     let now = "2026-12-22T10:00:00Z";
     let path = req.uri().path().to_owned();
     let next = req.uri().query().is_some_and(|q| q.contains("cursor=next"));
     assert!(req.headers().get("authorization").is_some());
-    let result = if path == "/v1/me" {
+    let result = if path == "/v1/people/workspaces" {
+        let places = if active && !stub.worker.organization_lost.load(Ordering::SeqCst) {
+            vec![
+                json!({"id":wsp,"name":"Test","state":state,"role":role,"entered":true,
+                "owner":{"type":"person","id":stub.owner}}),
+            ]
+        } else {
+            vec![]
+        };
+        json!({"can_create_for":[],"workspaces":places})
+    } else if path == "/v1/me" {
         json!({"subject":stub.principal,"person_present":false,"memberships":[],"runtimes":[runtime]})
     } else if path == format!("/v1/runtimes/{runtime}") {
         json!({"id":runtime,"principal":stub.principal,"owner_subject":stub.owner,"revision":1,"name":"Test",
@@ -190,7 +211,7 @@ async fn respond(State(stub): State<Arc<Stub>>, req: Request) -> Json<Value> {
             };
             json!({"id":wsp,"revision":1,"name":if wsp==other{"Studio"}else{"Test"},"owner":owner,"stopped":stopped,
                 "coordinator":*stub.worker.coordinator.lock().unwrap(),
-                "state":"active","key_prefix":"T","escalation_contact":member,"spend_unit":"credit",
+                "state":state,"key_prefix":"T","escalation_contact":member,"spend_unit":"credit",
                 "limits":{},"created_at":now,"updated_at":now})
         } else if path == format!("/v1/workspaces/{wsp}/members") {
             if req.uri().query().is_some_and(|q| q.contains("cursor=tail")) {
@@ -202,7 +223,7 @@ async fn respond(State(stub): State<Arc<Stub>>, req: Request) -> Json<Value> {
             }
             let mut items = vec![
                 json!({"id":member,"revision":1,"subject":stub.owner,"display_name":"Test",
-                "role":"member","active":stub.active.load(Ordering::SeqCst),"created_at":now}),
+                "role":role,"active":active,"created_at":now}),
             ];
             if let Some(subject) = stub.second.lock().unwrap().as_deref() {
                 items.push(json!({"id":format!("mem_{:026}",2),"revision":1,"subject":subject,"display_name":"Second","role":"member","active":true,"created_at":now}));
@@ -232,7 +253,11 @@ async fn respond(State(stub): State<Arc<Stub>>, req: Request) -> Json<Value> {
             } else {
                 2
             };
-            let member = format!("mem_{index:026}");
+            let member = if index == 1 {
+                member
+            } else {
+                format!("mem_{index:026}")
+            };
             json!({"id":format!("agt_{index:026}"),"revision":1,"runtime_id":runtime,
                 "external_id":if stub.wrong_identity.load(Ordering::SeqCst) {"other"} else {external},
                 "name":body["name"],"description":body["description"],"owner":{"type":"member","id":member},

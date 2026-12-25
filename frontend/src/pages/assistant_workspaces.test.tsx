@@ -740,6 +740,36 @@ function sharing(initial = unshared, nyxbot = false) {
   return state;
 }
 
+it.each([true, false])("opens the correct disconnected agent for review with unchanged choices (NyxBot %s)", async nyxbot => {
+  const name = nyxbot ? "NyxBot" : "Writer";
+  const state = sharing({ ...shared, generation: 8, can_describe: true, description: "Reports", status: "blocked" }, nyxbot);
+  const request = globalThis.__nyxidAssistantHttpMock!;
+  globalThis.__nyxidAssistantHttpMock = args => args.endpoint.includes("view=workspace")
+    ? Response.json({ ...place, sharing_issues: [{ agent_id: "own", generation: 8, reason: "reconnect", name }] })
+    : request(args);
+  const user = userEvent.setup();
+  show();
+  await user.click(await screen.findByRole("button", { name: "Reconnect " + name }));
+  const dialog = within(screen.getByRole("dialog"));
+  expect(await dialog.findByLabelText("Workspace description")).toHaveValue("Reports");
+  expect(state.writes).toEqual([]);
+  await user.click(dialog.getByRole("button", { name: "Reconnect" }));
+  await waitFor(() => expect(state.writes).toEqual([["PUT", { workspace_id: workspace, generation: 8,
+    description: "Reports", ...(!nyxbot && { tools: "off" }) }]]));
+});
+
+it("explains that a viewer needs permission and never offers reconnection", async () => {
+  enableSharing();
+  role = "viewer";
+  const request = globalThis.__nyxidAssistantHttpMock!;
+  globalThis.__nyxidAssistantHttpMock = args => args.endpoint.includes("view=workspace")
+    ? Response.json({ ...place, sharing_issues: [{ agent_id: "own", generation: 5, reason: "reconnect", name: "Writer" }] })
+    : request(args);
+  show();
+  expect(await screen.findByText(/You can’t share agents here/)).toBeVisible();
+  expect(screen.queryByRole("button", { name: /Reconnect/ })).toBeNull();
+});
+
 const address = "https://product.example:8443/back?next=%2Fjobs&tab=a+b";
 const registered = { client_name: "<b>Studio</b>", return_to: address };
 

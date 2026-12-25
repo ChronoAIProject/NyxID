@@ -12,6 +12,7 @@ pub(crate) mod record;
 pub(crate) mod registration;
 pub(crate) mod requester;
 mod routing;
+pub(crate) mod sharing;
 mod sync;
 pub(crate) mod worker;
 
@@ -52,6 +53,7 @@ pub(crate) enum Authority {
 pub(crate) enum Start {
     Worker(worker::ClaimInput),
     Return(Box<requester::Admission>),
+    Reconnect(Box<crate::services::assistant_workspaces::setup::reconnect::Resume>),
 }
 
 pub const MULTI_SHARE_READINESS: &str = "assistant:workspace-multi-share-v1";
