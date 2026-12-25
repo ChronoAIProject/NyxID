@@ -354,6 +354,16 @@ async fn creation_crash_after_every_receipt_two_replicas_share_and_goal_once() {
             plan: &plan,
             run,
         };
+        if slot == 1 {
+            records.lock().unwrap().place["stopped"] = json!({"at":NOW,"reason":"Maintenance"});
+            let writes = records.lock().unwrap().writes.len();
+            assert!(matches!(
+                Box::pin(execute(&w, slot)).await,
+                Err(Error::Reason(_, "workspace_stopped"))
+            ));
+            assert_eq!(records.lock().unwrap().writes.len(), writes);
+            records.lock().unwrap().place["stopped"] = Value::Null;
+        }
         Box::pin(execute(&w, slot)).await.unwrap();
         let saved = store::current(db, &f.owner, id).await.unwrap();
         let receipt = &saved.creation.as_ref().unwrap().steps[slot];

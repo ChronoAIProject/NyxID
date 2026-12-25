@@ -35,6 +35,12 @@ pub(super) struct Token {
     invalid: Arc<AtomicBool>,
 }
 
+pub(super) fn stopped_conflict(error: &guild_client::Error) -> bool {
+    matches!(error, guild_client::Error::Refused(r)
+        if r.problem.status == 409 && r.problem.code == guild_client::contract::error::ErrorCode::InvalidState
+            && r.problem.current.as_ref().and_then(serde_json::Value::as_str) == Some("stopped"))
+}
+
 pub(super) fn unauthorized(error: &guild_client::Error) -> bool {
     match error {
         guild_client::Error::Refused(r) => r.problem.status == 401,
@@ -56,6 +62,7 @@ pub(super) struct Binding {
     pub info: guild_client::contract::org::Workspace,
     pub manage: bool,
     pub publish: bool,
+    pub stopped: bool,
 }
 
 impl Directory {
@@ -207,7 +214,34 @@ impl Directory {
             info,
             manage,
             publish,
+            stopped: info.stopped.is_some(),
         }))
+    }
+
+    pub async fn stopped(&self, workspace: &WorkspaceId) -> Result<bool, Unavailable> {
+        let info = self
+            .client
+            .get_workspace(workspace)
+            .await
+            .map_err(|e| self.rejected(&e))?;
+        if &info.id != workspace {
+            return Err(Unavailable);
+        }
+        Ok(info.stopped.is_some())
+    }
+
+    pub async fn archive(&self, row: &Share, binding: &Binding) -> Result<(), Unavailable> {
+        if !binding.manage
+            || binding.workspace.as_str() != row.workspace_id
+            || self.runtime.as_str() != row.runtime_id
+            || binding.member.as_str() != row.member_id
+        {
+            return Err(Unavailable);
+        }
+        self.client
+            .archive_agent(&binding.workspace, &self.runtime, &row.agent_id)
+            .await
+            .map_err(|e| self.rejected(&e))
     }
 
     pub async fn put(

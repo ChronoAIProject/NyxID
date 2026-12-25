@@ -17,12 +17,13 @@ import { AssistantButton as Button } from "../ui/button";
 import { DepartmentDialog } from "../workspace-departments";
 import { focus } from "./canvas";
 import { teamModel } from "./model";
+import { WorkspaceStop } from "../workspace-stop";
 import { TeamDiagram } from "./team";
 import { WorkDiagram } from "./work";
 
 type Props = {
   board: Board;
-  workspace: { name: string; state: string };
+  workspace: Pick<ReturnType<typeof schema.workspace.parse>, "name" | "state" | "stopped">;
   work: ReturnType<typeof useWorkspacePages<schema.Item>>;
   role?: string;
   mode: "team" | "work";
@@ -121,14 +122,14 @@ export default function WorkspaceMap({ board, workspace, work, role, mode, tree,
       else void query.refetch();
     }
   }
-  const editable = workspace.state === "active" && (role === "owner" || role === "admin");
+  const editable = !workspace.stopped && workspace.state === "active" && (role === "owner" || role === "admin");
   function hierarchy() {
     const model = teamModel(teamPages, work.rows, waits.data?.pages.flatMap(p => p.items) ?? [], identity.data, who, label);
     const { agents, tasks } = model;
     return <TeamDiagram data={{ ...model.data, name: workspace.name }} outline={outline} toolbar={toolbar} actions={actions}
       incomplete={incomplete || model.incomplete || loading}
       empty={!groups.hasNextPage && !model.incomplete && <div className="flex flex-wrap items-center justify-center gap-3 px-3 pb-4 type-secondary text-text-tertiary">
-        {agents.size ? t("No departments yet.") : t("No agents yet. Open List to see how to add one.")}
+        {agents.size ? t("No departments yet.") : workspace.stopped ? t("No agents in this workspace.") : t("No agents yet. Open List to see how to add one.")}
         {editable && !!agents.size && <Button size="sm" onClick={() => setCreate(true)}>{t("Create department")}</Button>}
       </div>}
       action={key => chat(agents.get(key)!)}
@@ -154,6 +155,7 @@ export default function WorkspaceMap({ board, workspace, work, role, mode, tree,
         {live === "live" ? t("Live") : live === "connecting" ? t("Connecting…") : t("Reconnecting")}
       </span>
     </div>
+    <WorkspaceStop stopped={workspace.stopped} />
     <header className="flex flex-wrap items-center justify-between gap-3">{header}</header>
     {!!errors.length && <div role="alert" className="flex items-center gap-2 type-secondary">
       {problem(errors[0]!.error)}

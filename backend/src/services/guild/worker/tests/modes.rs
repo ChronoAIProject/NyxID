@@ -266,13 +266,43 @@ async fn roundtrip(allow: bool, early: bool, expire: bool) {
             .await
             .unwrap();
     }
+    if allow && !early {
+        stub.stopped.store(true, SeqCst);
+        let waiting = acquire(&state).await;
+        Box::pin(authorization::resume(&state, db, &waiting))
+            .await
+            .unwrap();
+        assert!(stub.resumes.lock().unwrap().is_empty());
+        assert!(
+            store::acquire(db, &waiting.runtime_id)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        stub.stopped.store(false, SeqCst);
+        notice(&state, 2, false).await;
+    }
     let wake = acquire(&state).await;
     Box::pin(authorization::resume(&state, db, &wake))
         .await
         .unwrap();
     assert_eq!(stub.resumes.lock().unwrap()[0]["run_id"], id("run"));
     assert_eq!(driver.starts.load(SeqCst), 1);
-    scenarios::reoffer(&state, &stub, 3, 2).await;
+    if allow && !early && !expire {
+        // A stop between eligibility and claim must also preserve the decision.
+        scenarios::reoffer(&state, &stub, 3, 2).await;
+        stub.status.store(409, SeqCst);
+        let mut wake = state.guild.as_ref().unwrap().wake.subscribe();
+        Box::pin(drive(&state, db, acquire(&state).await, &driver, &mut wake))
+            .await
+            .unwrap();
+        assert!(stub.stopped.load(SeqCst));
+        assert_eq!(driver.starts.load(SeqCst), 1);
+        stub.status.store(201, SeqCst);
+        stub.stopped.store(false, SeqCst);
+        notice(&state, 4, false).await;
+    }
+    scenarios::reoffer(&state, &stub, 5, 2).await;
     let row = store::reserve(db, &acquire(&state).await)
         .await
         .unwrap()

@@ -23,6 +23,7 @@ fn code(reason: Reason) -> PassReason {
 pub(super) enum Outcome {
     Done,
     Refused,
+    Stopped,
     Retry(Duration),
 }
 
@@ -84,6 +85,9 @@ pub(super) async fn send(access: &Access, row: &Job, reply: Reply) -> AppResult<
         Err(error) => error,
     };
     access.directory.rejected(&error);
+    if super::super::directory::stopped_conflict(&error) {
+        return Ok(Outcome::Stopped);
+    }
     // A server without passAsk replies 404. Its escalation timer still runs.
     if worker::denied(&error) || error.code() == Some(ErrorCode::AlreadyAnswered) {
         return Ok(Outcome::Done);

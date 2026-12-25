@@ -32,6 +32,7 @@ pub(in crate::services::guild) struct Remote {
     pub work_queries: Mutex<Vec<String>>,
     pub ask_writes: Mutex<Vec<Value>>,
     pub ask_status: AtomicUsize,
+    pub stopped: std::sync::atomic::AtomicBool,
     pub team_unavailable: std::sync::atomic::AtomicBool,
     pub ask_data: Mutex<std::collections::HashMap<String, Value>>,
     pub claimed_at: Mutex<Option<tokio::time::Instant>>,
@@ -85,6 +86,18 @@ pub(in crate::services::guild) fn work() -> Value {
 }
 
 impl Remote {
+    fn stopped_response(&self) -> Response {
+        self.stopped.store(true, SeqCst);
+        (
+            StatusCode::CONFLICT,
+            Json(json!({
+                "type":"about:blank","title":"Stopped","status":409,"detail":"",
+                "code":"invalid_state","current":"stopped","request_id":"test"
+            })),
+        )
+            .into_response()
+    }
+
     pub(in crate::services::guild) fn handles(&self, req: &Request) -> bool {
         let path = req.uri().path();
         self.ask_data.lock().unwrap().contains_key(path)
@@ -225,6 +238,9 @@ impl Remote {
             body["revision"] = json!(rev);
             self.ask_writes.lock().unwrap().push(body.clone());
             let status = self.ask_status.swap(0, SeqCst);
+            if status == 409 {
+                return self.stopped_response();
+            }
             if status == 412 {
                 return (
                     StatusCode::PRECONDITION_FAILED,
@@ -281,6 +297,9 @@ impl Remote {
             );
             let status = StatusCode::from_u16(self.status.load(SeqCst) as u16)
                 .unwrap_or(StatusCode::CREATED);
+            if status == StatusCode::CONFLICT {
+                return self.stopped_response();
+            }
             let mut item = work();
             item["run_id"] = json!(run_id);
             item["fence"] = json!(fence);
@@ -348,7 +367,7 @@ impl Remote {
                 return StatusCode::SERVICE_UNAVAILABLE.into_response();
             }
             let mut r = active;
-            if self.ended.load(SeqCst) {
+            if self.ended.load(SeqCst) || self.stopped.load(SeqCst) {
                 r["state"] = json!("revoked")
             }
             return Json(r).into_response();
@@ -395,7 +414,7 @@ async fn signed(state: &AppState, n: u64, kind: &str, data: Value, member: bool)
         .as_str()
         .or_else(|| data["work_item_id"].as_str())
         .or_else(|| {
-            kind.starts_with("ask.")
+            (kind.starts_with("ask.") || kind == "workspace.updated")
                 .then(|| data["id"].as_str())
                 .flatten()
         })
@@ -422,6 +441,14 @@ async fn signed(state: &AppState, n: u64, kind: &str, data: Value, member: bool)
             .is_ok()
     );
 }
+pub(in crate::services::guild) async fn notice(state: &AppState, seq: u64, stopped: bool) {
+    let mut data = json!({"id":id("wsp"),"revision":seq,"state":"active","fields":["stopped"]});
+    if stopped {
+        data["stopped"] = json!(true);
+    }
+    push(state, seq, "workspace.updated", data).await;
+}
+
 async fn offer(state: &AppState) {
     push(
         state,
@@ -592,7 +619,10 @@ async fn ready(state: &AppState) -> (Run, remote::Session) {
         .unwrap()
         .unwrap();
     let directory = Directory::connect(state).await.ok().unwrap();
-    assert!(remote::eligible(db, &row, &directory).await.unwrap());
+    assert!(matches!(
+        remote::eligible(db, &row, &directory).await.unwrap(),
+        remote::Eligibility::Ready
+    ));
     let row = remote::claim(state, db, &row, &directory)
         .await
         .unwrap()
@@ -1113,39 +1143,29 @@ async fn claimed_spend_reporter_keeps_token_counts_but_delegates_cost() {
 }
 
 async fn check_meter(external: bool) {
-    use crate::models::{credits::Credits, usage_meter};
-    registration::TEST_READY.scope((), async {
-        let (state,owner,stub,server)=guild::sync::tests::fixture().await;
-        stub.reporter.store(external, SeqCst);
-        let db=&state.db;
-        let (held,session)=ready(&state).await;
-        assert_eq!(held.external_spend_reporter, external);
-        let (row,thread)=start(&state,&Driver::default(),&held,&session).await;
-        let turn=row.turn_id.as_deref().unwrap();
-        let now=DateTime::now();
-        let meter=|person:&str,turn_id:&str,pico| {
-            let cost=Credits::from_pico(pico).unwrap();
-            let id=Uuid::new_v4().to_string();
-            doc!{"_id":&id,"transaction_id":&id,"billing_request_id":&id,
-                "actor_user_id":person,"billing_owner_id":person,"service_id":"service","service_slug":"service",
-                "turn_usage":{"conversation_id":&thread.id,"turn_id":turn_id,"agent_id":&row.agent_id},
-                "layer":"platform","credential_class":"user_owned","metric":"tokens","lago_metric_code":"tokens",
-                "status":"finalized","forwarded":true,"quantity":4_i64,"released":true,"attempt":1,"lago_acked":false,
-                "created_at":now,"updated_at":now,"token_breakdown":{"prompt_tokens":3_i64,"completion_tokens":1_i64},
-                "funding":{"settled":true,"total_charge":cost,"wallet_funded":cost,
-                    "grant_funded":Credits::ZERO,"allowance_funded":Credits::ZERO}}
-        };
-        let rows = db.collection::<Document>(usage_meter::COLLECTION_NAME);
-        rows.insert_many([meter(&owner,turn,1),meter(&owner,turn,999_999),
-            meter("other",turn,2_000_000),meter(&owner,"other",4_000_000)]).await.unwrap();
-        for _ in 0..2 {
-            let usage=usage::snapshot(db,&row).await.unwrap().unwrap();
-            assert_eq!((usage.input_tokens,usage.output_tokens,usage.spend_micros),(6,2,u64::from(!external)));
-        }
-        assert_eq!(rows.count_documents(doc!{}).await.unwrap(),4);
-        server.abort();
-        db.drop().await.unwrap();
-    }).await;
+    use crate::models::usage_meter;
+    registration::TEST_READY
+        .scope((), async {
+            let (state, _, stub, server) = guild::sync::tests::fixture().await;
+            stub.reporter.store(external, SeqCst);
+            let db = &state.db;
+            let (held, session) = ready(&state).await;
+            assert_eq!(held.external_spend_reporter, external);
+            let (row, thread) = start(&state, &Driver::default(), &held, &session).await;
+            meter_turn(db, &row, &thread).await;
+            let rows = db.collection::<Document>(usage_meter::COLLECTION_NAME);
+            for _ in 0..2 {
+                let usage = usage::snapshot(db, &row).await.unwrap().unwrap();
+                assert_eq!(
+                    (usage.input_tokens, usage.output_tokens, usage.spend_micros),
+                    (6, 2, u64::from(!external))
+                );
+            }
+            assert_eq!(rows.count_documents(doc! {}).await.unwrap(), 4);
+            server.abort();
+            db.drop().await.unwrap();
+        })
+        .await;
 }
 
 #[tokio::test]
@@ -1582,4 +1602,194 @@ async fn returning_older_replica_suppresses_an_already_bound_model() {
     server.abort();
     readiness::stop_test_replica(db).await;
     db.drop().await.unwrap();
+}
+
+async fn meter_turn(db: &Database, row: &Run, thread: &AssistantConversation) {
+    use crate::models::{credits::Credits, usage_meter};
+    let turn = row.turn_id.as_deref().unwrap();
+    let now = DateTime::now();
+    let meter = |person: &str, turn_id: &str, pico| {
+        let cost = Credits::from_pico(pico).unwrap();
+        let id = Uuid::new_v4().to_string();
+        doc! {"_id":&id,"transaction_id":&id,"billing_request_id":&id,
+        "actor_user_id":person,"billing_owner_id":person,"service_id":"service","service_slug":"service",
+        "turn_usage":{"conversation_id":&thread.id,"turn_id":turn_id,"agent_id":&row.agent_id},
+        "layer":"platform","credential_class":"user_owned","metric":"tokens","lago_metric_code":"tokens",
+        "status":"finalized","forwarded":true,"quantity":4_i64,"released":true,"attempt":1,"lago_acked":false,
+        "created_at":now,"updated_at":now,"token_breakdown":{"prompt_tokens":3_i64,"completion_tokens":1_i64},
+        "funding":{"settled":true,"total_charge":cost,"wallet_funded":cost,
+            "grant_funded":Credits::ZERO,"allowance_funded":Credits::ZERO}}
+    };
+    let rows = db.collection::<Document>(usage_meter::COLLECTION_NAME);
+    rows.insert_many([
+        meter(&row.user_id, turn, 1),
+        meter(&row.user_id, turn, 999_999),
+        meter("other", turn, 2_000_000),
+        meter(&row.user_id, "other", 4_000_000),
+    ])
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn stop_on_another_replica_heartbeats_usage_now_and_work_resumes() {
+    registration::TEST_READY
+        .scope((), async {
+            let (state, _, stub, server) = guild::sync::tests::fixture().await;
+            let db = &state.db;
+            offer(&state).await;
+            let driver = Driver::default();
+            let (signal, mut receiver) = broadcast::channel(16);
+            let candidate = acquire(&state).await;
+            let run = Box::pin(drive(&state, db, candidate, &driver, &mut receiver));
+            let stop = async {
+                driver.started.notified().await;
+                let row = jobs(db)
+                    .find_one(doc! {"phase":"running"})
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let thread = engine::get(db, &row.user_id, row.conversation_id.as_ref().unwrap())
+                    .await
+                    .unwrap();
+                meter_turn(db, &row, &thread).await;
+                // A delayed stop that is no longer current cannot interrupt.
+                notice(&state, 2, true).await;
+                while store::owned(db, &row).await.unwrap().stop_check.is_some() {
+                    tokio::task::yield_now().await;
+                }
+                check_turn(db, &thread).await.unwrap();
+                stub.stopped.store(true, SeqCst);
+                notice(&state, 3, true).await;
+                thread
+            };
+            let other_replica = async {
+                tokio::select! {
+                    _ = listen(db, &signal) => panic!("listener ended"),
+                    (result, thread) = async { tokio::join!(run, Box::pin(stop)) } => {
+                        result.unwrap();
+                        thread
+                    }
+                }
+            };
+            let thread = tokio::time::timeout(Duration::from_secs(12), other_replica)
+                .await
+                .unwrap();
+            assert!(check_turn(db, &thread).await.is_err());
+            assert_eq!(stub.beats.load(SeqCst), 2);
+            assert_eq!(
+                stub.heartbeat_bodies.lock().unwrap()[1]["usage"]["input_tokens"],
+                6
+            );
+            assert!(stub.finishes.lock().unwrap().is_empty());
+            assert_eq!(driver.starts.load(SeqCst), 1);
+            stub.stopped.store(false, SeqCst);
+            notice(&state, 4, false).await;
+            reoffer(&state, &stub, 5, 2).await;
+            Box::pin(complete_offer(&state, &driver, false)).await;
+            assert_eq!(driver.starts.load(SeqCst), 2);
+            assert_eq!(stub.finishes.lock().unwrap().len(), 1);
+            server.abort();
+            db.drop().await.unwrap();
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn stop_after_claim_fences_admission_before_the_other_replica_wakes() {
+    registration::TEST_READY
+        .scope((), async {
+            let (state, _, stub, server) = guild::sync::tests::fixture().await;
+            let (held, session) = ready(&state).await;
+            stub.stopped.store(true, SeqCst);
+            notice(&state, 2, true).await;
+            let driver = Driver::default();
+            assert!(
+                Box::pin(input::start(&state, &state.db, &held, &session, &driver))
+                    .await
+                    .is_err()
+            );
+            assert_eq!(driver.starts.load(SeqCst), 0);
+            let (_, current) = tokio::sync::watch::channel(session);
+            let mut wake = state.guild.as_ref().unwrap().wake.subscribe();
+            Box::pin(execute(
+                &state, &state.db, held, &driver, &mut wake, current,
+            ))
+            .await
+            .unwrap();
+            assert_eq!(stub.beats.load(SeqCst), 2);
+            assert_eq!(driver.starts.load(SeqCst), 0);
+            server.abort();
+            state.db.drop().await.unwrap();
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn stopped_workspace_skips_an_old_offer_but_keeps_a_finished_result() {
+    registration::TEST_READY
+        .scope((), async {
+            let (state, _, stub, server) = guild::sync::tests::fixture().await;
+            let db = &state.db;
+            let driver = Driver::default();
+            let mut wake = state.guild.as_ref().unwrap().wake.subscribe();
+            // This replica has no stop event at all.
+            stub.stopped.store(true, SeqCst);
+            offer(&state).await;
+            Box::pin(drive(&state, db, acquire(&state).await, &driver, &mut wake))
+                .await
+                .unwrap();
+            assert!(stub.claims.lock().unwrap().is_empty());
+            assert_eq!(driver.starts.load(SeqCst), 0);
+
+            stub.stopped.store(false, SeqCst);
+            reoffer(&state, &stub, 2, 1).await;
+            let reserved = store::reserve(db, &acquire(&state).await)
+                .await
+                .unwrap()
+                .unwrap();
+            let directory = Directory::connect(&state).await.ok().unwrap();
+            let held = remote::claim(&state, db, &reserved, &directory)
+                .await
+                .unwrap()
+                .unwrap();
+            let session = remote::Session::resume(&state, db, &held)
+                .await
+                .unwrap()
+                .unwrap();
+            let (row, thread) = start(&state, &driver, &held, &session).await;
+            let result = engine::TurnResult {
+                text: "Finished".into(),
+                session_id: None,
+                response_id: None,
+                error: None,
+            };
+            Box::pin(engine::finish_turn(
+                db,
+                &thread,
+                &thread.credential_api_key_id,
+                &Uuid::new_v4().to_string(),
+                &result,
+            ))
+            .await
+            .unwrap();
+
+            // The receiver accepts final results even after a stop.
+            stub.stopped.store(true, SeqCst);
+            notice(&state, 3, true).await;
+            let (_, current) = tokio::sync::watch::channel(session);
+            let settled = store::owned(db, &row).await.unwrap();
+            Box::pin(execute(&state, db, settled, &driver, &mut wake, current))
+                .await
+                .unwrap();
+            assert_eq!(stub.beats.load(SeqCst), 1);
+            assert_eq!(driver.starts.load(SeqCst), 1);
+            assert_eq!(
+                stub.finishes.lock().unwrap()[0].1["result"]["summary"],
+                "Finished"
+            );
+            server.abort();
+            db.drop().await.unwrap();
+        })
+        .await
 }

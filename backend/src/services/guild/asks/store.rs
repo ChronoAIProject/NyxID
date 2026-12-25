@@ -175,24 +175,49 @@ fn owned(row: &Job) -> Document {
     doc! {"_id":&row.id,"epoch":row.epoch,"phase":{"$ne":"ended"},
     "$expr":{"$gt":["$lease_until","$$NOW"]}}
 }
-pub(super) async fn check(db: &Database, row: &Job) -> AppResult<()> {
-    jobs(db).find_one(owned(row)).await?.ok_or_else(invalid)?;
+
+pub(super) async fn check(db: &Database, row: &Job) -> AppResult<Job> {
+    jobs(db).find_one(owned(row)).await?.ok_or_else(invalid)
+}
+
+pub(super) async fn unchanged(db: &Database, row: &Job) -> AppResult<()> {
+    let mut filter = owned(row);
+    filter.insert("stop_check", &row.stop_check);
+    jobs(db).find_one(filter).await?.ok_or_else(invalid)?;
     Ok(())
 }
-pub(super) async fn renew(db: &Database, row: &Job) -> AppResult<()> {
-    let until = doc! {"$add":["$$NOW",limits::LOCAL_LEASE_MS]};
+
+/// Give the owner slot back while the workspace waits. Keep every charged
+/// turn and any sealed decision. A resume notice advances the due time.
+pub(super) async fn wait_for_resume(db: &Database, row: &Job) -> AppResult<Option<DateTime>> {
+    let at = DateTime::from_chrono(Utc::now() + limits::SYNC_RETRY);
     if jobs(db)
         .update_one(
+            owned(row),
+            vec![doc! {"$set":{
+                "lease_until":null, "due_at":at, "slot_wait":false,
+                "phase":{"$cond":[{"$eq":["$phase","running"]},"pending","$phase"]}
+            }}],
+        )
+        .await?
+        .matched_count
+        == 1
+    {
+        wake_next(db, &row.user_id, None).await?;
+        return Ok(Some(at));
+    }
+    Ok(None)
+}
+
+pub(super) async fn renew(db: &Database, row: &Job) -> AppResult<Job> {
+    let until = doc! {"$add":["$$NOW",limits::LOCAL_LEASE_MS]};
+    jobs(db)
+        .find_one_and_update(
             owned(row),
             vec![doc! {"$set":{"lease_until":&until,"due_at":until}}],
         )
         .await?
-        .matched_count
-        != 1
-    {
-        return Err(invalid());
-    }
-    Ok(())
+        .ok_or_else(invalid)
 }
 
 pub(super) async fn end(db: &Database, row: &Job) -> AppResult<()> {
@@ -358,6 +383,7 @@ pub(super) async fn admit(
                 }
                 let mut filter = owned(row);
                 filter.insert("phase", &row.phase);
+                filter.insert("stop_check", &row.stop_check);
                 filter.insert("admitted_epoch", doc!{"$ne":row.epoch});
                 // Only the current epoch can advance its previous turn count.
                 filter.insert(format!("turns.{}", row.turns.len()), doc! {"$exists":false});

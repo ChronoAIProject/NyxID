@@ -13,7 +13,8 @@ import { GroupedFormActions, GroupedFormScope, GroupedFormBar } from "@/componen
 import { GroupedList, GroupedRow, GroupedDisclosure, GroupedInput, GroupedSelectTrigger } from "@/components/ui/grouped-list";
 import { getAssistantIdentityRevision } from "@/lib/assistant/identity";
 import { useWorkspaceRead, guard, type Session } from "@/hooks/use-assistant-workspaces";
-import { directory, type Membership } from "@/schemas/assistant_workspaces";
+import { WorkspaceStop } from "./workspace-stop";
+import { directory, workspace as workspaceSchema, type Membership } from "@/schemas/assistant_workspaces";
 import { NativeSelect } from "@/components/ui/native-select";
 import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectValue } from "@/components/ui/select";
@@ -64,7 +65,16 @@ const draft = z.object({ enabled: z.boolean(), workspace_id: z.string().trim(), 
   });
 type Draft = z.infer<typeof draft>;
 
+class SharingStopped extends Error {
+  readonly stopped: NonNullable<ReturnType<typeof workspaceSchema.parse>["stopped"]>;
+  constructor(stopped: SharingStopped["stopped"]) {
+    super();
+    this.stopped = stopped;
+  }
+}
+
 type Target = {
+  stopped?: ReturnType<typeof workspaceSchema.parse>["stopped"];
   id: string;
   name: string;
   places: Membership[];
@@ -125,8 +135,12 @@ export function GuildAgentDialog({ agent, target }: { readonly agent: AssistantA
       if (picker && values.enabled && !current.enabled && (!target || target.suggestion)) {
         // Enter an open organization workspace as this person before the
         // registration worker verifies their membership independently.
-        await assistantJson("/assistant/nyxagent/workspaces?view=workspace&workspace=" + encodeURIComponent(values.workspace_id),
+        const destination = await assistantJson("/assistant/nyxagent/workspaces?view=workspace&workspace=" + encodeURIComponent(values.workspace_id),
           { authorityGuard, reportErrors: false });
+        const checked = workspaceSchema.safeParse(destination);
+        if (checked.success && checked.data.stopped) {
+          throw new SharingStopped(checked.data.stopped);
+        }
       }
       return assistantHttp(endpoint, values.enabled ? {
         authorityGuard,
@@ -201,7 +215,7 @@ export function GuildAgentDialog({ agent, target }: { readonly agent: AssistantA
             key={JSON.stringify([query.data.shares ? "workspaces" : [query.data.enabled, query.data.workspace_id, query.data.tools, query.data.generation],
               query.data.can_describe, query.data.can_show_details])}
             agent={agent} choice={query.data} pending={save.isPending} submit={save.mutateAsync} />}
-          {save.error && <ErrorBanner message={
+          {save.error instanceof SharingStopped ? <WorkspaceStop stopped={save.error.stopped} /> : save.error && <ErrorBanner message={
             save.error instanceof ApiError && save.error.status === 400
               ? invalidChoice(save.error, false)
               : isRolloutConflict(save.error) ? unavailable()
@@ -222,7 +236,7 @@ type ChoiceProps = {
   readonly submit: (values: Draft) => Promise<Response>;
 };
 
-type SharesProps = ChoiceProps & { choice: Selection };
+type SharesProps = ChoiceProps & { choice: Selection; session?: Session };
 function ChoiceWithDirectory({ session, ...props }: SharesProps & { session?: Session }) {
   if (!session) return <ShareList {...props} />;
   return <DirectoryChoice {...props} session={session} />;
@@ -233,8 +247,8 @@ function DirectoryChoice({ session, ...props }: SharesProps & { session: Session
   return <>
     {query.isPending && <p role="status">{translateUi("Loading…")}</p>}
     {query.isError && <ErrorBanner message={translateUi("Workspaces cannot be reached right now")} />}
-    <ShareList {...props} places={query.data?.workspaces
-      .map((p) => ({ id: p.id, name: placeLabel(p, query.data.organizations), allowed: p.state === "active" && p.role !== "viewer" })) ?? []} />
+    <ShareList {...props} session={session} places={query.data?.workspaces
+      .map((p) => ({ id: p.id, entered: p.entered, name: placeLabel(p, query.data.organizations), allowed: p.state === "active" && p.role !== "viewer" })) ?? []} />
   </>;
 }
 
@@ -249,7 +263,7 @@ function unavailable() {
 }
 
 function ShareList({ choice, places, ...props }: SharesProps & {
-  places?: { id: string; name: string; allowed: boolean }[];
+  places?: { id: string; name: string; allowed: boolean; entered: boolean }[];
 }) {
   const [editing, setEditing] = useState<string | null>(null);
   const allowed = places?.filter((p) => p.allowed);
@@ -291,9 +305,10 @@ function ShareList({ choice, places, ...props }: SharesProps & {
   </>;
 }
 
-function GuildChoice({ agent, choice, pending, submit, places, blocked, existingOnly }: ChoiceProps & {
+function GuildChoice({ agent, choice, pending, submit, places, blocked, existingOnly, session }: ChoiceProps & {
+  session?: Session;
   blocked?: string[]; existingOnly?: string[];
-  places?: {id: string; name: string}[];
+  places?: {id: string; name: string; entered: boolean}[];
 }) {
   useUiTranslation();
   const form = useAppForm<Draft>({
@@ -303,8 +318,14 @@ function GuildChoice({ agent, choice, pending, submit, places, blocked, existing
   });
   const active = form.watch("enabled");
   const selected = form.watch("workspace_id");
+  // Opening an unentered workspace creates membership. Wait for the
+  // explicit save in that case, just as for a private sharing draft.
+  const entered = places?.some(p => p.id === selected && p.entered);
+  const info = useWorkspaceRead({ user: session?.user ?? "", revision: session?.revision ?? 0,
+    workspace: selected, view: "workspace" }, workspaceSchema, { enabled: !!session && !!entered });
+  const stopped = entered && info.data?.stopped;
   const unavailableHere = !!selected && !!existingOnly && !existingOnly.includes(selected.trim());
-  const missing = unavailableHere || blocked?.includes(selected.trim()) || (!!places && !places.some((p) => p.id === selected));
+  const missing = !!stopped || unavailableHere || blocked?.includes(selected.trim()) || (!!places && !places.some((p) => p.id === selected));
   const saving = form.handleSubmit(async (values) => {
     if (values.enabled && missing) return;
     try { await submit(values); } catch { /* Keep the draft and show the mutation error. */ }
@@ -328,7 +349,7 @@ function GuildChoice({ agent, choice, pending, submit, places, blocked, existing
               <FormLabel>{places ? translateUi("Workspace") : translateUi("Workspace ID")}</FormLabel>
               <FormControl>{places ? <NativeSelect {...field} disabled={choice.enabled || pending}>
                 {!choice.enabled && <option value="">{translateUi("Choose a workspace")}</option>}
-                {missing && choice.enabled && <option value={selected}>{selected}</option>}
+                {missing && !stopped && choice.enabled && <option value={selected}>{selected}</option>}
                 {places.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
               </NativeSelect> : <GroupedInput autoComplete="off" readOnly={choice.enabled} {...field} />}</FormControl>
               {places?.length === 0 && !choice.enabled && <p className="type-secondary">{translateUi("Join a workspace as a member to share your agent.")}</p>}
@@ -337,7 +358,8 @@ function GuildChoice({ agent, choice, pending, submit, places, blocked, existing
             </FormItem>
           </GroupedRow>
         )} />}
-        {active && agent.kind === "specialist" && <GroupedRow>
+        {stopped && <WorkspaceStop stopped={stopped} />}
+        {active && !stopped && agent.kind === "specialist" && <GroupedRow>
           <span className="flex-1">{translateUi("Workspace tools")}</span>
           <Select value={form.watch("tools")} onValueChange={(value) => form.setValue("tools", tools.parse(value), { shouldDirty: true })}>
             <GroupedSelectTrigger aria-label={translateUi("Workspace tools")}><SelectValue /></GroupedSelectTrigger>
@@ -345,7 +367,7 @@ function GuildChoice({ agent, choice, pending, submit, places, blocked, existing
           </Select>
         </GroupedRow>}
       </GroupedList>
-      {active && <div className="space-y-3 type-secondary text-text-secondary">
+      {active && !stopped && <div className="space-y-3 type-secondary text-text-secondary">
         <Disclosure form={form} choice={choice} name={agent.name} pending={pending} />
         <p>{translateUi("This agent uses its usual permission mode and pauses for your action cards.")}</p>
       </div>}
@@ -466,10 +488,11 @@ function WorkspaceConsent({ target, agent, choice, pending, submit, error, reset
       show_model: target.suggestion?.show_model ?? choice.show_model,
       description: target.suggestion?.description ?? choice.description ?? "" },
   });
-  const title = confirming ? t("Stop sharing {{agent}} with {{workspace}}?", { agent: name, workspace })
+  const title = target.stopped && !confirming ? t("{{agent}} in {{workspace}}", { agent: name, workspace })
+    : confirming ? t("Stop sharing {{agent}} with {{workspace}}?", { agent: name, workspace })
     : creating ? t("Share {{agent}} with {{workspace}}", { agent: name, workspace })
     : t("{{agent}} in {{workspace}}", { agent: name, workspace });
-  const editable = !blocked && !stopping && !other && !confirming;
+  const editable = !target.stopped && !blocked && !stopping && !other && !confirming;
   const canSave = editable && !pending && (creating || form.watch("tools") !== choice.tools ||
     form.watch("description").trim() !== (choice.description ?? "") ||
     form.watch("show_model") !== choice.show_model || form.watch("show_skills") !== choice.show_skills);
@@ -493,10 +516,13 @@ function WorkspaceConsent({ target, agent, choice, pending, submit, error, reset
         ? t("The agent will stop taking work there. The workspace keeps its work history.")
         : other && !stopping
           ? t("Stop sharing with this workspace before sharing with {{workspace}}.", { workspace: target.name })
+          : target.stopped && creating ? t("This agent isn’t shared with this workspace.")
+          : target.stopped && !stopping ? t("You can still stop sharing an agent.")
           : stopping ? sharingStatus(choice.status)
           : sharingSummary()}</DialogDescription>
     </DialogHeader>
     <form onSubmit={(event) => void save(event)} className="space-y-4">
+      <WorkspaceStop stopped={target.stopped} />
       {blocked && <p role="status">{unavailable()}</p>}
       {!!others.length && !confirming && <p className="type-secondary break-words text-text-secondary">
         {t("Also shared with {{workspaces}}.", { workspaces: others.join(", ") })}
@@ -515,7 +541,7 @@ function WorkspaceConsent({ target, agent, choice, pending, submit, error, reset
         </div>
       </>}
       {pending && <p role="status" className="type-secondary">{t("Updating workspace sharing…")}</p>}
-      {error && <p role="alert" className="type-secondary text-destructive">{shareError(error)}</p>}
+      {error instanceof SharingStopped ? <WorkspaceStop stopped={error.stopped} /> : error && <p role="alert" className="type-secondary text-destructive">{shareError(error)}</p>}
       <DialogFooter>
         {confirming ? <Button type="button" variant="ghost" disabled={pending}
           onClick={() => { resetError(); setConfirming(false); }}>{t("Cancel")}</Button>

@@ -9,9 +9,13 @@ tools are separate from the tools available during a workspace assignment.
 ## Availability
 
 The server pins the workspace client and contract to
-`e039b8bea290f30a7efef439cca03f0a78a71aae`. The receiver and all
+`724ea93ae65405bc079970d1905eee1a1848a48c`. The receiver and all
 workspace readers must support the [disclosure fields](#personal-sharing-and-consent)
 before deployment. A draft version alone does not identify this change.
+Deploy draft.5 at the receiver and upgrade every serving NyxID reader
+and worker before using administrator stops. During a rolling update the
+receiver already refuses changes, but an earlier worker can spend until
+heartbeat or generation ends and can misclassify an answer refusal.
 
 The personal flag `assistant:guild` defaults off. It follows the usual global,
 organization, role, organization member and individual overrides. A deny wins
@@ -60,12 +64,14 @@ configured service account calls `findWorkspaces` with the session subject
 and active organization IDs read from the primary, up to 100 per call.
 [Private setup](#workspace-setup-in-chat) may also check eligible destinations
 through this call using the authenticated chat owner. No person token is
-issued to the chat.
+issued to the chat. For a specific connected destination in that result,
+the private tool can read the stop state and reason as the configured
+runtime. It checks the owner turn again before returning the projection.
 The receiver verifies each candidate and returns accessible workspaces,
 effective roles, entry state and organizations eligible for creation. NyxID
 supplies organization names. No browser input selects the subject or candidates.
 
-All other operations, including workspace creation and settings, use the
+All other page operations, including workspace creation and settings, use the
 [person token](../OIDC.md#first-party-workspaces-token) in zeroizing server
 memory. The browser receives only selected fields. The receiver recognizes
 the reserved client as a first-party people client and uses the verified
@@ -93,6 +99,24 @@ Reads start with the board snapshot position. The browser reconnects after
 503 or disconnection and resumes after the last sequence. A jump,
 undecodable frame or expired cursor triggers a fresh read.
 The page receives no upstream event bodies and does no periodic list reads.
+
+### Administrator stops
+
+The workspace read includes optional `stopped` with `at` and `reason`.
+An administrator stop is independent of lifecycle, membership and consent.
+The receiver permits reads, invitation preview and revocation, withdrawal
+and final run accounting. It refuses new work, comments, invitations,
+answers and changes to settings or registrations. A conflict with code
+`invalid_state` and `current` equal to `stopped` maps to `workspace_stopped`.
+The [page](05-frontend-ui.md#workspaces) rereads on changes and gaps.
+
+A signed `workspace.updated` with `stopped` in its changed fields signals
+both stop and resume. In the receipt transaction, record its event ID on
+active runs and open answers in that runtime and workspace, advance unleased
+answers and retrying registrations, and wake workers across replicas.
+A stop alone leaves healthy registrations intact. Never infer the current
+state from the notice. Read the live workspace. A later notice fences an
+earlier check, even on a different replica. No reason is stored on jobs.
 
 ### Activity and costs
 
@@ -253,7 +277,9 @@ verify limits and optionally start one goal last. Independent steps continue
 past a blocked agent. Never undo by deletion. Use the same request identity
 and payload for up to seven days. After that require positive readback for
 an uncertain write and stop if the outcome cannot be proved. Queue a single
-result in the originating private chat. The owner can stop a running or paused
+result in the originating private chat. An administrator stop leaves the approved job
+for lease recovery with the same receipts, session checks and retry window.
+The owner can stop a running or paused
 job. Stop advances the epoch, clears the session, preserves receipts, removes
 the job from pending and records a metadata-only audit in one transaction.
 The final dispatch check and every local commit require an intact lease.
@@ -331,8 +357,8 @@ missed wakes. Never poll the workspace for asks. Require serving readiness
 for `assistant:guild-answers-v1`, contextual encryption, a live personal
 share, owner, flags and exact agent binding. Recheck the addressed open
 revision before admission and publication. Later events revoke older work.
-An expiring database lease fences every transition. Only a lost lease can
-admit a second tool-free attempt, at most two per revision. Persist the
+An expiring database lease fences every transition. An interrupted generation or lost lease
+can admit a second tool-free attempt, at most two per revision. Persist the
 answer or escalation and cumulative usage in an encrypted envelope before
 sending. Both `answerAsk` and `passAsk` require the exact revision in
 `If-Match` and a stable key per operation. Retry transient reads and writes
@@ -342,6 +368,14 @@ its usage or answer to a new one. Discard the envelope on closure and expire
 finished records after 90 days. Upgrade the service to enforce conditional
 answers before enabling the worker. If an older service lacks `passAsk`,
 leave its escalation timer in charge.
+
+Check the live workspace before admitting an answer, starting generation
+and publishing either an answer or a pass. A confirmed administrator stop
+cancels an unfinished generation, frees its slot and preserves turn IDs
+and usage for the next attempt. A stopped conflict keeps the sealed reply
+and key. Never convert it into a pass. The resume notice wakes the same
+revision, even without another ask event. A delayed retry covers a missed
+notice. Recheck the open revision, deadline and authority on recovery.
 
 Each owner has one answer slot independent of work runs. When busy, put
 the question back in the database queue, release its lease and wake the
@@ -524,6 +558,8 @@ the card visible while unanswered. Only the owner can open its review. The
 execution transcript stays private. The server owns continuation on all clients.
 
 A decision wakes the checkpoint durably even if it precedes the pause reply.
+An administrator stop preserves a parked checkpoint. Defer the resume while
+stopped. If a stop races a new claim, keep the decision for the next offer.
 Resume names only the paused run. A new offer, successful claim, higher fence,
 live heartbeat, same workspace, item, agent, share generation, owner and thread binding are
 required before continuing. Recheck the mode and all grants. The original
@@ -548,6 +584,7 @@ superseded by another pause.
 
 Revoke the checkpoint on withdrawal, reassignment, closure or a refused
 claim. Unanswered and queued cards retain the work receipt's 90-day lifetime.
+A temporary administrator stop is exempt from claim refusal cleanup.
 Start the ten-minute action window in the transaction that admits the resumed
 turn. The owner can still review a decision in Approvals history against the
 original receipt after work continues. Remove idle credentials at retirement.
@@ -606,6 +643,9 @@ switch. Check the returned identity, description, model, skills, member,
 state, access and concurrency
 before activating the same consent generation and lease. Bound directory
 operations to 15 seconds. Retry uncertain writes after one minute.
+During an [administrator stop](#administrator-stops), refuse new consent
+and edits, keep a pending publication retryable and withdraw with
+`archiveAgent`. Recheck the current choice on resume.
 
 Withdrawal invalidates one workspace in the consent transaction.
 Transfer, destruction, account disable and erasure revoke every affected
@@ -652,7 +692,11 @@ a bounded selection of the briefing in a contextual encrypted envelope.
 The local lease lasts 30 seconds, renews every 10 and changes epoch on
 takeover. Request a 120-second lease and renew every 40. Count from the
 send time with a five-second safety margin. Require an active heartbeat
-after acquisition. A non-active heartbeat, an ended run or withdrawal of
+after acquisition. A [stop notice](#administrator-stops) fences new
+admissions and wakes the worker immediately. Submit a finished result.
+Otherwise stop the turn and heartbeat with the available cumulative usage.
+The receiver revokes the lease and can reoffer work on resume. The normal
+safety checks for repeating interrupted work still apply. A non-active heartbeat, an ended run or withdrawal of
 access to the run stops execution. A local lapse fences the old worker.
 A busy model pool has 60 seconds to admit the held work before a release
 without an attempt.
