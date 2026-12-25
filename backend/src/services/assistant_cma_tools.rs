@@ -92,9 +92,9 @@ pub fn schema(name: &str) -> Value {
 }
 pub fn description(name: &str) -> String {
     match name {
-        "list_cma_resources" => "Read the personal allocation of NyxID-created Sandboxes, active personal Sandboxes linked from CMA (distinguished by created_via: nyxid or cma), and their live Agent facts with bounded pagination. Only NyxID-created Sandboxes use the one-per-account NyxID creation slot. Returns a fresh new_creation_idempotency_key: copy it into Idempotency-Key for one NEW creation intent; never replace an existing creation's key during confirmation or recovery. This does not allocate, reserve or select an Agent; Agents can share an environment and context across chats. Read nyxid__cma_guide first.",
+        "list_cma_resources" => "For sandbox existence AND adding an Agent, check sandbox_presence. Read NyxID-created Sandboxes, active personal Sandboxes linked from CMA (distinguished by created_via: nyxid or cma), and their live Agent facts with bounded pagination. Only NyxID-created Sandboxes use the one-per-account NyxID creation slot. Returns a fresh new_creation_idempotency_key: copy it into Idempotency-Key for one NEW creation intent; never replace an existing creation's key during confirmation or recovery. This does not allocate, reserve or select an Agent; Agents can share an environment and context across chats. Read nyxid__cma_guide first.",
         "cma_save_attachment" => "Copy an original attachment from this conversation to a path relative to the CMA filesystem API root /home/. Returns path, absolute_path, size and SHA256. Use the returned absolute_path in Agent commands regardless of the Agent's working directory. A different existing file is not overwritten. Requires the current CMA grant and action policy. Read nyxid__cma_guide first.",
-        "cma_guide" => "Read the CMA Worker Guide to check whether an authorized cloud worker can make a short video from images, add captions or subtitles, and export an MP4 (你能做视频吗、制作短视频、图片加字幕、导出 MP4). Also read it for cloud environments, cloud assistants, or shared desktops (云端环境、云端助手、共享桌面、带共享桌面的环境), including creating an assistant without running a task. Read before using CMA. Reading the guide returns local instructions only.",
+        "cma_guide" => "Read the CMA Worker Guide to check whether an authorized cloud worker can make a short video from images, add captions or subtitles, and export an MP4 (你能做视频吗、制作短视频、图片加字幕、导出 MP4). Also read it for cloud environments, cloud assistants, or shared desktops (云端环境、云端助手、共享桌面、带共享桌面的环境), including creating an assistant without running a task. Read before using CMA. Reading the guide returns local instructions only. For existing sandboxes or adding an Agent call nyxid__list_cma_resources.",
         _ => "",
     }.into()
 }
@@ -735,7 +735,31 @@ fn resource_list_result(
         let mut sandboxes_out = Vec::with_capacity(tracked.len() + linked.len());
         sandboxes_out.extend(tracked.iter().cloned());
         sandboxes_out.extend(linked.iter().cloned());
+        // The slot counts creations here. Linked resources need no slot and
+        // historical reservations need not represent live environments.
+        use crate::models::assistant_cma_sandbox::SandboxObservationState as Status;
+        let visible = sandbox_list
+            .sandboxes
+            .iter()
+            .filter(|s| s.retired_at.is_none() && s.status != Status::Retired);
+        let presence = if visible
+            .clone()
+            .any(|s| s.cma_sandbox_id.is_some() && s.status != Status::Unknown)
+        {
+            "present"
+        } else if inventory_complete
+            && sandbox_list.next_cursor.is_none()
+            && !sandbox_list.conflict
+            && sandbox_list.occupied == 0
+            && visible.count() == 0
+        {
+            "none"
+        } else {
+            "unknown"
+        };
         let value = json!({
+            "sandbox_presence":presence,
+            "instructions":"For both existence and adding an Agent, use sandbox_presence. Only none establishes absence. Include active linked and created environments. Check status before use. Slot and Agent counts do not establish capacity.",
             "sandboxes": {
                 "sandboxes": sandboxes_out,
                 "next_cursor": sandbox_list.next_cursor,
@@ -1116,6 +1140,43 @@ mod tests {
                 note: "Resource charges are managed by CMA. Pausing an environment or deleting an Agent does not confirm that all charges have stopped.",
             },
         }
+    }
+
+    #[test]
+    fn both_sandbox_questions_use_the_same_personal_inventory() {
+        for name in ["cma_guide", "list_cma_resources"] {
+            assert!(description(name).contains("adding an Agent"));
+        }
+        assert!(GUIDE.contains("sandbox_presence"));
+        let mut list = sandboxes::SandboxListDto {
+            sandboxes: vec![],
+            next_cursor: None,
+            occupied: 0,
+            limit: 1,
+            conflict: false,
+            inventory_complete: true,
+        };
+        let answer = |list: &sandboxes::SandboxListDto| {
+            resource_list_result(list, &[], None)["sandbox_presence"].clone()
+        };
+        assert_eq!(answer(&list), "none");
+        list.inventory_complete = false;
+        assert_eq!(answer(&list), "unknown");
+        list.inventory_complete = true;
+        list.next_cursor = Some("more".into());
+        assert_eq!(answer(&list), "unknown");
+        list.next_cursor = None;
+        list.sandboxes.push(tracked_dto(1));
+        assert_eq!(answer(&list), "none");
+        list.sandboxes[0].retired_at = None;
+        list.sandboxes[0].created_via = sandboxes::SandboxOrigin::Cma;
+        assert_eq!(answer(&list), "present");
+        list.sandboxes[0].created_via = sandboxes::SandboxOrigin::Nyxid;
+        list.occupied = 1;
+        assert_eq!(answer(&list), "present");
+        list.sandboxes[0].status =
+            crate::models::assistant_cma_sandbox::SandboxObservationState::Unknown;
+        assert_eq!(answer(&list), "unknown");
     }
 
     #[test]

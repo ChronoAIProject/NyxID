@@ -2187,7 +2187,10 @@ async fn start_billing_downstream() -> (String, tokio::task::JoinHandle<()>) {
             let body: serde_json::Value =
                 serde_json::from_slice(&to_bytes(request.into_body(), 100_000).await.unwrap())
                     .unwrap();
-            assert_eq!(body["input"], "billing route boundary");
+            crate::services::assistant_everyday::assert_guided_input(
+                &body,
+                "billing route boundary",
+            );
             let event = serde_json::json!({"type":"response.completed","sequence_number":0,"response":{
                 "id":"resp_11111111111111111111111111111111_22222222222222222222222222222222",
                 "conversation":{"id":"conv_11111111111111111111111111111111"},"status":"completed",

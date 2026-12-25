@@ -58,6 +58,15 @@ rollout, use the web picker or put `/service <UUID>` alone on the first line;
 older admission replicas do not recognize inline requests or attributed channel
 commands. Upgrade all admission replicas for those forms to work consistently.
 
+In a private owner message, [connection checks](chat/08-nyxagent-engine.md#nyxid-account-tools)
+use recent responses or a server-selected free read on the exact personal
+connection. Each probe retains ordinary order, operation scope, permission
+and consent checks. A check cannot raise a card, follow a redirect or spend
+credits. Only status and guidance reach the model. Mounted operations keep
+their live identity and restrictions. The stored catalog route classifies the
+read. When no probe qualifies, NyxBot can choose a small free read through
+ordinary tools under the usual permissions.
+
 ## Protected organization use and connecting a personal account
 
 `assistant_service_execution::instruction::owner_instruction` verifies the

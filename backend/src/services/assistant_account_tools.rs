@@ -376,6 +376,17 @@ pub async fn virtual_service_for(
     chat: &acks::ChatAuthority,
 ) -> McpToolService {
     let mut service = virtual_service(chat);
+    if super::assistant_everyday::visible(db, chat)
+        .await
+        .unwrap_or(false)
+    {
+        // Chat search trims the tail at the wire budget. Among equal
+        // description matches, keep these compact account schemas ahead
+        // of detailed key and team schemas.
+        service
+            .endpoints
+            .splice(..0, super::assistant_everyday::endpoints());
+    }
     if super::agent_skillset_service::visible(db, chat)
         .await
         .unwrap_or(false)

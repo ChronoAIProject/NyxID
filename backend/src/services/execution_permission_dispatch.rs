@@ -399,6 +399,22 @@ impl RequestContext {
         }))
     }
 
+    /// A batch must never reuse another operation's decision or replay identity.
+    /// Carry only the authenticated key binding and the disconnect signal.
+    pub(crate) fn for_service_check(&self, chat: &acks::ChatAuthority) -> AppResult<Arc<Self>> {
+        let fresh = Self::enrolled(Some(VERSION), &self.actor, &chat.api_key_id, Some(chat))
+            .ok_or_else(refused)?;
+        let key = self.authenticated_key.get().ok_or_else(refused)?;
+        let _ = fresh.authenticated_key.set(key.clone());
+        if let Some(id) = self.source_credential.get() {
+            let _ = fresh.source_credential.set(id.clone());
+        }
+        if let Some(token) = self.cancellation.get() {
+            fresh.bind_cancellation(token.clone());
+        }
+        Ok(fresh)
+    }
+
     pub(crate) fn bind_key(&self, key: &crate::models::api_key::ApiKey, credential: Option<&str>) {
         let _ = self.authenticated_key.set(authority::key_digest(key));
         if let Some(credential) = credential {
@@ -1300,6 +1316,7 @@ pub(crate) fn prepare<'a>(
                 .unwrap_or(contract::Gap::MissingPermission),
         ));
         context.observation.stage(diagnostics::Stage::Proposal);
+        super::assistant_everyday::checks::require_interactive()?;
         super::assistant_model_observer::before_approval_request(None).await?;
         chat.map_or_else(super::approval_service::ApprovalOptions::default, |c| {
             c.approval_options()

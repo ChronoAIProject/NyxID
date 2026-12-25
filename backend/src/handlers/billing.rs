@@ -344,6 +344,139 @@ pub async fn get_usage(
     owner_usage(&state, &auth_user, query).await
 }
 
+/// Use the billing page's owner checks, exact amounts and coverage. Never provision a wallet.
+pub(super) async fn account_spending(
+    state: &AppState,
+    auth: &AuthUser,
+    args: &serde_json::Value,
+) -> AppResult<serde_json::Value> {
+    use super::billing_credits::{grant_response, user_allowance_response};
+    use crate::services::billing::{allowances, grants};
+    use serde_json::json;
+    let actor = auth.user_id.to_string();
+    let org = args["org_id"].as_str();
+    if let Some(id) = org {
+        let (org, _) =
+            crate::services::org_service::get_org_for_read(&state.db, &actor, id).await?;
+        if !org.is_active {
+            return Err(AppError::OrgMembershipRequired);
+        }
+    }
+    let owner = state
+        .billing
+        .owner_resolver()
+        .resolve_for_benefit_read(&actor, org)
+        .await?
+        .owner_id;
+    ensure_billing_rollout(state, &owner, &actor).await?;
+    let page = args["page"].as_u64().unwrap_or(1) as usize;
+    const SIZE: usize = 10;
+    let offset = (page - 1) * SIZE;
+    let grants = grants::list_active_for_user(&state.db, &owner, Utc::now()).await?;
+    let allowances = allowances::list_current_for_user(&state.db, &owner, Utc::now()).await?;
+    let more = grants.len().max(allowances.len()) > offset + SIZE;
+    let mut credits = Vec::new();
+    for g in grants.into_iter().skip(offset).take(SIZE) {
+        let g = grant_response(g, None, None)?;
+        let limits = g
+            .service_limits
+            .iter()
+            .map(|l| {
+                json!({"services":l.service_slugs,"label":l.label,
+            "limit":l.limit,"consumed":l.consumed,"held":l.held})
+            })
+            .collect::<Vec<_>>();
+        credits.push(json!({"available":g.available,"expires_at":g.expires_at,"all_services":g.scope.all_services,
+            "services":g.scope.service_slugs,"service_limits":limits}));
+    }
+    let mut limits = Vec::new();
+    for (allowance, period) in allowances.into_iter().skip(offset).take(SIZE) {
+        let a = user_allowance_response(allowance, period);
+        limits.push(json!({
+            "service":a.allowance.service_slug, "metric":a.allowance.metric, "period_end":a.period_end,
+            "total":a.total_quantity, "held":a.held_quantity, "remaining":a.remaining_quantity
+        }));
+    }
+    let mut value = json!({"unit":"credits","grants":credits,"allowances":limits,"more":more});
+    match state
+        .billing
+        .owner_resolver()
+        .resolve_for_wallet_management(&actor, org)
+        .await
+    {
+        Ok(_) => {}
+        Err(AppError::Forbidden(_)) => {
+            value["wallet_and_usage"] = json!("Unavailable without organization admin access.");
+            return Ok(value);
+        }
+        Err(error) => return Err(error),
+    }
+    let wallet = state.billing.get_wallet(&owner).await?;
+    value["wallet"] = json!(wallet.map(WalletViewResponse::from_wallet).transpose()?);
+    // Show the same dated paid lots as top-up history, without checkout
+    // identifiers, payment links, or a provider call. The amount purchased
+    // is not the amount still available after use.
+    let topups: Vec<Document> = state
+        .db
+        .collection::<Document>(crate::models::billing_topup_session::COLLECTION_NAME)
+        .find(doc! {
+            "owner_id": &owner, "paid_at": {"$type":"date"}, "credits_expired_at": null,
+            "credits_expire_at": {"$gt": bson::DateTime::now()}
+        })
+        .projection(doc! {"_id":0,"credits_expire_at":1,"paid_at":1,"amount_credits":1})
+        .sort(doc! {"credits_expire_at":1,"_id":1})
+        .skip(offset as u64)
+        .limit((SIZE + 1) as i64)
+        .await?
+        .try_collect()
+        .await?;
+    let more = more || topups.len() > SIZE;
+    let mut dated = Vec::new();
+    for row in topups.into_iter().take(SIZE) {
+        dated.push(json!({
+            "purchased_credits":doc_i64(&row,"amount_credits"),
+            "paid_at":row.get_datetime("paid_at").ok().map(|t| t.to_chrono()),
+            "expires_at":row.get_datetime("credits_expire_at").ok().map(|t| t.to_chrono())
+        }));
+    }
+    value["dated_purchases"] = json!(dated);
+    let Json(usage) = owner_usage(
+        state,
+        auth,
+        UsageQuery {
+            owner_id: Some(owner),
+            period: args["period"].as_str().map(str::to_owned),
+            from: None,
+            to: None,
+            group_by: None,
+            machine_id: None,
+            job_id: None,
+            bucket: None,
+        },
+    )
+    .await?;
+    let mut groups = std::collections::BTreeMap::new();
+    for row in &usage.rows {
+        groups
+            .entry(row.service_slug.as_deref().unwrap_or("unattributed"))
+            .or_insert_with(Vec::new)
+            .push(row.estimated_credits);
+    }
+    let mut services = Vec::new();
+    value["more"] = json!(more || groups.len() > offset + SIZE);
+    for (service, costs) in groups.into_iter().skip(offset).take(SIZE) {
+        services.push(
+            json!({"service":service,"unpriced_rows":costs.iter().filter(|c|c.is_none()).count(),
+            "estimated_credits":sum_optional(costs.into_iter())?}),
+        );
+    }
+    value["usage"] = json!({"period":usage.period,"from":usage.covers_from,"to":usage.covers_to,"by_service":services,
+        "estimated_credits":usage.totals.estimated_credits,"wallet_credits":usage.totals.wallet_credits,
+        "funding_pending":usage.totals.funding_pending,"rates_are_approximate":usage.billing.rates_are_approximate,
+        "instructions":"Report estimates in credits. Missing cost is unknown. Dated purchases show original amounts, not remaining credits. Allowance quantities use the stated metric."});
+    Ok(value)
+}
+
 async fn owner_usage(
     state: &AppState,
     auth_user: &AuthUser,

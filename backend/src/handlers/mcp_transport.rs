@@ -3757,6 +3757,7 @@ async fn dispatch_tools_call(
         );
         let known_account_tool = tool_name.strip_prefix("nyxid__").is_some_and(|name| {
             crate::services::assistant_account_tools::TOOL_NAMES.contains(&name)
+                || crate::services::assistant_everyday::class(name).is_some()
                 || crate::services::assistant_team_tools::is_team_tool(tool_name)
         });
         let _ = audit_service::log_actor_event(
@@ -3844,6 +3845,7 @@ async fn dispatch_tools_call(
             tool_name,
             &arguments,
             request.id.clone(),
+            billing_egress_permit,
         ))
         .await;
     }
@@ -5389,6 +5391,9 @@ async fn authorize_mcp_operation(
         approval_service::ApprovalOutcome::NeedsApproval(pending) => pending,
     };
 
+    if crate::services::assistant_everyday::checks::active() {
+        return Err(tool_result(request_id, "Approval required", true));
+    }
     if let Some(prepared) = prepared {
         let state = state.clone();
         let auth = auth.clone();
@@ -6246,12 +6251,14 @@ fn handle_guest_skill<'a>(
     })
 }
 
+mod everyday;
 async fn handle_account_tool(
     state: &AppState,
     auth: &McpAuthContext,
     name: &str,
     args: &serde_json::Value,
     request_id: Option<serde_json::Value>,
+    permit: crate::services::billing::route_inventory::BillingEgressPermit,
 ) -> Response {
     if guest_turn(auth) {
         return guest_refused_for_tool(name, request_id);
@@ -6317,6 +6324,23 @@ async fn handle_account_tool(
         };
         let result = project_error(error, auth.chat.as_ref(), &state.config.frontend_url);
         return native_team_tool_result(request_id, name, &result.value, true);
+    }
+    if let Some(class) = name
+        .strip_prefix("nyxid__")
+        .and_then(crate::services::assistant_everyday::class)
+    {
+        let result = Box::pin(everyday::execute(
+            state, auth, &user, name, args, class, permit,
+        ))
+        .await
+        .unwrap_or_else(|error| {
+            crate::services::assistant_account_tools::error_result_for(
+                error,
+                auth.chat.as_ref(),
+                &state.config.frontend_url,
+            )
+        });
+        return tool_result(request_id, &result.value.to_string(), result.is_error);
     }
     if crate::services::assistant_team_tools::is_team_tool(name) {
         let Some(chat) = auth.chat.as_ref() else {
@@ -6825,6 +6849,7 @@ async fn handle_meta_call_tool(
             tool_name,
             &inner_args,
             request_id,
+            billing_egress_permit,
         ))
         .await;
     }

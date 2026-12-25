@@ -2781,6 +2781,9 @@ async fn execute_turn_inner(
         Utc::now(),
     ));
     let mut guidance = guidance.to_owned();
+    if super::assistant_everyday::guidance(row, agent.as_ref()) {
+        decisions.push_str(super::assistant_everyday::GUIDANCE);
+    }
     if Box::pin(super::assistant_workspaces::setup::guidance(state, row)).await {
         guidance.push_str(super::assistant_workspaces::setup::GUIDANCE);
         if state.guild.is_some()

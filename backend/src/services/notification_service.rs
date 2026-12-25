@@ -20,6 +20,45 @@ pub struct NotificationResult {
     pub telegram_message_id: Option<i64>,
 }
 
+/// Only delivery preferences. No device, address or approval policy changes.
+pub(crate) fn delivery_update(
+    channel: &NotificationChannel,
+    telegram: Option<bool>,
+    push: Option<bool>,
+    mentions: Option<bool>,
+) -> AppResult<bson::Document> {
+    // Cannot enable Telegram without a linked chat
+    if telegram == Some(true) && channel.telegram_chat_id.is_none() {
+        return Err(AppError::BadRequest(
+            "Cannot enable Telegram notifications without linking your Telegram account first"
+                .to_string(),
+        ));
+    }
+
+    // Cannot enable push without at least one registered device
+    if push == Some(true) && channel.push_devices.is_empty() {
+        return Err(AppError::BadRequest(
+            "Cannot enable push notifications without registering at least one device first"
+                .to_string(),
+        ));
+    }
+
+    let now = bson::DateTime::from_chrono(Utc::now());
+    let mut update_doc = doc! { "updated_at": now };
+
+    if let Some(v) = telegram {
+        update_doc.insert("telegram_enabled", v);
+    }
+    if let Some(v) = mentions {
+        update_doc.insert("group_mentions_enabled", v);
+    }
+    if let Some(v) = push {
+        update_doc.insert("push_enabled", v);
+    }
+
+    Ok(update_doc)
+}
+
 /// Whether the user has enabled a registered channel. This does not establish
 /// provider configuration, delivery success, or approval enforcement.
 pub fn has_active_notification_channel(channel: &NotificationChannel) -> bool {

@@ -1051,10 +1051,65 @@ account inventory is:
 | Agent keys | `list_agent_keys`, `get_agent_key`, `get_agent_key_operations`, `create_key_request`, `request_key_rotation`, `update_agent_key`, `delete_agent_key`, `list_agent_key_bindings`, `bind_agent_key_credential`, `unbind_agent_key_credential` | `request_key_rotation`, `delete_agent_key`, `unbind_agent_key_credential` |
 | Phone and speech capabilities | `list_channel_adapters` | None |
 | Channel bots/routes | `list_channel_bots`, `get_channel_bot`, `update_channel_bot`, `delete_channel_bot`, `list_channel_routes`, `set_channel_route`, `delete_channel_route` | `delete_channel_bot`, `delete_channel_route` |
-| Connected services | `list_my_services`, `set_service_enabled`, `delete_service` | `delete_service` |
+| Everyday account | `read_my_account`, `change_display_name`, `update_notifications`, `end_session`, `revoke_permission` | `end_session`, `revoke_permission` |
+| Connected services | `check_my_services`, `list_my_services`, `set_service_enabled`, `delete_service` | `delete_service` |
 | Nodes | `list_nodes`, `delete_node` | `delete_node` |
 | Approvals | `list_approval_configs`, `set_approval_mode`, `list_pending_approvals` | None |
 | CMA | `list_cma_resources`, `cma_save_attachment`, `cma_guide` | None |
+
+For both cloud Sandbox inventory and adding an Agent, use
+`list_cma_resources` with the [personal Sandbox management scope](../API.md#nyxbot-cma-sandbox-management-scope).
+`sandbox_presence` includes linked and tracked personal environments.
+Only a complete empty inventory without unresolved slots establishes
+`none`. The guide is local, and neither the creation slot nor an Agent
+count establishes presence, absence or spare capacity.
+
+Only an active person's live, private message to personal NyxBot can discover
+or use the everyday account tools or `check_my_services`. An enrolled private
+owner message qualifies. Specialist account grants, shared or organization
+chats, guests, channels, voice, invocations and background work never qualify.
+The server checks again at execution, including card retries.
+
+`read_my_account(what)` reads the display name (`profile`), active memberships
+and roles (`organizations`, with `org_id` for the visible roster), `spending`,
+live authenticated `sessions`, personal `permissions` and past decisions, or
+`notifications`. Lists accept a one-based page. Spending uses the billing
+page's period (default 30 days), exact credit amounts, service totals and
+coverage, stored wallet, dated purchases, active grants and current allowances.
+Purchase amounts are original amounts. Use wallet availability for the balance. Each view keeps
+its rollout and owner check. Organization benefits do not imply wallet access.
+Reading never provisions a wallet.
+
+`change_display_name` and `update_notifications` are Change actions. The
+latter changes only push, Telegram and group mentions, subject to existing
+registration and linking. There is no email toggle. NyxBot push categories
+use the existing settings tools. The destructive tools accept one reference
+from the owner's live list. `end_session` revokes one session and its dependent
+access, including the current session if selected. Chat cannot identify the
+current browser and warns of that possibility. `revoke_permission` takes
+back a standing grant. Neither can approve a request. All four follow the
+existing access mode, exact card retry and automatic receipt rules.
+
+`check_my_services` checks up to eight personal connections per call, optionally
+selected by `service_ids` from `list_my_services`. It uses the owner's latest
+dispatched response on the exact connection within five minutes and since the
+last connection change, reporting its age. Otherwise the server alone selects a
+published catalog GET marked read with no required input. A mounted operation
+uses the stored row of the same method and path, resolving multiple matches
+only by a unique matching name. Both contracts must permit the read. Dispatch
+keeps the live operation and its own identity. An explicit free read takes
+priority. For missing cost only, the server allows one reviewed identity or
+list operation per bundled specification, matching its exact name and path
+in the shipped spec. It requests one item where the operation supports it.
+This list is independent of credential verification.
+
+Each check has a four-second deadline and independent MCP scope, permission,
+consent, rate and billing checks. A charge or approval stops that check before
+payment or a card. Results contain HTTP status guidance and next step, never
+response content. For services that report errors inside HTTP 200, a response
+establishes reachability only. Without an eligible check, NyxBot can try one
+small, permitted free read through ordinary tools when the owner wants to know.
+Neither a saved connection nor a skipped check establishes success or failure.
 
 In a private personal NyxBot user turn, `create_key_request` (Sensitive) and
 `request_key_rotation` (Destructive) prepare an [owner-only issue request](../API_KEY_ISSUANCE.md#nyxbot-key-requests).
@@ -2227,10 +2282,15 @@ separate stable session instructions from volatile turn facts:
 | Published voice results since the previous user message | Input context; omitted for guests |
 | `turn.note`, sender identity, chat-app/asked-from/reply-channel location | Input context |
 | Current setup-handoff client capability | Input context |
+| Everyday account tools and Sandbox lookup guidance | Input context for a live private owner message to personal NyxBot |
 | Current upload listing, expired uploads and image fallback notices | Input context |
 | Event-turn payload and automatic continuation request | Input, as before |
 | Successful retained owner-operation continuation | Original human task input and quoted operation results; see [permission resume](../EXECUTION_PERMISSIONS.md#exact-resume-and-recovery) |
 | Bounded prior-history recap | Initial instructions after a reset only |
+
+Everyday guidance uses only the conversation, agent and active turn already
+loaded for a private message to the owner's personal NyxBot. It adds no database
+commands. Discovery and tool calls still check live authority.
 
 First-party human clients advertise setup-card support on `POST /turns` through
 `X-NyxID-Chat-Capabilities: nyxbot-handoff-v1`; private CORS allows this header.

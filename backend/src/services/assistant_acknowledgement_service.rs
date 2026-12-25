@@ -507,6 +507,9 @@ pub fn known_action_class(tool: &str, args: &Value) -> Option<OwnerActionClass> 
         });
     }
     let name = tool.strip_prefix("nyxid__")?;
+    if let Some(class) = super::assistant_everyday::class(name) {
+        return Some(class);
+    }
     if matches!(name, "read_tool_result" | "skillset_read") {
         return Some(Read);
     }
@@ -1042,6 +1045,7 @@ async fn confirm_action_inner(
     on_invalid: InvalidCard,
     automation_update: Option<crate::models::assistant_acknowledgement::AutomationUpdateReview>,
 ) -> AppResult<Option<Value>> {
+    super::assistant_everyday::checks::require_interactive()?;
     if chat.workspace_report() {
         return Err(AppError::ApprovalUnsupported);
     }
@@ -1378,6 +1382,7 @@ mod access_mode_tests {
         let none = json!({});
         let native = crate::services::assistant_account_tools::TOOL_NAMES
             .iter()
+            .chain(crate::services::assistant_everyday::NAMES)
             .chain(crate::services::assistant_team_tools::TOOL_NAMES)
             .chain(crate::services::assistant_team_tools::AGENT_TOOL_NAMES)
             .map(|name| format!("nyxid__{name}"));
