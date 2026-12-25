@@ -20,7 +20,7 @@ use crate::errors::{AppError, AppResult};
 use crate::models::channel_bot::ChannelBot;
 use crate::services::channel_platform::{
     BotCredentials, BotIdentity, InboundAttachment, InboundMessage, OutboundReply, PlatformAdapter,
-    PlatformVerifySecrets, PreparedWebhook, WebhookPolicy,
+    PlatformVerifySecrets, PreparedWebhook,
 };
 use crate::services::channel_registration::{
     BOT_TOKEN_FIELD, RegistrationDescriptor, RegistrationField,
@@ -912,10 +912,6 @@ impl PlatformAdapter for WhatsAppAdapter {
         ))
     }
 
-    fn webhook_policy(&self, _body: &[u8]) -> WebhookPolicy {
-        WebhookPolicy::Immediate(None)
-    }
-
     fn dedup_inbound_by_platform_message_id(&self) -> bool {
         true
     }
@@ -988,9 +984,8 @@ impl PlatformAdapter for WhatsAppAdapter {
         body: &[u8],
     ) -> AppResult<PreparedWebhook> {
         self.verify_webhook(bot, secrets, headers, body).await?;
-        let mut payload: Value = serde_json::from_slice(body).map_err(|_| {
-            AppError::ChannelPlatformError("Invalid WhatsApp webhook JSON".to_string())
-        })?;
+        let mut payload: Value = serde_json::from_slice(body)
+            .map_err(|_| AppError::ValidationError("Invalid WhatsApp webhook JSON".to_string()))?;
         // Meta subscriptions are app-wide. Filter before the generic parser
         // ever sees events for another registered phone number.
         let is_whatsapp = payload["object"].as_str() == Some("whatsapp_business_account");
@@ -1764,7 +1759,7 @@ mod tests {
     async fn adapter_policies_and_default_edit() {
         assert!(matches!(
             WhatsAppAdapter.webhook_policy(b"anything"),
-            WebhookPolicy::Immediate(None)
+            crate::services::channel_platform::WebhookPolicy::Inline
         ));
         assert!(!WhatsAppAdapter.registration().automatic_webhook);
         assert_eq!(

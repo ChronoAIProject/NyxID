@@ -536,7 +536,7 @@ impl PlatformAdapter for DiscordAdapter {
             .and_then(|value| value.get("type")?.as_u64())
             .is_some_and(|kind| kind == 2 || kind == 4);
         if is_interaction {
-            WebhookPolicy::Immediate(Some(serde_json::json!({"type": 5})))
+            WebhookPolicy::Deferred(serde_json::json!({"type": 5}))
         } else {
             WebhookPolicy::Inline
         }

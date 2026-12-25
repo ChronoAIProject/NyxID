@@ -9707,6 +9707,11 @@ allowlist. The fields and authorization contract are defined in
 Both platform-admin Health routes retain the full projection independently of
 `can_write`, which only indicates permission to perform owner recovery actions.
 
+A full Health view can report `webhook_handoff_unconfirmed` with the UTC time
+of the newest unresolved message in the past 24 hours. The [webhook admission
+contract](CHANNEL_BOT_RELAY.md#inbound-platform---agent) describes timing and
+redelivery. NyxID never retries the callback.
+
 Full Discord Health responses also include optional `discord_intake`: receiving side
 (`nyxid_relay`, `native_gateway`, or intentional `interactions_only`),
 observed state, stable code/block reason, hand-over time when known, and last

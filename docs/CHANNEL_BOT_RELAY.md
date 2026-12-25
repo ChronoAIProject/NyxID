@@ -88,7 +88,7 @@ NyxID registers or reuses `{BASE_URL}/api/v1/webhooks/channel/x/platform` using 
 
 Each subscription is tagged `nyxid:{bot_id}`, where `bot_id` is the NyxID channel bot's ID (`ChannelBot.id`). Setup is serialized across replicas with a renewable platform lease and discovers existing subscriptions before creating one, allowing Verify to recover an interrupted setup without deliberately creating duplicate subscriptions. A successful setup sets `webhook_registered`, cancels the polling lease, and excludes the channel from polling. For DM-only channels with billing disabled, a completed read-only initial setup failure leaves polling available and a local error on the detail page. A subscription mutation with an uncertain outcome leaves the channel failed and cleanup-eligible instead of silently polling. With billing enabled or public events selected, failed setup marks the channel failed, and a maintenance sweep retries cleanup of any partially installed subscription; select **Verify** to retry setup. Reconnect also rechecks setup. Setup lease contention preserves an unchanged channel for all event selections and billing modes. An already registered active channel also retains delivery after a read-only provider setup failure, once live credentials and billing admission have passed. Missing credentials, failed billing admission and uncertain subscription mutations still fail closed. Initial paid and non-DM setup retains its stricter requirements. Changing event selections on a registered channel records setup as incomplete before the update handler immediately reconciles the subscriptions, including a change back to DM-only. All inbound delivery, DMs included, pauses until that reconciliation succeeds; if interrupted, select Verify to retry. Events in that pause are not replayed. A failed or interrupted reconciliation remains eligible for cleanup. Unregistered channels retain their safe polling fallback. A temporary OAuth refresh failure during Verify preserves an existing active channel; revoked credentials still stop it. There is no automatic background webhook repair. Clearing webhook credentials does not switch registered channels back to polling; restore the credentials and select Verify. The platform catalog retains `ingestion.mode: "poll"` as the fallback and advertises webhook support through `registration.webhook_ingestion`; each channel's `webhook_registered` and `webhook_ingestion` report its effective delivery mode.
 
-Signed `data.filter.user_id` selects the registered account, and `data.tag` must equal `nyxid:{bot_id}` for its channel bot; each DM's recipient, public mention target or replied-to account must match that account. Only currently selected event types are admitted. Self-authored posts are ignored by mention/reply handling; explicitly selected `post.create` events are recorded as metadata notifications without reply authority. Every delivery revalidates the live owner-bound OAuth connection before routing. Inbound message IDs use the existing channel deduplication and metadata-only relay. NyxID acknowledges promptly and forwards once; it does not queue bodies or retry agent callbacks. Deleting a channel disables its routes and best-effort deletes only subscriptions tagged to that channel. It preserves the shared webhook, other subscriptions, and the OAuth credential. A failed remote cleanup is recorded in the deletion audit as `managed_webhook_cleanup: "failed"` and retains a cleanup marker on the deleted channel. The maintenance sweep retries removal until it succeeds, including when customer billing or polling is disabled. The deleted channel never resumes delivery.
+Signed `data.filter.user_id` selects the registered account, and `data.tag` must equal `nyxid:{bot_id}` for its channel bot; each DM's recipient, public mention target or replied-to account must match that account. Only currently selected event types are admitted. Self-authored posts are ignored by mention/reply handling; explicitly selected `post.create` events are recorded as metadata notifications without reply authority. Every delivery revalidates the live owner-bound OAuth connection before routing. Inbound message IDs use the existing channel deduplication and metadata-only relay. NyxID acknowledges after [admission](#inbound-platform---agent) and forwards once; it does not queue bodies or retry agent callbacks. Deleting a channel disables its routes and best-effort deletes only subscriptions tagged to that channel. It preserves the shared webhook, other subscriptions, and the OAuth credential. A failed remote cleanup is recorded in the deletion audit as `managed_webhook_cleanup: "failed"` and retains a cleanup marker on the deleted channel. The maintenance sweep retries removal until it succeeds, including when customer billing or polling is disabled. The deleted channel never resumes delivery.
 
 Readable DM delivery consumes **`dm.received`**. Select **`chat.received`** separately to record encrypted X Chat activity and optionally notify a capable agent. These notifications contain metadata only; reading or replying to encrypted content requires a separate encryption integration. See [Channel activity](CHANNEL_ACTIVITY.md) for event selection and receiver opt-in. The documented legacy webhook payload addresses the recipient account; NyxID preserves an explicit conversation ID when supplied, otherwise derives the one-to-one conversation ID. **Webhook channels support recipient-addressed one-to-one DMs only; group-DM delivery is not supported.** Existing polling connections retain group-DM polling behavior only while billing is disabled and they have not switched to webhooks. There is no per-channel delivery-mode selector.
 
@@ -129,7 +129,7 @@ Outgoing operations reserve before making the provider request. Successful respo
 
 Insufficient credits or a billing configuration/entitlement failure during inbound delivery, an initiated send, or an asynchronous reply marks the channel failed and removes its tagged X subscription. Cleanup failures retain a durable marker and retry on the channel maintenance sweep, which runs every 60 seconds when polling is disabled. Verify rechecks funding before reactivating the subscription; cleanup and recovery share the platform lease. Existing polling channels fail before their next paid DM read and need Verify after webhook credentials are configured. Creation and Reconnect do not initialize a DM polling cursor when billing is enabled.
 
-Billing-provider outages also stop the subscription when funding cannot be reserved; restore billing and select Verify to recover. X charges for a push event before NyxID can reject it. The event that discovers exhausted credits, in-flight deliveries, and events delivered while remote cleanup is unavailable can therefore still cost the platform. The channel is stopped to bound continued costs; this integration does not create an unbacked customer debit for an event whose reservation failed. Webhook acknowledgments retain the channel relay's immediate-ACK behavior, so a process failure before persisting a meter can also lose accounting for that delivery. Provider usage reports remain authoritative for upstream costs. Keep `BILLING_RECONCILE_INTERVAL_SECS` enabled for durable settlement retries.
+Billing-provider outages also stop the subscription when funding cannot be reserved; restore billing and select Verify to recover. X charges for a push event before NyxID can reject it. The event that discovers exhausted credits, in-flight deliveries, and events delivered while remote cleanup is unavailable can therefore still cost the platform. The channel is stopped to bound continued costs; this integration does not create an unbacked customer debit for an event whose reservation failed. Billing admission precedes acknowledgement. A permanent funding refusal suspends processing. Provider usage reports remain authoritative for upstream costs. Keep `BILLING_RECONCILE_INTERVAL_SECS` enabled for durable settlement retries.
 
 ### Connect, route and recover
 
@@ -173,7 +173,7 @@ The adapter evaluates addressability and capabilities in memory for each target.
 
 Agents acknowledge callbacks with HTTP 202 and use the existing asynchronous reply endpoint. The reply is **public** and targets the persisted incoming post, even if agent metadata supplies a different post/thread ID. Public callbacks omit the owner's `X-NyxID-User-Token`; the signed callback and message-bound reply token remain available. Public responses currently support text only, with X enforcing its account/post length and reply restrictions. Arbitrary initiated public posts, public media replies and edits are unsupported and are not advertised on public conversation capabilities. DM image/video replies retain their existing behavior.
 
-Public receives and successful post replies use the `channel_post_received` and `create_tweet` operation prices when configured, otherwise the `api-twitter` base request price, with the usual funding rules. The billing operation IDs are `x-post-received` and `x-post-reply`, separate from DM operations. As with other channel traffic, callback failures are not queued or retried, and immediate webhook acknowledgement does not guarantee delivery across process failure.
+Public receives and successful post replies use the `channel_post_received` and `create_tweet` operation prices when configured, otherwise the `api-twitter` base request price, with the usual funding rules. The billing operation IDs are `x-post-received` and `x-post-reply`, separate from DM operations. As with other channel traffic, callback failures are not queued or retried, and webhook acknowledgement confirms admission for routed messages only.
 
 Contract checked 2026-09-22 against [X Activity event payloads](https://docs.x.com/x-api/activity/event-payloads) and [Create Post](https://docs.x.com/x-api/posts/create-post). Local regression tests exercise the real NyxID verification, routing, reply authorization and billing code with MongoDB and mocked X/agent HTTP endpoints. A deployed check with an independent account mentioning and replying to the connected account is still required to validate the app's live X access.
 
@@ -299,8 +299,16 @@ sequenceDiagram
         DB-->>R: (agent_api_key_id, callback_url)
         R-->>W: AgentRoute
 
-        W->>DB: Insert channel_message (direction: inbound)
+        W->>DB: Commit identity and metadata in one transaction
+    end
 
+    alt Every eligible item admitted or previously committed
+        W-->>P: 200 OK
+    else Pending, uncertain, or temporary failure
+        W-->>P: 503 Service Unavailable
+    end
+
+    loop Each newly committed message, even on partial failure
         W->>RL: forward_to_agent(message, callback_url)
         RL->>AG: POST callback_url<br/>X-NyxID-Callback-Token: JWT<br/>X-NyxID-Signature: HMAC<br/>X-NyxID-Message-Id: uuid
 
@@ -314,9 +322,66 @@ sequenceDiagram
             RL->>DB: Update callback_status = "failed"
         end
     end
-
-    W-->>P: 200 OK (always, to prevent platform retries)
 ```
+
+Per-bot and shared channel POSTs authenticate before writing. A failed signature
+or token writes no message, claim or bot diagnostics. Challenges and
+subscription probes retain their
+platform-specific responses. Invalid signatures receive 401. Once authenticated,
+an unreadable payload is diagnosed and receives 200. Unsupported events,
+permanent policy refusals and events without an eligible route finish with 200. For
+messages, the handler resolves the live target, control, billing and route
+once. It waits up to two seconds for admission across the entire request.
+A 503 asks the provider to repeat when possible. Provider retry policies
+vary. Discord interactions still require the initial response within three
+seconds and remain best effort.
+
+For each eligible item the owner and guest fences, `channel_messages` insert
+(or `channel_activity_notifications` for notifications) and committed
+`event_dedup_records` marker share a majority transaction. A claim lasts
+30 seconds. Only a confirmed commit can suppress a repeat while a different
+worker holds the claim. The repeat waits up to one second for that commit,
+because a provider can send one message in several events at once. Committed markers last 30 days. Existing metadata
+also suppresses repeats from older writers.
+
+| Platform | Relay identity scoped to bot and owner |
+|---|---|
+| WhatsApp, Messenger, Instagram | Provider message ID under the existing adapter namespace |
+| X | DM, post or encrypted activity ID under the existing namespace shared with polling |
+| Discord | Interaction ID |
+| Lark, Feishu | Message ID or card action event ID |
+| Slack | Event ID, with channel and timestamp fallback |
+| Telegram, telegram-new | Update ID including edits, with chat and message ID fallback |
+
+The deadline and client disconnect apply only to the HTTP waiter. The
+shutdown-tracked worker finishes in-flight commits and keeps all successful
+items of a partially admitted batch. Only that worker holds the parsed input
+and may dispatch it. Downloads, profile enrichment, callbacks, agent turns
+and replies are outside the wait. A repeat after commit receives success
+even while dispatch is underway. Process loss after commit can lose text.
+NyxID has no content inbox and never replays an uncertain handoff or reply.
+[Native entry](PLATFORM_BOTFATHER.md) uses its own receipt transaction.
+During rollout old writers retain their previous timing and duplicate
+behavior until drained.
+
+Per-bot Telegram (both variants), Lark and Feishu preserve handoff order
+within a bot, owner and platform chat. The admission transaction snapshots
+unfinished handoffs in that chat under the owner or native profile write
+fence. After answering, the worker waits for earlier handoffs before
+preparing the callback. Other chats can proceed independently. Concurrent
+requests are ordered by admission. This does not order asynchronous replies
+or change the Telegram manager bot or the optional raw forward.
+
+Each earlier handoff blocks only until it settles or reaches the callback
+timeout, capped at 60 seconds from **its own admission**. A recorded refusal
+or acceptance releases the next message even if the final status write is
+missing. Past the deadline, a late handoff can arrive out of order. A failed
+status read never drops the waiting message. The
+Health window is independent. Normal shutdown drains accepted work. At
+final interruption, the worker marks its own unsent work `failed` and
+releases in-flight sends from ordering while keeping their uncertain
+outcome visible to Health. These status writes are best effort. NyxID
+never reconstructs or retries the original message.
 
 ### Async Reply: Agent -> Platform
 
@@ -672,7 +737,8 @@ erDiagram
 | `channel_messages` | `{ created_at: 1 }` | TTL (30d) | Auto-cleanup |
 | `channel_delivery_receipts` | `{ identity_key: 1 }` | Unique | Exact bot/owner/phone/WABA/recipient/message identity |
 | `channel_delivery_receipts` | `{ expires_at: 1 }` | TTL (expireAfterSeconds 0) | Remove receipt observations after 30d |
-| `event_dedup_records` | Existing `_id` and `expires_at` indexes | Unique / TTL | WhatsApp admission claim and committed marker |
+| `event_dedup_records` | Existing `_id` and `expires_at` indexes | Unique / TTL | Channel admission claims and committed markers |
+| `channel_messages`, `channel_activity_notifications` | `{channel_bot_id:1, user_id:1, callback_status:1, created_at:1}` | Partial | Pending and dispatching inbound handoffs for Health |
 
 ---
 
@@ -763,7 +829,7 @@ classDiagram
         -Meta App Secret HMAC-SHA256
         -GET Verify Token handshake
         -Phone Number ID event filter
-        -Immediate POST acknowledgment
+        -POST acknowledgment after admission
         -Cloud API text, template, interactive replies
     }
 
@@ -975,9 +1041,9 @@ Implement `PlatformAdapter` in `backend/src/services/channel_adapters/<platform>
 - `registration()` declares field names, human labels, required/secret/patchable/clearable flags, storage columns, and which secrets verify webhooks. It also declares fields that rebuild outbound tokens, automatic versus dashboard webhook setup, the one-time secret label, and setup instructions. Handler and service validation, encrypted persistence, safe configuration responses, and secret decryption follow this descriptor.
 - `BotCredentials` carries the outbound token and platform bot identity separately. `registration_token` and `updated_token` own token construction; only the existing Lark/Feishu adapter retains its legacy composite format. Token rotation verifies the replacement before storing it. Label-only updates never decrypt credentials.
 - `PlatformVerifySecrets` is a generic map of zeroizing secret values, with redacted Debug output. Its default builder decrypts only fields marked as webhook secrets; an adapter may override `build_verify_secrets`.
-- `webhook_policy` selects inline processing, immediate acknowledgment with background processing, or the existing challenge-only response. Lark/Feishu challenges remain inside authenticated `prepare_webhook`. `subscription_handshake` defaults to denial and handles GET protocols when supported.
+- `webhook_policy` selects ordinary admission, deferred Discord interaction responses, a challenge response or a separate retry-aware protocol. Lark/Feishu challenges remain inside authenticated `prepare_webhook`. `subscription_handshake` defaults to denial and handles GET protocols when supported.
 - `prepare_webhook` verifies and preprocesses raw payloads before normalization. WhatsApp filters app-wide events by the bot's Phone Number ID here. `reply_context` translates stored thread context into outbound metadata; `supports_reply_metadata` admits platform-native content without text.
-- `dedup_inbound_by_platform_message_id` defaults to false. WhatsApp, X, Messenger and Instagram use `atomic_inbound_admission` to commit the bot/owner/message claim together with inbound metadata before dispatch. On immediate-ACK webhooks this transaction runs in the background, so a crash can lose an acknowledged delivery before admission. X polling follows [Polling and message semantics](#polling-and-message-semantics). Keep message-ID deduplication off for platforms such as Telegram where edits legitimately reuse an ID.
+- `dedup_inbound_by_platform_message_id` defaults to false. WhatsApp, X, Messenger and Instagram use `atomic_inbound_admission` to commit the bot/owner/message claim together with inbound metadata before dispatch. Webhook responses wait for this transaction. X polling follows [Polling and message semantics](#polling-and-message-semantics). Keep message-ID deduplication off for platforms such as Telegram where edits legitimately reuse an ID.
 - The public `/api/v1/webhooks/channel/{platform}/{bot_id}` GET/POST handlers use these hooks. No new per-platform handler or generic pipeline branch is needed. Unknown platforms and OpenClaw return 404 on both methods; OpenClaw has its own integration path.
 - Mirror the registration fields in `frontend/src/lib/channel-platforms.ts`, extend the frontend platform type/schema and CLI options, and add normalization, verification, lifecycle, and reply tests. Callback payloads stay platform-independent.
 
@@ -1015,11 +1081,11 @@ Message history shows callback status on the **inbound** row: `delivered` means 
 
 Authenticated `messages` status events are filtered by object, product, Phone Number ID and configured WABA before observation. Only `sent`, `delivered`, `read`, `played` and `failed` are recognized. The metadata-only receipt collection stores UUID v4 IDs, a unique deterministic identity key, per-status provider times and up to eight nonnegative 32-bit provider error codes. No raw webhook, message content, pricing, opaque callback data or freeform error prose is stored. Message IDs are limited to 512 ASCII graphic bytes and phone/recipient IDs to 32 digits. Group and participant-scoped receipts are rejected because this adapter sends to individuals.
 
-Receipt persistence errors are logged without document/error contents and do not prevent valid messages in a mixed webhook from reaching admission. Receipt processing remains best-effort after immediate provider acknowledgement. Receipts can arrive before the outbound row. Duplicate and reordered events converge by taking the latest provider timestamp for each status and a bounded, sorted set of codes; read or played implies delivery when a delivered timestamp is absent. Positive delivery evidence takes precedence over a failure when both are present, while both times remain visible. At most 128 valid receipts are processed per webhook. Receipt storage and admission markers expire after 30 days; receipts older than 30 days or more than one day in the future are ignored. Logical receipt expiry applies before asynchronous TTL cleanup.
+Receipt persistence errors are logged without document/error contents and do not prevent valid messages in a mixed webhook from reaching admission. Receipt processing remains best effort and independent of the admission result. Receipts can arrive before the outbound row. Duplicate and reordered events converge by taking the latest provider timestamp for each status and a bounded, sorted set of codes; read or played implies delivery when a delivered timestamp is absent. Positive delivery evidence takes precedence over a failure when both are present, while both times remain visible. At most 128 valid receipts are processed per webhook. Receipt storage and admission markers expire after 30 days; receipts older than 30 days or more than one day in the future are ignored. Logical receipt expiry applies before asynchronous TTL cleanup.
 
 Both authorized message-list endpoints enrich at most 100 rows with one bounded receipt lookup. Joins require exact bot, owner, sending phone, configured WABA, recipient and provider message ID matches. There is no unmatched receipt endpoint. The optional `delivery` DTO contains `status`, `complete` (all components accepted and recorded), `expected_components`, `recipient_only`, `failure_code`, and `components` with safe status/time/code metadata. Whole-reply sent/delivered/read/played status requires a complete component set and corresponding evidence for every component. Partial or unknown sends remain partial/unknown even when known parts were read. Older final-ID-only rows display `legacy_final_only`; group routes display recipient-only observations and never imply delivery to every participant.
 
-WhatsApp POST webhooks return 200 immediately and process in the background; verification/parse failures are suppressed while logging diagnostic errors with bot/platform identifiers, never bodies or tokens. This remains best-effort delivery: an acknowledged event can be lost on process failure. Meta can retry for seven days. WhatsApp opts into atomic inbound admission through the existing `event_dedup_records` coordination store, scoped to bot, owner and `wamid`. A 30-second claim is conditionally committed together with the metadata insert in one MongoDB transaction; the transaction also rechecks older metadata rows. An expired or replaced holder cannot admit a row or callback. Committed markers persist for 30 days. Requires the existing replica-set/transaction-capable MongoDB deployment.
+WhatsApp POSTs verify the signature and admit all eligible messages before returning 200. Meta can retry for seven days. WhatsApp opts into atomic inbound admission through the existing `event_dedup_records` coordination store, scoped to bot, owner and `wamid`. A 30-second claim is conditionally committed together with the metadata insert in one MongoDB transaction; the transaction also rechecks older metadata rows. An expired or replaced holder cannot admit a row or callback. Committed markers persist for 30 days. Requires the existing replica-set/transaction-capable MongoDB deployment.
 
 For verified events that require atomic admission, the adapter validates the raw event ID and selects its namespace. The shared admission service encodes the bot and owner scope and uses the same identity for the claim and any committed-state check. Owner checks, gateway leases and transaction boundaries remain in the shared service.
 
@@ -1053,7 +1119,7 @@ Subscription/register failures remain visible on the saved bot. **Repair setup**
 
 Deleting a managed bot best-effort removes the WABA callback override only when no other active managed bot shares that WABA. As specified by Meta, this is a bodyless `POST /{version}/{waba_id}/subscribed_apps`, which restores delivery to the platform callback. The number stays subscribed to the app in Meta. If another managed bot shares the WABA, the override is retained; a soft-deleted managed callback URL still forwards verified deliveries to active siblings. Cleanup outcomes (`removed`, `retained_shared`, `failed`, or `not_applicable`) are recorded in `channel_bot_deleted` audit metadata. Cleanup failure does not prevent local deletion.
 
-The platform callback is `GET/POST /api/v1/webhooks/channel/whatsapp/platform`. GET rejects malformed subscription queries before accessing credentials, then compares the generated platform Verify Token in constant time. POST acknowledges immediately, then verifies the raw `X-Hub-Signature-256` with the platform app secret and resolves each `entry[].changes[].value.metadata.phone_number_id` to an active or pending active bot with `credential_source: "platform"`. Each target uses the existing per-bot verification, phone filtering, dedup, routing, and dispatch path; unknown and BYO-only numbers are dropped. Per-WABA `override_callback_uri` and `verify_token` are attempted after app subscription, but override failure is non-fatal because the platform callback is sufficient. Overrides apply to every phone in a WABA, so a managed per-bot POST URL dispatches sibling numbers too. BYO per-bot routes remain unchanged. Background acknowledgment and concurrent-dedup limitations are the same as the existing WhatsApp receiver.
+The platform callback is `GET/POST /api/v1/webhooks/channel/whatsapp/platform`. GET rejects malformed subscription queries before accessing credentials, then compares the generated platform Verify Token in constant time. POST verifies the raw `X-Hub-Signature-256` with the platform app secret and resolves each `entry[].changes[].value.metadata.phone_number_id` to an active or pending active bot with `credential_source: "platform"`. Each target uses the existing per-bot verification, phone filtering, dedup, routing, and dispatch path; unknown and BYO-only numbers are dropped. Per-WABA `override_callback_uri` and `verify_token` are attempted after app subscription, but override failure is non-fatal because the platform callback is sufficient. Overrides apply to every phone in a WABA, so a managed per-bot POST URL dispatches sibling numbers too. BYO per-bot routes remain unchanged. The same admission deadline and duplicate checks apply to both paths.
 
 Coexistence is verified server-side using `is_on_biz_app` and `platform_type = CLOUD_API`. Meta explicitly requires skipping `/register` for these numbers; re-registration checks that state without submitting a PIN. NyxID initiates Meta's one-shot contact/history sync requests immediately after subscription, within the documented 24-hour window, and records requested/failed states. These events do not import historical conversations or app-sent messages into agent conversations. A failed one-shot sync may require repeating Embedded Signup; follow Meta's recovery guidance.
 
@@ -1128,7 +1194,9 @@ callback routes are outside this contract. The POST copies the original
 bounded bytes (including encryption), content type and the three Lark
 timestamp, nonce and signature headers. No NyxID credentials are included.
 Within Lark's three-second response window the forward has a 2.5-second
-deadline. Only a 2xx acknowledges it. Lark retries failures and timeouts,
+deadline and runs alongside local admission. Only an admitted request
+may wait for this forward beyond two seconds, up to 2.65 seconds overall.
+A raw forward failure returns 502. Only a 2xx acknowledges it. Lark retries failures and timeouts,
 so receivers deduplicate each event. Relay admission independently deduplicates
 the platform message and continues on forward failure. There is no forwarding
 queue or stored copy. [Listen-only](chat/09-nyxbot-orchestrator.md#12a-chats-groups-and-guests)
@@ -2717,7 +2785,18 @@ CLI: `nyxid channel-bot health <id>` prints the diagnostics and the recommended 
 - `last_webhook_error` and `failure_reason` hold stable codes, and `subscription_state` holds `{registered, checked_at, last_error}`.
 - A successful authenticated delivery clears webhook errors and delivery-shaped failure reasons.
 
-Forged or mis-targeted deliveries (`signature`, `target`, `platform_mismatch`) never touch a bot. They are counted per platform in `channel_webhook_rejections`, with at most one write per platform and reason every 30 seconds on each replica.
+Forged or mis-targeted deliveries (`signature`, `target`, `platform_mismatch`) never touch a bot. They are counted per platform in `channel_webhook_rejections`, with at most one write per platform and reason every 30 seconds on each replica. The shutdown-tracked worker flushes counters after the response decision.
+
+Full Health views check the current bot and owner together for pending or
+dispatching handoffs in the last 24 hours, aged at least ten minutes and at
+least one minute beyond the configured callback timeout. Health reports
+`webhook_handoff_unconfirmed` in `diagnostics.failure_reason` or preserves a
+higher-priority problem and adds the warning to its recovery advice.
+It gives the time of the newest unresolved message in UTC. A recorded
+callback disposition or NyxBot admission already proves receipt. Historical
+direct-native rows without a handoff marker or an agent key are excluded.
+Check the original chat before acting. This warning does not establish
+whether the receiver processed the message.
 
 Verify and Resubscribe finish with a live read-only check: NyxID's callback must be a valid webhook in `GET /2/webhooks`, and every selected event must be subscribed with the bot's tag in `GET /2/activity/subscriptions`. A missing subscription persists `registered: false` with `subscription_missing` or `webhook_missing`. Missing platform webhook credentials on Resubscribe persist `webhook_unconfigured`.
 

@@ -1,7 +1,8 @@
 //! Intercept opted-in native bots after authenticated adapter preparation and
 //! paid activity admission, before any ordinary route or owner-token producer.
 use super::{
-    platform_entry_identity::refused, platform_manager_contract::PlatformManagerProducers,
+    channel_inbound_service::WebhookBatch, platform_entry_identity::refused,
+    platform_manager_contract::PlatformManagerProducers,
 };
 use crate::{
     AppState,
@@ -18,7 +19,7 @@ use bson::{Document, doc};
 use std::sync::Arc;
 
 pub(crate) enum NativeWebhook {
-    Ordinary,
+    Ordinary(Box<ChannelBot>),
     Consumed(Option<serde_json::Value>),
 }
 
@@ -29,6 +30,7 @@ pub(crate) async fn intercept(
     headers: &HeaderMap,
     body: &[u8],
     producers: Option<Arc<PlatformManagerProducers>>,
+    work: &mut WebhookBatch,
 ) -> AppResult<NativeWebhook> {
     let Some(raw) = state
         .db
@@ -36,7 +38,9 @@ pub(crate) async fn intercept(
         .find_one(doc! {"_id":bot_id})
         .await?
     else {
-        return Ok(NativeWebhook::Ordinary);
+        return Err(crate::errors::AppError::ChannelBotNotFound(
+            bot_id.to_owned(),
+        ));
     };
     // Native markers are sticky through pause/retirement and missing controls.
     // A malformed selected entry is consumed; it can never regain owner routing.
@@ -44,7 +48,11 @@ pub(crate) async fn intercept(
         return Err(refused());
     }
     if !raw.contains_key("platform_entry_version") {
-        return Ok(NativeWebhook::Ordinary);
+        return Ok(NativeWebhook::Ordinary(Box::new(
+            bson::from_document(raw).map_err(|_| {
+                crate::errors::AppError::ValidationError("Invalid channel bot record".into())
+            })?,
+        )));
     }
     let version = raw
         .get_i32("platform_entry_version")
@@ -54,29 +62,6 @@ pub(crate) async fn intercept(
     if version != Some(2) {
         return Err(refused());
     }
-    intercept_native(
-        state,
-        bot_id,
-        expected_platform,
-        headers,
-        body,
-        producers,
-        raw,
-    )
-    .await
-}
-
-fn intercept_native<'a>(
-    state: &'a AppState,
-    bot_id: &'a str,
-    expected_platform: &'a str,
-    headers: &'a HeaderMap,
-    body: &'a [u8],
-    producers: Option<Arc<PlatformManagerProducers>>,
-    raw: Document,
-) -> futures::future::BoxFuture<'a, AppResult<NativeWebhook>> {
-    // Allocate native preparation and dispatch only after sticky v2 selection.
-    // The ordinary webhook future retains just the marker lookup and this pointer.
     Box::pin(intercept_native_impl(
         state,
         bot_id,
@@ -85,9 +70,12 @@ fn intercept_native<'a>(
         body,
         producers,
         raw,
+        work,
     ))
+    .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn intercept_native_impl(
     state: &AppState,
     bot_id: &str,
@@ -96,6 +84,7 @@ async fn intercept_native_impl(
     body: &[u8],
     producers: Option<Arc<PlatformManagerProducers>>,
     raw: Document,
+    work: &mut WebhookBatch,
 ) -> AppResult<NativeWebhook> {
     let bot: ChannelBot = bson::from_document(raw.clone()).map_err(|_| refused())?;
     if bot.platform != expected_platform || !bot.is_active || bot.status != "active" {
@@ -182,6 +171,7 @@ async fn intercept_native_impl(
         let mut session = state.db.client().start_session().await?;
         let admission = session
             .start_transaction()
+            .write_concern(mongodb::options::WriteConcern::majority())
             .and_run(
                 (
                     state,
@@ -209,6 +199,24 @@ async fn intercept_native_impl(
                     Box::pin(async move {
                         super::api_key_mutation_service::transaction_result(
                             async {
+                                // Duplicate receipts never resume a handoff. The
+                                // message row outlives the short reply capability.
+                                if state
+                                    .db
+                                    .collection::<Document>(MESSAGES)
+                                    .find_one(
+                                        doc! {"channel_bot_id":&bot.id,"user_id":&bot.user_id,
+                                        "platform":&bot.platform,"direction":"inbound",
+                                        "platform_conversation_id":&message.conversation_id,
+                                        "platform_message_id":&message.platform_message_id},
+                                    )
+                                    .projection(doc! {"_id":1})
+                                    .session(&mut *session)
+                                    .await?
+                                    .is_some()
+                                {
+                                    return Ok(None);
+                                }
                                 let admission = super::platform_entry_receipts::record_in_session(
                                     &state.db,
                                     session,
@@ -225,39 +233,41 @@ async fn intercept_native_impl(
                                 )
                                 .await?;
                                 let id = &admission.receipt().id;
-                                if state
+                                if id.as_str() != relay_message_id.as_str() {
+                                    return Ok(None);
+                                }
+                                let mut metadata = super::channel_relay_service::inbound_metadata(
+                                    &profile.channel_bot_id,
+                                    &profile.id,
+                                    &bot.user_id,
+                                    &bot.platform,
+                                    message,
+                                    "",
+                                    id,
+                                );
+                                // Content/attachments/raw native bodies remain transient. The
+                                // separately encrypted reply handle owns interaction capability.
+                                metadata.attachments.clear();
+                                metadata.thread_id = None;
+                                metadata.agent_api_key_id = None;
+                                metadata.sender_display_name = None;
+                                metadata.callback_status = Some("pending".into());
+                                metadata.callback_failure_reason =
+                                    Some(super::channel_bot_health::HANDOFF_PENDING.into());
+                                let earlier =
+                                    super::channel_admission_service::Predecessors::capture(
+                                        &state.db,
+                                        session,
+                                        &mut metadata,
+                                    )
+                                    .await?;
+                                state
                                     .db
                                     .collection::<ChannelMessage>(MESSAGES)
-                                    .find_one(doc! {"_id":id})
+                                    .insert_one(metadata)
                                     .session(&mut *session)
-                                    .await?
-                                    .is_none()
-                                {
-                                    let mut metadata =
-                                        super::channel_relay_service::inbound_metadata(
-                                            &profile.channel_bot_id,
-                                            &profile.id,
-                                            &bot.user_id,
-                                            &bot.platform,
-                                            message,
-                                            "",
-                                            id,
-                                        );
-                                    // Content/attachments/raw native bodies remain transient. The
-                                    // separately encrypted reply handle owns interaction capability.
-                                    metadata.attachments.clear();
-                                    metadata.thread_id = None;
-                                    metadata.agent_api_key_id = None;
-                                    metadata.sender_display_name = None;
-                                    metadata.callback_status = Some("pending".into());
-                                    state
-                                        .db
-                                        .collection::<ChannelMessage>(MESSAGES)
-                                        .insert_one(metadata)
-                                        .session(&mut *session)
-                                        .await?;
-                                }
-                                Ok(admission)
+                                    .await?;
+                                Ok(Some((admission, earlier)))
                             }
                             .await,
                         )
@@ -266,22 +276,72 @@ async fn intercept_native_impl(
             )
             .await
             .map_err(super::api_key_mutation_service::map_transaction_error)?;
-        match &configuration.transport {
-            EntryTransport::Direct => {
-                super::platform_manager_transport::dispatch_native_admission(
-                    state,
-                    producers.clone(),
-                    admission,
-                )
-                .await?
-            }
-            EntryTransport::NyxagentGateway { .. } => {
-                super::platform_entry_gateway_service::forward_native(state, &profile, &admission)
-                    .await?
-            }
-        }
+        let Some((admission, earlier)) = admission else {
+            continue;
+        };
+        let state = state.clone();
+        let profile = profile.clone();
+        let producers = producers.clone();
+        work.defer(dispatch(state, profile, producers, admission, earlier));
     }
     Ok(NativeWebhook::Consumed(None))
+}
+
+async fn dispatch(
+    state: AppState,
+    profile: PlatformBotConfig,
+    producers: Option<Arc<PlatformManagerProducers>>,
+    admission: super::platform_entry_receipts::NativeAdmission,
+    earlier: super::channel_admission_service::Predecessors,
+) {
+    let id = admission.receipt().id.clone();
+    let ready = tokio::select! {
+        biased;
+        () = state.shutdown.interrupted() => Err(refused()),
+        () = earlier.wait(&state.db, state.config.channel_relay_callback_timeout_secs) => Ok(()),
+    };
+    let send = async {
+        ready?;
+        match &admission.receipt().configuration.transport {
+            EntryTransport::Direct => {
+                super::platform_manager_transport::dispatch_native_admission(
+                    &state, producers, admission,
+                )
+                .await
+            }
+            EntryTransport::NyxagentGateway { .. } => {
+                super::platform_entry_gateway_service::forward_native(&state, &profile, &admission)
+                    .await
+            }
+        }
+    };
+    let outcome = tokio::select! {
+        biased;
+        result = send => result,
+        () = state.shutdown.interrupted() => {
+            super::channel_activity_service::interrupted(&state.db, MESSAGES, &id).await;
+            return;
+        }
+    };
+    let update = if outcome.is_ok() {
+        doc! {"$set":{"callback_status":"delivered"},"$unset":{"callback_failure_reason":""}}
+    } else {
+        doc! {"$set":{"callback_status":"failed","callback_failure_reason":"native_dispatch_failed"}}
+    };
+    let _ = state
+        .db
+        .collection::<Document>(MESSAGES)
+        .update_one(
+            doc! {"_id":&id,"callback_status":{"$in":["pending","dispatching"]}},
+            update,
+        )
+        .await;
+    if let Err(error) = outcome {
+        tracing::warn!(
+            error_code = error.error_code(),
+            "Native webhook dispatch failed"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -304,7 +364,20 @@ mod tests {
 
     #[test]
     fn native_selection_keeps_ordinary_webhook_futures_small() {
-        let interceptor = webhook_future_size(intercept);
+        let interceptor = webhook_future_size(
+            |state, bot, platform, headers, body, producers| async move {
+                intercept(
+                    state,
+                    bot,
+                    platform,
+                    headers,
+                    body,
+                    producers,
+                    &mut WebhookBatch::default(),
+                )
+                .await
+            },
+        );
         assert!(
             interceptor < 16 * 1024,
             "native interceptor future grew to {interceptor} bytes"

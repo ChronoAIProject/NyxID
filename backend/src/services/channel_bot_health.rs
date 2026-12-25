@@ -24,6 +24,88 @@ use crate::errors::{AppError, AppResult};
 use crate::models::channel_bot::{ChannelBot, ChannelInboundOutcome};
 use crate::services::push_service::{ApnsAuth, FcmAuth};
 
+/// Native direct delivery historically left pending rows with no agent key
+/// even on success. Only include those with an explicit handoff marker.
+pub(crate) const HANDOFF_PENDING: &str = "webhook_handoff_unconfirmed";
+
+pub(super) const HANDOFF_INTERRUPTED: &str = "webhook_handoff_interrupted";
+
+fn handoff_cutoff(callback_timeout: u32) -> DateTime<Utc> {
+    Utc::now() - chrono::Duration::seconds((i64::from(callback_timeout) + 60).max(600))
+}
+
+/// Report missing evidence, never infer that a receiver did or did not run.
+/// Authorize the exact bot and owner together even on the admin list.
+pub(crate) async fn unconfirmed_handoffs(
+    db: &mongodb::Database,
+    bots: &[ChannelBot],
+    callback_timeout: u32,
+) -> AppResult<std::collections::HashMap<String, DateTime<Utc>>> {
+    let mut found = std::collections::HashMap::new();
+    if bots.is_empty() {
+        return Ok(found);
+    }
+    let now = Utc::now();
+    let before = handoff_cutoff(callback_timeout);
+    let owners: Vec<_> = bots
+        .iter()
+        .map(|bot| doc! {"channel_bot_id":&bot.id,"user_id":&bot.user_id})
+        .collect();
+    let filter = doc! {
+        "$or": owners, "direction":"inbound",
+        // A receiver can have recorded its decision before the sender lost
+        // the HTTP response or failed to persist its final status.
+        "callback_disposition":null, "nyxbot_admission":null,
+        "callback_status":{"$in":["pending","dispatching"]},
+        "created_at":{"$lte":bson::DateTime::from_chrono(before),"$gt":bson::DateTime::from_chrono(now-chrono::Duration::hours(24))},
+        "$and":[{"$or":[{"agent_api_key_id":{"$type":"string"}},{"callback_failure_reason":{"$in":[HANDOFF_PENDING,HANDOFF_INTERRUPTED]}}]}],
+        "platform":{"$in":["telegram","telegram-new","lark","feishu","slack","whatsapp","discord","x","messenger","instagram"]},
+    };
+    // Only X stores notifications apart from its messages.
+    let notifications = bots
+        .iter()
+        .any(|bot| bot.platform == "x")
+        .then_some(crate::models::channel_activity::NOTIFICATIONS_COLLECTION);
+    for collection in
+        std::iter::once(crate::models::channel_message::COLLECTION_NAME).chain(notifications)
+    {
+        let mut rows = db
+            .collection::<bson::Document>(collection)
+            .aggregate([
+                doc! {"$match":filter.clone()},
+                doc! {"$group":{"_id":"$channel_bot_id","newest":{"$max":"$created_at"}}},
+            ])
+            .await?;
+        while let Some(row) = rows.try_next().await? {
+            if let (Ok(id), Ok(time)) = (row.get_str("_id"), row.get_datetime("newest")) {
+                let at = time.to_chrono();
+                let newest = found.entry(id.to_owned()).or_insert(at);
+                *newest = at.max(*newest);
+            }
+        }
+    }
+    Ok(found)
+}
+
+#[cfg(test)]
+pub(crate) async fn assert_healthy_handoff(
+    db: &mongodb::Database,
+    bot: &ChannelBot,
+    collection: &str,
+) {
+    let aged=db.collection::<bson::Document>(collection).update_many(
+        doc!{"channel_bot_id":&bot.id,"user_id":&bot.user_id,"direction":"inbound"},
+        doc!{"$set":{"created_at":bson::DateTime::from_chrono(Utc::now()-chrono::Duration::minutes(20))}}
+    ).await.unwrap();
+    assert!(aged.matched_count > 0);
+    assert!(
+        unconfirmed_handoffs(db, std::slice::from_ref(bot), 30)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
 /// Stable `diagnostics.failure_reason` and `last_outbound_error.reason` codes.
 pub mod codes {
     /// The account connection was revoked, expired or lacks a scope locally.

@@ -489,6 +489,12 @@ async fn shared_pipeline_sends_one_signed_callback_with_versioned_facts_and_no_p
         .unwrap();
     assert!(!stored.to_string().contains("private content"));
     assert!(!stored.contains_key("raw_platform_data"));
+    crate::services::channel_bot_health::assert_healthy_handoff(
+        &state.db,
+        &fence.bot,
+        crate::models::channel_message::COLLECTION_NAME,
+    )
+    .await;
     state.db.drop().await.unwrap();
 }
 

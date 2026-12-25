@@ -533,7 +533,7 @@ pub(crate) async fn graph_json_read(
     ))
 }
 
-fn is_transient_read_error(error: &AppError) -> bool {
+pub(crate) fn is_transient_read_error(error: &AppError) -> bool {
     matches!(error,
         AppError::ChannelPlatformError(message)
             if message.contains("could not complete")
@@ -1232,9 +1232,6 @@ impl PlatformAdapter for MetaAdapter {
     fn platform_webhook(&self) -> bool {
         true
     }
-    fn webhook_policy(&self, _: &[u8]) -> WebhookPolicy {
-        WebhookPolicy::Immediate(None)
-    }
     fn validate_platform_subscription(
         &self,
         query: &std::collections::HashMap<String, String>,
@@ -1278,18 +1275,26 @@ impl PlatformAdapter for MetaAdapter {
             headers,
             body,
         )?;
-        let value: Value = serde_json::from_slice(body).map_err(|_| signature_error())?;
+        let value: Value = serde_json::from_slice(body)
+            .map_err(|_| AppError::ValidationError("Invalid Meta webhook JSON".into()))?;
         if value["object"].as_str() != Some(self.inbox.object()) {
-            return Err(signature_error());
+            return Err(AppError::ValidationError(
+                "Unexpected Meta webhook object".into(),
+            ));
         }
         let mut targets = std::collections::BTreeSet::new();
-        for entry in value["entry"].as_array().ok_or_else(signature_error)? {
+        for entry in value["entry"]
+            .as_array()
+            .ok_or_else(|| AppError::ValidationError("Invalid Meta webhook entries".into()))?
+        {
             if let Some(id) = entry["id"].as_str().filter(|s| valid_id(s)) {
                 targets.insert(id.to_string());
             }
         }
         if targets.len() > 128 {
-            return Err(signature_error());
+            return Err(AppError::ValidationError(
+                "Too many Meta webhook targets".into(),
+            ));
         }
         Ok(targets.into_iter().collect())
     }
@@ -1323,11 +1328,16 @@ impl PlatformAdapter for MetaAdapter {
         {
             return Err(signature_error());
         }
-        let mut value: Value = serde_json::from_slice(body).map_err(|_| signature_error())?;
+        let mut value: Value = serde_json::from_slice(body)
+            .map_err(|_| AppError::ValidationError("Invalid Meta webhook JSON".into()))?;
         if value["object"].as_str() != Some(self.inbox.object()) {
-            return Err(signature_error());
+            return Err(AppError::ValidationError(
+                "Unexpected Meta webhook object".into(),
+            ));
         }
-        let entries = value["entry"].as_array_mut().ok_or_else(signature_error)?;
+        let entries = value["entry"]
+            .as_array_mut()
+            .ok_or_else(|| AppError::ValidationError("Invalid Meta webhook entries".into()))?;
         entries.retain(|e| e["id"].as_str() == Some(bot.platform_bot_id.as_str()));
         let activate_bot = bot
             .meta_binding
@@ -1591,6 +1601,10 @@ pub(crate) mod tests;
 tokio::task_local! {static TEST_REPLY_NOW: std::sync::Arc<std::sync::atomic::AtomicI64>;}
 #[cfg(test)]
 tokio::task_local! {static TEST_GRAPH_BASE:String;}
+#[cfg(test)]
+pub(crate) fn test_graph_base() -> Option<String> {
+    TEST_GRAPH_BASE.try_with(Clone::clone).ok()
+}
 #[cfg(test)]
 pub(crate) async fn with_test_graph_base<F: std::future::Future>(
     base: String,

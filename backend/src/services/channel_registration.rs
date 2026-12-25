@@ -526,7 +526,7 @@ mod tests {
             resolve_adapter("slack", &cache)
                 .unwrap()
                 .webhook_policy(b"{}"),
-            WebhookPolicy::Immediate(None)
+            WebhookPolicy::Inline
         ));
         assert!(matches!(
             resolve_adapter("slack", &cache)
@@ -541,11 +541,11 @@ mod tests {
         ));
         assert!(matches!(
             discord.webhook_policy(br#"{"type":2}"#),
-            WebhookPolicy::Immediate(Some(_))
+            WebhookPolicy::Deferred(_)
         ));
         assert!(matches!(
             discord.webhook_policy(br#"{"type":4}"#),
-            WebhookPolicy::Immediate(Some(_))
+            WebhookPolicy::Deferred(_)
         ));
     }
 

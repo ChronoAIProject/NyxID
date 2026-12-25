@@ -2052,7 +2052,7 @@ async fn org_restore_channel_bot_health_handlers_report_owner_org_admin_and_rest
     .unwrap()
     .0;
     let owner_query_count = commands.lock().unwrap().len();
-    assert_eq!(owner_query_count, 20, "owner health read budget changed");
+    assert_eq!(owner_query_count, 21, "owner health read budget changed");
     commands.lock().unwrap().clear();
     let (main_owner, main_bot) =
         crate::handlers::channel_bots::resolve_bot_owner_for_read(&state, OWNER, &bot.id)
@@ -2140,7 +2140,7 @@ async fn org_restore_channel_bot_health_handlers_report_owner_org_admin_and_rest
     .unwrap()
     .0;
     let admin_query_count = commands.lock().unwrap().len();
-    assert_eq!(admin_query_count, 19, "admin list read budget changed");
+    assert_eq!(admin_query_count, 20, "admin list read budget changed");
     assert_eq!(
         admin_list
             .iter()
@@ -2358,7 +2358,7 @@ async fn org_restore_channel_bot_health_handlers_report_owner_org_admin_and_rest
     assert_eq!(owner_after.nyxbot_restore_state, None);
     let owner_after_queries = commands.lock().unwrap().len();
     assert_eq!(
-        owner_after_queries, 7,
+        owner_after_queries, 8,
         "restored owner health read budget changed"
     );
     commands.lock().unwrap().clear();

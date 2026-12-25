@@ -15,7 +15,7 @@ use wiremock::{
 use crate::services::channel_bot_health::{list_webhook_rejections, reset_rejection_throttle};
 use crate::services::channel_x_tests::{fixture, insert_bot, webhooks::credentials};
 
-fn sign(body: &[u8]) -> HeaderMap {
+pub(in crate::handlers) fn sign(body: &[u8]) -> HeaderMap {
     let mut mac = Hmac::<Sha256>::new_from_slice(b"api-secret").unwrap();
     mac.update(body);
     HeaderMap::from_iter([(
@@ -26,7 +26,7 @@ fn sign(body: &[u8]) -> HeaderMap {
     )])
 }
 
-fn dm(bot_id: &str, id: &str) -> Vec<u8> {
+pub(in crate::handlers) fn dm(bot_id: &str, id: &str) -> Vec<u8> {
     serde_json::to_vec(&serde_json::json!({
         "data": {"event_type": "dm.received", "tag": format!("nyxid:{bot_id}"), "filter": {"user_id": "10"},
             "payload": {"direct_message_events": [{"id": id, "type": "message_create", "message_create": {
@@ -561,6 +561,12 @@ async fn x_2043_both_official_encrypted_shapes_are_metadata_only_and_notice_is_b
             .iter()
             .all(|n| n.get_str("callback_status") == Ok("not_enabled"))
     );
+    crate::services::channel_bot_health::assert_healthy_handoff(
+        &state.db,
+        &bot,
+        crate::models::channel_activity::NOTIFICATIONS_COLLECTION,
+    )
+    .await;
     let raw = serde_json::to_string(&notifications).unwrap();
     assert!(!raw.contains("ciphertext-must-not-escape"));
     assert!(!raw.contains("private-key-change"));
@@ -802,7 +808,7 @@ async fn x_2043_route_key_and_storage_refusals_never_dispatch_content() {
     let body = dm(&bot.id, "960");
     handle_webhook_inner(&state, &bot.id, "x", &sign(&body), &body)
         .await
-        .unwrap();
+        .unwrap_err();
     assert_x_outcome(&state, &bot.id, "x_route_unavailable").await;
     // A structurally valid route with the wrong platform must not sign a callback.
     state
@@ -830,7 +836,7 @@ async fn x_2043_route_key_and_storage_refusals_never_dispatch_content() {
     let body = dm(&bot.id, "962");
     handle_webhook_inner(&state, &bot.id, "x", &sign(&body), &body)
         .await
-        .unwrap();
+        .unwrap_err();
     assert_x_outcome(&state, &bot.id, "x_storage_unavailable").await;
     assert!(
         state

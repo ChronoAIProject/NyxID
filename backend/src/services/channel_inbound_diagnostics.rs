@@ -142,6 +142,11 @@ pub(crate) async fn checked<T, E>(
     result
 }
 
+pub(crate) async fn invalid_payload(db: &mongodb::Database, bot: &ChannelBot) {
+    record(db, bot, Outcome::InvalidPayload).await;
+    tracing::warn!(platform = %bot.platform, bot_id = %bot.id, stage = "payload", "channel webhook payload rejected");
+}
+
 pub(crate) async fn whatsapp_outcome(
     db: &mongodb::Database,
     bot_id: &str,
@@ -149,6 +154,7 @@ pub(crate) async fn whatsapp_outcome(
     outcome: Outcome,
 ) {
     let code = match outcome {
+        Outcome::InvalidPayload => "whatsapp_payload_invalid",
         Outcome::NoRoute => "whatsapp_no_route",
         Outcome::RouteUnavailable | Outcome::CallbackKeyUnavailable => "whatsapp_route_unavailable",
         Outcome::AuthorityChanged => "whatsapp_authority_changed",

@@ -344,6 +344,12 @@ async fn polling_sweeps_share_one_lease_and_deduplicate_overlapping_batches() {
         .unwrap();
     assert!(!format!("{message:?}").contains("private body"));
     assert_eq!(message.get_str("callback_status").unwrap(), "delivered");
+    super::channel_bot_health::assert_healthy_handoff(
+        &state.db,
+        &bot,
+        crate::models::channel_message::COLLECTION_NAME,
+    )
+    .await;
 }
 
 #[tokio::test]

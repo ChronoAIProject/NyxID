@@ -3160,7 +3160,7 @@ async fn signed_feishu_direct_pdf_webhook_delivers_pages_and_replies() {
             .await
             .unwrap()
             .status(),
-        StatusCode::OK
+        StatusCode::UNAUTHORIZED
     );
     assert_eq!(
         state

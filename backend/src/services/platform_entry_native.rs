@@ -176,8 +176,23 @@ pub(crate) async fn prepare(
         return Err(refused());
     }
     let secrets = signing_snapshot.secrets(keys, adapter).await?;
-    let mut prepared =
-        prepare_with_secrets(adapter, bot, Some(&secrets), headers, body, configuration).await?;
+    let mut prepared = match prepare_with_secrets(
+        adapter,
+        bot,
+        Some(&secrets),
+        headers,
+        body,
+        configuration,
+    )
+    .await
+    {
+        Ok(prepared) => prepared,
+        Err(error @ crate::errors::AppError::ValidationError(_)) => {
+            super::channel_inbound_diagnostics::invalid_payload(db, bot).await;
+            return Err(error);
+        }
+        Err(error) => return Err(error),
+    };
     // Authentication precedes any OAuth side effect. Then use the ordinary
     // refresh producer before taking the live admission snapshot; expired but
     // refreshable connections retain their entry identity and epoch.
@@ -221,7 +236,9 @@ async fn prepare_with_secrets(
     }
     // The adapter may filter or decrypt the envelope. Classification sees only
     // that authenticated result and the messages parsed from the same result.
-    let mut messages = adapter.parse_inbound(&prepared.body).await?;
+    let mut messages = adapter.parse_inbound(&prepared.body).await.map_err(|_| {
+        crate::errors::AppError::ValidationError("Invalid native webhook payload".into())
+    })?;
     let mut authenticated_envelope: Value =
         serde_json::from_slice(&prepared.body).map_err(|_| refused())?;
     let facts: Vec<Option<VerifiedNativeEvent>> = messages
