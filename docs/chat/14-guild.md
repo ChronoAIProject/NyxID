@@ -636,7 +636,15 @@ the connection, stop and the current consent generation again on Save.
 A new member ID requires a fresh, versioned decision for the same person,
 agent, runtime and workspace, with no publication in flight. Never rebind
 a withdrawn choice. The normal worker can still reconcile an unchanged
-binding. Viewers cannot publish. A disabled agent stays disabled until
+binding while the workspace keeps the registration. When the workspace
+archives a confirmed registration, for example because it removed the
+person, that choice has ended. Block the share and store its generation in
+`ended_generation`. Neither a restart nor a new membership publishes it
+again, even with the same member and agent IDs. The owner's next saved
+choice has a new generation and can publish. Before the first write of a
+registration that is not live yet, clear the last observed generation, so
+the worker never takes its own unconfirmed archive for the workspace's.
+Viewers cannot publish. A disabled agent stays disabled until
 the workspace enables it. After a missed departure, withdrawal can still
 archive the exact runtime and external agent without publishing under
 the replacement membership.
@@ -777,7 +785,10 @@ person and agent lookups. A digest of the disclosed fields detects missed
 renames, skill and model changes without storing another copy of the names.
 Replay choices on startup and refresh after renames,
 connection, membership, workspace or enabled-switch changes. Directory
-events require a fresh check regardless of delivery order. Never poll the workspace
+events require a fresh check regardless of delivery order. NyxID's
+connection cannot read the whole workspace, so a removal arrives only as
+the archive of the person's own agent (`agent.updated`, field `state`).
+Check that agent's live share again, and only that one. Never poll the workspace
 for work, messages or status.
 
 Register with `putAgent` under the chosen workspace and configured runtime.

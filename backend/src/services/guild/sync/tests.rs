@@ -244,6 +244,11 @@ async fn respond(State(stub): State<Arc<Stub>>, req: Request) -> Json<Value> {
             )
             .unwrap();
             stub.puts.lock().unwrap().push(body.clone());
+            if body["owner"]["id"] == stub.owner {
+                stub.worker
+                    .archived_agent
+                    .store(body["state"] == "archived", Ordering::SeqCst);
+            }
             if stub.hold.swap(false, Ordering::SeqCst) {
                 stub.started.notify_one();
                 stub.resume.notified().await;

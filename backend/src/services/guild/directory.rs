@@ -4,7 +4,7 @@ use guild_client::{
     Client, Credential,
     contract::{
         common::{PageQuery, ResourceRef},
-        ids::{MemberId, RuntimeId, WorkspaceId},
+        ids::{AgentId, MemberId, RuntimeId, WorkspaceId},
         org::Lifecycle,
         runtime::{
             AgentAccess, AgentOwner, AgentState, Delivery, DeliveryState, NewAgentOwner, PutAgent,
@@ -279,6 +279,37 @@ impl Directory {
             return Err(Unavailable);
         }
         Ok(info.stopped.is_some())
+    }
+
+    /// Whether the workspace archived a registration that it had confirmed
+    /// for the current choice. A refused read proves nothing.
+    pub async fn ended(
+        &self,
+        row: &Share,
+        workspace: &WorkspaceId,
+    ) -> Result<bool, DirectoryError> {
+        let Some(id) = row
+            .remote_id
+            .clone()
+            .filter(|_| row.may_be_live && row.observed_generation == Some(row.generation))
+        else {
+            return Ok(false);
+        };
+        let id = AgentId::try_from(id).map_err(|_| Unavailable)?;
+        match self
+            .client
+            .get_agent(workspace, &id, &Default::default())
+            .await
+        {
+            Ok(agent) => Ok(agent.id == id
+                && agent.runtime_id == self.runtime
+                && agent.external_id == row.agent_id
+                && agent.state == AgentState::Archived),
+            Err(e) => match self.rejected(&e) {
+                DirectoryError::Refused => Ok(false),
+                retry => Err(retry),
+            },
+        }
     }
 
     pub async fn archive(&self, row: &Share, binding: &Binding) -> Result<(), DirectoryError> {

@@ -487,3 +487,51 @@ async fn unclaimed_and_unrouted_notices_require_the_exact_item_and_never_offer_w
     }
     db.drop().await.unwrap();
 }
+
+#[tokio::test]
+async fn a_signed_archive_notice_checks_only_the_archived_live_agent() {
+    let (db, app) = setup().await;
+    let runtime = guild::configured().runtime_id;
+    let notice = |n: usize, agent: &str, state: &str, field: &str| {
+        let mut e = event(n);
+        let subject = format!("agt_{:026}", 1);
+        e["type"] = json!("agent.updated");
+        e["dataschema"] = json!(format!("{SCHEMA_BASE}/agent.updated.json"));
+        e["subject"] = json!(subject);
+        e["data"] = json!({"id":subject,"revision":n,"fields":[field],"runtime_id":runtime,
+            "external_id":agent,"state":state});
+        e
+    };
+    let rows = db.collection::<Document>(crate::models::guild_share::COLLECTION_NAME);
+    let workspace = format!("wsp_{:026}", 1);
+    for (agent, live) in [("one", true), ("two", true), ("three", false)] {
+        rows.insert_one(
+            doc! {"agent_id":agent,"workspace_id":&workspace,"runtime_id":&runtime,
+            "desired":true,"may_be_live":live,"status":"active","sync_revision":1_i64},
+        )
+        .await
+        .unwrap();
+    }
+    let quiet = [
+        notice(1, "one", "active", "state"),
+        notice(2, "one", "archived", "name"),
+        notice(3, "three", "archived", "state"),
+    ];
+    check(&app, batch(&quiet), StatusCode::ACCEPTED).await;
+    let pending = || rows.count_documents(doc! {"status":"pending"});
+    assert_eq!(pending().await.unwrap(), 0);
+    let ended = notice(4, "one", "archived", "state");
+    for delivery in [2, 3] {
+        let bytes = serde_json::to_vec(std::slice::from_ref(&ended)).unwrap();
+        check(&app, signed(bytes, delivery, 0, 0), StatusCode::ACCEPTED).await;
+    }
+    assert_eq!(pending().await.unwrap(), 1);
+    let row = rows
+        .find_one(doc! {"agent_id":"one"})
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.get_str("status"), Ok("pending"));
+    assert_eq!(row.get_i64("sync_revision"), Ok(2));
+    db.drop().await.unwrap();
+}
