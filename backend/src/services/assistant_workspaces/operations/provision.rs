@@ -236,13 +236,20 @@ async fn connected(
         .find(|v| v["runtime_id"] == runtime.as_str() && v["external_id"] == external.to_string());
     let personal = personal_key(&w.state.db, &w.head.user_id, key_id).await?;
     require(personal.name == w.payload["resolved"]["agents"][i]["name"])?;
+    let access = w.plan.agents[i].access.unwrap_or_default();
+    if access != crate::models::guild_share::Assignment::Owner {
+        require(
+            access == crate::models::guild_share::Assignment::Workspace
+                && crate::services::guild::registration::assignment_ready(&w.state.db).await?,
+        )?;
+    }
     let check = |v: &Value| -> Result<AgentId> {
         require(
             v["owner"] == json!(AgentOwner::Member(member.clone()))
                 && v["runtime_id"] == runtime.as_str()
                 && v["external_id"] == external.to_string()
                 && v["state"] == "active"
-                && v["access"] == "owner"
+                && v["access"] == json!(access)
                 && v["enabled"] == true
                 && v["name"] == personal.name,
         )?;
@@ -267,7 +274,7 @@ async fn connected(
                 description: w.plan.agents[i].job.clone(),
                 model: None,
                 owner: NewAgentOwner::Person(w.head.user_id.clone()),
-                access: Some(AgentAccess::Owner),
+                access: Some(crate::services::guild::assignment::remote(access)),
                 state: Some(AgentState::Active),
                 max_concurrent_runs: Some(1),
                 capabilities: vec![],
@@ -375,7 +382,7 @@ fn limits(w: &Work<'_>, place: &Value) -> Result<()> {
 }
 
 // Never treat an old receipt as authority to route work to a changed
-// agent. Check remote identity, membership and owner-only access too.
+// agent. Check remote identity, membership and the reviewed assignment choice too.
 async fn workers(
     w: &Work<'_>,
     ws: &WorkspaceId,
@@ -393,7 +400,7 @@ async fn workers(
         require(
             row["state"] == "active"
                 && row["enabled"] == true
-                && row["access"] == "owner"
+                && row["access"] == json!(w.plan.agents[i].access.unwrap_or_default())
                 && row["owner"] == json!(AgentOwner::Member(member.clone())),
         )?;
         if let Some(local) = result(w.run, "agent", index) {

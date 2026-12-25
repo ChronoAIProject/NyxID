@@ -30,7 +30,7 @@ use crate::{
 
 use super::{
     card::{self, Card},
-    directory::{Directory, Unavailable},
+    directory::{Directory, DirectoryError, Unavailable},
     limits, registration,
 };
 
@@ -123,7 +123,7 @@ async fn local_card(db: &Database, row: &Share) -> AppResult<Option<Card>> {
     card::load(db, row, agent.name).await
 }
 
-async fn reconcile(state: &AppState, row: &Share) -> Result<Outcome, Unavailable> {
+async fn reconcile(state: &AppState, row: &Share) -> Result<Outcome, DirectoryError> {
     let db = transaction_service::durable_database(&state.db);
     let card = local_card(&db, row).await.map_err(|_| Unavailable)?;
     let mut inactive = Outcome {
@@ -216,7 +216,11 @@ async fn reconcile(state: &AppState, row: &Share) -> Result<Outcome, Unavailable
     })
 }
 
-async fn settle(db: &Database, row: &Share, result: Result<Outcome, Unavailable>) -> AppResult<()> {
+async fn settle(
+    db: &Database,
+    row: &Share,
+    result: Result<Outcome, DirectoryError>,
+) -> AppResult<()> {
     let mut set = doc! {"lease_id":null, "lease_until":null, "due_at":null};
     match result {
         Ok(outcome) => {

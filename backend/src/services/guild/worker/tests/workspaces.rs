@@ -130,6 +130,34 @@ async fn same_agent_and_remote_ids_route_answers_and_authority_to_the_offering_w
 }
 
 #[tokio::test]
+async fn narrowing_assignment_stops_the_live_turn_and_closes_outstanding_cards() {
+    registration::TEST_READY.scope((),Box::pin(async {
+        let (state,owner,remote,server)=guild::sync::tests::fixture().await;
+        let db=&state.db;
+        let auth=test_auth_user(&owner);
+        let agent=remote.agent.lock().unwrap().clone();
+        let choice=|generation,access:&str|serde_json::from_value(json!({"workspace_id":id("wsp"),"generation":generation,"access":access})).unwrap();
+        registration::update(&state,&auth,&agent,Some(choice(1,"workspace"))).await.unwrap();
+        assert!(guild::publish_one(&state).await.unwrap());
+        remote.shared.store(true,SeqCst);
+        let (held,session)=ready(&state).await;
+        let (row,thread)=start(&state,&Driver::default(),&held,&session).await;
+        check_turn(db,&thread).await.unwrap();
+        db.collection::<Document>(COLLECTION_NAME).insert_one(doc!{"_id":"waiting","user_id":&owner,
+                "agent_id":&agent,"workspace_id":&row.workspace_id,"item":"waiting","offer":2,"remote_id":&row.remote_id,
+                "phase":"waiting","reason":authorization::WAIT,"generation":row.generation}).await.unwrap();
+        assert!(registration::update(&state,&auth,&agent,Some(choice(1,"owner"))).await.is_err());
+        check_turn(db,&thread).await.unwrap();
+        registration::update(&state,&auth,&agent,Some(choice(2,"owner"))).await.unwrap();
+        assert!(check_turn(db,&thread).await.is_err());
+        assert_eq!(jobs(db).count_documents(doc!{"_id":"waiting","revoked":true}).await.unwrap(),1);
+        assert!(guild::publish_one(&state).await.unwrap());
+        server.abort();
+        db.drop().await.unwrap();
+    })).await;
+}
+
+#[tokio::test]
 async fn withdrawing_a_live_share_stops_only_its_execution_and_waiting_cards() {
     let work = async {
         let (state, owner, _, server) = guild::sync::tests::fixture().await;

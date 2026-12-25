@@ -224,20 +224,43 @@ pub(in crate::services::guild) async fn release(
     row: &Link,
     next: Option<Duration>,
 ) -> AppResult<()> {
-    let delay = next.map(|d| doc! {"$add":["$$NOW",d.as_millis().min(86_400_000) as i64]});
+    // A push racing a create is already durable. It cannot shorten Retry-After.
+    let window = limits::REPLAY_DAYS as u128 * 86_400_000;
+    let delay = next.map(|d| doc! {"$add":["$$NOW",d.as_millis().min(window) as i64]});
     links(db)
         .update_one(
             owned(row),
             vec![doc! {"$set":{"lease_until":null,
-            "due_at":{"$cond":[{"$gt":["$signals",0]},"$$NOW",delay]}}}],
+            "due_at":{"$cond":[{"$and":[{"$ne":["$phase","creating"]},{"$gt":["$signals",0]}]},"$$NOW",delay]}}}],
         )
         .await?;
     Ok(())
 }
 
+pub(super) async fn refuse(db: &Database, row: &Link, reason: &str, inline: bool) -> AppResult<()> {
+    if inline || row.parent.is_some() {
+        // The tool returns the refusal directly. A held parent also sees it in synthesis.
+        return close(db, row, reason).await;
+    }
+    let message = create::refusal(Some(reason)).ok_or_else(invalid)?;
+    transaction_service::run_db_only(
+        db,
+        &(db, row, reason, message),
+        |tx, (db, row, reason, message)| {
+            Box::pin(async move {
+                if end(db, tx, row, owned(row), reason).await? {
+                    delivery::append_notice(db, tx, row, message, false).await?;
+                }
+                Ok(())
+            })
+        },
+    )
+    .await
+}
+
 pub(super) async fn close(db: &Database, row: &Link, reason: &str) -> AppResult<()> {
     transaction_service::run_db_only(db, &(db, row, reason), |tx, (db, row, reason)| {
-        Box::pin(end(db, tx, row, owned(row), reason))
+        Box::pin(async move { end(db, tx, row, owned(row), reason).await.map(|_| ()) })
     })
     .await
 }
@@ -257,6 +280,7 @@ pub(super) async fn end_in_session(
         reason,
     )
     .await
+    .map(|_| ())
 }
 
 async fn end(
@@ -265,7 +289,7 @@ async fn end(
     row: &Link,
     filter: Document,
     reason: &str,
-) -> AppResult<()> {
+) -> AppResult<bool> {
     let result = links(db)
         .update_one(
             filter,
@@ -284,5 +308,5 @@ async fn end(
             .session(tx)
             .await?;
     }
-    Ok(())
+    Ok(result.matched_count == 1)
 }

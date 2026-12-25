@@ -701,7 +701,7 @@ function sharing(initial = unshared, nyxbot = false) {
       ? [{ ...agent, name: nyxbot ? "NyxBot" : "Writer" }] : [] });
     if (nyxbot && endpoint.endsWith("/agents?include_destroyed=false")) {
       const result = await (await request(args))!.json();
-      Object.assign(result.agents[0], { name: "NyxBot", kind: "nyxbot" });
+      Object.assign(result.agents[0], { name: "NyxBot", kind: "nyxbot", access_mode_override: "nyxmode" });
       return Response.json(result);
     }
     return request(args);
@@ -861,11 +861,11 @@ it("shares NyxBot with one keyboard action and waits for workspace confirmation 
   const { user, dialog } = await pickAgent(true);
   const share = await screen.findByRole("button", { name: "Share" });
   expect(dialog).toHaveAccessibleName("Share NyxBot with Release team");
-  expect(dialog).toHaveTextContent(/Only you and your agents/);
+  expect(dialog).toHaveTextContent(/You and your agents can give it work/);
   expect(dialog).toHaveTextContent(/You pay/);
   expect(dialog).toHaveTextContent(/work history/);
   expect(dialog).toHaveTextContent(/Personal NyxID agent/);
-  expect(dialog).toHaveTextContent(/uses its usual permission mode and pauses for your action cards/);
+  expect(dialog).toHaveTextContent(/Permission mode: Auto. It asks before sensitive or destructive actions./);
   expect(dialog).not.toHaveTextContent(/Guild|Review changes|Save changes/i);
   expect(screen.queryByRole("switch")).toBeNull();
   expect(screen.queryByRole("combobox")).toBeNull();

@@ -84,7 +84,7 @@ pub(super) async fn send(access: &Access, row: &Job, reply: Reply) -> AppResult<
         }
         Err(error) => error,
     };
-    access.directory.rejected(&error);
+    let retry = access.directory.retry_after(&error);
     if super::super::directory::stopped_conflict(&error) {
         return Ok(Outcome::Stopped);
     }
@@ -107,6 +107,6 @@ pub(super) async fn send(access: &Access, row: &Job, reply: Reply) -> AppResult<
         return Ok(Outcome::Refused);
     }
     Ok(Outcome::Retry(
-        error.repeat().unwrap_or_default().max(limits::RETURN_RETRY),
+        retry.unwrap_or_default().max(limits::RETURN_RETRY),
     ))
 }

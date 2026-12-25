@@ -157,7 +157,7 @@ fn respond(
             assert!(p.contains(rt));
             let v = json!({"id":format!("agt_{:026}",r.agents.len()+1),"revision":1,"runtime_id":rt,"external_id":p.rsplit('/').next().unwrap(),
                     "name":body["name"],"description":body["description"],"owner":{"type":"member","id":MEMBER},
-                    "access":"owner","state":"active","enabled":true,"max_concurrent_runs":1,"active_runs":0,
+                    "access":body["access"],"state":"active","enabled":true,"max_concurrent_runs":1,"active_runs":0,
                     "key_ids":[],"capabilities":[],"skills":[],"created_at":NOW,"updated_at":NOW});
             r.agents.push(v.clone());
             v

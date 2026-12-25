@@ -10,7 +10,7 @@ import type { User } from "@/types/api";
 import { nyxBotQueryKeys } from "./use-nyxbot-agents";
 
 export type Scope = { owner: string; conversation: string; revision: number };
-export type Change = { plan: Plan; daily_starts?: number } | { agent_ref: string } | { confirm_coordinator: true; start_goal?: boolean } | { resume: true } | { stop: true };
+export type Change = { plan: Plan; daily_starts?: number } | { agent_ref: string; access?: import("@/schemas/workspace-setup").Assignment } | { confirm_coordinator: true; start_goal?: boolean } | { resume: true } | { stop: true };
 
 export class PlanIssue extends Error {
   readonly path: string;

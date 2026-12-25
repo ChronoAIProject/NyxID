@@ -24,7 +24,7 @@ use guild_client::{
         ask::{Answer, Ask, AskBody, AskState},
         common::{Assignee, PageQuery, Party, Usage},
         ids::{AgentId, AskId, WorkspaceId},
-        runtime::{AgentAccess, AgentOwner, AgentState},
+        runtime::{AgentOwner, AgentState},
     },
 };
 use mongodb::{
@@ -147,7 +147,7 @@ impl Access {
             && agent.enabled
             && agent.state == AgentState::Active
             && agent.owner == AgentOwner::Member(binding.member)
-            && agent.access == AgentAccess::Owner
+            && agent.access == super::assignment::remote(share.access)
             && agent.external_id == row.agent_id
             && agent.runtime_id.as_str() == row.runtime_id
             && agent.max_concurrent_runs == limits::ACTIVE_PER_AGENT)

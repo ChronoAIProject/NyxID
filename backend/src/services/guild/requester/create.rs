@@ -1,5 +1,6 @@
 //! Server-only entry point. Tool classification and interactive approval
 //! happen upstream. No model-supplied creator, run, route or retry identity.
+use super::super::assignment::Refusal;
 use super::*;
 use crate::crypto::aes::RecordContext;
 use crate::models::assistant_settings::AccessMode;
@@ -66,9 +67,10 @@ pub(super) fn body(request: &Request) -> AppResult<CreateWorkItem> {
     })
 }
 
-async fn ancestry(access: &Access, row: &Link, run: &Run) -> AppResult<u32> {
+async fn ancestry(access: &Access, row: &Link, run: &Run) -> AppResult<(u32, String)> {
     let mut id = run.item.clone();
     let mut depth = None;
+    let mut original = row.originator.clone();
     for steps in 0..limits::MAX_DEPTH {
         let w = access
             .client
@@ -78,7 +80,7 @@ async fn ancestry(access: &Access, row: &Link, run: &Run) -> AppResult<u32> {
         if w.id.as_str() != id
             || w.workspace_id != access.workspace
             || w.root_id.as_str() != run.root
-            || w.originator.as_str() != row.member_id
+            || w.originator.as_str() != original.get_or_insert_with(|| w.originator.to_string())
             || w.depth.checked_add(steps) != Some(*depth.get_or_insert(w.depth))
             || w.limits
                 .max_depth
@@ -93,7 +95,7 @@ async fn ancestry(access: &Access, row: &Link, run: &Run) -> AppResult<u32> {
             return Err(invalid());
         }
         match w.parent_id {
-            None if id == run.root && w.depth == 0 => return Ok(steps),
+            None if id == run.root && w.depth == 0 => return Ok((steps, w.originator.to_string())),
             Some(p) => id = p.to_string(),
             _ => return Err(invalid()),
         }
@@ -160,7 +162,6 @@ pub(super) async fn reserve_for(
         link.epoch = 1;
     }
     let access = Access::load(state, &link).await?;
-    let local = access.target(&link).await?;
     if let Some(m) = &turn.guild {
         if request.coordination
             || m.round >= limits::SYNTHESIS_ROUNDS
@@ -187,7 +188,10 @@ pub(super) async fn reserve_for(
         {
             return Err(AppError::ApprovalUnsupported);
         }
-        let depth = ancestry(&access, &link, &run).await?;
+        let (depth, originator) = ancestry(&access, &link, &run).await?;
+        link.originator = Some(originator);
+        let target = Box::pin(access.target(&link)).await?.agent;
+        let local = target.runtime_id.as_str() == link.runtime_id && target.owner == access.giver;
         if local && depth + 1 >= limits::ACTIVE_PER_OWNER {
             return Err(invalid());
         }
@@ -207,6 +211,7 @@ pub(super) async fn reserve_for(
         });
         link.root = Some(run.root);
     } else {
+        Box::pin(access.target(&link)).await?;
         if access.info.coordinator.as_ref().unwrap_or(&access.creator) != &request.target
             || thread.guild_continuation.is_some()
             || turn.events.iter().any(|e| e.guild_input.is_some())
@@ -363,11 +368,48 @@ async fn save(
     Ok(row.id.clone())
 }
 
+pub(super) fn refusal(reason: Option<&str>) -> Option<&'static str> {
+    Some(match reason? {
+        "target_stopped" => Refusal::Stopped.message(),
+        "giver_refused" => Refusal::Giver.message(),
+        "requester_refused" => Refusal::Requester.message(),
+        "target_unavailable" => Refusal::Unavailable.message(),
+        "create_refused" => "The workspace refused this assignment.",
+        _ => return None,
+    })
+}
+
+pub(super) fn retry(row: &Link, after: Duration) -> Duration {
+    let shift = row.epoch.saturating_sub(1).clamp(0, 8) as u32;
+    after.saturating_add(limits::RETURN_RETRY * (1 << shift))
+}
+
+pub(super) struct Created {
+    pub item: WorkItem,
+    pub connected: bool,
+}
+
 pub(super) async fn send(
     state: &AppState,
     db: &Database,
     row: &Link,
-) -> AppResult<(Option<Duration>, Option<WorkItem>)> {
+    inline: bool,
+) -> AppResult<(Option<Duration>, Option<Created>)> {
+    match Box::pin(attempt(state, db, row, inline)).await {
+        Ok((Some(after), _)) => Ok((Some(retry(row, after)), None)),
+        Err(AppError::RateLimitedWithRetry { retry_after }) => {
+            Ok((Some(retry(row, Duration::from_secs(retry_after))), None))
+        }
+        other => other,
+    }
+}
+
+async fn attempt(
+    state: &AppState,
+    db: &Database,
+    row: &Link,
+    inline: bool,
+) -> AppResult<(Option<Duration>, Option<Created>)> {
     if Utc::now() - row.created_at.to_chrono()
         >= chrono::TimeDelta::days(limits::REPLAY_DAYS) - chrono::TimeDelta::minutes(1)
     {
@@ -377,7 +419,20 @@ pub(super) async fn send(
     let thread = access::thread(db, row).await?;
     access::local(db, row, &thread).await?;
     let access = Access::load(state, row).await?;
-    access.target(row).await?;
+    let connected = match Box::pin(access.target(row)).await {
+        Ok(t) => t.connected,
+        Err(access::TargetError::Retry(after)) => return Ok((Some(after), None)),
+        Err(access::TargetError::Refused(r)) => {
+            let reason = match r {
+                Refusal::Stopped => "target_stopped",
+                Refusal::Giver => "giver_refused",
+                Refusal::Requester => "requester_refused",
+                Refusal::Unavailable => "target_unavailable",
+            };
+            store::refuse(db, row, reason, inline).await?;
+            return Ok((None, None));
+        }
+    };
     let generation = row.generation.to_string();
     let path = super::super::record::path("create", &generation);
     let context = RecordContext::new(guild_link::COLLECTION_NAME, &row.id, &row.user_id, &path)?;
@@ -428,17 +483,17 @@ pub(super) async fn send(
     {
         Ok(w) => w,
         Err(e) => {
-            access.directory.rejected(&e);
+            let retry = access.directory.retry_after(&e);
             if let Some(run) = parent
                 && e.ends_run()
             {
                 worker::lost(db, &run).await?;
                 return Ok((None, None));
             }
-            if let Some(wait) = worker::delay(&e) {
+            if let Some(wait) = retry {
                 return Ok((Some(wait), None));
             }
-            store::close(db, row, "create_refused").await?;
+            store::refuse(db, row, "create_refused", inline).await?;
             return Ok((None, None));
         }
     };
@@ -454,5 +509,8 @@ pub(super) async fn send(
             "$pull":{"pending":{"item":{"$ne":w.id.as_str()}}}},
         )
         .await?;
-    Ok((None, (result.matched_count == 1).then_some(w)))
+    Ok((
+        None,
+        (result.matched_count == 1).then_some(Created { item: w, connected }),
+    ))
 }

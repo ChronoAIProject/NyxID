@@ -1,8 +1,12 @@
+use super::super::assignment::{self, Eligibility, Refusal};
 use super::*;
 use crate::models::{
     assistant_agent::AgentKind, assistant_agent_credential, assistant_message, nyxbot_channel,
 };
-use guild_client::contract::runtime::{AgentAccess, AgentOwner, AgentState};
+use guild_client::contract::{
+    ids::MemberId,
+    runtime::{Agent, AgentOwner, AgentState},
+};
 
 pub(crate) fn report_only(row: &AssistantConversation) -> bool {
     row.active_turn.as_ref().is_some_and(|turn| {
@@ -195,49 +199,65 @@ pub(super) async fn parent(db: &Database, row: &Link) -> AppResult<Run> {
     Ok(run)
 }
 
+pub(super) struct Target {
+    pub agent: Agent,
+    pub connected: bool,
+}
+
+pub(super) enum TargetError {
+    Refused(Refusal),
+    Retry(Duration),
+}
+
+impl From<TargetError> for AppError {
+    fn from(e: TargetError) -> Self {
+        match e {
+            TargetError::Refused(r) => AppError::ValidationError(r.message().into()),
+            TargetError::Retry(_) => deferred(),
+        }
+    }
+}
+
+fn directory_error(e: super::super::directory::DirectoryError) -> AppError {
+    use super::super::directory::DirectoryError;
+    match e {
+        DirectoryError::Retry(after) if !after.is_zero() => AppError::RateLimitedWithRetry {
+            retry_after: after.as_secs(),
+        },
+        // A failed directory read says nothing about the owner's membership.
+        // Only an authoritative binding result can establish disconnection.
+        _ => deferred(),
+    }
+}
+
 pub(super) struct Access {
     pub directory: Directory,
     pub client: Client,
     pub workspace: WorkspaceId,
     pub creator: AgentId,
+    pub giver: AgentOwner,
+    pub shared_targets: bool,
     pub info: guild_client::contract::org::Workspace,
 }
 impl Access {
     pub async fn load(state: &AppState, row: &Link) -> AppResult<Self> {
-        Self::connect(
-            state,
-            &row.user_id,
-            &row.agent_id,
-            &row.runtime_id,
-            &row.workspace_id,
-            &row.remote_id,
-            &row.member_id,
-        )
-        .await
+        let share = state
+            .db
+            .collection::<Share>(guild_share::COLLECTION_NAME)
+            .find_one(share_filter(row))
+            .await?
+            .ok_or_else(invalid)?;
+        Self::for_share(state, &share).await
     }
 
     pub async fn for_share(state: &AppState, share: &Share) -> AppResult<Self> {
-        Self::connect(
-            state,
-            &share.user_id,
-            &share.agent_id,
-            &share.runtime_id,
-            &share.workspace_id,
-            share.remote_id.as_deref().ok_or_else(invalid)?,
-            &share.member_id,
-        )
-        .await
-    }
-
-    async fn connect(
-        state: &AppState,
-        owner: &str,
-        agent: &str,
-        runtime: &str,
-        workspace: &str,
-        remote: &str,
-        member: &str,
-    ) -> AppResult<Self> {
+        let owner = &share.user_id;
+        let member = share.member_id.as_str();
+        let agent = share.agent_id.as_str();
+        let remote = share.remote_id.as_deref().ok_or_else(invalid)?;
+        let runtime = share.runtime_id.as_str();
+        let workspace = share.workspace_id.as_str();
+        let shared_targets = registration::assignment_ready(&state.db).await?;
         if state
             .guild
             .as_ref()
@@ -245,14 +265,14 @@ impl Access {
         {
             return Err(invalid());
         }
-        let directory = Directory::connect(state).await.map_err(|_| deferred())?;
+        let directory = Directory::connect(state).await.map_err(directory_error)?;
         let workspace = WorkspaceId::try_from(workspace.to_owned()).map_err(|_| invalid())?;
         let creator = AgentId::try_from(remote.to_owned()).map_err(|_| invalid())?;
         let client = directory.client.as_agent(&creator);
         let b = directory
             .binding(workspace.clone(), owner)
             .await
-            .map_err(|_| deferred())?
+            .map_err(directory_error)?
             .filter(|b| b.publish && b.member.as_str() == member)
             .ok_or_else(invalid)?;
         let access = Self {
@@ -261,6 +281,8 @@ impl Access {
             creator,
             client,
             info: b.info,
+            giver: AgentOwner::Member(b.member.clone()),
+            shared_targets,
         };
         let a = access
             .directory
@@ -274,7 +296,7 @@ impl Access {
             || !a.enabled
             || a.state != AgentState::Active
             || a.owner != AgentOwner::Member(b.member)
-            || a.access != AgentAccess::Owner
+            || a.access != assignment::remote(share.access)
         {
             return Err(invalid());
         }
@@ -282,36 +304,116 @@ impl Access {
     }
 
     pub fn error(&self, e: guild_client::Error) -> AppError {
-        self.directory.rejected(&e);
+        let error = self.directory.rejected(&e);
         if worker::denied(&e) {
             invalid()
         } else {
-            deferred()
+            directory_error(error)
         }
     }
-    pub async fn target(&self, row: &Link) -> AppResult<bool> {
-        let target = AgentId::try_from(row.target.clone()).map_err(|_| invalid())?;
-        let a = self
-            .directory
-            .client
-            .get_agent(&self.workspace, &target)
-            .await
-            .map_err(|e| self.error(e))?;
-        if a.id != target
-            || !a.enabled
-            || a.state != AgentState::Active
-            || !matches!(&a.owner,AgentOwner::Member(m) if m.as_str()==row.member_id)
-        {
-            return Err(invalid());
+    pub async fn eligibility(&self) -> AppResult<Eligibility> {
+        Eligibility::load(
+            &self.client,
+            &self.directory.client,
+            &self.workspace,
+            |e| self.error(e),
+            deferred,
+        )
+        .await
+    }
+    pub fn allowed(
+        &self,
+        policy: &Eligibility,
+        target: &Agent,
+        beneficiary: &MemberId,
+    ) -> Result<(), Refusal> {
+        if !self.shared_targets && target.owner != self.giver {
+            return Err(Refusal::Unavailable);
         }
-        Ok(a.runtime_id.as_str() == row.runtime_id)
+        policy.check(target, &self.giver, beneficiary)
+    }
+    pub async fn eligible_target(
+        &self,
+        target: &AgentId,
+        beneficiary: &MemberId,
+    ) -> Result<Target, TargetError> {
+        // Only a refusal of the specific agent is conclusive. A refused
+        // team, department or member lookup leaves eligibility unknown.
+        let retry = |e: guild_client::Error| {
+            TargetError::Retry(self.directory.retry_after(&e).unwrap_or_default())
+        };
+        let agent = match self.client.get_agent(&self.workspace, target).await {
+            Ok(agent) if agent.id == *target => agent,
+            Ok(_) => return Err(TargetError::Retry(Duration::ZERO)),
+            Err(e) if worker::denied(&e) => return Err(TargetError::Refused(Refusal::Unavailable)),
+            Err(e) => return Err(retry(e)),
+        };
+        let policy = Box::pin(Eligibility::load(
+            &self.client,
+            &self.directory.client,
+            &self.workspace,
+            retry,
+            || TargetError::Retry(Duration::ZERO),
+        ))
+        .await?;
+        self.allowed(&policy, &agent, beneficiary)
+            .map_err(TargetError::Refused)?;
+        Ok(Target {
+            connected: policy.connected(target),
+            agent,
+        })
+    }
+    pub async fn target(&self, row: &Link) -> Result<Target, TargetError> {
+        let bad = |_| TargetError::Refused(Refusal::Unavailable);
+        let target = AgentId::try_from(row.target.clone()).map_err(bad)?;
+        let id = MemberId::try_from(row.originator.as_ref().unwrap_or(&row.member_id).clone())
+            .map_err(bad)?;
+        Box::pin(self.eligible_target(&target, &id)).await
+    }
+
+    /// A worker cannot substitute its own beneficiary for the person whose
+    /// work it holds. Read it with the exact local lease and service fence.
+    pub async fn beneficiary(
+        &self,
+        db: &Database,
+        share: &Share,
+        authority: Option<&super::super::Authority>,
+    ) -> AppResult<MemberId> {
+        match authority {
+            None => MemberId::try_from(share.member_id.clone()).map_err(|_| invalid()),
+            Some(super::super::Authority::Worker(m)) => {
+                let mut filter = worker::live(&m.run_id, m.worker_epoch, m.share_generation);
+                filter.extend(doc!{"workspace_id":&share.workspace_id,"user_id":&share.user_id,"agent_id":&share.agent_id});
+                let run = db
+                    .collection::<Run>(guild_run::COLLECTION_NAME)
+                    .find_one(filter)
+                    .await?
+                    .ok_or_else(invalid)?;
+                let w = self
+                    .client
+                    .get_work_item(&self.workspace, &run.item)
+                    .await
+                    .map_err(|e| self.error(e))?;
+                if w.workspace_id != self.workspace
+                    || w.id.as_str() != run.item
+                    || w.root_id.as_str() != run.root
+                    || w.run_id.as_ref().map(|r| r.as_str()) != run.run_id.as_deref()
+                    || w.fence.map(|f| f.0 as i64) != run.fence
+                    || !matches!(&w.assignee,Some(Assignee::Agent(id)) if *id==self.creator)
+                {
+                    return Err(invalid());
+                }
+                Ok(w.originator)
+            }
+            _ => Err(invalid()),
+        }
     }
 
     pub fn check(&self, row: &Link, item: &WorkItem) -> AppResult<()> {
         if item.workspace_id != self.workspace
             || item.created_by != Actor::Agent(self.creator.clone())
             || item.creator_ref.as_ref() != Some(&row.creator_ref)
-            || item.originator.as_str() != row.member_id
+            || item.originator.as_str() != row.originator.as_deref().unwrap_or(&row.member_id)
             || row.item.as_ref().is_some_and(|i| i != item.id.as_str())
             || item.parent_id.as_ref().map(|i| i.as_str())
                 != row.parent.as_ref().map(|p| p.item.as_str())

@@ -705,6 +705,17 @@ async fn resolve_inner(
             Err(e) => return Err(e),
         };
         let agent = &plan.agents[index];
+        if let Some(choice) = agent.access {
+            if choice == guild_share::Assignment::Department
+                || agent.kind == Kind::Cma
+                || !crate::services::guild::registration::assignment_ready(&state.db).await?
+            {
+                return Err(schema::issue("access", "invalid_value"));
+            }
+            if !resolved.is_null() {
+                resolved["access"] = json!(choice);
+            }
+        }
         if describe
             && !resolved.is_null()
             && matches!(
@@ -898,6 +909,7 @@ pub(super) async fn check_step(
             if let Some(generation) = result(run, "consent", index) {
                 let share = current.ok_or(Error::Changed)?;
                 if share.generation.to_string() != generation
+                    || share.access != plan.agents[i].access.unwrap_or_default()
                     || !share.desired
                     || Some(share.workspace_id.as_str()) != result(run, "workspace", None)
                     || !state

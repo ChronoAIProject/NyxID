@@ -11,6 +11,7 @@ import type { Proposal, ResolvedAgent } from "@/schemas/workspace-setup";
 import { AssistantButton as Button } from "../ui/button";
 import { Avatar } from "../workspace-map/team";
 import { kindName, payerName } from "./labels";
+import { WorkspaceAssignment } from "../workspace-assignment";
 import { Blocked } from "./common";
 
 export function Modes({ value, choose }: { value: NyxAgentAccessMode; choose?: (mode: NyxAgentAccessMode) => void }) {
@@ -82,9 +83,10 @@ export function Review({ owner, card, agent, submit, edit, pending, error }: {
   owner: string; card: Proposal; agent: ResolvedAgent; pending: boolean; error?: ReactNode;
   submit?: (change: Change) => void; edit: () => void;
 }) {
-  const form = useAppForm({ defaultValues: { mode: agent.mode } });
+  const form = useAppForm({ defaultValues: { mode: agent.mode, access: agent.access ?? "owner" } });
   const mode = form.watch("mode");
-  const changed = !!mode && mode !== agent.mode;
+  const access = form.watch("access");
+  const changed = (!!mode && mode !== agent.mode) || access !== (agent.access ?? "owner");
   const confirmed = card.confirmed_agents.includes(agent.ref);
   const assigners = agent.assigners.map(ref => {
     const name = card.agents.find(a => a.ref === ref)!.name;
@@ -112,7 +114,9 @@ export function Review({ owner, card, agent, submit, edit, pending, error }: {
     </div>
     <Grants access={agent.added} />
     {agent.model && <Fact icon={Brain} label={t("Model")}>{agent.model}</Fact>}
-    <Fact icon={Users} label={t("Who can assign work")}>{[t("You"), ...assigners].join(" · ")}</Fact>
+    {(card.can_choose_access || agent.access) && agent.kind !== "cma"
+      ? <WorkspaceAssignment nyxbot={agent.kind === "nyxbot"} value={access} choose={submit && !pending && card.can_choose_access ? value => form.setValue("access", value) : undefined} />
+      : <Fact icon={Users} label={t("Who can assign work")}>{[t("You"), ...assigners].join(" · ")}</Fact>}
     <Fact icon={Coins} label={t("Who pays")}>{payerName(card, owner, agent.payer)}</Fact>
     {mode && <Modes value={mode} choose={submit && !pending ? value => form.setValue("mode", value) : undefined} />}
     {error}
@@ -124,9 +128,9 @@ export function Review({ owner, card, agent, submit, edit, pending, error }: {
       <div className="flex flex-wrap items-center justify-between gap-2">
         <Button variant="quiet" onClick={edit} disabled={pending || changed}>{t("Replace agent")}</Button>
         {changed ? <Button disabled={pending} onClick={() => submit({ plan: { ...card.plan,
-          agents: card.plan.agents.map(a => a.ref === agent.ref ? { ...a, mode } : a),
+          agents: card.plan.agents.map(a => a.ref === agent.ref ? { ...a, ...(mode && { mode }), ...(card.can_choose_access && { access }) } : a),
         } })}>{t("Save new draft")}</Button>
-          : !confirmed && agent.ready && <Button disabled={pending} onClick={() => submit({ agent_ref: agent.ref })}>
+          : !confirmed && agent.ready && <Button disabled={pending} onClick={() => submit({ agent_ref: agent.ref, ...(agent.access && { access: agent.access }) })}>
             <ShieldCheck />{t("Confirm access")}
           </Button>}
       </div>

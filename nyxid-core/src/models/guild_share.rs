@@ -26,6 +26,17 @@ pub enum Status {
     Archived,
 }
 
+/// Who can start this particular agent in this workspace. Independent
+/// from tool grants and the owner's permission mode.
+#[derive(Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Assignment {
+    #[default]
+    Owner,
+    Department,
+    Workspace,
+}
+
 #[derive(Serialize, Deserialize)]
 pub struct Share {
     #[serde(rename = "_id")]
@@ -41,6 +52,8 @@ pub struct Share {
     pub desired: bool,
     #[serde(default)]
     pub tools: Tools,
+    #[serde(default)]
+    pub access: Assignment,
     #[serde(default)]
     pub description: Option<String>,
     #[serde(default)]

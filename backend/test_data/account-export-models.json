@@ -2411,6 +2411,7 @@
       "remote_id": "fixture-value",
       "desired": true,
       "tools": "read",
+      "access": "department",
       "description": "Reviews release notes",
       "show_model": true,
       "show_skills": false,

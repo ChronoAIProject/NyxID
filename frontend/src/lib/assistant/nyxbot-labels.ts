@@ -512,3 +512,11 @@ export function groupAgentUnavailableReason(
       return `This agent is unavailable to you. Ask ${owner} for access.`;
   }
 }
+
+export function assignmentLabels() {
+  return {
+    owner: translateUi("Only me"),
+    department: translateUi("People with an agent in the same department"),
+    workspace: translateUi("Everyone in this workspace"),
+  };
+}
