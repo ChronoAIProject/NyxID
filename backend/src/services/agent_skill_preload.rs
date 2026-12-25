@@ -147,16 +147,41 @@ impl Choices {
         })
     }
 
-    pub(crate) fn summary(&self, agent: &AssistantAgent, pin: &SkillReference) -> String {
+    pub(crate) async fn summary(
+        &self,
+        reader: &impl OrnnReader,
+        agent: &AssistantAgent,
+        selection: &skills::Selection,
+    ) -> String {
         let mut text = format!(
-            "{} @ {}{}",
-            pin.skill_id,
-            pin.version,
-            if pin.disabled { " (disabled)" } else { "" }
+            "Skills for {} at revision {}:",
+            skills::line(&agent.name, 128),
+            selection.expected_revision
         );
+        // At most sixteen pins. Keep the chosen order, even when a read fails.
+        for group in selection.skills.chunks(4) {
+            let labels = futures::future::join_all(
+                group
+                    .iter()
+                    .map(|pin| skills::review_label(reader, &pin.skill_id, Some(&pin.version))),
+            )
+            .await;
+            for (pin, label) in group.iter().zip(labels) {
+                text.push('\n');
+                text.push_str(&label);
+                self.append_settings(agent, pin, &mut text);
+            }
+        }
+        text
+    }
+
+    fn append_settings(&self, agent: &AssistantAgent, pin: &SkillReference, text: &mut String) {
+        if pin.disabled {
+            text.push_str("\n  Disabled");
+        }
         match self.paths(pin) {
-            Some([]) => text.push_str(" (preload off)"),
-            Some(paths) => text.push_str(&format!(" (preload {})", json!(paths))),
+            Some([]) => text.push_str("\n  Preload off"),
+            Some(paths) => text.push_str(&format!("\n  Preload {}", json!(paths))),
             None => {
                 if let Some(meta) = agent
                     .skill_metadata
@@ -164,13 +189,12 @@ impl Choices {
                     .filter(|m| !m.preload_paths.is_empty())
                 {
                     text.push_str(&format!(
-                        " (keep available preload files {})",
+                        "\n  Keep available preload files {}",
                         json!(meta.preload_paths)
                     ));
                 }
             }
         }
-        text
     }
 }
 

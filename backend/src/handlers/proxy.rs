@@ -5765,11 +5765,11 @@ async fn execute_resolved_proxy_inner<'a>(
                 "Credential check skipped: approval required".to_string(),
             ));
         }
-        // A draft's pre-review format check never raises an approval prompt.
+        // Optional skill metadata and draft checks never raise a service prompt.
         approval_service::ApprovalOutcome::NeedsApproval(_) if ornn_preflight => {
             request_audit.denied(403);
             return Err(AppError::Forbidden(
-                "Ornn format check skipped: approval required".to_string(),
+                "Ornn preflight skipped: approval required".to_string(),
             ));
         }
         // A caller-scoped diagnostic is secondary evidence, not a business

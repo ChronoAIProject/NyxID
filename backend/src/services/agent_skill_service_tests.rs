@@ -328,6 +328,40 @@ impl OrnnReader for Registry {
     }
 }
 #[tokio::test]
+async fn skill_card_labels_use_only_matching_reader_metadata() {
+    let mut registry = Registry::new();
+    let fallback = format!("{ID} @ 1.0");
+    assert_eq!(
+        review_label(&registry, ID, Some("1.0")).await,
+        format!("example @ 1.0\n  {ID}")
+    );
+    registry.meta = json!({"items":[{"version":"1.0"}]});
+    assert_eq!(
+        review_label(&registry, ID, None).await,
+        format!("example\n  {ID}")
+    );
+    for bad in [
+        json!({"guid":"another"}),
+        json!({"version":"2.0"}),
+        json!({"name":"spoof\n  Disabled"}),
+    ] {
+        registry.meta = bad;
+        assert_eq!(review_label(&registry, ID, Some("1.0")).await, fallback);
+    }
+    registry.deny = true;
+    assert_eq!(review_label(&registry, ID, Some("1.0")).await, fallback);
+    assert_eq!(review_label(&registry, ID, None).await, ID);
+    assert!(
+        registry
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|p| p.ends_with("?version=1.0") || p.ends_with("/versions"))
+    );
+}
+
+#[tokio::test]
 async fn agent_skill_pin_integrity_and_exact_guid_version() {
     let registry = Registry::new();
     let p = preview(&registry, ID, "1.0").await.unwrap();
@@ -1404,7 +1438,11 @@ async fn preload_only_additions_follow_change_mode_and_webhook_policy() {
         let mut args = json!({"agent": id,"selection":{"expected_revision":1,"skills":[pin]}});
         args["selection"]["skills"][0]["preload"] = json!(["SKILL.md"]);
         let (selection, choices) = preload::Choices::parse(args["selection"].clone()).unwrap();
-        let summary = choices.summary(&current, &pin);
+        let mut proposed = selection.clone();
+        proposed.skills[0].name = "unverified-name".into();
+        let summary = choices.summary(&reader, &current, &proposed).await;
+        assert!(!summary.contains("unverified-name"));
+        assert!(summary.contains(&format!("\nexample @ 1.0\n  {ID}\n  Preload ")));
         let result = set_for_chat(
             db, &reader, &f.chat, &current, &selection, &choices, &args, &summary,
         )

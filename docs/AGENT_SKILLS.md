@@ -317,10 +317,18 @@ Human routes under `/api/v1/assistant/nyxagent` are `GET /skills/catalog`
 `GET/PUT /agents/{id}/skills`. PUT carries `{expected_revision, skills}`.
 Metadata GET returns the immutable agent ID, revision, references and bounded
 metadata. These routes inherit the assistant human-only and engine gates.
-NyxBot uses `search_agent_skills`, `agent_skill_versions`, `preview_agent_skill`
+For an agent's skill search NyxBot starts with the native tool under the
+owner's visibility. Raw registry search remains available for explicit
+registry requests. NyxBot uses `search_agent_skills`, `agent_skill_versions`, `preview_agent_skill`
 and `get_agent_skills` before `set_agent_skills`. The setter requires the
 immutable agent ID, not a mutable handle. Specialists use `request_agent_skills`
 and their own `get_agent_skills`; all owner-turn agents have `skill_read`.
+Proposal and attachment cards display the skill name from the thread's
+Ornn metadata reader, a version only when pinned, and the ID as detail.
+An unavailable or mismatched name leaves the original selector visible.
+A metadata lookup that would require a separate service approval is skipped.
+Presentation never trusts a submitted name or changes the reviewed arguments,
+attachment checks or approval digest.
 Ornn egress retains normal proxy policy, approvals, billing and node handling,
 uses fixed read-only paths, and has a 30-second timeout per request.
 Native reads carry the calling thread key as an API-key requester, including
