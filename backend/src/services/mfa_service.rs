@@ -852,11 +852,9 @@ pub async fn begin_login_completion(
         };
         (LoginFactor::Recovery, Some(hash), None, None)
     };
-    let mut session = db.client().start_session().await?;
-    session
-        .start_transaction()
-        .write_concern(mongodb::options::WriteConcern::majority())
-        .await?;
+    // Take the owner's write row first. A sign-in then waits for another write
+    // of the same account before it consumes a code or a challenge.
+    let mut session = super::erasure_admission::begin_write(db, user_id).await?;
     fence_live_account(db, &mut session, user_id, None).await?;
     if db
         .collection::<MfaFactor>(MFA_FACTORS)

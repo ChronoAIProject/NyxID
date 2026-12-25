@@ -895,6 +895,56 @@ async fn mfa_password_login_and_mobile_token_completion_keep_existing_contracts(
     state.db.drop().await.unwrap();
 }
 
+/// Background work writes the same account row. A sign-in that meets such a
+/// write waits for it instead of failing.
+#[tokio::test]
+async fn a_sign_in_waits_for_another_write_of_the_account() {
+    let (mut state, id) = fixture("sign_in_waits").await;
+    state.config.email_auth_enabled = true;
+    let users = state.db.collection::<User>(USERS);
+    let password = crate::crypto::token::generate_random_token();
+    let hash = crate::crypto::password::hash_password(&password).unwrap();
+    let user = users
+        .find_one_and_update(doc! {"_id": &id}, doc! {"$set": {"password_hash": hash}})
+        .await
+        .unwrap()
+        .unwrap();
+    let (base, server) = serve(state.clone()).await;
+    let client = reqwest::Client::new();
+    let send = |path: &str, body: Value| client.post(format!("{base}{path}")).json(&body).send();
+    let during_a_write = async |path: &str, body: Value| {
+        let mut held = crate::services::erasure_admission::begin_write(&state.db, &id)
+            .await
+            .unwrap();
+        let request = tokio::spawn(send(path, body));
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert!(!request.is_finished());
+        crate::services::transaction_service::commit(&mut held)
+            .await
+            .unwrap();
+        request.await.unwrap().unwrap()
+    };
+    let login = json!({"email": user.email, "password": password});
+    for kind in ["web", "mobile"] {
+        let mut body = login.clone();
+        body["client"] = kind.into();
+        let answer = during_a_write("/login", body).await;
+        assert_eq!(answer.status(), StatusCode::OK, "{kind}");
+    }
+
+    let codes = enroll(&state, &id).await;
+    let challenge: Value = send("/login", login).await.unwrap().json().await.unwrap();
+    let verify = json!({"code": &codes[0], "mfa_token": challenge["session_token"],
+        "client": "mobile"});
+    let answer = during_a_write("/verify", verify).await;
+    assert_eq!(answer.status(), StatusCode::OK);
+    let sessions = state.db.collection::<Session>(SESSIONS);
+    let live = doc! {"user_id": &id, "mfa_assured": true, "revoked": false};
+    assert_eq!(sessions.count_documents(live).await.unwrap(), 1);
+    server.abort();
+    state.db.drop().await.unwrap();
+}
+
 #[tokio::test]
 async fn mfa_device_browser_and_login_code_deliveries_inherit_approval_assurance() {
     use crate::services::{auth_device_service as device, login_code_service as code};
