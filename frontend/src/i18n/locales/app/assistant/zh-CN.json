@@ -1190,6 +1190,8 @@
   "The agent could not answer.": "智能体未能回答。",
   "The agent could not decide from the available information.": "智能体无法根据现有信息作出判断。",
   "The agent couldn't view this image.": "智能体无法查看此图片。",
+  "The agent couldn’t complete this work": "智能体未能完成这项工作",
+  "The agent couldn’t complete “{{title}}”": "智能体未能完成“{{title}}”",
   "The agent is unavailable.": "该智能体不可用。",
   "The agent ran out of time.": "智能体未能及时回答。",
   "The agent’s owner pays for this work.": "此智能体的工作费用由其所有者承担。",

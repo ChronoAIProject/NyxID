@@ -37,6 +37,7 @@ pub(super) const CARD_SETTLE_SECONDS: i64 = 20;
 pub(super) const METER_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
 pub(super) const MAX_PENDING: usize = 200;
 pub(super) const CAPACITY_WAIT_SECONDS: i64 = 60;
+pub(super) const MAX_ACTION_BYTES: usize = 32 * 1024;
 pub(super) const MAX_INPUT_BYTES: usize = 96 * 1024;
 /// The workspace note with an owner's decision, uncut.
 pub(crate) const MAX_NOTE_CHARS: usize = 3000;

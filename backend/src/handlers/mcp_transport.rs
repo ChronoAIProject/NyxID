@@ -3602,7 +3602,7 @@ async fn handle_tools_call_inner(
         .chat
         .as_ref()
         .filter(|c| c.guild.is_some() && !c.workspace_report())
-        && let Some((identity, card)) = request
+        && let Some((identity, card, args)) = request
             .params
             .as_ref()
             .and_then(retry_identity::workspace_call)
@@ -3615,7 +3615,7 @@ async fn handle_tools_call_inner(
         ))
         .await
         {
-            Ok(value) => Some(value),
+            Ok(value) => Some(value.with_arguments(state, args)),
             // The agent has to read why, and which card an approved call needs.
             Err(crate::errors::AppError::Conflict(text)) => {
                 return tool_result(request.id.clone(), &text, true);

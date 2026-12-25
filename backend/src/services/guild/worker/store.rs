@@ -96,7 +96,9 @@ pub(super) async fn renew(db: &Database, row: &Run) -> AppResult<()> {
     let result = jobs(db)
         .update_one(
             local(row),
-            vec![doc! {"$set":{"lease_until":&next,"due_at":&next}}],
+            vec![doc! {"$set":{"lease_until":&next,"due_at":&next,
+            // A busy model need not dispatch another call for its approval to expire.
+            "pending_arguments":{"$cond":[{"$lte":["$arguments_until","$$NOW"]},"$$REMOVE","$pending_arguments"]}}}],
         )
         .await?;
     if result.matched_count != 1 {
@@ -128,7 +130,7 @@ async fn finish(db: &Database, row: &Run, reason: &str) -> AppResult<()> {
     if row.reason.as_deref() == Some(authorization::WAIT) {
         authorization::retire(db, row).await?;
     }
-    let set = doc! {"active":false,"phase":"ended","local_wait":null,"reason":reason,"sealed":null,
+    let set = doc! {"active":false,"phase":"ended","local_wait":null,"reason":reason,"sealed":null,"pending_arguments":null,
     "expires_at":DateTime::from_chrono(Utc::now()+limits::RECEIPT_TTL),"lease_until":null,"due_at":null};
     if row.phase == "offered" {
         let mut filter = local(row);

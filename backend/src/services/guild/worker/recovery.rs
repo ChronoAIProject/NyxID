@@ -127,6 +127,7 @@ pub(super) async fn prepare(db: &Database, row: &Run) -> AppResult<Run> {
         Some(
             "submitted"
                 | "turn_failed"
+                | "cannot_complete"
                 | "confirmation_required"
                 | "timeout"
                 | "access_lost"

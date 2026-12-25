@@ -93,6 +93,13 @@ pub struct Run {
     pub refused_calls: Vec<String>,
     #[serde(default)]
     pub pending_call: Option<String>,
+    /// Present only while an action awaits its decision or one-use redemption.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_arguments: Option<Binary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arguments_until: Option<DateTime>,
+    #[serde(default)]
+    pub arguments_too_large: bool,
     #[serde(default)]
     pub approved_call: Option<String>,
     /// Previous claims whose child links were rebound at authorization.

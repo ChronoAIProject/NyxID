@@ -1,3 +1,4 @@
+import { appI18n } from "@/i18n";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, cleanup, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
@@ -497,6 +498,25 @@ it.each(["routing","decision"])("answers a %s ask with a worker and payer confir
     kind:kind === "routing" ? "route":"decide", ask:"ask_00000000000000000000000000",assignee:agent.id,
     ...(kind === "decision" ? {choice:"reassign"} : {}),
   }));
+});
+
+it.each([
+  ["en", "The agent couldn’t complete this work"],
+  ["zh-CN", "智能体未能完成这项工作"],
+  ["zh-TW", "代理程式未能完成這項工作"],
+])("shows a blocked task and the agent’s literal reason in %s", async (language, heading) => {
+  location.item = item;
+  status = "failed";
+  planning = { failure: { code: "cannot_complete", message: "No stock [item_2]" } };
+  await appI18n.changeLanguage(language);
+  try {
+    show();
+    expect(await screen.findByRole("heading", { name: heading })).toBeVisible();
+    expect(screen.getByText("No stock [item_2]")).toBeVisible();
+  } finally {
+    cleanup();
+    await appI18n.changeLanguage("en");
+  }
 });
 
 it.each(["failed","backlog"])("starts %s work for its originator with the same item id", async (state) => {

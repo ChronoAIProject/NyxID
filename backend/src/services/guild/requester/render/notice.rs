@@ -94,7 +94,13 @@ async fn work(a: &Access, title: &str, data: &Value) -> String {
     match data["status"].as_str() {
         Some("completed" | "failed") => {
             let done = data["status"] == "completed";
-            let status = if done { "is done" } else { "failed" };
+            let status = if done {
+                "is done"
+            } else if data["failure_code"] == "cannot_complete" {
+                "could not be completed"
+            } else {
+                "failed"
+            };
             let mut line = format!("{title} {status} in {}.", quoted(&a.info.name));
             if let Some(text) = data[if done { "result" } else { "failure" }].as_str() {
                 let who = sender(a, &data["assignee"]).await;

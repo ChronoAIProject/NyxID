@@ -162,6 +162,7 @@ pub(in crate::services::guild) async fn resume(
     let claim = worker::ClaimInput {
         checkpoint: None,
         decision: None,
+        arguments: None,
         marker: Execution {
             run_id: run.id.clone(),
             worker_epoch: run.epoch,

@@ -1190,6 +1190,8 @@
   "The agent could not answer.": "智慧體未能回答。",
   "The agent could not decide from the available information.": "代理程式無法根據現有資訊做出判斷。",
   "The agent couldn't view this image.": "代理程式無法檢視此圖片。",
+  "The agent couldn’t complete this work": "代理程式未能完成這項工作",
+  "The agent couldn’t complete “{{title}}”": "代理程式未能完成「{{title}}」",
   "The agent is unavailable.": "此代理程式無法使用。",
   "The agent ran out of time.": "代理程式未能及時回答。",
   "The agent’s owner pays for this work.": "這個代理的工作費用由其擁有者支付。",

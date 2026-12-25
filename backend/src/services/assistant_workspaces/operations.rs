@@ -475,8 +475,20 @@ struct Submission {
     summary: String,
 }
 
+fn public_failure_code<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> std::result::Result<Option<String>, D::Error> {
+    Ok(Option::<String>::deserialize(d)?.filter(|s| s == "cannot_complete"))
+}
+
 #[derive(Deserialize, Serialize)]
 struct Failure {
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "public_failure_code"
+    )]
+    code: Option<String>,
     message: String,
 }
 
