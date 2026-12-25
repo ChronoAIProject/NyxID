@@ -398,20 +398,24 @@ fn next_domain_index(job: &PersonalErasureJob) -> Option<usize> {
 
 /// One claim, one domain and bounded adapter work. Existing lifecycle runners
 /// may also help; only durable lifecycle evidence advances a checkpoint.
+#[cfg(test)]
 pub(crate) fn process_one(
     state: &crate::AppState,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = AppResult<bool>> + Send + '_>> {
-    Box::pin(process_one_inner(state))
+    Box::pin(process_one_inner(state, Work::Open))
 }
 
-async fn process_one_inner(state: &crate::AppState) -> AppResult<bool> {
+async fn process_one_inner(state: &crate::AppState, work: Work) -> AppResult<bool> {
     let Some(_work) = state.shutdown.background() else {
         return Ok(false);
     };
     let keys = &state.encryption_keys;
     let durable = super::super::transaction_service::durable_database(&state.db);
     let db = &durable;
-    Box::pin(super::vendor::revisit(db)).await?;
+    let reopened = Box::pin(super::vendor::revisit(db)).await?;
+    if work == Work::EvidenceOnly && !reopened {
+        return Ok(false);
+    }
     Box::pin(super::issuance::expose_uncertain(db)).await?;
     Box::pin(super::provider::drain_one(db, keys)).await?;
     let Some(job) = claim(db).await? else {
@@ -648,6 +652,76 @@ pub(crate) async fn retry_domain(
     }).await
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Work {
+    Quiet,
+    EvidenceOnly,
+    Open,
+}
+
+/// Each indexed branch returns at most one marker. Include leased work so
+/// only live claims decide when it can start. A retained vendor checkpoint
+/// by itself needs the evidence walk, without opening all the claim queues.
+async fn pending_work(db: &Database) -> AppResult<Work> {
+    let db = super::super::transaction_service::durable_database(db);
+    let marker = |open: bool| doc! {"$project":{"_id":0,"open":{"$literal":open}}};
+    let also = |collection: &str, filter: Document, open: bool| {
+        doc! {
+            "$unionWith":{"coll":collection,"pipeline":[{"$match":filter},{"$limit":1},marker(open)]}
+        }
+    };
+    let mut rows = db
+        .collection::<Document>(JOBS)
+        .aggregate([
+            doc! {"$match":{"status":{"$in":["accepted","pending"]}}},
+            doc! {"$limit":1},
+            marker(true),
+            also(preparation::PREPARATIONS, doc! {"status":"preparing"}, true),
+            // Both kinds of effect can exist without a deletion request.
+            also(provider::EFFECTS, doc! {"status":"pending"}, true),
+            also(provider::EFFECTS, issuance::uncertain_filter(), true),
+            also(JOBS, vendor::completed_filter(), false),
+            // Reset the cursor even if the last job was reopened.
+            also(
+                "security_remediation_progress",
+                doc! {"_id":vendor::PROGRESS,"cursor":{"$gt":""}},
+                false,
+            ),
+        ])
+        .await?;
+    let mut work = Work::Quiet;
+    while let Some(row) = rows.try_next().await? {
+        if row.get_bool("open") != Ok(false) {
+            return Ok(Work::Open);
+        }
+        work = Work::EvidenceOnly;
+    }
+    Ok(work)
+}
+
+async fn tick(state: &crate::AppState, reconciliation: &mut CompletedReconciliationSchedule) {
+    let work = pending_work(&state.db).await.unwrap_or_else(|_| {
+        tracing::warn!("Personal erasure selection failed, checking queues individually");
+        Work::Open
+    });
+    if work == Work::Open
+        && preparation::process_one(&state.db, &state.encryption_keys)
+            .await
+            .is_err()
+    {
+        tracing::warn!("Personal erasure dependency preparation remains pending");
+    }
+    if work != Work::Quiet && Box::pin(process_one_inner(state, work)).await.is_err() {
+        tracing::warn!("Personal erasure pass remains pending; durable lease will retry");
+    }
+    if reconcile_completed_if_due(state, reconciliation, std::time::Instant::now())
+        .await
+        .is_err()
+    {
+        tracing::warn!("Completed personal erasure inventory reconciliation remains pending");
+    }
+}
+
 pub(crate) fn spawn_worker(state: crate::AppState) -> tokio::task::JoinHandle<()> {
     let shutdown = state.shutdown.clone();
     shutdown.spawn_recurring(DbJob::PersonalErasure, async move {
@@ -658,23 +732,7 @@ pub(crate) fn spawn_worker(state: crate::AppState) -> tokio::task::JoinHandle<()
             let Some(_work) = state.shutdown.tick(&mut timer).await else {
                 break;
             };
-            if super::preparation::process_one(&state.db, &state.encryption_keys)
-                .await
-                .is_err()
-            {
-                tracing::warn!("Personal erasure dependency preparation remains pending");
-            }
-            if process_one(&state).await.is_err() {
-                tracing::warn!("Personal erasure pass remains pending; durable lease will retry");
-            }
-            if reconcile_completed_if_due(&state, &mut reconciliation, std::time::Instant::now())
-                .await
-                .is_err()
-            {
-                tracing::warn!(
-                    "Completed personal erasure inventory reconciliation remains pending"
-                );
-            }
+            tick(&state, &mut reconciliation).await;
         }
     })
 }
@@ -1964,3 +2022,7 @@ mod tests {
         db.drop().await.unwrap();
     }
 }
+
+#[cfg(test)]
+#[path = "worker_page_tests.rs"]
+mod page_tests;
