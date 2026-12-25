@@ -1,3 +1,4 @@
+import { showPreloadDrops } from "@/lib/assistant/skill-preload";
 import { useCardTranslation } from "@/components/assistant/card-language";
 import type { translateUi as translate } from "@/i18n/use-ui-translation";
 import { useEffect, useId, useState } from "react";
@@ -11,7 +12,7 @@ import { Button } from "@/components/ui/button";
 import { assistantJson } from "@/lib/assistant/assistant-http";
 import { useAuthStore } from "@/stores/auth-store";
 import type { NyxAgentAcknowledgement } from "@/schemas/assistant-nyxagent";
-import { authoredSkillPreviewSchema, learningDraftEditable } from "@/schemas/agent-skills";
+import { authoredSkillPreviewSchema, learningDraftEditable, type skillUpdateSchema } from "@/schemas/agent-skills";
 import { authoredSkillPreviewQuery } from "@/lib/assistant/authored-skill-preview";
 import { usePinnedDecisionCard } from "./decision-card-presentation";
 import { Link } from "@tanstack/react-router";
@@ -179,7 +180,7 @@ export function AuthoredSkillCard({ acknowledgement: card, confirmationsBypassed
     setError(undefined);
     setNotice(undefined);
     try {
-      const result = await assistantJson<{ card_pending?: boolean } | undefined>(`${path}/${action}`, {
+      const result = await assistantJson<(z.infer<typeof skillUpdateSchema> & { card_pending?: boolean }) | undefined>(`${path}/${action}`, {
         method: "POST",
         body: action === "reprepare"
           ? { acknowledgement_id: card.id }
@@ -187,7 +188,13 @@ export function AuthoredSkillCard({ acknowledgement: card, confirmationsBypassed
             ? { revision: reference.revision, agent_skills_revision: data?.current_skills_revision, renewal_of: card.id }
             : { revision: reference.revision, reason: "rejected" },
       });
-      if (action === "approve") setNotice("A new confirmation was posted in this conversation.");
+      if (action === "approve") {
+        if (result?.preload_drops?.length) {
+          if (useAuthStore.getState().user?.id === owner) showPreloadDrops(result);
+        } else {
+          setNotice("A new confirmation was posted in this conversation.");
+        }
+      }
       if (action === "reprepare") {
         setNotice(result?.card_pending
           ? "The package was rebuilt, but its review card was not posted. Use Show updated draft to post it."

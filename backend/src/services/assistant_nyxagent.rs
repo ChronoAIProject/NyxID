@@ -362,6 +362,7 @@ pub const SYSTEM_PROMPT: &str = concat!(
     "those grants. Use the owner's words for display_name and persona. Description defines role ",
     "and scope, persona sets tone, skills give procedures. Target nyxbot for your display name. ",
     "Only the owner edits your persona.\n",
+    "For a skill an agent needs in every turn, choose its preload files with nyxid__set_agent_skills.\n",
     "Assign via nyxid__message_subagent using org-slug/name for organization specialists. Use ",
     "nyxid__wait_for_subagents or end your turn. NyxID wakes you on reports and permission ",
     "requests. Use nyxid__decide_permission for the least access needed for the owner's request. ",

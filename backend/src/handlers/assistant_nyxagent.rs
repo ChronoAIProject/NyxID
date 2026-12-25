@@ -2110,6 +2110,8 @@ pub struct MachineContextReviewResponse {
 
 #[derive(Serialize)]
 pub struct AcknowledgementResponse {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    preload_drops: Option<Value>,
     review_path: String,
     connect_own: Option<serde_json::Value>,
     creation_turn_id: Option<String>,
@@ -2161,6 +2163,7 @@ impl From<crate::models::assistant_acknowledgement::AssistantAcknowledgement>
         }
         let status = acknowledgements::presentation_status(&row).to_owned();
         Self {
+            preload_drops: None,
             review_path: crate::services::assistant_links::AssistantPage::ReviewCard { conversation: &row.conversation_id, card: &row.id }.path(),
             creation_turn_id: row.creation_turn_id,
             activity_id: row.activity_id,
@@ -2237,15 +2240,18 @@ pub async fn decide_acknowledgement(
             super::login_client_context::require_first_party_human(&auth)?;
         }
         if card.authored_skill.is_some() {
-            let card = Box::pin(super::assistant_agent_learning::decide_authored_with_scope(
-                &state,
-                &auth,
-                card,
-                matches!(body.decision, Decision::Allow),
-                body.accept_reduced_scope,
-            ))
-            .await?;
-            return Ok(Json(card.into()));
+            let (card, drops) =
+                Box::pin(super::assistant_agent_learning::decide_authored_with_scope(
+                    &state,
+                    &auth,
+                    card,
+                    matches!(body.decision, Decision::Allow),
+                    body.accept_reduced_scope,
+                ))
+                .await?;
+            let mut response = AcknowledgementResponse::from(card);
+            response.preload_drops = drops;
+            return Ok(Json(response));
         }
         if card.machine_context.is_some() && matches!(body.decision, Decision::Allow) {
             let row = Box::pin(super::machine_access::decide_and_apply_human_context(

@@ -1,6 +1,7 @@
 //! Human review and a one-card, fenced publish-and-pin saga. Proposal content
 //! stays encrypted at rest; no text or provider errors enter audit or Debug.
 use super::{
+    agent_skill_preload as preload,
     agent_skill_service::{self as skills, OrnnReader, Selection},
     api_key_mutation_service as transactions,
     assistant_acknowledgement_service::{self as acks, ChatAuthority},
@@ -11,10 +12,7 @@ use super::{
 use crate::{
     AppState,
     errors::{AppError, AppResult},
-    models::{
-        assistant_agent::{AgentSkillMetadata, AssistantAgent},
-        assistant_agent_learning::*,
-    },
+    models::{assistant_agent::AssistantAgent, assistant_agent_learning::*},
 };
 use chrono::{Duration, Utc};
 use futures::{StreamExt, TryStreamExt};
@@ -2901,8 +2899,8 @@ async fn execute(
         }
     };
     set_stage(state, row, p, PublicationStage::Verify.as_str()).await?;
-    let preview = match publication::verify(reader, actor, p, &id).await {
-        Ok(preview) => preview,
+    let package = match publication::verify(reader, actor, p, &id).await {
+        Ok(package) => package,
         Err(error) => {
             return defer_publication_error(
                 state,
@@ -2966,7 +2964,7 @@ async fn execute(
     };
     // The improved version replaces its base and keeps the base's disabled
     // state: re-enabling stays an explicit owner change.
-    let mut pinned = preview.reference.clone();
+    let mut pinned = package.preview.reference.clone();
     if let Some(base) = &body.base_skill {
         pinned.disabled = selection
             .skills
@@ -2979,15 +2977,30 @@ async fn execute(
     selection.skills.push(pinned);
     skills::validate(&selection)?;
     let mut metadata = agent.skill_metadata.clone();
-    metadata.insert(
-        id.clone(),
-        AgentSkillMetadata {
-            description: preview.description,
-            size_bytes: preview.size_bytes,
-            preload_paths: vec![],
-            preload_bytes: 0,
-        },
-    );
+    let mut meta = package.metadata();
+    let mut drops = Vec::new();
+    if let Some(base) = &body.base_skill
+        && let Some(old) = metadata.remove(&base.skill_id)
+        && base.skill_id == id
+        && base.source == package.preview.reference.source
+        && !old.preload_paths.is_empty()
+    {
+        let remaining = metadata
+            .values()
+            .fold(preload::MAX_PRELOAD_BYTES, |available, m| {
+                available.saturating_sub(m.preload_bytes)
+            });
+        preload::carry(
+            &id,
+            &old.preload_paths,
+            &package.files,
+            remaining,
+            &mut meta,
+            &mut drops,
+        );
+    }
+    metadata.insert(id.clone(), meta);
+    drop(package);
     let db = state.db.clone();
     let row_for_pin = row.clone();
     let publication_for_pin = p.clone();
@@ -3114,7 +3127,12 @@ async fn execute(
         .await
         .map_err(transactions::map_transaction_error)?;
     audit(&state.db, actor, row, "assistant_learning_skill_pinned").await;
-    Ok(json!({"status":"pinned","skill_id":id,"version":p.version,"skills_revision":revision}))
+    let mut result =
+        json!({"status":"pinned","skill_id":id,"version":p.version,"skills_revision":revision});
+    if !drops.is_empty() {
+        result["preload_drops"] = json!(drops);
+    }
+    Ok(result)
 }
 
 #[cfg(test)]

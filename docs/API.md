@@ -10626,6 +10626,14 @@ See [Editable pin controls and routes](AGENT_SKILLS.md#editable-pin-controls-and
 for request fields, authorization, validation limits, revision fences and
 publication-review behavior.
 
+When a new pin drops previously preloaded files, the successful
+`PUT /api/v1/assistant/nyxagent/agents/{id}/skills` or publication response
+(`/improve`, learning proposal approval or authored card decision) includes
+`preload_drops`, an array of `{skill_id, paths, reason}`. Reasons are
+`missing_file`, `missing_skill_md`, `invalid_text` and `byte_limit`.
+The field is absent when no files are dropped. The native skill setter and
+automatic publication return the same details. See [Preloading](AGENT_SKILLS.md#preloading).
+
 `GET /api/v1/assistant/nyxagent/conversations/{id}` accepts an optional `card`
 UUID alongside the existing `limit` and `before_seq` pagination parameters.
 It includes that acknowledgement in the history response even when the card is

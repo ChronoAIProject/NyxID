@@ -475,10 +475,14 @@ pub fn schema(name: &str) -> Value {
             json!({"agent":subagent,"skill":{"type":"string","minLength":1,"maxLength":80,"pattern":"^[A-Za-z0-9_-]+$"},"version":string(32),"selection":{"type":"object","properties":{"expected_revision":{"type":"integer","minimum":0},"skills":{"type":"array","maxItems":16,"items":skill_reference_schema()}},"required":["expected_revision","skills"],"additionalProperties":false}}),
             vec!["agent"],
         ),
-        "set_agent_skills" => (
-            json!({"agent":subagent,"selection":{"type":"object","properties":{"expected_revision":{"type":"integer","minimum":0},"skills":{"type":"array","maxItems":16,"items":skill_reference_schema()}},"required":["expected_revision","skills"],"additionalProperties":false},"acknowledgement_id":string(64)}),
-            vec!["agent", "selection"],
-        ),
+        "set_agent_skills" => {
+            let mut root = skill_reference_schema();
+            root["properties"]["preload"] = json!({"type":"array", "maxItems":super::agent_skill_preload::MAX_PRELOAD_FILES,"items":string(256)});
+            (
+                json!({"agent":subagent,"selection":{"type":"object","properties":{"expected_revision":{"type":"integer","minimum":0},"skills":{"type":"array","maxItems":16,"items":root}},"required":["expected_revision","skills"],"additionalProperties":false},"acknowledgement_id":string(64)}),
+                vec!["agent", "selection"],
+            )
+        }
         "draft_agent_skill" => (
             json!({"agent":string(64),"name":string(64),"description":string(400),"skill_md":string(7500),
                 "files":{"type":"array","maxItems":8,"items":{"type":"object","properties":{"path":string(160),"content":string(2000)},"required":["path","content"],"additionalProperties":false}},
@@ -904,10 +908,10 @@ pub(crate) fn description(name: &str) -> &'static str {
             "Verify an exact Ornn skill version and dependencies; returns complete pins, description and archive size for explicit attachment."
         }
         "get_agent_skills" => {
-            "Read attached pins and current revision. To verify one known pin in a large inventory, pass its exact GUID as skill_id: the bounded live result reports complete, pin (including disabled), provenance (attached or built_in), effective and matching system_status. A null pin means absent; effective=false means unavailable to the reader. Unfiltered inventory retains its existing shape and may exceed context limits. Specialists may read only their own agent. Report setup incomplete if saved state cannot be verified."
+            "Read attached pins and current revision. When files are preloaded, preload lists paths by skill ID (an array for one targeted pin), with agent-wide preload_bytes and preload_limit_bytes. To verify one known pin in a large inventory, pass its exact GUID as skill_id: the bounded live result reports complete, pin (including disabled), provenance (attached or built_in), effective and matching system_status. A null pin means absent; effective=false means unavailable to the reader. Unfiltered inventory retains its existing shape and may exceed context limits. Specialists may read only their own agent. Report setup incomplete if saved state cannot be verified."
         }
         "set_agent_skills" => {
-            "Replace an agent's skills at the exact revision using pins from preview_agent_skill. Removal applies immediately; Full access attaches additions/re-pins with an automatic receipt; other modes require a one-use owner card. Never treat skills as permission grants."
+            "Replace an agent's skills at the exact revision using pins from preview_agent_skill. Per root, preload selects up to 8 unique .md or .txt paths including SKILL.md (64 KiB per agent). [] clears, omission keeps available files on updates or starts off. Say which files will load and report preload_drops. Removal applies immediately. Auto asks once for attachment, re-pinning or enabling, including preload. Adding files alone asks only in Ask every time or when required by webhook policy. Full access records a receipt. Never treat skills as permission grants."
         }
         "request_agent_skills" => {
             "Request a skill change for your own agent. Only work NyxBot assigned to you (or that runs in a group NyxBot is in) can raise a request, and only when the owner has enabled routed specialist requests; denied mode returns access_request_denied without a card. Other work gets missing_access with no request: tell the person you work for, who attaches skills on your Skills page. Supply a skill name/GUID and optional exact version, or a complete selection. Approval is advisory: the skill is attached separately under the governing mode. Never re-request after an allow; continue without it and check get_agent_skills later."

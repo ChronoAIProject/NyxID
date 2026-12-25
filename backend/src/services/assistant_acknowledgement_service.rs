@@ -714,6 +714,34 @@ pub async fn confirmation_needed_with_org(
     policy_floor: bool,
     org_instruction: OrgInstructionRequirement,
 ) -> AppResult<Gate> {
+    confirmation_gate(db, chat, facts, policy_floor, org_instruction, false).await
+}
+
+/// Preserve a Full access receipt for an ordinary change without making
+/// Auto ask, or reading the governing mode a second time.
+pub(super) async fn confirmation_for_recorded_change(
+    db: &Database,
+    chat: &ChatAuthority,
+) -> AppResult<Gate> {
+    confirmation_gate(
+        db,
+        chat,
+        ActionFacts::of(OwnerActionClass::Change),
+        false,
+        OrgInstructionRequirement::None,
+        true,
+    )
+    .await
+}
+
+async fn confirmation_gate(
+    db: &Database,
+    chat: &ChatAuthority,
+    facts: ActionFacts,
+    policy_floor: bool,
+    org_instruction: OrgInstructionRequirement,
+    receipt_for_change: bool,
+) -> AppResult<Gate> {
     let webhook = webhook_confirmation_required(chat, facts.read_only, facts.destructive);
     if chat.workspace_report()
         && (!facts.read_only
@@ -767,6 +795,7 @@ pub async fn confirmation_needed_with_org(
         };
         if webhook
             || policy_floor
+            || receipt_for_change
             || matches!(
                 facts.class,
                 OwnerActionClass::Sensitive | OwnerActionClass::Destructive

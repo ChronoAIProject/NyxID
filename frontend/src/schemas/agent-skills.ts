@@ -32,6 +32,14 @@ export const attachedSkillsetSchema = z.object({
   source: z.literal("ornn"), skillset_id: z.string(), name: z.string(), version: z.string(),
   digest: z.string(), instructions_sha256: z.string(), direct_member_ids: z.array(z.string()), closure: z.array(skillPinSchema),
 });
+export const skillUpdateSchema = z.object({
+  preload_drops: z.array(z.object({
+    skill_id: z.string(),
+    paths: z.array(z.string()),
+    reason: z.string(),
+  })).optional(),
+});
+
 export const agentSkillsSchema = z.object({
   skillsets: z.array(attachedSkillsetSchema).default([]),
   skillset_metadata: z.record(z.string(), z.object({ description: z.string(), member_count: z.number(), closure_count: z.number() })).default({}),
@@ -225,7 +233,7 @@ export const learningStatusSchema = z.object({
   opted_in: z.boolean().optional(),
   publication_blocked: z.string().nullable().optional(),
 });
-export const learningApprovalSchema = z.object({
+export const learningApprovalSchema = skillUpdateSchema.extend({
   status: z.string(),
   acknowledgement: z.object({ acknowledgement_id: z.string() }).optional(),
 });
@@ -275,7 +283,7 @@ export const agentSkillHistorySchema = z.object({
 });
 
 /** `POST /agents/{id}/skills/{skill_id}/improve`. */
-export const skillImproveSchema = z.object({
+export const skillImproveSchema = skillUpdateSchema.extend({
   proposal_id: z.string(),
   acknowledgement_id: z.string(),
 });
