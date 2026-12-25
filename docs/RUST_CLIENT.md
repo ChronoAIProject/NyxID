@@ -46,9 +46,9 @@ for a token that has ended, so without this check everybody seems to have signed
 - **Do not take an agent for its owner.** For an agent, `subject` is the person whose account it uses.
   `person()` returns an id only when a person called. A caller whose kind NyxID does not state is not a
   person.
-- **Do not turn silence into an answer.** `Error::Unavailable` means that NyxID did not say. Answer 503
-  and keep the session. `Error::Refused` is a definite no. Write its reason to your log and do not send
-  it to the caller.
+- **Do not turn silence into an answer.** `Error::Unavailable` means that NyxID did not say, and
+  `Error::Busy` that it was not asked. Answer 503 and keep the session. `Error::Refused` is a definite
+  no. Write its reason to your log and do not send it to the caller.
 - **Use an identity token once.** `identity` returns an `Assertion`. Choose `once` with a store that all
   replicas share. `InMemory` is for a server with one replica. For a request that only reads, choose
   `repeatable`: NyxID sends the same token again when it repeats such a request through another node.
@@ -67,6 +67,11 @@ for a token that has ended, so without this check everybody seems to have signed
 A question takes at most 5 seconds. At most 32 questions about agent keys run at once, 32 about sign-ins
 and 32 about everything else, so that a flood of one kind does not hold up the others. The library
 follows no redirect, uses no proxy from the environment and reads at most 1 MiB of an answer.
+
+A question may wait for room for 2 of these seconds. After that it ends as `Error::Busy`. NyxID has not
+seen it, so trying again does no harm, and it does not show an outage. If it comes often, your server
+asks more than NyxID can answer in time. Keep answers for a moment, or limit how many questions one
+caller can cause.
 
 It keeps only NyxID's public keys, for 60 seconds. When NyxID does not answer for longer than that, no
 token can be checked, and every check returns `Error::Unavailable`. An unknown key id leads to a new

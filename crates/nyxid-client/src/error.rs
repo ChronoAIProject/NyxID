@@ -1,4 +1,4 @@
-/// Why there is no answer about a caller. The three kinds need three different reactions.
+/// Why there is no answer about a caller. Each kind needs a reaction of its own.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum Error {
     /// What the caller sent does not count. Answer 401.
@@ -7,6 +7,10 @@ pub enum Error {
     /// NyxID did not say. It is neither a yes nor a no. Answer 503, and sign nobody out.
     #[error("NyxID does not answer")]
     Unavailable,
+    /// NyxID was not asked, because too many questions of this server are open already. It says nothing
+    /// about NyxID, and trying again does no harm. Answer 503, and sign nobody out.
+    #[error("too many questions to NyxID are open")]
+    Busy,
     /// NyxID refuses your own client. Its id, its secret or an approval is wrong. No caller can change
     /// that, so answer 503 and tell whoever runs the server.
     #[error("NyxID refuses this server's own client")]
