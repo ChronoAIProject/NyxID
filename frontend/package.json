@@ -114,7 +114,7 @@
     "prettier-plugin-tailwindcss": "^0.8.1",
     "remark-parse": "^11.0.0",
     "tailwindcss": "^4.3.5",
-    "typescript": "~5.9.3",
+    "typescript": "~7.1.2",
     "typescript-eslint": "^8.76.0",
     "unified": "^11.0.5",
     "vite": "^8.4.5",
