@@ -522,6 +522,71 @@ fn report_allows_stateless_generation_but_removes_tools_and_forbids_effects() {
 }
 
 #[tokio::test]
+async fn a_report_reaches_the_model_without_tools_and_nothing_else() {
+    use crate::handlers::proxy::nyxbot_readiness_tests::{model_call, model_service};
+    registration::TEST_READY
+        .scope((), async {
+            let c = Box::pin(Case::open()).await;
+            let (sent, server) = model_service(&c.state, &c.initial.user_id).await;
+            c.step().await;
+            c.settle().await;
+            c.moved(3, "completed").await;
+            c.step().await;
+            let thread = c.current().await;
+            assert!(report_only(&thread));
+            let key = crate::services::key_service::get_api_key(
+                &c.state.db,
+                &thread.user_id,
+                &thread.credential_api_key_id,
+            )
+            .await
+            .unwrap();
+            let auth = Box::pin(crate::mw::auth::api_key_auth_user(
+                &c.state.db,
+                &key,
+                None,
+                None,
+                None,
+            ))
+            .await
+            .unwrap();
+            assert!(auth.assistant_chat.as_ref().unwrap().workspace_report());
+            // NyxAgent sends its ordinary request for a chat that has a picture
+            // and a profile that can search.
+            let mut request = json!({
+                "model":"gpt-6.1-sol", "store":false, "stream":false,
+                "instructions":"You are NyxBot.", "client_metadata":{"session_id":"s"},
+                "input":[{"role":"user","content":[{"type":"input_text","text":"What is this?"},
+                    {"type":"input_image","image_url":"data:image/png;base64,AAAA"}]},
+                    {"role":"user","content":[{"type":"input_text","text":"A result."}]}],
+                "tools":[{"type":"function","name":"nyx__call_tool",
+                    "parameters":{"type":"object"}},
+                    {"type":"web_search","external_web_access":true}],
+                "tool_choice":"auto", "parallel_tool_calls":true});
+            let answer = Box::pin(model_call(&c.state, &auth, request.to_string()))
+                .await
+                .unwrap();
+            assert_eq!(answer.status(), axum::http::StatusCode::OK);
+            {
+                let sent = sent.lock().unwrap();
+                assert_eq!(sent.len(), 1);
+                assert_eq!(sent[0]["tools"], json!([]));
+                assert_eq!(sent[0]["tool_choice"], "none");
+                assert_eq!(sent[0]["input"], request["input"]);
+            }
+            request["store"] = json!(true);
+            assert!(matches!(
+                Box::pin(model_call(&c.state, &auth, request.to_string())).await,
+                Err(AppError::AssistantTurnRequired)
+            ));
+            assert_eq!(sent.lock().unwrap().len(), 1);
+            server.abort();
+            c.close().await;
+        })
+        .await
+}
+
+#[tokio::test]
 async fn changed_private_topic_or_channel_generation_closes_the_route() {
     use crate::models::nyxbot_channel as channel;
     let db = crate::test_utils::connect_transaction_test_database("workspace_private").await;
@@ -601,7 +666,12 @@ async fn lost_delivery_settles_once_and_never_replays_as_another_turn() {
                 )
             };
             gate("proxy.uuid").await.unwrap();
-            assert!(gate("mcp").await.is_err());
+            for step in ["assistant.service_execution", "assistant.service_egress"] {
+                gate(step).await.unwrap();
+            }
+            for other in ["mcp", "assistant.tool_result", "assistant.native_execution"] {
+                assert!(gate(other).await.is_err());
+            }
             assert!(!auth.approval_options().allow_request);
             c.state
                 .db
