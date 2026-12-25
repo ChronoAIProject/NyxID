@@ -1,12 +1,12 @@
 //! A session accepted by the journal can only be created by starting a transaction.
 use mongodb::{ClientSession, Database, error::Result};
-use rand::Rng;
+use rand::RngExt;
 use std::time::Duration;
 use tokio::time::Instant;
 
 #[derive(Debug)]
 pub(super) struct ConcurrentHeadCreation;
-pub(super) fn retryable(error: &mongodb::error::Error) -> bool {
+pub(crate) fn retryable(error: &mongodb::error::Error) -> bool {
     if error
         .get_custom::<crate::services::skill_template_catalog_service::CatalogWriteConflict>()
         .is_some()
