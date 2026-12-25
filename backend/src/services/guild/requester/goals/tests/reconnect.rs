@@ -48,6 +48,37 @@ async fn sync(c: &Case) {
     assert!(guild::publish_one(&c.state).await.unwrap());
 }
 
+/// The one event about a removal that a product without `workspace_read` gets.
+async fn removed(c: &Case, n: usize) {
+    use guild_client::contract::signing::{ID_HEADER, SIGNATURE_HEADER, TIMESTAMP_HEADER};
+    c.remote.archived_agent.store(true, SeqCst);
+    let config = c.state.guild.as_ref().unwrap();
+    let (workspace, agent) = (id("wsp"), id("agt"));
+    let kind = "agent.updated";
+    let bytes = json!([{
+        "specversion":"1.0","id":format!("evt_{n:026}"),"source":format!("/v1/workspaces/{workspace}"),
+        "type":kind,"subject":agent,"time":"2026-12-22T10:00:00.123Z","datacontenttype":"application/json",
+        "dataschema":format!("{}/{kind}.json", guild_client::contract::event::SCHEMA_BASE),
+        "workspaceid":workspace,"sequence":format!("{n:019}"),"actortype":"member","actorid":format!("mem_{:026}", 2),
+        "data":{"id":agent,"revision":n,"fields":["state"],"runtime_id":config.runtime_id,
+            "external_id":c.chat.agent_id,"state":"archived"}
+    }])
+    .to_string()
+    .into_bytes();
+    let delivery = format!("dlv_{n:026}");
+    let now = chrono::Utc::now().timestamp();
+    let mut headers = axum::http::HeaderMap::new();
+    let tag = config.signing_secrets[0].sign(&delivery, now, &bytes);
+    headers.insert(ID_HEADER, delivery.parse().unwrap());
+    headers.insert(TIMESTAMP_HEADER, now.into());
+    headers.insert(SIGNATURE_HEADER, tag.parse().unwrap());
+    assert!(
+        guild::ingress::receive(&c.state.db, config, &headers, &bytes)
+            .await
+            .is_ok()
+    );
+}
+
 async fn share(c: &Case) -> Share {
     registration::current(&c.state.db, &c.chat.user_id, &c.chat.agent_id, &id("wsp"))
         .await
@@ -342,6 +373,69 @@ async fn withdrawal_after_a_missed_leave_clears_the_old_publication() {
         assert!(!gone.desired && !gone.may_be_live);
         assert!(gone.status == guild_share::Status::Archived);
         assert_eq!(gone.member_id, old.member_id);
+    })
+    .await
+}
+
+#[tokio::test]
+async fn a_returning_member_with_the_same_id_reviews_the_archived_agent_once() {
+    scenario_with(REQUEST, async |c| {
+        let auth = enable(c).await;
+        let old = share(c).await;
+        c.remote.departed.store(true, SeqCst);
+        removed(c, 1).await;
+        assert!(share(c).await.status == guild_share::Status::Pending);
+        assert!(guild::publish_one(&c.state).await.unwrap());
+        let gone = share(c).await;
+        assert!(gone.status == guild_share::Status::Blocked && !gone.may_be_live);
+        assert_eq!(gone.ended_generation, Some(old.generation));
+        problem(c, "membership").await;
+        c.remote.departed.store(false, SeqCst);
+        problem(c, "reconnect").await;
+        // A restart or a later directory change never restores the agent.
+        for _ in 0..2 {
+            sync(c).await;
+            assert!(share(c).await.status == guild_share::Status::Blocked);
+            assert!(c.remote.archived_agent.load(SeqCst));
+        }
+        problem(c, "reconnect").await;
+        let draft_id = c.ok(DRAFT, &draft(c)).await["draft_id"].clone();
+        c.settle().await;
+        let save = serde_json::from_value(json!({"workspace_id":id("wsp"),
+            "generation":gone.generation,"reconnect_draft":draft_id}))
+        .unwrap();
+        registration::update(&c.state, &auth, &c.chat.agent_id, Some(save))
+            .await
+            .unwrap();
+        assert!(guild::publish_one(&c.state).await.unwrap());
+        let back = share(c).await;
+        assert!(back.status == guild_share::Status::Active && back.may_be_live);
+        assert_eq!(back.member_id, old.member_id);
+        assert_eq!(back.remote_id, old.remote_id);
+        assert!(!c.remote.archived_agent.load(SeqCst));
+        let model = Chat::default();
+        Box::pin(reconnect::sweep(&c.state, &model)).await.unwrap();
+        assert!(model.0.lock().unwrap().is_some());
+        // A delayed copy of the old news finds the agent active.
+        removed(c, 2).await;
+        c.remote.archived_agent.store(false, SeqCst);
+        assert!(guild::publish_one(&c.state).await.unwrap());
+        assert!(share(c).await.status == guild_share::Status::Active);
+    })
+    .await
+}
+
+#[tokio::test]
+async fn a_removal_noticed_only_after_the_return_still_needs_a_review() {
+    scenario_with(REQUEST, async |c| {
+        enable(c).await;
+        // The event was lost, or arrived when the person was already back.
+        c.remote.archived_agent.store(true, SeqCst);
+        sync(c).await;
+        let row = share(c).await;
+        assert!(row.status == guild_share::Status::Blocked);
+        assert!(c.remote.archived_agent.load(SeqCst));
+        problem(c, "reconnect").await;
     })
     .await
 }

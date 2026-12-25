@@ -13,6 +13,7 @@ use guild_client::contract::{
     common::Party,
     event::{EventBody, WaitKind, WorkState},
     lifecycle::Cause,
+    runtime::AgentState,
     work::RunState,
 };
 use mongodb::{
@@ -29,6 +30,7 @@ pub(super) struct Effect {
     pub ask: Option<guild_client::contract::event::AskChanged>,
     invalidate_wait: bool,
     keep_holder: Option<(String, String)>,
+    archived: Option<(String, String)>,
 }
 
 // The creating link will match these digests. Never persist user-supplied
@@ -63,6 +65,12 @@ impl Effect {
                 // A stop changes neither consent nor membership.
                 if effect.check_stop && e.change.fields.len() == 1 {
                     effect.refresh = false;
+                }
+                None
+            }
+            AgentUpdated(e) => {
+                if e.state == AgentState::Archived && e.change.fields.iter().any(|f| f == "state") {
+                    effect.archived = Some((e.runtime_id.to_string(), e.external_id.clone()));
                 }
                 None
             }
@@ -132,6 +140,11 @@ impl Effect {
         tx: &mut ClientSession,
         row: &Receipt,
     ) -> AppResult<()> {
+        if let Some((runtime, agent)) = &self.archived
+            && runtime == &row.identity.runtime_id
+        {
+            super::sync::agent_archived(db, tx, runtime, &row.identity.workspace_id, agent).await?;
+        }
         if self.check_stop {
             // Fence admission in the same transaction as the signed receipt.
             // Even an out-of-order notice asks for a fresh read, never a

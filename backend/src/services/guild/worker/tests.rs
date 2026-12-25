@@ -29,6 +29,7 @@ pub(in crate::services::guild) struct Remote {
     pub agent: Mutex<String>,
     pub departed: std::sync::atomic::AtomicBool,
     pub new_member: std::sync::atomic::AtomicBool,
+    pub archived_agent: std::sync::atomic::AtomicBool,
     pub organization_lost: std::sync::atomic::AtomicBool,
     pub viewer: std::sync::atomic::AtomicBool,
     pub archived_workspace: std::sync::atomic::AtomicBool,
@@ -294,9 +295,10 @@ impl Remote {
                 json!({"type":"member","id":owner})
             };
             let enabled = !(external && self.stopped_target.load(SeqCst));
+            let archived = !external && self.archived_agent.load(SeqCst);
             return Json(json!({"id":if path.ends_with(&other){other}else{id("agt")},"runtime_id":runtime,"revision":1,
                 "external_id":self.agent.lock().unwrap().clone(),"name":"agent","description":"",
-                "owner":owner,"access":if open {"workspace"}else{"owner"},"state":"active","enabled":enabled,
+                "owner":owner,"access":if open {"workspace"}else{"owner"},"state":if archived {"archived"}else{"active"},"enabled":enabled,
                 "max_concurrent_runs":1,"active_runs":0,"capabilities":[],"skills":[],"created_at":now,"updated_at":now})).into_response();
         }
         if path.ends_with("/resume") {

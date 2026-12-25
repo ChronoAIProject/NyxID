@@ -65,6 +65,10 @@ pub struct Share {
     pub sync_revision: i64,
     #[serde(default)]
     pub observed_generation: Option<i64>,
+    /// The choice whose registration the workspace itself ended. Only the
+    /// owner's next choice may publish this agent again.
+    #[serde(default)]
+    pub ended_generation: Option<i64>,
     /// Digest of the disclosed directory fields, for missed updates.
     #[serde(default)]
     pub handle_hash: Option<String>,

@@ -728,6 +728,7 @@ async fn apply(tx: &mut ClientSession, change: &Change<'_>) -> AppResult<()> {
             generation: 0,
             sync_revision: 0,
             observed_generation: None,
+            ended_generation: None,
             handle_hash: None,
             status: Status::Archived,
             may_be_live: false,

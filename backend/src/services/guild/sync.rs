@@ -58,6 +58,25 @@ pub(super) async fn workspace_changed(
     Ok(())
 }
 
+/// The workspace archived this agent, for example with its owner's
+/// membership. Like every event, this only asks for a fresh check.
+pub(super) async fn agent_archived(
+    db: &Database,
+    tx: &mut ClientSession,
+    runtime: &str,
+    workspace: &str,
+    agent: &str,
+) -> AppResult<()> {
+    db.collection::<Share>(COLLECTION_NAME)
+        .update_many(
+            doc! {"runtime_id":runtime,"workspace_id":workspace,"agent_id":agent,"may_be_live":true},
+            dirty(),
+        )
+        .session(tx)
+        .await?;
+    Ok(())
+}
+
 async fn replay(db: &Database, runtime: &str) -> AppResult<()> {
     db.collection::<Share>(COLLECTION_NAME)
         .update_many(
@@ -93,6 +112,7 @@ struct Outcome {
     remote_id: Option<String>,
     handle_hash: Option<String>,
     live: bool,
+    ended: bool,
 }
 
 fn handle_hash(name: Option<&str>) -> Option<String> {
@@ -135,16 +155,26 @@ async fn reconcile(state: &AppState, row: &Share) -> Result<Outcome, DirectoryEr
         remote_id: row.remote_id.clone(),
         handle_hash: card_hash(card.as_ref()),
         live: false,
+        ended: false,
     };
     if card.is_none() && !row.may_be_live {
         return Ok(inactive);
     }
-    let directory = Directory::connect(state).await?;
-    let workspace = WorkspaceId::try_from(row.workspace_id.clone()).map_err(|_| Unavailable)?;
-    let binding = directory.binding(workspace, &row.user_id).await?;
     if card.is_some() {
         inactive.status = Status::Blocked;
     }
+    if !row.may_be_live && row.ended_generation == Some(row.generation) {
+        return Ok(inactive);
+    }
+    let directory = Directory::connect(state).await?;
+    let workspace = WorkspaceId::try_from(row.workspace_id.clone()).map_err(|_| Unavailable)?;
+    // Returning members keep their identity and the archived registration.
+    // Another PUT would restore the agent without its owner's review.
+    if row.desired && directory.ended(row, &workspace).await? {
+        inactive.ended = true;
+        return Ok(inactive);
+    }
+    let binding = directory.binding(workspace, &row.user_id).await?;
     let Some(binding) = binding else {
         return Ok(inactive);
     };
@@ -176,9 +206,14 @@ async fn reconcile(state: &AppState, row: &Share) -> Result<Outcome, DirectoryEr
     if publish && local_card(&db, row).await.map_err(|_| Unavailable)? != card {
         return Err(Unavailable);
     }
+    // Our own unconfirmed archive must not look like the workspace's.
+    let mut attempt = doc! {"may_be_live":true};
+    if !(publish && row.may_be_live) {
+        attempt.insert("observed_generation", bson::Bson::Null);
+    }
     if db
         .collection::<Share>(COLLECTION_NAME)
-        .update_one(fence(row), doc! {"$set":{"may_be_live":true}})
+        .update_one(fence(row), doc! {"$set":attempt})
         .await
         .map_err(|_| Unavailable)?
         .matched_count
@@ -220,6 +255,7 @@ async fn reconcile(state: &AppState, row: &Share) -> Result<Outcome, DirectoryEr
         remote_id: Some(remote),
         handle_hash: inactive.handle_hash,
         live: true,
+        ended: false,
     })
 }
 
@@ -238,6 +274,9 @@ async fn settle(
             set.insert("may_be_live", outcome.live);
             set.insert("remote_id", outcome.remote_id);
             set.insert("handle_hash", outcome.handle_hash);
+            if outcome.ended {
+                set.insert("ended_generation", row.generation);
+            }
             if outcome.status == Status::Pending {
                 set.insert("due_at", bson::DateTime::now());
             } else {
