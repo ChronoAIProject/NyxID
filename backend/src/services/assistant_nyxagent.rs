@@ -2616,6 +2616,49 @@ pub async fn messages(
     before: Option<i64>,
 ) -> AppResult<Vec<AssistantMessage>> {
     get(db, user_id, id).await?;
+    message_page(db, user_id, id, limit, before).await
+}
+
+/// Complete authorization before either read. The page is required, the
+/// earlier owner's message only anchors optional notes and card decisions.
+pub(super) async fn turn_history(
+    db: &Database,
+    row: &AssistantConversation,
+) -> AppResult<(Vec<AssistantMessage>, Option<DateTime<Utc>>)> {
+    let page_before = Some(row.message_count + 1);
+    let anchor_before = row
+        .active_turn
+        .as_ref()
+        .and_then(|turn| turn.initiating_message_seq)
+        .or(Some(row.message_count));
+    let anchor = previous_user_message(db, &row.user_id, &row.id, anchor_before);
+    let (page, previous) = if row.collaboration.is_some() {
+        let page =
+            super::collaboration_group_service::runtime::history(db, row, 20, page_before).await?;
+        (page, anchor.await)
+    } else {
+        get(db, &row.user_id, &row.id).await?;
+        let (page, previous) = tokio::join!(
+            message_page(db, &row.user_id, &row.id, 20, page_before),
+            anchor,
+        );
+        (page?, previous)
+    };
+    Ok((
+        page,
+        previous
+            .unwrap_or_default()
+            .map(|message| message.created_at),
+    ))
+}
+
+async fn message_page(
+    db: &Database,
+    user_id: &str,
+    id: &str,
+    limit: i64,
+    before: Option<i64>,
+) -> AppResult<Vec<AssistantMessage>> {
     let mut filter = doc! {"conversation_id": id, "user_id": user_id};
     if let Some(before) = before {
         filter.insert("seq", doc! {"$lt": before});

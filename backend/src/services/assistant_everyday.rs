@@ -155,7 +155,7 @@ For sandbox existence or adding an agent, use nyxid__list_cma_resources if avail
 ";
 
 /// Presentation only. Discovery and every call still check live authority.
-pub(crate) fn guidance(
+pub(crate) fn private_owner_message(
     row: &crate::models::assistant_conversation::AssistantConversation,
     agent: Option<&crate::models::assistant_agent::AssistantAgent>,
 ) -> bool {

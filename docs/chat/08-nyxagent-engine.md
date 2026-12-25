@@ -2288,6 +2288,16 @@ separate stable session instructions from volatile turn facts:
 | Successful retained owner-operation continuation | Original human task input and quoted operation results; see [permission resume](../EXECUTION_PERMISSIONS.md#exact-resume-and-recovery) |
 | Bounded prior-history recap | Initial instructions after a reset only |
 
+Turn preparation overlaps independent reads in pairs and assembles the
+results in prompt order. This applies to guidance flags and settings,
+optional guidance, and the private owner's NyxBot notes. An empty specialist
+roster still checks model policy readiness. The separate pending-request
+lookup always runs for NyxBot's owner notes and resolves agents only for
+nonempty results. The ordinary history page and previous user message share
+one conversation authorization. The anchor excludes steering and pending
+inputs and uses the initiating sequence even if the page advances. History
+failure stops preparation. Prompt data never replaces live tool or send checks.
+
 Everyday guidance uses only the conversation, agent and active turn already
 loaded for a private message to the owner's personal NyxBot. It adds no database
 commands. Discovery and tool calls still check live authority.
