@@ -294,17 +294,42 @@ impl Access {
     }
 }
 
-pub(super) async fn creator(db: &Database, thread: &AssistantConversation) -> AppResult<Share> {
+pub(super) async fn creator(
+    db: &Database,
+    thread: &AssistantConversation,
+    requested: Option<&WorkspaceId>,
+) -> AppResult<Share> {
     ready(db).await?;
     let id = thread.agent_id.as_deref().ok_or_else(invalid)?;
     let agent = registration::agent(db, &thread.user_id, id)
         .await?
         .ok_or_else(invalid)?;
-    let share = db
-        .collection::<Share>(guild_share::COLLECTION_NAME)
-        .find_one(doc! {"user_id":&thread.user_id,"agent_id":id,"desired":true})
-        .await?
-        .ok_or_else(invalid)?;
+    let share = if super::super::execution_thread(thread) {
+        // Bind before directory or target reads, even for a caller with a
+        // second valid consent and identical remote identifiers.
+        worker::execution_share(db, thread, requested).await?
+    } else {
+        if super::super::requires_authority(thread) || thread.guild_continuation.is_some() {
+            return Err(invalid());
+        }
+        let mut filter = doc! {"user_id":&thread.user_id,"agent_id":id,"desired":true};
+        if let Some(ws) = requested {
+            filter.insert("workspace_id", ws.as_str());
+        }
+        let mut choices = db
+            .collection::<Share>(guild_share::COLLECTION_NAME)
+            .find(filter)
+            .limit(2)
+            .await?;
+        use futures::TryStreamExt;
+        let selected = choices.try_next().await?.ok_or_else(invalid)?;
+        if choices.try_next().await?.is_some() {
+            return Err(AppError::BadRequest(
+                "Choose which workspace to use.".into(),
+            ));
+        }
+        selected
+    };
     if agent.kind == AgentKind::Specialist && share.tools != Tools::ReadAndCreate {
         return Err(invalid());
     }

@@ -471,6 +471,7 @@ it.each([0, 1])("requires review of the current sharing generation (%i) before s
   const actor = mount();
   expect(await screen.findByText(description)).toBeVisible();
   await waitFor(() => expect(click("Review sharing")).toBeEnabled());
+  expect(screen.getByRole("combobox", {name: "Workspace"})).toBeDisabled();
   await actor.click(click("Review sharing"));
   if (generation !== draft.generation) {
     expect(await screen.findByText(/This draft is out of date/)).toBeVisible();

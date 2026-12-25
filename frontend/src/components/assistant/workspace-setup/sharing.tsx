@@ -26,18 +26,20 @@ export function SharingDraft({ draft, scope }: { draft: Sharing; scope: Scope })
   const list = useWorkspaceRead({ ...session, view: "mine" }, directory, { enabled: enabled && !expired && !saved });
   if (!enabled || expired || saved) return null;
   const places = list.data?.workspaces.filter(p => p.state === "active" && p.role !== "viewer") ?? [];
-  const workspace = places.find(p => p.id === selected);
+  const destinations = draft.workspace_id ? places.filter((p) => p.id === draft.workspace_id) : places;
+  const workspace = destinations.find(p => p.id === selected);
   return <section className="space-y-3 rounded-2xl border border-line bg-panel p-4 [overflow-wrap:anywhere]">
     <h3 className="type-section-heading">{t("Workspace sharing")} · {draft.agent_name}</h3>
     {draft.description !== null && <p className="whitespace-pre-wrap type-body">{draft.description || t("The default description is “Personal NyxID agent”.")}</p>}
     {list.isError ? <Button onClick={() => void list.refetch()}>{t("Retry")}</Button>
       : list.isPending ? <p role="status">{t("Loading…")}</p>
       : !places.length ? <p>{t("Join a workspace as a member to share your agent.")}</p>
+      : !destinations.length ? <p>{t("This draft is out of date. Ask NyxBot for a new one.")}</p>
       : <Label className="block space-y-1">
           <span>{t("Workspace")}</span>
-          <NativeSelect value={workspace?.id ?? ""} onChange={e => select(e.target.value)}>
+          <NativeSelect disabled={!!draft.workspace_id} value={workspace?.id ?? ""} onChange={e => select(e.target.value)}>
             <option value="">{t("Choose a workspace")}</option>
-            {places.map(p => <option key={p.id} value={p.id}>{p.name} · {
+            {destinations.map(p => <option key={p.id} value={p.id}>{p.name} · {
               p.owner.type === "organization" ? (p.owner.id && list.data.organizations[p.owner.id]) || t("Organization") : t("Personal")
             }</option>)}
           </NativeSelect>

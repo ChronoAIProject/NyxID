@@ -870,8 +870,9 @@ text cannot supply a card or authorize an action. The card renders server
 labels, jobs and explanations as text. The Team diagram and phone tree show
 agents only. Audience and payer appear separately. Each supported agent’s
 job supplies the proposed workspace description in access review. A separate
-private sharing draft lets the owner choose a destination, review the same
-sharing dialog as the board and explicitly save it. Chat text cannot open
+private sharing draft keeps its named destination and consent generation.
+Only an unbound draft offers a destination picker. The owner reviews the
+same sharing dialog as the board and explicitly saves it. Chat text cannot open
 this dialog or change sharing by itself.
 
 A change in chat or in the editor creates a version and clears confirmations.
@@ -988,9 +989,10 @@ The [agent address](../API.md#open-one-agents-settings-from-another-product)
 opens Overview or Skills after a fresh personal ownership check and keeps
 the same optional Back link as the sharing address. **Stop sharing** asks for one confirmation.
 A share elsewhere identifies that workspace by directory name, falling back
-to its ID if access is lost. The owner must stop sharing there and wait for
-archive before choosing **Share** here. Moving an agent always requires
-fresh consent. Organization agents on the board are available for assignment
+to its ID if access is lost. Agent settings list each workspace and status
+and open its own change review. Sharing here requires fresh consent with
+private defaults and leaves other workspaces alone. Explain a temporary
+restriction when the fleet cannot yet support another workspace. Organization agents on the board are available for assignment
 under the receiver's access rules.
 
 The originator, department leader or a workspace administrator can start

@@ -45,8 +45,8 @@ pub(crate) use store::ensure_indexes;
 pub(super) use store::live;
 use store::{change, defer, end, jobs};
 use tokio::sync::broadcast;
-pub(super) use turn::lost;
 pub(crate) use turn::{admit, authorize, bind_model, check_turn, response_started, settled};
+pub(super) use turn::{execution_share, lost};
 pub(super) use usage::answer_usage;
 
 #[async_trait::async_trait]
@@ -104,6 +104,7 @@ async fn listen(db: &Database, wake: &Wake) -> AppResult<()> {
             {"ns.coll":crate::models::guild_link::COLLECTION_NAME,"updateDescription.updatedFields.phase":{"$type":"string"}},
             {"ns.coll":COLLECTION_NAME,"updateDescription.updatedFields.reason":{"$type":"string"}},
             {"ns.coll":COLLECTION_NAME,"updateDescription.updatedFields.phase":"settled"},
+            {"ns.coll":COLLECTION_NAME,"updateDescription.removedFields":"capacity_wait"},
             {"ns.coll":COLLECTION_NAME,"updateDescription.updatedFields.answered":true},
             {"ns.coll":COLLECTION_NAME,"updateDescription.updatedFields.revoked":true},
             {"ns.coll":guild_share::COLLECTION_NAME,"updateDescription.updatedFields.status":{"$exists":true}},
@@ -293,7 +294,7 @@ async fn drive(
         }
         if row.phase == "offered" {
             let Some(reserved) = store::reserve(db, &row).await? else {
-                return defer(db, &row, Duration::from_secs(60)).await;
+                return Ok(());
             };
             row = reserved;
         }

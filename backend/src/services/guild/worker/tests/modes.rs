@@ -200,6 +200,20 @@ async fn roundtrip(allow: bool, early: bool, expire: bool) {
             .await
             .is_err()
     );
+    if allow && !early {
+        // Same agent, same generation, same remote ID. Only the other
+        // workspace is withdrawn while this approval is waiting.
+        let other = super::workspaces::second(&state, &row.user_id, &row.agent_id).await;
+        registration::withdraw(
+            &state,
+            &crate::test_utils::test_auth_user(&row.user_id),
+            &row.agent_id,
+            other.try_into().unwrap(),
+            1,
+        )
+        .await
+        .unwrap();
+    }
     let mut parked = jobs(db)
         .clone_with_type::<Document>()
         .find_one(doc! {"_id":&row.id,"phase":"waiting"})

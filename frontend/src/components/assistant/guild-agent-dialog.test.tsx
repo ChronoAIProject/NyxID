@@ -160,3 +160,42 @@ it("keeps a rejected description editable and offers no unsupported switches", a
   expect(await screen.findByText(/Use plain text and remove any passwords/)).toBeVisible();
   expect(field).toHaveValue("Rejected text");
 });
+
+it("lists each status and withdraws only the named workspace at the reviewed generation", async () => {
+  const other = workspace.slice(0, -1) + "1";
+  api.get.mockResolvedValue({ ...off, can_share_multiple: true, shares: [
+    { ...on, status: "active", generation: 6 }, { ...on, workspace_id: other, status: "paused", generation: 4 },
+  ] });
+  const user = userEvent.setup();
+  mount();
+  await user.click(screen.getByRole("button", { name: "Workspace sharing" }));
+  expect(await screen.findByText("Shared with the workspace.")).toBeVisible();
+  expect(screen.getByText("Workspace sharing is paused.")).toBeVisible();
+  expect(screen.getByRole("button", { name: "Share with another workspace" })).toBeEnabled();
+  await user.click(screen.getByText(other));
+  await user.click(screen.getByRole("switch"));
+  await user.click(screen.getByRole("button", { name: "Save changes" }));
+  await confirmChanges();
+  await waitFor(() => expect(api.write).toHaveBeenCalledWith(path + "/" + other + "?generation=4", { method: "DELETE" }));
+});
+
+it("starts another workspace with private defaults and its own archived generation", async () => {
+  const other = workspace.slice(0, -1) + "1";
+  api.get.mockResolvedValue({ ...off, can_share_multiple: true, can_describe: true, can_show_details: true, shares: [
+    { ...on, status: "active", generation: 6, tools: "read", description: "First role", show_model: true },
+    { ...off, workspace_id: other, generation: 4 },
+  ] });
+  const user = userEvent.setup();
+  mount();
+  await user.click(screen.getByRole("button", { name: "Workspace sharing" }));
+  await user.click(await screen.findByRole("button", { name: "Share with another workspace" }));
+  await user.click(screen.getByRole("switch"));
+  expect(screen.getByLabelText("Workspace description")).toHaveValue("");
+  await user.type(screen.getByLabelText("Workspace ID"), other);
+  await user.click(screen.getByRole("button", { name: "Save changes" }));
+  await confirmChanges();
+  await waitFor(() => expect(api.write).toHaveBeenCalledWith(path, {
+    method: "PUT", body: { workspace_id: other, generation: 4, description: "", tools: "off", show_model: false, show_skills: false },
+  }));
+  expect(await screen.findByText("Shared with the workspace.")).toBeVisible();
+});

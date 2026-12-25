@@ -432,14 +432,44 @@ pub(super) async fn draft_share(
     let agent = registration::agent(db, owner, id)
         .await?
         .ok_or(Error::Refused)?;
-    let existing = registration::current(db, owner, id).await?;
+    let shares = registration::all(db, owner, id).await?;
+    let mut active = shares.iter().filter(|s| s.desired);
+    let directory;
+    let workspace = if let Some(name) = args["workspace_name"].as_str() {
+        if workspace.is_some() {
+            return Err(schema::issue("workspace_id", "choose_workspace"));
+        }
+        directory =
+            super::super::operations::setup_directory(state, Actor::Chat(chat), true).await?;
+        let mut matches = directory["workspaces"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|p| p["name"] == name)
+            .filter_map(|p| p["id"].as_str())
+            .filter(|ws| shares.iter().any(|s| s.desired && s.workspace_id == *ws));
+        match (matches.next(), matches.next()) {
+            (Some(ws), None) => Some(ws),
+            _ => return Err(schema::issue("workspace_id", "choose_workspace")),
+        }
+    } else if workspace.is_some() {
+        workspace
+    } else {
+        let first = active.next();
+        if active.next().is_some() {
+            return Err(schema::issue("workspace_id", "choose_workspace"));
+        }
+        first.map(|s| s.workspace_id.as_str())
+    };
+    let existing = shares
+        .iter()
+        .find(|s| Some(s.workspace_id.as_str()) == workspace);
     let mut row = initial(chat)?;
     row.phase = "proposal".into();
-    let active = existing.as_ref().filter(|s| s.desired);
     let mut payload = json!({"id":row.id,"agent_id":id,"agent_name":agent.name,
-        "workspace_id":workspace.or_else(||active.map(|s|s.workspace_id.as_str())),
+        "workspace_id":workspace,
         "description":description.map(str::trim),
-        "generation":existing.as_ref().map_or(0,|s|s.generation),"expires_at":row.expires_at});
+        "generation":existing.map_or(0,|s|s.generation),"expires_at":row.expires_at});
     for key in ["show_skills", "show_model"] {
         if let Some(value) = args[key].as_bool() {
             payload[key] = json!(value);
@@ -489,7 +519,10 @@ pub(super) async fn sharing(
         return Err(Error::Unavailable);
     }
     let id = draft["agent_id"].as_str().ok_or(Error::Unavailable)?;
-    let current = registration::current(&state.db, owner, id).await?;
+    let current = match draft["workspace_id"].as_str() {
+        Some(ws) => registration::current(&state.db, owner, id, ws).await?,
+        None => None,
+    };
     if draft["generation"] != current.map_or(0, |s| s.generation)
         || registration::agent(&state.db, owner, id).await?.is_none()
     {

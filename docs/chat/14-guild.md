@@ -416,8 +416,24 @@ clients and loopback ports. It mints no token and contacts no destination.
 Older replicas without the read leave sharing usable without a return link.
 
 Only a first-party person may share their own NyxBot or live personal
-specialist with one workspace. Sharing starts off. The registration uses
-`access=owner`. The assigned agent's owner pays. A shared NyxBot can list
+specialist with any number of workspaces. Sharing starts off in each one.
+Store one choice per (agent, workspace), including its own generation,
+tools, description, disclosures, remote ID, lease, retry and archive.
+Publishing or withdrawing one choice leaves all the others unchanged.
+[Serving support](../SECURITY_ROLLOUT_READINESS.md#convergence-and-self-healing)
+for `assistant:workspace-multi-share-v1` is required before adding another row.
+The setup inventory lists the owner's workspace connections per agent.
+A new proposal always starts with a new destination. It can reuse NyxBot
+or a specialist without adopting a different workspace's consent.
+
+A worker resolves workspace tools through the exact live execution and
+its original share. Reject another destination before any remote read or
+write, including an explicit ID for a second share of the same agent.
+In private owner chat, resolve a named destination unambiguously or take
+the workspace ID. Ask the owner to choose when several shares match or
+the destination is omitted and there is more than one choice.
+
+Registrations use `access=owner`. The assigned agent's owner pays. A shared NyxBot can list
 agents, read an item and its result, list its open work and create work.
 A specialist's per-share tool choice is `off` by default, `read` for the
 three reads, or `read_and_create`. Withdrawal or loss of authority stops
@@ -501,7 +517,7 @@ execution transcript stays private. The server owns continuation on all clients.
 
 A decision wakes the checkpoint durably even if it precedes the pause reply.
 Resume names only the paused run. A new offer, successful claim, higher fence,
-live heartbeat, same agent, share generation, owner and thread binding are
+live heartbeat, same workspace, item, agent, share generation, owner and thread binding are
 required before continuing. Recheck the mode and all grants. The original
 one-use action still requires its exact arguments and a valid decision.
 Denial lets the agent continue another way. A generic resume grants nothing.
@@ -562,7 +578,7 @@ active membership, working delivery and the scopes `agents_manage`,
 membership from the service account. No user token is forwarded.
 
 Serialize consent with retirement and owner erasure in one transaction.
-A durable slot per agent carries the choice, generation, sync revision,
+A durable slot per agent and workspace carries the choice, generation, sync revision,
 last observed generation, retry time and a 60-second lease. Index the
 remote binding uniquely when present. A change stream wakes the worker
 after commit. Local sweeps every 15 seconds recover missed wakes. One
@@ -583,15 +599,17 @@ state, access and concurrency
 before activating the same consent generation and lease. Bound directory
 operations to 15 seconds. Retry uncertain writes after one minute.
 
-Withdrawal, transfer, destruction, account disable and erasure invalidate
-the choice in the lifecycle transaction. A transferred agent starts with no
-choice. Lost feature access pauses sharing and requires archive. Mark every
+Withdrawal invalidates one workspace in the consent transaction.
+Transfer, destruction, account disable and erasure revoke every affected
+choice. A rename updates all desired registrations. A private edit republishes
+only if it changes what the owner has chosen to show in that workspace.
+A transferred agent starts with no choice. Lost feature access pauses sharing and requires archive. Mark every
 attempt before sending. Serialize archive behind an in-flight PUT and
 compensate stale activation without adopting it. Archive needs no agent
 profile. A missing management scope leaves cleanup pending. Only confirmed
 archive, disconnection or member removal clears a possible publication.
-Block changing workspaces and deleting the last local recovery record
-until then. The workspace retains work history after archive.
+Keep each local recovery record until its own archive obligation clears.
+The workspace retains work history after archive.
 Withdraw and clear shares before removing `GUILD_CONFIG_PATH`. Without
 configuration, outstanding publications still block erasure and startup
 logs their count once.
@@ -606,8 +624,20 @@ owner, feature access, readiness, agent, directory and workspace membership.
 Registration status alone is insufficient. A period limit hold or a refused
 claim waits for a new offer.
 
-Serialize reservations by owner. Allow one active run per agent, three per
-owner, 30 admissions per UTC hour, 300 per UTC day and 16 per root. Reserve
+Serialize reservations by owner and recheck all limits at reservation.
+Across all workspaces allow one active run per agent, three per owner,
+30 admissions per UTC hour, 300 per UTC day and 16 per root. Available
+starts are the smallest remaining owner allowance across active runs,
+hourly starts and daily starts. If every eligible offer fits, each can
+start immediately. Otherwise take the oldest eligible offer from the
+workspace waiting longest. Its wait starts at arrival or at the workspace’s
+latest reservation, whichever is later. Skip busy agents and items, blocked
+roots and registrations waiting on a separate retry.
+
+Capacity waits keep their place during backoff. When a run ends, parks for
+approval or reserves with another slot free, make one eligible waiter due
+immediately in that same order. The change stream wakes workers and the
+60-second retry covers a missed wake. A wake grants no authority. Reserve
 a stable claim key and first send time before I/O. Require the exact 201
 and matching active holder, item, workspace, runtime and fence. Store only
 a bounded selection of the briefing in a contextual encrypted envelope.

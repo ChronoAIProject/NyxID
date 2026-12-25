@@ -28,7 +28,7 @@ import type { AssistantAgent } from "@/schemas/assistant-nyxagent";
 import { useAuthStore } from "@/stores/auth-store";
 
 const tools = z.enum(["off", "read", "read_and_create"]);
-const selection = z.object({
+const share = z.object({
   enabled: z.boolean(),
   workspace_id: z.string().nullable(),
   tools,
@@ -40,6 +40,21 @@ const selection = z.object({
   show_model: z.boolean().default(false),
   status: z.enum(["pending", "active", "disabled", "paused", "blocked", "retrying", "archiving", "archived"]),
 });
+const selection = share.extend({
+  shares: z.array(share.extend({ workspace_id: z.string(), generation: z.number().int().positive() })).optional(),
+  can_share_multiple: z.boolean().default(false),
+});
+type Selection = z.infer<typeof selection>;
+function forWorkspace(data: Selection, id: string): z.infer<typeof share> {
+  if (!data.shares) return data;
+  const row = data.shares.find((s) => s.workspace_id === id);
+  return {
+    ...(row ?? share.parse({ enabled: false, tools: "off", status: "archived", generation: 0, workspace_id: null })),
+    workspace_id: row && row.status !== "archived" ? row.workspace_id : null,
+    can_describe: data.can_describe, can_show_details: data.can_show_details,
+  };
+}
+
 const draft = z.object({ enabled: z.boolean(), workspace_id: z.string().trim(), tools,
   show_skills: z.boolean(), show_model: z.boolean(),
   description: z.string().trim().refine((text) => [...text].length <= 2000),
@@ -75,8 +90,10 @@ export function GuildAgentDialog({ agent, target }: { readonly agent: AssistantA
       ? { signal, authorityGuard: guard({ user: owner, revision }), reportErrors: false } : undefined)),
     // A 202 records consent. Only the local registration worker can confirm publication.
     refetchInterval: ({ state }) => {
-      if (!target || state.error) return false;
-      switch (state.data?.status) {
+      if (state.error || !state.data) return false;
+      const statuses = target ? [forWorkspace(state.data, target.id).status]
+        : state.data.shares?.map((s) => s.status) ?? [];
+      switch (statuses.find((s) => s === "pending" || s === "archiving") ?? statuses.find((s) => s === "retrying")) {
         case "pending": case "archiving": return state.dataUpdateCount < 6 ? 1000 : 5000;
         case "retrying": return 15000;
         default: return false;
@@ -88,6 +105,13 @@ export function GuildAgentDialog({ agent, target }: { readonly agent: AssistantA
     retry: false,
     mutationFn: async (values: Draft) => {
       const authorityGuard = picker && owner ? guard({ user: owner, revision }) : undefined;
+      if (!query.data) throw new Error("Sharing changed");
+      const current = forWorkspace(query.data, values.workspace_id);
+      if (!values.enabled && query.data.shares) {
+        if (!current.enabled) throw new Error("Sharing changed");
+        return assistantHttp(endpoint + "/" + encodeURIComponent(values.workspace_id) + "?generation=" + current.generation,
+          { method: "DELETE", authorityGuard });
+      }
       if (target && !values.enabled) {
         // DELETE is per agent. Don't withdraw a different workspace's share
         // if the owner changed it elsewhere while the confirmation was open.
@@ -97,8 +121,8 @@ export function GuildAgentDialog({ agent, target }: { readonly agent: AssistantA
         }
       }
       if (target?.suggestion && (Date.parse(target.suggestion.expires_at) <= Date.now()
-          || query.data?.generation !== target.suggestion.generation)) throw new Error("Expired");
-      if (picker && values.enabled && !query.data?.enabled && (!target || target.suggestion)) {
+          || current.generation !== target.suggestion.generation)) throw new Error("Expired");
+      if (picker && values.enabled && !current.enabled && (!target || target.suggestion)) {
         // Enter an open organization workspace as this person before the
         // registration worker verifies their membership independently.
         await assistantJson("/assistant/nyxagent/workspaces?view=workspace&workspace=" + encodeURIComponent(values.workspace_id),
@@ -109,7 +133,8 @@ export function GuildAgentDialog({ agent, target }: { readonly agent: AssistantA
         method: "PUT",
         body: {
           workspace_id: values.workspace_id, ...(agent.kind === "specialist" ? { tools: values.tools } : {}),
-          ...(query.data?.can_describe && { generation: query.data.generation, description: values.description }),
+          ...((query.data.shares || current.can_describe) && { generation: current.generation }),
+          ...(current.can_describe && { description: values.description }),
           ...(query.data?.can_show_details && { show_skills: values.show_skills, show_model: values.show_model }),
         },
       } : { method: "DELETE", authorityGuard });
@@ -121,7 +146,7 @@ export function GuildAgentDialog({ agent, target }: { readonly agent: AssistantA
   });
   if (!available || !owner) return null;
   if (target) {
-    const current = query.data;
+    const current = query.data && forWorkspace(query.data, target.id);
     if (query.isError || !current || !query.isFetchedAfterMount) return <DialogHeader>
       <DialogTitle tabIndex={-1} ref={focusTitle}>{translateUi("Workspace sharing")}</DialogTitle>
       <DialogDescription role={query.isError ? "alert" : "status"}>{query.isError
@@ -129,6 +154,7 @@ export function GuildAgentDialog({ agent, target }: { readonly agent: AssistantA
         : translateUi("Loading sharing settings…")}</DialogDescription>
       {query.isError && <Button onClick={() => void query.refetch()}>{translateUi("Retry")}</Button>}
     </DialogHeader>;
+    const others = query.data?.shares?.filter((s) => s.enabled && s.workspace_id !== target.id) ?? [];
     if (save.isSuccess) {
       const saved = save.variables;
       const confirmed = saved.enabled
@@ -148,6 +174,8 @@ export function GuildAgentDialog({ agent, target }: { readonly agent: AssistantA
     }
     return <WorkspaceConsent key={JSON.stringify([current.enabled, current.workspace_id, current.tools, current.generation, current.can_describe, current.can_show_details])}
       target={target} agent={agent} choice={current} pending={save.isPending}
+      blocked={!!query.data?.shares?.length && current.generation === 0 && !query.data.can_share_multiple}
+      others={others.map((s) => target.places.find((p) => p.id === s.workspace_id)?.name ?? s.workspace_id)}
       submit={save.mutate} error={save.error} resetError={save.reset} />;
   }
   const title = translateUi("Workspace sharing");
@@ -162,7 +190,7 @@ export function GuildAgentDialog({ agent, target }: { readonly agent: AssistantA
     }}>
       <GroupedDialogContent className="max-h-[85vh] overflow-y-auto bg-background">
         <DialogHeader>
-          <DialogTitle>{title}</DialogTitle>
+          <DialogTitle>{title} · {agent.display_name || agent.name}</DialogTitle>
           <DialogDescription>{sharingSummary()}</DialogDescription>
         </DialogHeader>
         <GroupedFormScope>
@@ -170,16 +198,17 @@ export function GuildAgentDialog({ agent, target }: { readonly agent: AssistantA
           {query.error && <ErrorBanner message={translateUi("Could not load workspace sharing settings. Try again.")} />}
           {query.data && !query.error && <ChoiceWithDirectory
             session={picker ? { user: owner, revision } : undefined}
-            key={JSON.stringify([query.data.enabled, query.data.workspace_id, query.data.tools, query.data.generation, query.data.can_describe, query.data.can_show_details])}
+            key={JSON.stringify([query.data.shares ? "workspaces" : [query.data.enabled, query.data.workspace_id, query.data.tools, query.data.generation],
+              query.data.can_describe, query.data.can_show_details])}
             agent={agent} choice={query.data} pending={save.isPending} submit={save.mutateAsync} />}
           {save.error && <ErrorBanner message={
             save.error instanceof ApiError && save.error.status === 400
               ? invalidChoice(save.error, false)
+              : isRolloutConflict(save.error) ? unavailable()
               : save.error instanceof ApiError && save.error.status === 409
                 ? translateUi("Could not confirm workspace sharing. Reopen the settings to check the current status.")
                 : translateUi("Could not save workspace sharing settings. Try again.")
           } />}
-          <GroupedFormBar dialog />
         </GroupedFormScope>
       </GroupedDialogContent>
     </GroupedDialog>
@@ -188,23 +217,24 @@ export function GuildAgentDialog({ agent, target }: { readonly agent: AssistantA
 
 type ChoiceProps = {
   readonly agent: AssistantAgent;
-  readonly choice: z.infer<typeof selection>;
+  readonly choice: z.infer<typeof share>;
   readonly pending: boolean;
   readonly submit: (values: Draft) => Promise<Response>;
 };
 
-function ChoiceWithDirectory({ session, ...props }: ChoiceProps & { session?: Session }) {
-  if (!session) return <GuildChoice {...props} />;
+type SharesProps = ChoiceProps & { choice: Selection };
+function ChoiceWithDirectory({ session, ...props }: SharesProps & { session?: Session }) {
+  if (!session) return <ShareList {...props} />;
   return <DirectoryChoice {...props} session={session} />;
 }
 
-function DirectoryChoice({ session, ...props }: ChoiceProps & { session: Session }) {
+function DirectoryChoice({ session, ...props }: SharesProps & { session: Session }) {
   const query = useWorkspaceRead({ ...session, view: "mine" }, directory);
   return <>
     {query.isPending && <p role="status">{translateUi("Loading…")}</p>}
     {query.isError && <ErrorBanner message={translateUi("Workspaces cannot be reached right now")} />}
-    <GuildChoice {...props} places={query.data?.workspaces.filter((p) => p.state === "active" && p.role !== "viewer")
-      .map((p) => ({ id: p.id, name: placeLabel(p, query.data.organizations) })) ?? []} />
+    <ShareList {...props} places={query.data?.workspaces
+      .map((p) => ({ id: p.id, name: placeLabel(p, query.data.organizations), allowed: p.state === "active" && p.role !== "viewer" })) ?? []} />
   </>;
 }
 
@@ -214,7 +244,55 @@ function placeLabel(place: Membership, names: Record<string,string>) {
   return `${place.name} · ${owner}`;
 }
 
-function GuildChoice({ agent, choice, pending, submit, places }: ChoiceProps & {
+function unavailable() {
+  return translateUi("Sharing this agent with another workspace is temporarily unavailable. Try again later.");
+}
+
+function ShareList({ choice, places, ...props }: SharesProps & {
+  places?: { id: string; name: string; allowed: boolean }[];
+}) {
+  const [editing, setEditing] = useState<string | null>(null);
+  const allowed = places?.filter((p) => p.allowed);
+  if (!choice.shares?.length) return <GuildChoice {...props} choice={choice} places={allowed} />;
+  const rows = choice.shares.filter((s) => s.status !== "archived");
+  const adding = editing === "" || !rows.length;
+  const available = allowed?.filter((p) => !rows.some((s) => s.workspace_id === p.id));
+  const selected = places?.find((p) => p.id === editing);
+  const row = rows.find((s) => s.workspace_id === editing);
+  if (adding || row) {
+    const current = forWorkspace(choice, row?.workspace_id ?? "");
+    return <>
+      {!!rows.length && <Button variant="ghost" disabled={props.pending} onClick={() => setEditing(null)}>
+        {translateUi("All workspaces")}
+      </Button>}
+      <GuildChoice {...props} key={JSON.stringify([editing, current.generation, current.enabled])}
+        choice={current} places={adding ? available : selected ? [selected] : places && []}
+        submit={async (values) => {
+          const response = await props.submit(values);
+          setEditing(null);
+          return response;
+        }}
+        blocked={adding ? rows.map((s) => s.workspace_id) : selected && !selected.allowed ? [selected.id] : []}
+        existingOnly={adding && !choice.can_share_multiple ? choice.shares.map((s) => s.workspace_id) : undefined} />
+    </>;
+  }
+  return <>
+    <GroupedList>
+      {rows.map((row) => <GroupedDisclosure key={row.workspace_id} onClick={() => setEditing(row.workspace_id)}>
+        <span className="min-w-0 break-words">
+          <span className="block">{places?.find((p) => p.id === row.workspace_id)?.name ?? row.workspace_id}</span>
+          <span className="block type-secondary text-text-secondary">{sharingStatus(row.status)}</span>
+        </span>
+      </GroupedDisclosure>)}
+    </GroupedList>
+    {choice.can_share_multiple || choice.shares.some((s) => s.status === "archived")
+      ? <Button variant="outline" onClick={() => setEditing("")}>{translateUi("Share with another workspace")}</Button>
+      : <p className="type-secondary text-text-secondary">{unavailable()}</p>}
+  </>;
+}
+
+function GuildChoice({ agent, choice, pending, submit, places, blocked, existingOnly }: ChoiceProps & {
+  blocked?: string[]; existingOnly?: string[];
   places?: {id: string; name: string}[];
 }) {
   useUiTranslation();
@@ -225,18 +303,21 @@ function GuildChoice({ agent, choice, pending, submit, places }: ChoiceProps & {
   });
   const active = form.watch("enabled");
   const selected = form.watch("workspace_id");
-  const missing = !!places && !places.some((p) => p.id === selected);
+  const unavailableHere = !!selected && !!existingOnly && !existingOnly.includes(selected.trim());
+  const missing = unavailableHere || blocked?.includes(selected.trim()) || (!!places && !places.some((p) => p.id === selected));
   const saving = form.handleSubmit(async (values) => {
     if (values.enabled && missing) return;
     try { await submit(values); } catch { /* Keep the draft and show the mutation error. */ }
   });
   const labels = toolLabels();
+  const destination = choice.workspace_id && (places?.find((p) => p.id === choice.workspace_id)?.name ?? choice.workspace_id);
   return <Form {...form}>
     <form className="space-y-3" onSubmit={saving} noValidate>
       <GroupedList footer={<span role="status">{sharingStatus(choice.status)}</span>}>
         <GroupedRow asChild>
           <Label className="flex items-center justify-between gap-3">
-            {translateUi("Share with a workspace")}
+            {destination ? translateUi("{{agent}} in {{workspace}}", { agent: agent.display_name || agent.name, workspace: destination })
+              : translateUi("Share with a workspace")}
             <Switch checked={active} disabled={pending || (!choice.enabled && !!choice.workspace_id)}
               onCheckedChange={(value) => form.setValue("enabled", value, { shouldDirty: true, shouldValidate: true })} />
           </Label>
@@ -247,10 +328,11 @@ function GuildChoice({ agent, choice, pending, submit, places }: ChoiceProps & {
               <FormLabel>{places ? translateUi("Workspace") : translateUi("Workspace ID")}</FormLabel>
               <FormControl>{places ? <NativeSelect {...field} disabled={choice.enabled || pending}>
                 {!choice.enabled && <option value="">{translateUi("Choose a workspace")}</option>}
-                {missing && choice.enabled && <option value={selected}>{translateUi("Current workspace")}</option>}
+                {missing && choice.enabled && <option value={selected}>{selected}</option>}
                 {places.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
               </NativeSelect> : <GroupedInput autoComplete="off" readOnly={choice.enabled} {...field} />}</FormControl>
               {places?.length === 0 && !choice.enabled && <p className="type-secondary">{translateUi("Join a workspace as a member to share your agent.")}</p>}
+              {unavailableHere && <p role="status" className="type-secondary">{unavailable()}</p>}
               {fieldState.error && <FormMessage role="alert">{translateUi("Enter a valid workspace ID.")}</FormMessage>}
             </FormItem>
           </GroupedRow>
@@ -267,7 +349,7 @@ function GuildChoice({ agent, choice, pending, submit, places }: ChoiceProps & {
         <Disclosure form={form} choice={choice} name={agent.name} pending={pending} />
         <p>{translateUi("This agent uses its usual permission mode and pauses for your action cards.")}</p>
       </div>}
-      <GroupedFormActions label={translateUi("Workspace sharing")} dirty={form.formState.isDirty}
+      <GroupedFormActions label={destination || translateUi("Workspace sharing")} dirty={form.formState.isDirty}
         pending={pending} disabled={!form.formState.isValid || (active && missing)} save={saving} discard={() => form.reset()}
         changes={() => describeChanges(form.formState.defaultValues, form.getValues(), [
           { key: "enabled", label: translateUi("Share with a workspace") },
@@ -278,6 +360,7 @@ function GuildChoice({ agent, choice, pending, submit, places }: ChoiceProps & {
           { key: "tools", label: translateUi("Workspace tools"), format: labelValue(labels, labels.off) },
         ])} />
     </form>
+    <GroupedFormBar dialog />
   </Form>;
 }
 
@@ -360,7 +443,9 @@ function RefreshAgents({ refresh, close }: Pick<Target, "refresh" | "close">) {
   </DialogHeader>;
 }
 
-function WorkspaceConsent({ target, agent, choice, pending, submit, error, resetError }: Omit<ChoiceProps, "submit"> & {
+function WorkspaceConsent({ target, agent, choice, pending, submit, error, resetError, others, blocked }: Omit<ChoiceProps, "submit"> & {
+  others: string[];
+  blocked: boolean;
   submit: (values: Draft) => void;
   target: Target;
   error: Error | null;
@@ -384,7 +469,7 @@ function WorkspaceConsent({ target, agent, choice, pending, submit, error, reset
   const title = confirming ? t("Stop sharing {{agent}} with {{workspace}}?", { agent: name, workspace })
     : creating ? t("Share {{agent}} with {{workspace}}", { agent: name, workspace })
     : t("{{agent}} in {{workspace}}", { agent: name, workspace });
-  const editable = !stopping && !other && !confirming;
+  const editable = !blocked && !stopping && !other && !confirming;
   const canSave = editable && !pending && (creating || form.watch("tools") !== choice.tools ||
     form.watch("description").trim() !== (choice.description ?? "") ||
     form.watch("show_model") !== choice.show_model || form.watch("show_skills") !== choice.show_skills);
@@ -412,6 +497,10 @@ function WorkspaceConsent({ target, agent, choice, pending, submit, error, reset
           : sharingSummary()}</DialogDescription>
     </DialogHeader>
     <form onSubmit={(event) => void save(event)} className="space-y-4">
+      {blocked && <p role="status">{unavailable()}</p>}
+      {!!others.length && !confirming && <p className="type-secondary break-words text-text-secondary">
+        {t("Also shared with {{workspaces}}.", { workspaces: others.join(", ") })}
+      </p>}
       {!confirming && !creating && !pending && !stopping && <p role="status" className="type-body">{sharingStatus(choice.status)}</p>}
       {editable && <>
         {specialist && <Label className="block space-y-2">
@@ -455,9 +544,15 @@ function invalidChoice(error: ApiError, fromWorkspace: boolean) {
     : translateUi("Check the workspace ID and your membership before sharing.");
 }
 
+function isRolloutConflict(error: Error) {
+  return error instanceof ApiError && error.status === 409 &&
+    error.errorResponse.message.endsWith("Sharing this agent with another workspace is temporarily unavailable. Try again later.");
+}
+
 function shareError(error: Error) {
   if (error instanceof ApiError) {
     if (error.status === 400) return invalidChoice(error, true);
+    if (isRolloutConflict(error)) return unavailable();
     if (error.status === 409) return translateUi("Could not confirm workspace sharing. Check the current status and try again.");
     if (error.status === 404) return translateUi("Agent sharing is unavailable in this workspace.");
     if (error.status === 403) return translateUi("You don’t have access to this workspace or action.");

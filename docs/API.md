@@ -10575,9 +10575,9 @@ directory disclosure, authority, billing and the standing child-work approval.
 
 | Method | Request and result |
 | --- | --- |
-| GET | Returns 200 with `enabled` (the owner's choice), nullable `workspace_id`, `tools`, `status`, `generation` (zero before first consent), nullable `description`, `show_skills`, `show_model`, `can_describe` and `can_show_details`. The initial choice is off. |
-| PUT | Requires a valid `workspace_id`. A specialist accepts optional `tools` of `off` (default), `read` or `read_and_create`. Omit it for NyxBot. When `can_describe`, optionally include `description` (plain text, up to 2,000 characters, blank clears, 400 for invalid text or detected credentials) and `generation` (409 on mismatch). Only send `show_skills` and `show_model` when `can_show_details`. Omission preserves the same share’s disclosure choices. No other fields are accepted. Returns 202 after recording the choice and scheduling registration. |
-| DELETE | Revokes the choice and schedules archive if necessary. Returns 204 even on repetition. GET and DELETE remain available when new sharing is unavailable. |
+| GET | Returns 200 with `enabled` (the owner's choice), nullable `workspace_id`, `tools`, `status`, `generation` (zero before first consent), nullable `description`, `show_skills`, `show_model`, `can_describe` and `can_show_details`. The initial choice is off. `shares` lists these choices by workspace, including archived generations with their workspace IDs. `can_share_multiple` reports serving support. The original top-level fields represent a single row or the off state when there is no unambiguous choice. |
+| PUT | Requires a valid `workspace_id`. A specialist accepts optional `tools` of `off` (default), `read` or `read_and_create`. Omit it for NyxBot. Pass the selected workspace’s `generation` (zero for a new row, 409 on mismatch). When `can_describe`, optionally include `description` (plain text, up to 2,000 characters, blank clears, 400 for invalid text or detected credentials). Only send `show_skills` and `show_model` when `can_show_details`. Omission preserves the same share’s disclosure choices. No other fields are accepted. Returns 202 after recording the choice and scheduling registration. |
+| DELETE | Append `/{workspace_id}?generation=N` to revoke that choice and schedule its archive (204). A stale version returns 409. The original path remains idempotent for a single choice and refuses ambiguous requests with 409. GET and DELETE remain available when new sharing is unavailable. |
 
 Both visibility choices start off. When permitted, agents expose a display
 label in `model` and enabled skill names as `skills: [{name}]`. A run's
@@ -10587,7 +10587,7 @@ run labels can remain in history.
 
 PUT requires configuration, personal feature access and fleet readiness.
 A missing gate returns 404. An ineligible workspace returns 400. Verification
-failure, a conflicting change or a different workspace before archive returns
+failure, a conflicting change or an additional workspace before fleet support returns
 409. Status is `pending`, `active`, `disabled` (workspace switch), `paused` (local
 gate), `blocked` (workspace or member), `retrying`, `archiving` or `archived`
 (including never shared). No status grants authority on its own.

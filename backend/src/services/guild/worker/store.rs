@@ -25,6 +25,8 @@ pub(crate) async fn ensure_indexes(db: &Database) -> mongodb::error::Result<()> 
             index(doc! {"user_id":1,"admitted_at":1}),
             index(doc! {"user_id":1,"workspace_id":1,"root":1,"admitted_at":1}),
             index(doc! {"user_id":1,"active":1}),
+            index(doc! {"user_id":1,"runtime_id":1,"phase":1,"created_at":1,"sequence":1,"_id":1}),
+            index(doc! {"user_id":1,"workspace_id":1,"sent_at":-1}),
             unique(
                 doc! {"workspace_id":1,"item":1,"offer":1,"remote_id":1},
                 None,
@@ -105,7 +107,7 @@ pub(super) async fn defer(db: &Database, row: &Run, delay: Duration) -> AppResul
     jobs(db)
         .update_one(
             local(row),
-            vec![doc! {"$set":{"lease_until":null,
+            vec![doc! {"$set":{"lease_until":null,"capacity_wait":false,
             "due_at":{"$add":["$$NOW",delay.as_millis().min(i64::MAX as u128) as i64]}}}],
         )
         .await?;
@@ -113,6 +115,12 @@ pub(super) async fn defer(db: &Database, row: &Run, delay: Duration) -> AppResul
 }
 
 pub(super) async fn end(db: &Database, row: &Run, reason: &str) -> AppResult<()> {
+    finish(db, row, reason).await?;
+    wake_next(db, row).await;
+    Ok(())
+}
+
+async fn finish(db: &Database, row: &Run, reason: &str) -> AppResult<()> {
     if row.reason.as_deref() == Some(authorization::WAIT) {
         authorization::retire(db, row).await?;
     }
@@ -130,7 +138,7 @@ pub(super) async fn end(db: &Database, row: &Run, reason: &str) -> AppResult<()>
                 return Err(invalid());
             }
             db.collection::<Document>(crate::models::guild_link::COLLECTION_NAME)
-                .update_many(doc!{"parent.run":&row.id,"user_id":&row.user_id},
+                .update_many(doc!{"parent.run":&row.id,"user_id":&row.user_id,"workspace_id":&row.workspace_id},
                     doc!{"$set":{"phase":"ended","sealed":null,"pending":[],"ack":[],"due_at":null,
                         "lease_until":null,"expires_at":DateTime::from_chrono(Utc::now()+limits::RECEIPT_TTL)}})
                 .session(tx).await?;
@@ -203,10 +211,146 @@ pub(super) async fn revoked(db: &Database, row: &Run) -> AppResult<bool> {
         .is_some())
 }
 
+// The same eligibility rules apply when checking contention and waking a
+// waiter. Each lookup stops at the corresponding limit. A temporary remote
+// failure has its own retry time and does not hold a place in this line.
+fn eligible(row: &Run, waking: bool) -> Vec<Document> {
+    let mut filter = doc! {"user_id":&row.user_id,"runtime_id":&row.runtime_id,
+    "phase":"offered","revoked":{"$ne":true}};
+    if waking {
+        filter.extend(doc! {"capacity_wait":true,"lease_until":null});
+    } else {
+        filter.extend(doc! {"$or":[{"_id":&row.id},{"capacity_wait":true},{"capacity_wait":{"$exists":false}}]});
+    }
+    vec![
+        doc! {"$match":filter},
+        doc! {"$sort":{"created_at":1,"sequence":1,"_id":1}},
+        doc! {"$lookup":{"from":COLLECTION_NAME,"localField":"agent_id","foreignField":"agent_id",
+        "pipeline":[{"$match":{"active":true}},{"$limit":1},{"$project":{"_id":1}}],"as":"busy"}},
+        doc! {"$match":{"busy":[]}},
+        doc! {"$lookup":{"from":COLLECTION_NAME,"localField":"workspace_id","foreignField":"workspace_id",
+        "let":{"item":"$item"},"pipeline":[{"$match":{"active":true,"$expr":{"$eq":["$item","$$item"]}}},
+        {"$limit":1},{"$project":{"_id":1}}],"as":"busy"}},
+        doc! {"$match":{"busy":[]}},
+        doc! {"$lookup":{"from":COLLECTION_NAME,"localField":"workspace_id","foreignField":"workspace_id",
+        "let":{"root":"$root"},"pipeline":[{"$match":{"user_id":&row.user_id,"$expr":{"$eq":["$root","$$root"]},
+        "$or":[{"admitted_at":{"$type":"date"}},{"active":true}]}},
+        {"$skip":i64::from(limits::STARTS_PER_ROOT)-1},{"$limit":1},{"$project":{"_id":1}}],"as":"busy"}},
+        doc! {"$match":{"busy":[]}},
+    ]
+}
+
+fn ordered(row: &Run, mut offers: Vec<Document>) -> Vec<Document> {
+    // The first offer joins at arrival. Subsequent offers cannot predate
+    // their workspace's last reservation, even after a burst of arrivals.
+    offers.extend([
+        doc!{"$group":{"_id":"$workspace_id","candidate":{"$first":"$_id"},"created":{"$first":"$created_at"}}},
+        doc!{"$lookup":{"from":COLLECTION_NAME,"localField":"_id","foreignField":"workspace_id",
+            "pipeline":[{"$match":{"user_id":&row.user_id,"sent_at":{"$type":"date"}}},
+            {"$sort":{"sent_at":-1}},{"$limit":1},{"$project":{"sent_at":1}}],"as":"prior"}},
+        doc!{"$set":{"waiting_since":{"$max":["$created",{"$first":"$prior.sent_at"}]}}},
+        doc!{"$sort":{"waiting_since":1,"created":1,"_id":1}},
+        doc!{"$limit":1}
+    ]);
+    offers
+}
+
+async fn has_turn(
+    db: &Database,
+    tx: &mut mongodb::ClientSession,
+    row: &Run,
+    free: i64,
+) -> AppResult<bool> {
+    let jobs = jobs(db);
+    let offers = eligible(row, false);
+    // Stop counting at the first offer that would not fit.
+    let mut excess = offers.clone();
+    excess.extend([
+        doc! {"$skip":free},
+        doc! {"$limit":1},
+        doc! {"$project":{"_id":1}},
+    ]);
+    if jobs
+        .aggregate(excess)
+        .session(&mut *tx)
+        .await?
+        .next(&mut *tx)
+        .await
+        .transpose()?
+        .is_none()
+    {
+        return Ok(true);
+    }
+    let mut selected = jobs
+        .aggregate(ordered(row, offers))
+        .session(&mut *tx)
+        .await?;
+    let Some(next) = selected.next(&mut *tx).await.transpose()? else {
+        return Ok(false);
+    };
+    let id = next.get_str("candidate").map_err(|_| invalid())?;
+    if id == row.id {
+        return Ok(true);
+    }
+    // Capacity may have returned while the winner was in backoff. Only
+    // advance that winner, never a worker which already has its lease.
+    wake(db, id, Some(tx)).await?;
+    Ok(false)
+}
+
+// A wake is a scheduling hint after a committed transition. It cannot
+// undo a claim or a finish. The original retry covers a missed wake.
+pub(super) async fn wake_next(db: &Database, row: &Run) {
+    if wake_waiter(db, row).await.is_err() {
+        tracing::warn!("Workspace capacity wake deferred");
+    }
+}
+
+async fn wake_waiter(db: &Database, row: &Run) -> AppResult<()> {
+    let jobs = jobs(db);
+    let mut waiting = jobs.aggregate(ordered(row, eligible(row, true))).await?;
+    if let Some(next) = waiting.next().await.transpose()? {
+        let id = next.get_str("candidate").map_err(|_| invalid())?;
+        wake(db, id, None).await?;
+    }
+    Ok(())
+}
+
+async fn wake(db: &Database, id: &str, tx: Option<&mut mongodb::ClientSession>) -> AppResult<()> {
+    let jobs = jobs(db);
+    let wake = jobs.update_one(
+        doc!{"_id":id,"phase":"offered","capacity_wait":true,"lease_until":null,"revoked":{"$ne":true}},
+        doc!{"$currentDate":{"due_at":true},"$unset":{"capacity_wait":""}},
+    );
+    if let Some(tx) = tx {
+        wake.session(tx).await?;
+    } else {
+        wake.await?;
+    }
+    Ok(())
+}
+
+async fn wait_for_capacity(
+    db: &Database,
+    tx: &mut mongodb::ClientSession,
+    row: &Run,
+    queued: bool,
+) -> AppResult<(Option<Run>, bool)> {
+    jobs(db)
+        .update_one(
+            local(row),
+            vec![doc! {"$set":{"capacity_wait":queued,"lease_until":null,
+            "due_at":{"$add":["$$NOW",limits::CAPACITY_WAIT_SECONDS*1000]}}}],
+        )
+        .session(tx)
+        .await?;
+    Ok((None, false))
+}
+
 /// Serialize reservations per owner with the same write used to exclude
 /// erasure. Unadmitted reservations hold capacity without billing a start.
 pub(super) async fn reserve(db: &Database, row: &Run) -> AppResult<Option<Run>> {
-    transaction_service::run_db_only(db, &(db, row), |tx, (db, row)| {
+    let (reserved, more) = transaction_service::run_db_only(db, &(db, row), |tx, (db, row)| {
         Box::pin(async move {
             erasure_admission::fence_in_session(db, &row.user_id, tx).await?;
             let now = Utc::now();
@@ -232,46 +376,70 @@ pub(super) async fn reserve(db: &Database, row: &Run) -> AppResult<Option<Run>> 
                 "user_id":&row.user_id,"workspace_id":&row.workspace_id,"root":&row.root,
                 "$or":[{"admitted_at":{"$type":"date"}},{"active":true}]
             };
+            let mut free = i64::from(limits::ACTIVE_PER_OWNER);
             for (filter, max) in [
                 (
                     doc! {"active":true,"user_id":&row.user_id},
                     limits::ACTIVE_PER_OWNER,
                 ),
-                (
-                    doc! {"active":true,"agent_id":&row.agent_id},
-                    limits::ACTIVE_PER_AGENT,
-                ),
-                (
-                    doc! {"active":true,"workspace_id":&row.workspace_id,"item":&row.item},
-                    1,
-                ),
                 (in_window(hour), limits::STARTS_PER_HOUR),
                 (in_window(day), limits::STARTS_PER_DAY),
-                (root, limits::STARTS_PER_ROOT),
             ] {
-                let count = jobs
+                let used = jobs
                     .count_documents(filter)
                     .limit(u64::from(max))
                     .session(&mut *tx)
                     .await?;
-                if count >= u64::from(max) {
-                    return Ok(None);
+                free = free.min(i64::from(max) - used as i64);
+                if free == 0 {
+                    return wait_for_capacity(db, tx, row, true).await;
                 }
+            }
+            for (filter, max, queued) in [
+                (
+                    doc! {"active":true,"agent_id":&row.agent_id},
+                    limits::ACTIVE_PER_AGENT,
+                    true,
+                ),
+                (
+                    doc! {"active":true,"workspace_id":&row.workspace_id,"item":&row.item},
+                    1,
+                    true,
+                ),
+                (root, limits::STARTS_PER_ROOT, false),
+            ] {
+                if jobs
+                    .count_documents(filter)
+                    .limit(u64::from(max))
+                    .session(&mut *tx)
+                    .await?
+                    >= u64::from(max)
+                {
+                    return wait_for_capacity(db, tx, row, queued).await;
+                }
+            }
+            if !has_turn(db, tx, row, free).await? {
+                return wait_for_capacity(db, tx, row, true).await;
             }
             let mut filter = local(row);
             filter.insert("phase", "offered");
             let set = doc! {
-                "phase":"claiming","active":true,"sent_at":"$$NOW",
+                "phase":"claiming","active":true,"capacity_wait":false,"sent_at":"$$NOW",
                 "deadline":{"$add":["$$NOW",i64::from(limits::RUN_MINUTES)*60_000]}
             };
-            jobs.find_one_and_update(filter, vec![doc! {"$set":set}])
+            let reserved = jobs
+                .find_one_and_update(filter, vec![doc! {"$set":set}])
                 .session(tx)
                 .return_document(ReturnDocument::After)
-                .await
-                .map_err(Into::into)
+                .await?;
+            Ok((reserved, free > 1))
         })
     })
-    .await
+    .await?;
+    if more && reserved.is_some() {
+        wake_next(db, row).await;
+    }
+    Ok(reserved)
 }
 
 pub(super) async fn seal(

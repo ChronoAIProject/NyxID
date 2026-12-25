@@ -171,6 +171,7 @@ pub const CAPABILITIES: &[&str] = &[
     super::assistant_wake_service::READINESS,
     super::guild::READINESS,
     super::guild::CARD_READINESS,
+    super::guild::MULTI_SHARE_READINESS,
     super::assistant_workspaces::setup::READINESS,
     super::assistant_workspaces::setup::CREATE_READY,
     super::guild::REQUESTER_READINESS,

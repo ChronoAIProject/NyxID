@@ -687,7 +687,7 @@ impl Call {
 
 // Only this operation may name a person. No browser-supplied fields.
 async fn directory(state: &AppState, person: Person) -> Result<Value> {
-    directory_for(state, DirectoryCaller::Page(person)).await
+    directory_for(state, DirectoryCaller::Page(person), true).await
 }
 
 enum DirectoryCaller<'a> {
@@ -706,20 +706,24 @@ impl DirectoryCaller<'_> {
     }
 }
 
-pub(super) async fn setup_organizations(
+pub(super) async fn setup_directory(
     state: &AppState,
     actor: super::setup::Actor<'_>,
-) -> Result<Vec<Value>> {
-    let mut result = tokio::time::timeout(
+    include_personal: bool,
+) -> Result<Value> {
+    tokio::time::timeout(
         Duration::from_secs(15),
-        directory_for(state, DirectoryCaller::Setup(actor)),
+        directory_for(state, DirectoryCaller::Setup(actor), include_personal),
     )
     .await
-    .map_err(|_| Error::Unavailable)??;
-    serde_json::from_value(result["can_create_for"].take()).map_err(|_| Error::Unavailable)
+    .map_err(|_| Error::Unavailable)?
 }
 
-async fn directory_for(state: &AppState, person: DirectoryCaller<'_>) -> Result<Value> {
+async fn directory_for(
+    state: &AppState,
+    person: DirectoryCaller<'_>,
+    include_personal: bool,
+) -> Result<Value> {
     use crate::services::{
         organization_directory::{self, Audience},
         service_account_service,
@@ -742,7 +746,7 @@ async fn directory_for(state: &AppState, person: DirectoryCaller<'_>) -> Result<
         .iter()
         .map(|row| row.org_user_id.as_str())
         .collect();
-    if ids.is_empty() && matches!(person, DirectoryCaller::Setup(_)) {
+    if ids.is_empty() && !include_personal {
         return Ok(json!({"can_create_for":[]}));
     }
     let credential = service_account_service::authenticate_client_credentials(

@@ -130,11 +130,24 @@ pub(crate) async fn authorize(
     thread: &str,
     turn: &str,
 ) -> AppResult<()> {
+    authorized_share(db, m, owner, thread, turn)
+        .await
+        .map(|_| ())
+}
+
+async fn authorized_share(
+    db: &Database,
+    m: &Execution,
+    owner: &str,
+    thread: &str,
+    turn: &str,
+) -> AppResult<Share> {
     let row = jobs(db)
         .find_one(execution(m, owner, thread, turn))
         .await?
         .ok_or_else(invalid)?;
-    if store::share(db, &row).await?.is_none() || store::revoked(db, &row).await? {
+    let share = store::share(db, &row).await?.ok_or_else(invalid)?;
+    if store::revoked(db, &row).await? {
         return Err(invalid());
     }
     if db
@@ -150,22 +163,39 @@ pub(crate) async fn authorize(
     {
         return Err(invalid());
     }
-    Ok(())
+    Ok(share)
 }
 
-pub(crate) async fn check_turn(db: &Database, row: &AssistantConversation) -> AppResult<()> {
+pub(in crate::services::guild) async fn execution_share(
+    db: &Database,
+    row: &AssistantConversation,
+    requested: Option<&WorkspaceId>,
+) -> AppResult<Share> {
     let turn = engine::live_turn(row, Utc::now())
         .filter(|t| !t.stop_requested)
         .ok_or_else(invalid)?;
-    if !super::super::execution_thread(row) {
-        return Box::pin(super::super::requester::check_turn(db, row)).await;
-    }
     let m = turn
         .guild
         .as_ref()
         .filter(|m| Some(&m.run_id) == row.guild_run_id.as_ref())
         .ok_or_else(invalid)?;
-    authorize(db, m, &row.user_id, &row.id, &turn.turn_id).await
+    let share = authorized_share(db, m, &row.user_id, &row.id, &turn.turn_id).await?;
+    if row.agent_id.as_ref() != Some(&share.agent_id)
+        || requested.is_some_and(|ws| ws.as_str() != share.workspace_id)
+    {
+        return Err(invalid());
+    }
+    Ok(share)
+}
+
+pub(crate) async fn check_turn(db: &Database, row: &AssistantConversation) -> AppResult<()> {
+    if super::super::execution_thread(row) {
+        return execution_share(db, row, None).await.map(|_| ());
+    }
+    engine::live_turn(row, Utc::now())
+        .filter(|t| !t.stop_requested)
+        .ok_or_else(invalid)?;
+    Box::pin(super::super::requester::check_turn(db, row)).await
 }
 
 /// The model has accepted the input only after response.created. Wake the

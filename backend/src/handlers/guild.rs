@@ -39,6 +39,21 @@ pub(crate) async fn share(
     Ok(StatusCode::ACCEPTED)
 }
 
+#[derive(serde::Deserialize)]
+pub(crate) struct Version {
+    generation: i64,
+}
+
+pub(crate) async fn withdraw_workspace(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path((id, workspace)): Path<(String, guild_client::contract::ids::WorkspaceId)>,
+    axum::extract::Query(version): axum::extract::Query<Version>,
+) -> AppResult<StatusCode> {
+    registration::withdraw(&state, &auth, &id, workspace, version.generation).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
 pub(crate) async fn withdraw(
     State(state): State<AppState>,
     auth: AuthUser,

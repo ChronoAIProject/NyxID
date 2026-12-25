@@ -18,6 +18,8 @@ export function reasonText(reason: ResolvedAgent["reason"]) {
     case "An agent key has no verified workspace worker.": return t("This connection has no verified workspace worker.");
     case "CMA cannot take workspace assignments yet.": return t("CMA cannot take workspace assignments yet.");
     case "Workspace agents are unavailable for this account.": return t("Workspace agents are unavailable for this account.");
+    case "Sharing this agent with another workspace is temporarily unavailable. Try again later.":
+      return t("Sharing this agent with another workspace is temporarily unavailable. Try again later.");
     case "This agent already has a workspace connection.": return t("This agent already has a workspace connection.");
     case "The specialist limit would be exceeded.": return t("The specialist limit would be exceeded.");
     case "Choose a machine access mode first.": return t("Choose a machine access mode first.");

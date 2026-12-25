@@ -1984,6 +1984,16 @@ async fn share_return_requires_exact_active_registration_even_for_public_clients
 
 #[tokio::test]
 async fn share_return_rejects_oauth_and_limits_the_person_across_clients() {
+    // Keep all requests in the same fixed minute, even across a clock boundary.
+    crate::services::coordination_service::TEST_RATE_WINDOW_NOW
+        .scope(
+            std::cell::Cell::new(bson::DateTime::now()),
+            check_share_return_limit(),
+        )
+        .await;
+}
+
+async fn check_share_return_limit() {
     let (state, auth) = fixture("https://unused.invalid").await;
     let app = crate::routes::build_router_with_state(state.clone())
         .1
