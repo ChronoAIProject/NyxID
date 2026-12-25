@@ -534,6 +534,8 @@ Response (inactive/invalid token):
 }
 ```
 
+A wrong client ID or secret gets 401 `invalid_client`, which says nothing about the token.
+
 ---
 
 ### First-party Workspaces token

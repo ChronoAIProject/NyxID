@@ -521,12 +521,16 @@ async fn authenticated_introspection_rejects_missing_secret_and_disabled_feature
         .unwrap();
         let body = serde_urlencoded::from_str(&encoded).unwrap();
         let response = crate::handlers::oauth::introspect(State(f.state.clone()), Form(body)).await;
-        assert_eq!(response.status(), axum::http::StatusCode::OK);
+        let status = response.status();
         let value: serde_json::Value =
             serde_json::from_slice(&to_bytes(response.into_body(), 32768).await.unwrap()).unwrap();
-        assert_eq!(value["active"], expected);
         if expected {
+            assert_eq!(status, axum::http::StatusCode::OK);
+            assert_eq!(value["active"], true);
             assert_eq!(value["independent_commands"], false);
+        } else {
+            assert_eq!(status, axum::http::StatusCode::UNAUTHORIZED);
+            assert_eq!(value, serde_json::json!({"error":"invalid_client"}));
         }
     }
     let mut disabled = f.state.clone();

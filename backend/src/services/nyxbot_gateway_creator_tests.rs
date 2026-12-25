@@ -343,8 +343,9 @@ async fn reserved_creator_actor_requires_dedicated_mint_and_is_not_a_valid_slug(
 async fn creator_grant_requires_authenticated_active_associated_confidential_client() {
     let (state, mut caller, service) = fixture().await;
     let (token, claims) = mint(&state);
-    let (_, body) = introspect(&state, &caller, "wrong", &token).await;
-    assert_eq!(body, json!({"active":false}));
+    let (status, body) = introspect(&state, &caller, "wrong", &token).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(body, json!({"error":"invalid_client"}));
     for (kind, active) in [
         ("public", true),
         ("confidential", false),
@@ -370,12 +371,13 @@ async fn creator_grant_requires_authenticated_active_associated_confidential_cli
                 .unwrap();
         }
         let (status, body) = introspect(&state, &caller, SECRET, &token).await;
-        assert_eq!(status, StatusCode::OK);
         if active {
+            assert_eq!(status, StatusCode::OK);
             assert_eq!(body["active"], true);
             assert_eq!(body["permissions"], json!(["nyxid:profile:read"]));
         } else {
-            assert_eq!(body, json!({"active":false}));
+            assert_eq!(status, StatusCode::UNAUTHORIZED);
+            assert_eq!(body, json!({"error":"invalid_client"}));
         }
         assert!(
             creator_gateway_permissions(&state.db, &claims, &caller)

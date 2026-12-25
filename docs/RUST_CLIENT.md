@@ -36,8 +36,10 @@ one.
 | `memberships`, `can_sign_in` | Approval of your client for [membership checks](API.md#post-oauthorganization-memberships) |
 | `events::read` | Your receiver for [identity events](SECURITY.md#identity-events) |
 
-Call `check_client` when the server starts. NyxID gives a client with a wrong secret the same answer as
-for a token that has ended, so without this check everybody seems to have signed out.
+Call `check_client` when the server starts, so that a wrong secret shows before the first person comes.
+Later, `Error::Misconfigured` says that NyxID refuses your client. NyxID up to 0.80.1 instead gives such
+a client the same answer as for a token that has ended. Ask `check_client` again before you sign many
+people out at once.
 
 ## Rules
 

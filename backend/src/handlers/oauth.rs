@@ -3603,6 +3603,16 @@ pub async fn organization_memberships(
     response
 }
 
+/// Refuse the calling client itself, never the token or person it asks about.
+fn invalid_client() -> Response {
+    (
+        StatusCode::UNAUTHORIZED,
+        [(header::WWW_AUTHENTICATE, "Basic")],
+        Json(serde_json::json!({"error":"invalid_client"})),
+    )
+        .into_response()
+}
+
 async fn directory_response(
     state: &AppState,
     headers: &HeaderMap,
@@ -3611,24 +3621,16 @@ async fn directory_response(
     let error = |status, code: &'static str| {
         (status, Json(serde_json::json!({"error":code}))).into_response()
     };
-    let unauthorized = || {
-        let mut response = error(StatusCode::UNAUTHORIZED, "invalid_client");
-        response.headers_mut().insert(
-            header::WWW_AUTHENTICATE,
-            header::HeaderValue::from_static("Basic"),
-        );
-        response
-    };
     let unavailable = || error(StatusCode::SERVICE_UNAVAILABLE, "temporarily_unavailable");
     let invalid = || error(StatusCode::BAD_REQUEST, "invalid_request");
     let Ok(Some((id, secret))) = parse_basic_client_credentials(headers) else {
-        return unauthorized();
+        return invalid_client();
     };
     if id.is_empty()
         || secret.is_empty()
         || headers.get_all(header::AUTHORIZATION).iter().count() != 1
     {
-        return unauthorized();
+        return invalid_client();
     }
     let client = match tokio::time::timeout(
         std::time::Duration::from_secs(3),
@@ -3637,7 +3639,7 @@ async fn directory_response(
     .await
     {
         Ok(Ok(client)) if client.client_type == "confidential" => client,
-        Ok(Ok(_) | Err(AppError::Unauthorized(_))) => return unauthorized(),
+        Ok(Ok(_) | Err(AppError::Unauthorized(_))) => return invalid_client(),
         _ => return unavailable(),
     };
     if !client.organization_directory_enabled {
@@ -3712,8 +3714,8 @@ fn is_unanswered(error: &AppError) -> bool {
 /// POST /oauth/introspect
 ///
 /// RFC 7662 Token Introspection. Authenticates the calling client before
-/// returning token metadata. Returns `{"active": false}` for unauthenticated
-/// or unauthorized callers.
+/// returning token metadata. A caller without valid client credentials gets
+/// 401 `invalid_client`, which says nothing about the token.
 pub async fn introspect(
     State(state): State<AppState>,
     Form(body): Form<IntrospectRequest>,
@@ -3741,7 +3743,7 @@ pub async fn introspect(
     // Authenticate the calling client (RFC 7662 requirement)
     let caller_client_id = match body.client_id.as_deref() {
         Some(id) if !id.is_empty() => id,
-        _ => return Json(inactive).into_response(),
+        _ => return invalid_client(),
     };
 
     let client = match oauth_service::authenticate_client(
@@ -3758,7 +3760,7 @@ pub async fn introspect(
         Err(AppError::Internal(_)) => {
             return StatusCode::SERVICE_UNAVAILABLE.into_response();
         }
-        Err(_) => return Json(inactive).into_response(),
+        Err(_) => return invalid_client(),
     };
 
     if crate::services::assistant_workspaces::is_profile(&body.token) {

@@ -165,6 +165,7 @@ async fn oauth_endpoint_authenticates_client_and_returns_service_bound_evidence(
             )
             .await
             .unwrap();
+        let wrong_client = credential != secret;
         let response = oauth::introspect(
             State(state.clone()),
             Form(IntrospectRequest {
@@ -177,9 +178,15 @@ async fn oauth_endpoint_authenticates_client_and_returns_service_bound_evidence(
             }),
         )
         .await;
-        assert_eq!(response.status(), 200);
+        let status = response.status();
         let body: serde_json::Value =
             serde_json::from_slice(&to_bytes(response.into_body(), 16384).await.unwrap()).unwrap();
+        if wrong_client {
+            assert_eq!(status, 401);
+            assert_eq!(body, serde_json::json!({"error":"invalid_client"}));
+            continue;
+        }
+        assert_eq!(status, 200);
         assert_eq!(body["active"], expected);
         if expected {
             assert_eq!(body["aud"], f.service);
