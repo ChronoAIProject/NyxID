@@ -211,10 +211,10 @@ impl Directory {
         Ok(Some(Binding {
             workspace,
             member,
+            stopped: info.stopped.is_some(),
             info,
             manage,
             publish,
-            stopped: info.stopped.is_some(),
         }))
     }
 
