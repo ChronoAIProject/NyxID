@@ -5117,7 +5117,7 @@ async fn execute_resolved_proxy_inner<'a>(
             || node_route.is_some()
             || streaming_body.is_some()
             || target.service.inference.is_none()
-            || !crate::services::channel_guest_access::guest_tools::stateless_model_request(
+            || !crate::services::channel_guest_access::guest_tools::stateless_report_request(
                 &method,
                 path,
                 query.as_deref(),
@@ -18631,9 +18631,12 @@ mod nyxbot_readiness_tests {
             .unwrap();
         }
 
+        let sent = std::sync::Arc::new(std::sync::Mutex::new(Vec::<serde_json::Value>::new()));
+        let calls = sent.clone();
         let upstream = Router::new().route(
             "/{*path}",
-            post(|| async {
+            post(move |body: axum::Json<serde_json::Value>| async move {
+                calls.lock().unwrap().push(body.0);
                 (
                     [("content-type", "application/json")],
                     r#"{"id":"resp_1","object":"response","status":"completed","output":[],"usage":{"input_tokens":1,"output_tokens":1,"total_tokens":2}}"#,
@@ -18742,7 +18745,7 @@ mod nyxbot_readiness_tests {
             crate::services::key_service::validate_api_key(&db, &credential.raw_key)
                 .await
                 .unwrap();
-        let auth = crate::mw::auth::api_key_auth_user(&db, &key, credential_id, None, None)
+        let mut auth = crate::mw::auth::api_key_auth_user(&db, &key, credential_id, None, None)
             .await
             .unwrap();
         assert!(
@@ -18758,40 +18761,68 @@ mod nyxbot_readiness_tests {
             "prompt_cache_key":"thread-1","text":{"verbosity":"medium"}
         })
         .to_string();
-        let mut request = Request::builder()
-            .method(Method::POST)
-            .uri("/api/v1/proxy/s/chrono-llm-public/responses")
-            .header("content-type", "application/json")
-            .header("user-agent", "codex_cli_rs/0.1")
-            .body(Body::from(body))
-            .unwrap();
-        request.extensions_mut().insert(axum::extract::OriginalUri(
-            "/api/v1/proxy/s/chrono-llm-public/responses"
-                .parse()
-                .unwrap(),
-        ));
-        request.extensions_mut().insert(
-            crate::services::billing::route_inventory::BillingRoutePolicy::Metered(
-                crate::services::billing::BillingIngress::Proxy,
-            ),
-        );
-        let mut resolved_slug = String::new();
-        let result = Box::pin(proxy_request_by_slug_inner(
-            &f.state,
-            &auth,
-            "chrono-llm-public",
-            "responses",
-            request,
-            &mut resolved_slug,
-        ))
-        .await;
-        let response = result.expect("conversation-key model call must reach the upstream");
-        assert_eq!(response.status(), axum::http::StatusCode::OK);
-        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
-            .await
-            .unwrap();
-        let response: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(response["id"], "resp_1");
+        // A workspace result continues the same chat. NyxAgent sends its
+        // ordinary request, and NyxID removes every tool.
+        let report = serde_json::json!({
+            "model":"gpt-6.1-sol","store":false,"stream":false,"instructions":"You are NyxBot.",
+            "input":[{"role":"user","content":[{"type":"input_text","text":"What is this?"},
+                {"type":"input_image","image_url":"data:image/png;base64,AAAA"}]},
+                {"role":"user","content":[{"type":"input_text","text":"A workspace result."}]}],
+            "tools":[{"type":"function","name":"nyx__call_tool","parameters":{"type":"object"}},
+                {"type":"web_search","external_web_access":true}],
+            "tool_choice":"auto","parallel_tool_calls":true,"client_metadata":{"session_id":"s"}
+        })
+        .to_string();
+        for (body, is_report) in [(body, false), (report, true)] {
+            if is_report {
+                std::sync::Arc::make_mut(auth.assistant_chat.as_mut().unwrap()).guild =
+                    Some(crate::services::guild::Authority::Report);
+            }
+            let mut request = Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/proxy/s/chrono-llm-public/responses")
+                .header("content-type", "application/json")
+                .header("user-agent", "codex_cli_rs/0.1")
+                .body(Body::from(body))
+                .unwrap();
+            request.extensions_mut().insert(axum::extract::OriginalUri(
+                "/api/v1/proxy/s/chrono-llm-public/responses"
+                    .parse()
+                    .unwrap(),
+            ));
+            request.extensions_mut().insert(
+                crate::services::billing::route_inventory::BillingRoutePolicy::Metered(
+                    crate::services::billing::BillingIngress::Proxy,
+                ),
+            );
+            let mut resolved_slug = String::new();
+            let result = Box::pin(proxy_request_by_slug_inner(
+                &f.state,
+                &auth,
+                "chrono-llm-public",
+                "responses",
+                request,
+                &mut resolved_slug,
+            ))
+            .await;
+            let response = result.expect("conversation-key model call must reach the upstream");
+            assert_eq!(response.status(), axum::http::StatusCode::OK);
+            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let response: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(response["id"], "resp_1");
+        }
+        {
+            let sent = sent.lock().unwrap();
+            assert_eq!(sent.len(), 2);
+            assert_eq!(sent[1]["tools"], serde_json::json!([]));
+            assert_eq!(sent[1]["tool_choice"], "none");
+            assert_eq!(
+                sent[1]["input"][0]["content"][1]["image_url"],
+                "data:image/png;base64,AAAA"
+            );
+        }
         assert_eq!(
             db.collection::<mongodb::bson::Document>(
                 crate::models::security_replica::COLLECTION_NAME

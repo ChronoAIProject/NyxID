@@ -937,6 +937,9 @@ and the steering ledger. Never repeat an uncertain dispatch. Take directed
 guidance as its addressed agent without a run after confirmed consumption.
 Commit the receipt with the answer, including interruption or Stop.
 A reporting turn permits stateless text generation with tools disabled.
+A model call may list hosted search and carry the chat's own inline pictures;
+every tool is removed before it leaves NyxID. Remote asset URLs, stored or
+background calls and provider handles are refused.
 It cannot call tools, grant access or create work. Use only
 the saved private transport and binding, never a newer reply preference.
 Deleting the conversation removes its links without canceling external work.
