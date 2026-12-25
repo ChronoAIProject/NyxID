@@ -12,13 +12,16 @@ export function WorkspaceAssignment({ value, choose, disabled, nyxbot }: {
 }) {
   const labels = assignmentLabels();
   return <div className="min-w-0 space-y-1">
-    <Label className="block space-y-1 text-foreground">
+    {choose ? <Label className="block space-y-1 text-foreground">
       <span>{t("Who can assign work")}</span>
-      {choose ? <NativeSelect value={value} disabled={disabled} onChange={event => choose(assignment.parse(event.target.value))}>
+      <NativeSelect value={value} disabled={disabled} onChange={event => choose(assignment.parse(event.target.value))}>
         <option value="owner">{labels.owner}</option>
         <option value="workspace">{labels.workspace}</option>
-      </NativeSelect> : <span className="block type-body">{labels[value]}</span>}
-    </Label>
+      </NativeSelect>
+    </Label> : <>
+      <Label asChild className="block text-foreground"><p>{t("Who can assign work")}</p></Label>
+      <p className="type-body">{labels[value]}</p>
+    </>}
     <p className="type-secondary text-text-secondary">{value === "owner"
       ? t("You and your agents can give it work. You pay for its runs.")
       : nyxbot ? t("NyxBot can use your whole NyxID account. Work from others runs with that access, and you pay for its runs.")
