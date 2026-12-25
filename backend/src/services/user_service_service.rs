@@ -12,7 +12,7 @@ use crate::errors::{AppError, AppResult};
 use crate::models::downstream_service::COLLECTION_NAME as DOWNSTREAM_SERVICES;
 use crate::models::org_membership::OrgRole;
 use crate::models::ssh_auth_mode::SshAuthMode;
-use crate::models::user::{COLLECTION_NAME as USERS, User};
+use crate::models::user::COLLECTION_NAME as USERS;
 use crate::models::user_api_key::COLLECTION_NAME as USER_API_KEYS;
 use crate::models::user_endpoint::COLLECTION_NAME as USER_ENDPOINTS;
 use crate::models::user_service::{AUTO_PROVISION_SOURCE, COLLECTION_NAME, UserService};
@@ -482,7 +482,7 @@ async fn list_user_services_inner(
     include_disabled: bool,
 ) -> AppResult<Vec<UserService>> {
     let mut services =
-        list_user_services_selected(db, user_id, include_disabled, None, None).await?;
+        list_user_services_selected(db, &[user_id], include_disabled, None, None).await?;
     let retired = retired_catalog_ids(db, services.iter()).await?;
     services.retain(|s| {
         s.catalog_service_id
@@ -494,12 +494,15 @@ async fn list_user_services_inner(
 
 async fn list_user_services_selected(
     db: &mongodb::Database,
-    user_id: &str,
+    owners: &[&str],
     include_disabled: bool,
     selected: Option<&[String]>,
     catalog_service_id: Option<&str>,
 ) -> AppResult<Vec<UserService>> {
-    let mut filter = doc! { "user_id": user_id };
+    let mut filter = match owners {
+        [owner] => doc! { "user_id": *owner },
+        _ => doc! { "user_id": { "$in": owners } },
+    };
     if let Some(ids) = selected {
         filter.insert("_id", doc! { "$in": ids });
     }
@@ -796,81 +799,115 @@ async fn scoped_service_candidates(
         ids: selected,
         catalog_service_id,
     } = selection;
-    let mut out: Vec<UserServiceWithSource> =
-        list_user_services_selected(db, user_id, include_disabled, selected, catalog_service_id)
-            .await?
-            .into_iter()
-            .map(|s| UserServiceWithSource {
-                service: s,
-                source: CredentialSource::Personal,
-            })
-            .collect();
+    let mut out: Vec<UserServiceWithSource> = list_user_services_selected(
+        db,
+        &[user_id],
+        include_disabled,
+        selected,
+        catalog_service_id,
+    )
+    .await?
+    .into_iter()
+    .map(|s| UserServiceWithSource {
+        service: s,
+        source: CredentialSource::Personal,
+    })
+    .collect();
 
-    // Cache org user lookups so we don't re-query the same org twice when
-    // the user belongs to multiple memberships pointing at the same org
-    // (shouldn't happen due to the unique index, but cheap to be safe).
-    let mut org_meta_cache: std::collections::HashMap<String, (String, Option<String>)> =
-        Default::default();
-
-    for m in memberships {
-        let effective_scope =
-            crate::services::org_role_scope_service::effective_scope_for_membership(db, m).await?;
-        let (org_name, org_avatar_url) = if let Some(meta) = org_meta_cache.get(&m.org_user_id) {
-            meta.clone()
-        } else {
-            let org = db
-                .collection::<User>(USERS)
-                .find_one(doc! { "_id": &m.org_user_id })
-                .await?;
-            let (name, avatar) = org
-                .map(|u| (u.display_name, u.avatar_url))
-                .unwrap_or((None, None));
-            let name = name.unwrap_or_else(|| "Unnamed Org".to_string());
-            let meta = (name, avatar);
-            org_meta_cache.insert(m.org_user_id.clone(), meta.clone());
-            meta
-        };
-
-        let org_services = list_user_services_selected(
+    // Bound the owner and role predicates even for unfiltered inventory reads.
+    // A member has at most one membership per org (unique compound index).
+    const ORG_BATCH_SIZE: usize = 100;
+    for batch in memberships.chunks(ORG_BATCH_SIZE) {
+        let owners: Vec<_> = batch.iter().map(|m| m.org_user_id.as_str()).collect();
+        let services = list_user_services_selected(
             db,
-            &m.org_user_id,
+            &owners,
             include_disabled,
             selected,
             catalog_service_id,
         )
         .await?;
-        for svc in org_services {
-            // The normal listing drops services outside the effective member
-            // scope because its response contains endpoint, key, and auth
-            // metadata. Internal policy projections retain them only so a
-            // known denial is not misreported as absence.
-            //
-            // Role-based "can see but not proxy" (viewer) remains visible
-            // with `allowed: false` because viewers are explicitly entitled
-            // to see the listing of services their org has.
-            let scope_allowed =
-                crate::services::org_role_scope_service::scope_allows(&effective_scope, &svc.id);
-            if !scope_allowed && !include_scope_denied {
-                continue;
-            }
-            // Viewer can see but not proxy. Admin-only services are also
-            // visible to members, but not executable by them.
-            let allowed = scope_allowed && role_can_proxy_service(m.role, &svc);
+        if services.is_empty() {
+            continue;
+        }
 
-            out.push(UserServiceWithSource {
-                service: svc,
-                source: CredentialSource::Org {
-                    org_user_id: m.org_user_id.clone(),
-                    org_name: org_name.clone(),
-                    org_avatar_url: org_avatar_url.clone(),
-                    role: m.role,
-                    allowed,
-                },
-            });
+        // Preserve newest-first within each owner, then replay membership order.
+        let mut by_owner = std::collections::HashMap::<_, Vec<_>>::new();
+        for svc in services {
+            by_owner.entry(svc.user_id.clone()).or_default().push(svc);
+        }
+        let matched: Vec<_> = batch
+            .iter()
+            .filter(|m| by_owner.contains_key(&m.org_user_id))
+            .collect();
+        let profiles = org_profiles(db, by_owner.keys().collect()).await?;
+        let scopes =
+            super::org_role_scope_service::effective_scopes_for_memberships(db, &matched).await?;
+        for (m, effective_scope) in matched.into_iter().zip(scopes) {
+            let profile = profiles.get(&m.org_user_id);
+            let org_name = profile
+                .and_then(|p| p.display_name.as_deref())
+                .unwrap_or("Unnamed Org");
+            let org_avatar_url = profile.and_then(|p| p.avatar_url.as_ref());
+            let org_services = by_owner.remove(&m.org_user_id).unwrap_or_default();
+            for svc in org_services {
+                // The normal listing drops services outside the effective member
+                // scope because its response contains endpoint, key, and auth
+                // metadata. Internal policy projections retain them only so a
+                // known denial is not misreported as absence.
+                //
+                // Role-based "can see but not proxy" (viewer) remains visible
+                // with `allowed: false` because viewers are explicitly entitled
+                // to see the listing of services their org has.
+                let scope_allowed = crate::services::org_role_scope_service::scope_allows(
+                    &effective_scope,
+                    &svc.id,
+                );
+                if !scope_allowed && !include_scope_denied {
+                    continue;
+                }
+                // Viewer can see but not proxy. Admin-only services are also
+                // visible to members, but not executable by them.
+                let allowed = scope_allowed && role_can_proxy_service(m.role, &svc);
+
+                out.push(UserServiceWithSource {
+                    service: svc,
+                    source: CredentialSource::Org {
+                        org_user_id: m.org_user_id.clone(),
+                        org_name: org_name.to_owned(),
+                        org_avatar_url: org_avatar_url.cloned(),
+                        role: m.role,
+                        allowed,
+                    },
+                });
+            }
         }
     }
-
     Ok(out)
+}
+
+#[derive(serde::Deserialize)]
+struct OrgProfile {
+    #[serde(rename = "_id")]
+    id: String,
+    display_name: Option<String>,
+    avatar_url: Option<String>,
+}
+
+async fn org_profiles(
+    db: &Database,
+    owners: Vec<&String>,
+) -> AppResult<std::collections::HashMap<String, OrgProfile>> {
+    let mut cursor = db
+        .collection::<OrgProfile>(USERS)
+        .find(doc! {"_id": {"$in": owners}})
+        .projection(doc! {"display_name": 1, "avatar_url": 1})
+        .await?;
+    let mut profiles = std::collections::HashMap::new();
+    while let Some(profile) = cursor.try_next().await? {
+        profiles.insert(profile.id.clone(), profile);
+    }
+    Ok(profiles)
 }
 
 /// Look up a `UserService` by id alone, WITHOUT ownership filtering.
@@ -3170,7 +3207,7 @@ mod tests {
         COLLECTION_NAME as DOWNSTREAM_SERVICES, DownstreamService, PlatformKeyAudience,
         PlatformKeyConfig, SshServiceConfig,
     };
-    use crate::models::user::UserType;
+    use crate::models::user::{User, UserType};
     use crate::models::user_endpoint::UserEndpoint;
     use crate::models::ws_frame_injection::{
         WsFrameDirection, WsFrameInjection, WsFrameKind, WsFrameTrigger,
@@ -4188,6 +4225,204 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(!after.is_active);
+    }
+
+    #[tokio::test]
+    async fn scoped_candidates_batch_matching_owners_and_only_read_inherited_roles() {
+        use crate::models::org_membership::MemberScopeSource;
+        use crate::test_utils::{connect_test_database_with_command_handler, test_membership};
+        use mongodb::event::{EventHandler, command::CommandEvent};
+        use std::sync::{Arc, Mutex};
+
+        let finds = Arc::new(Mutex::new(Vec::new()));
+        let recorder = finds.clone();
+        let db = connect_test_database_with_command_handler(
+            "candidate_batches",
+            EventHandler::callback(move |event| {
+                if let CommandEvent::Started(event) = event
+                    && let Ok(name) = event.command.get_str("find")
+                    && matches!(name, "user_services" | "users" | "org_role_scopes")
+                {
+                    recorder.lock().unwrap().push(name.to_owned());
+                }
+            }),
+        )
+        .await
+        .unwrap();
+        let mut memberships: Vec<_> = (0..101)
+            .map(|i| {
+                let mut m = test_membership(&format!("org-{i}"), "me", OrgRole::Member, None);
+                m.scope_source = MemberScopeSource::Inherit;
+                m
+            })
+            .collect();
+        for i in [0, 4, 49, 100] {
+            let id = format!("svc-{i}");
+            let svc = test_user_service(
+                &id,
+                &memberships[i].org_user_id,
+                &id,
+                "ep",
+                Some("cat"),
+                None,
+            );
+            db.collection::<UserService>(COLLECTION_NAME)
+                .insert_one(svc)
+                .await
+                .unwrap();
+        }
+        for (n, catalog, expected, reads) in [
+            (0, "cat", 0, 0),
+            (1, "cat", 1, 3),
+            (10, "cat", 2, 3),
+            (50, "other", 0, 1),
+            (50, "cat", 3, 3),
+            (101, "cat", 4, 6),
+        ] {
+            finds.lock().unwrap().clear();
+            let rows = scoped_service_candidates(
+                &db,
+                "me",
+                false,
+                false,
+                &memberships[..n],
+                ServiceSelection {
+                    ids: None,
+                    catalog_service_id: Some(catalog),
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(rows.len(), expected);
+            // The personal lookup is separate. Cursor getMore is not another find.
+            assert_eq!(finds.lock().unwrap().len(), 1 + reads, "{n} / {catalog}");
+        }
+        for m in &mut memberships {
+            m.scope_source = MemberScopeSource::Override;
+        }
+        finds.lock().unwrap().clear();
+        let rows = list_user_services_with_sources_selected(
+            &db,
+            "me",
+            false,
+            false,
+            &memberships[..50],
+            Some(&["svc-4".into()]),
+        )
+        .await
+        .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].service.id, "svc-4");
+        assert_eq!(
+            *finds.lock().unwrap(),
+            ["user_services", "user_services", "users"]
+        );
+        db.drop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn scoped_candidates_preserve_order_visibility_and_live_role_changes() {
+        use crate::models::org_membership::MemberScopeSource;
+        use crate::test_utils::test_membership;
+
+        let db = connect_test_database("candidate_scopes").await.unwrap();
+        let mut member = test_membership("b", "me", OrgRole::Member, Some(vec![]));
+        member.scope_source = MemberScopeSource::Inherit;
+        let memberships = [
+            member,
+            test_membership("a", "me", OrgRole::Viewer, None),
+            test_membership("c", "me", OrgRole::Admin, Some(vec!["admin".into()])),
+            test_membership("d", "me", OrgRole::Member, Some(vec![])),
+        ];
+        let mut services = Vec::new();
+        for (i, (owner, id)) in [
+            ("b", "older"),
+            ("a", "view"),
+            ("me", "own"),
+            ("b", "privileged"),
+            ("b", "paused"),
+            ("c", "admin"),
+            ("c", "hidden"),
+            ("d", "denied"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut svc = test_user_service(id, owner, id, "ep", None, None);
+            svc.created_at += chrono::Duration::seconds(i as i64);
+            svc.admin_only = matches!(id, "privileged" | "admin");
+            svc.is_active = id != "paused";
+            services.push(svc);
+        }
+        db.collection::<UserService>(COLLECTION_NAME)
+            .insert_many(services)
+            .await
+            .unwrap();
+        let scopes = db.collection::<Document>("org_role_scopes");
+        for (org, role) in [("b", "admin"), ("c", "admin")] {
+            scopes
+                .insert_one(doc! {"_id":org, "org_user_id":org, "role":role,
+                "allowed_service_ids":[], "updated_at":bson::DateTime::now(), "updated_by":"actor"})
+                .await
+                .unwrap();
+        }
+        let list = |denied, disabled| {
+            list_user_services_with_sources_and_memberships(
+                &db,
+                "me",
+                denied,
+                disabled,
+                &memberships,
+            )
+        };
+        let summarize = |rows: Vec<UserServiceWithSource>| {
+            rows.into_iter()
+                .map(|r| {
+                    let allowed = match r.source {
+                        CredentialSource::Personal => true,
+                        CredentialSource::Org { allowed, .. } => allowed,
+                    };
+                    (r.service.id, allowed)
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            summarize(list(false, false).await.unwrap()),
+            [
+                ("own".into(), true),
+                ("privileged".into(), false),
+                ("older".into(), true),
+                ("view".into(), false),
+                ("admin".into(), true)
+            ]
+        );
+        assert_eq!(list(false, true).await.unwrap()[1].service.id, "paused");
+        scopes
+            .insert_one(doc! {"_id":"new", "org_user_id":"b", "role":"member",
+            "allowed_service_ids":[], "updated_at":bson::DateTime::now(), "updated_by":"actor"})
+            .await
+            .unwrap();
+        assert_eq!(
+            summarize(list(false, false).await.unwrap()),
+            [
+                ("own".into(), true),
+                ("view".into(), false),
+                ("admin".into(), true)
+            ]
+        );
+        assert_eq!(
+            summarize(list(true, false).await.unwrap()),
+            [
+                ("own".into(), true),
+                ("privileged".into(), false),
+                ("older".into(), false),
+                ("view".into(), false),
+                ("admin".into(), true),
+                ("hidden".into(), false),
+                ("denied".into(), false)
+            ]
+        );
+        db.drop().await.unwrap();
     }
 
     /// The management listing must keep disabled services, and the

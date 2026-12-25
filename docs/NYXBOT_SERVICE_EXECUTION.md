@@ -15,6 +15,12 @@ personal newest first, then organization membership order and newest within
 each organization. Custom `connection:<id>` groups are singletons. Unrelated
 providers/models never compete.
 
+Discovery reads organization connections in batches of up to 100 memberships,
+applying the requested catalog, connection IDs and enabled-state filters first.
+Only matching owners need display metadata and only inheriting memberships need
+current role scopes. These reads are local to each check. Dispatch revalidates
+authority independently.
+
 An exact named call is never silently moved to another credential. An out-of-order
 proposal receives an exact eligible preferred candidate. A candidate must permit
 the requested operation and inputs. Same catalog and URL do not establish
