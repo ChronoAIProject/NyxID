@@ -208,7 +208,7 @@ async fn retry_reserved_create(read: Option<(&str, u16)>, reply: usize) {
 
 #[tokio::test]
 async fn target_401_retries_the_reserved_create() {
-    retry_reserved_create(Some((&id("agt"), 401)), 0).await
+    retry_reserved_create(Some((&format!("/agents/{}", id("agt")), 401)), 0).await
 }
 
 #[tokio::test]
@@ -222,9 +222,9 @@ async fn unreadable_create_recovers_one_committed_item_without_a_refusal_notice(
 }
 
 #[tokio::test]
-async fn roster_refusal_is_not_a_target_refusal() {
-    retry_reserved_create(Some(("/team", 403)), 0).await;
-    retry_reserved_create(Some(("/departments", 404)), 0).await;
+async fn bare_gateway_status_is_not_a_target_refusal() {
+    retry_reserved_create(Some((&format!("/agents/{}", id("agt")), 403)), 0).await;
+    retry_reserved_create(Some((&format!("/agents/{}", id("agt")), 404)), 0).await;
 }
 
 #[tokio::test]
@@ -258,19 +258,14 @@ async fn connection_403_keeps_a_linked_result_for_the_exact_chat() {
 }
 
 #[tokio::test]
-async fn partial_roster_retries_with_backoff_and_obeys_retry_after_before_sending() {
+async fn missing_decision_retries_with_backoff_and_obeys_retry_after_before_sending() {
     registration::TEST_READY
         .scope((), async {
             let c = Case::open().await;
-            let path = format!("/v1/workspaces/{}/team", id("wsp"));
-            c.remote.ask_data.lock().unwrap().insert(
-                path.clone(),
-                json!({"agents":[],"departments":[],
-            "as_of":"0000000000000000001","partial":true,"next_cursor":"more"}),
-            );
+            c.remote.omit_decision.store(true, SeqCst);
             for seconds in [2, 4, 43] {
                 if seconds == 43 {
-                    c.remote.ask_data.lock().unwrap().remove(&path);
+                    c.remote.omit_decision.store(false, SeqCst);
                     c.remote.team_throttled.store(true, SeqCst);
                 }
                 let before = DateTime::now().timestamp_millis();
@@ -456,6 +451,9 @@ async fn questions_wait_twice_then_terminal_and_capped_message_is_a_notice() {
         c.step().await;
         c.settle().await;
         c.step().await;
+        assert_eq!(c.current().await.event_streak,0);
+        assert_eq!(c.current().await.guild_continuation.as_ref().unwrap().starts,3);
+        c.state.db.collection::<Document>(assistant_conversation::COLLECTION_NAME).update_one(doc!{"_id":&c.initial.id},doc!{"$set":{"guild_continuation.starts":limits::CHAT_CONTINUATIONS}}).await.unwrap();
         c.moved(7,"completed").await;
         c.step().await;
         assert!(c.current().await.active_turn.is_none());
@@ -522,7 +520,7 @@ fn report_allows_stateless_generation_but_removes_tools_and_forbids_effects() {
 }
 
 #[tokio::test]
-async fn a_report_reaches_the_model_without_tools_and_nothing_else() {
+async fn a_report_reaches_the_model_and_the_workspace_tools_and_nothing_else() {
     use crate::handlers::proxy::nyxbot_readiness_tests::{model_call, model_service};
     registration::TEST_READY
         .scope((), async {
@@ -570,8 +568,8 @@ async fn a_report_reaches_the_model_without_tools_and_nothing_else() {
             {
                 let sent = sent.lock().unwrap();
                 assert_eq!(sent.len(), 1);
-                assert_eq!(sent[0]["tools"], json!([]));
-                assert_eq!(sent[0]["tool_choice"], "none");
+                assert_eq!(sent[0]["tools"], json!([request["tools"][0]]));
+                assert_eq!(sent[0]["tool_choice"], "auto");
                 assert_eq!(sent[0]["input"], request["input"]);
             }
             request["store"] = json!(true);
@@ -580,6 +578,13 @@ async fn a_report_reaches_the_model_without_tools_and_nothing_else() {
                 Err(AppError::AssistantTurnRequired)
             ));
             assert_eq!(sent.lock().unwrap().len(), 1);
+            // The model's next step is a workspace tool, over the same key.
+            use crate::handlers::mcp_transport::chat_tool_for_test as tool;
+            let list = tool(&c.state, &auth, "nyxid__guild_list_workspaces", json!({})).await;
+            assert_eq!(list["result"]["isError"], false, "{list}");
+            let account = json!({"what":"profile"});
+            let refused = tool(&c.state, &auth, "nyxid__read_my_account", account).await;
+            assert!(refused.get("result").is_none(), "{refused}");
             server.abort();
             c.close().await;
         })
@@ -666,6 +671,7 @@ async fn lost_delivery_settles_once_and_never_replays_as_another_turn() {
                 )
             };
             gate("proxy.uuid").await.unwrap();
+            gate("mcp.tools.call").await.unwrap();
             for step in ["assistant.service_execution", "assistant.service_egress"] {
                 gate(step).await.unwrap();
             }

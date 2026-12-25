@@ -1,12 +1,9 @@
-use super::super::assignment::{self, Eligibility, Refusal};
+use super::super::assignment::{self, Refusal};
 use super::*;
 use crate::models::{
     assistant_agent::AgentKind, assistant_agent_credential, assistant_message, nyxbot_channel,
 };
-use guild_client::contract::{
-    ids::MemberId,
-    runtime::{Agent, AgentOwner, AgentState},
-};
+use guild_client::contract::runtime::{Agent, AgentOwner, AgentState, StartFor};
 
 pub(crate) fn report_only(row: &AssistantConversation) -> bool {
     row.active_turn.as_ref().is_some_and(|turn| {
@@ -118,7 +115,7 @@ pub(super) async fn local(
     "api_key_id":&row.credential_id};
     let mut source = doc! {"conversation_id":&row.conversation_id,"user_id":&row.user_id,
     "turn_id":&row.turn_id,"steering":null};
-    if row.parent.is_some() {
+    if row.parent.is_some() || row.source_event {
         source.insert("role", "event");
     } else {
         source.extend(doc! {"role":"user","author":"owner"});
@@ -201,7 +198,7 @@ pub(super) async fn parent(db: &Database, row: &Link) -> AppResult<Run> {
 
 pub(super) struct Target {
     pub agent: Agent,
-    pub connected: bool,
+    pub wait: Option<&'static str>,
 }
 
 pub(super) enum TargetError {
@@ -213,7 +210,9 @@ impl From<TargetError> for AppError {
     fn from(e: TargetError) -> Self {
         match e {
             TargetError::Refused(r) => AppError::ValidationError(r.message().into()),
-            TargetError::Retry(_) => deferred(),
+            TargetError::Retry(_) => AppError::ValidationError(
+                "Could not check whether this agent can take the work. Try again later.".into(),
+            ),
         }
     }
 }
@@ -287,7 +286,7 @@ impl Access {
         let a = access
             .directory
             .client
-            .get_agent(&access.workspace, &access.creator)
+            .get_agent(&access.workspace, &access.creator, &Default::default())
             .await
             .map_err(|e| access.error(e))?;
         if a.id != access.creator
@@ -311,76 +310,61 @@ impl Access {
             directory_error(error)
         }
     }
-    pub async fn eligibility(&self) -> AppResult<Eligibility> {
-        Eligibility::load(
-            &self.client,
-            &self.directory.client,
-            &self.workspace,
-            |e| self.error(e),
-            deferred,
-        )
-        .await
-    }
-    pub fn allowed(
-        &self,
-        policy: &Eligibility,
-        target: &Agent,
-        beneficiary: &MemberId,
-    ) -> Result<(), Refusal> {
+    pub fn allowed(&self, target: &Agent) -> Result<(), Refusal> {
         if !self.shared_targets && target.owner != self.giver {
             return Err(Refusal::Unavailable);
         }
-        policy.check(target, &self.giver, beneficiary)
+        assignment::check(target)
     }
     pub async fn eligible_target(
         &self,
         target: &AgentId,
-        beneficiary: &MemberId,
+        work: StartFor,
     ) -> Result<Target, TargetError> {
-        // Only a refusal of the specific agent is conclusive. A refused
-        // team, department or member lookup leaves eligibility unknown.
-        let retry = |e: guild_client::Error| {
-            TargetError::Retry(self.directory.retry_after(&e).unwrap_or_default())
-        };
-        let agent = match self.client.get_agent(&self.workspace, target).await {
-            Ok(agent) if agent.id == *target => agent,
-            Ok(_) => return Err(TargetError::Retry(Duration::ZERO)),
-            Err(e) if worker::denied(&e) => return Err(TargetError::Refused(Refusal::Unavailable)),
-            Err(e) => return Err(retry(e)),
-        };
-        let policy = Box::pin(Eligibility::load(
-            &self.client,
-            &self.directory.client,
-            &self.workspace,
-            retry,
-            || TargetError::Retry(Duration::ZERO),
-        ))
-        .await?;
-        self.allowed(&policy, &agent, beneficiary)
-            .map_err(TargetError::Refused)?;
+        let agent = Box::pin(assignment::target(&self.client, &self.workspace, work, target))
+            .await
+            .map_err(|e| {
+                if let Some(delay) = self.directory.retry_after(&e) {
+                    TargetError::Retry(delay)
+                } else if matches!(&e, guild_client::Error::Refused(r) if matches!(r.problem.status, 403 | 404)) {
+                    // Only a definite refusal from the service settles the target.
+                    TargetError::Refused(Refusal::Unavailable)
+                } else {
+                    TargetError::Retry(Duration::ZERO)
+                }
+            })?
+            .ok_or(TargetError::Retry(Duration::ZERO))?;
+        self.allowed(&agent).map_err(TargetError::Refused)?;
         Ok(Target {
-            connected: policy.connected(target),
+            wait: assignment::wait(&agent),
             agent,
         })
     }
+
     pub async fn target(&self, row: &Link) -> Result<Target, TargetError> {
-        let bad = |_| TargetError::Refused(Refusal::Unavailable);
-        let target = AgentId::try_from(row.target.clone()).map_err(bad)?;
-        let id = MemberId::try_from(row.originator.as_ref().unwrap_or(&row.member_id).clone())
-            .map_err(bad)?;
-        Box::pin(self.eligible_target(&target, &id)).await
+        let target = AgentId::try_from(row.target.clone())
+            .map_err(|_| TargetError::Refused(Refusal::Unavailable))?;
+        let work = match &row.parent {
+            Some(p) => StartFor::WorkItem(
+                p.item
+                    .clone()
+                    .try_into()
+                    .map_err(|_| TargetError::Refused(Refusal::Unavailable))?,
+            ),
+            None => StartFor::New,
+        };
+        Box::pin(self.eligible_target(&target, work)).await
     }
 
-    /// A worker cannot substitute its own beneficiary for the person whose
-    /// work it holds. Read it with the exact local lease and service fence.
-    pub async fn beneficiary(
+    /// A caller cannot select a different beneficiary by changing the work id.
+    pub async fn start_for(
         &self,
         db: &Database,
         share: &Share,
         authority: Option<&super::super::Authority>,
-    ) -> AppResult<MemberId> {
+    ) -> AppResult<StartFor> {
         match authority {
-            None => MemberId::try_from(share.member_id.clone()).map_err(|_| invalid()),
+            None | Some(super::super::Authority::Report) => Ok(StartFor::New),
             Some(super::super::Authority::Worker(m)) => {
                 let mut filter = worker::live(&m.run_id, m.worker_epoch, m.share_generation);
                 filter.extend(doc!{"workspace_id":&share.workspace_id,"user_id":&share.user_id,"agent_id":&share.agent_id});
@@ -389,23 +373,10 @@ impl Access {
                     .find_one(filter)
                     .await?
                     .ok_or_else(invalid)?;
-                let w = self
-                    .client
-                    .get_work_item(&self.workspace, &run.item)
-                    .await
-                    .map_err(|e| self.error(e))?;
-                if w.workspace_id != self.workspace
-                    || w.id.as_str() != run.item
-                    || w.root_id.as_str() != run.root
-                    || w.run_id.as_ref().map(|r| r.as_str()) != run.run_id.as_deref()
-                    || w.fence.map(|f| f.0 as i64) != run.fence
-                    || !matches!(&w.assignee,Some(Assignee::Agent(id)) if *id==self.creator)
-                {
-                    return Err(invalid());
-                }
-                Ok(w.originator)
+                Ok(StartFor::WorkItem(
+                    run.item.try_into().map_err(|_| invalid())?,
+                ))
             }
-            _ => Err(invalid()),
         }
     }
 
@@ -419,7 +390,7 @@ impl Access {
                 != row.parent.as_ref().map(|p| p.item.as_str())
             || item.depth != row.parent.as_ref().map_or(0, |p| p.depth + 1)
             || item.root_id.as_str() != row.root.as_deref().unwrap_or(item.id.as_str())
-            || item.follows_id.is_some()
+            || item.follows_id.as_ref().map(|w| w.as_str()) != row.follows_id.as_deref()
         {
             return Err(invalid());
         }
@@ -437,6 +408,53 @@ impl Access {
     }
 }
 
+/// W20. A steering receipt belongs to this turn too. Never let a model
+/// choose between two causes or pick a different workspace for a follow-up.
+pub(super) fn cause(thread: &AssistantConversation) -> AppResult<Option<&Input>> {
+    let turn = thread.active_turn.as_ref().ok_or_else(invalid)?;
+    let Some(mark) = thread.guild_continuation.as_ref() else {
+        if turn.events.iter().any(|e| e.guild_input.is_some()) || turn.origin == TurnOrigin::Event {
+            return Err(invalid());
+        }
+        return Ok(None);
+    };
+    let mut found = None;
+    for i in turn.events.iter().filter_map(|e| e.guild_input.as_deref()) {
+        if i.work_item_id != mark.work_item_id || i.work_item_id.is_empty() {
+            return Err(invalid());
+        }
+        if i.receipt_id == mark.receipt_id {
+            found = Some(i)
+        }
+    }
+    found.map(Some).ok_or_else(invalid)
+}
+
+pub(super) async fn source(db: &Database, thread: &AssistantConversation) -> AppResult<Link> {
+    let i = cause(thread)?.ok_or_else(invalid)?;
+    if !live(db).await? {
+        return Err(invalid());
+    }
+    check_turn(db, thread).await?;
+    let row = links(db)
+        .find_one(
+            doc! {"_id":&i.source_id,"user_id":&thread.user_id,"parent":null,
+            "item":&i.work_item_id,"communication":null},
+        )
+        .await?
+        .ok_or_else(invalid)?;
+    if !matches(&row, thread)
+        || !i.creator.as_ref().is_some_and(|c| {
+            c.creator_ref == row.creator_ref
+                && c.conversation_id == thread.id
+                && c.turn_id == row.turn_id
+        })
+    {
+        return Err(invalid());
+    }
+    Ok(row)
+}
+
 pub(super) async fn creator(
     db: &Database,
     thread: &AssistantConversation,
@@ -452,7 +470,7 @@ pub(super) async fn creator(
         // second valid consent and identical remote identifiers.
         worker::execution_share(db, thread, requested).await?
     } else {
-        if super::super::requires_authority(thread) || thread.guild_continuation.is_some() {
+        if super::super::requires_authority(thread) && cause(thread)?.is_none() {
             return Err(invalid());
         }
         let mut filter = doc! {"user_id":&thread.user_id,"agent_id":id,"desired":true};

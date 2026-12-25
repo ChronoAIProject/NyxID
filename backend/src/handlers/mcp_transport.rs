@@ -2079,6 +2079,36 @@ pub(crate) async fn external_machine_oauth_source_for_test(
         .ok_or(crate::errors::AppError::MachineNotAllowed)
 }
 
+/// One tool call of a conversation key through the real handler, for tests in
+/// other modules. Returns the JSON-RPC answer.
+#[cfg(test)]
+pub(crate) async fn chat_tool_for_test(
+    state: &AppState,
+    auth: &crate::mw::auth::AuthUser,
+    tool: &str,
+    arguments: serde_json::Value,
+) -> serde_json::Value {
+    let response = Box::pin(handle_tools_call(
+        state,
+        &McpAuthContext::from_watch_auth(auth.clone()),
+        None,
+        &JsonRpcRequest {
+            jsonrpc: "2.0".into(),
+            id: Some(serde_json::json!(1)),
+            method: "tools/call".into(),
+            params: Some(serde_json::json!({"name":"nyx__call_tool",
+            "arguments":{"tool_name":tool,"arguments_json":arguments.to_string()}})),
+        },
+        false,
+        crate::services::billing::route_inventory::internal_node_dispatch_permit(),
+    ))
+    .await;
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    serde_json::from_slice(&body).unwrap()
+}
+
 #[cfg(test)]
 pub(super) async fn assert_oauth_service_scope(
     state: &AppState,
@@ -2842,6 +2872,15 @@ async fn handle_tools_list(
     request: &JsonRpcRequest,
 ) -> Response {
     use crate::services::channel_guest_access::guest_tools;
+    if let Some(chat) = auth.chat.as_ref().filter(|c| c.workspace_report()) {
+        use crate::services::guild::requester::goals;
+        use serde_json::json;
+        let names = Box::pin(goals::visible(&state.db, chat))
+            .await
+            .unwrap_or_default();
+        let tools:Vec<_>=names.into_iter().map(|name|json!({"name":format!("nyxid__{name}"),"description":goals::description(name),"inputSchema":goals::schema(name)})).collect();
+        return rpc_success(request.id.clone(), json!({"tools":tools}));
+    }
     let add_on = auth
         .chat
         .as_ref()
@@ -3449,7 +3488,12 @@ async fn handle_tools_call_inner(
     billing_egress_permit: crate::services::billing::route_inventory::BillingEgressPermit,
 ) -> Response {
     if let Some(chat) = auth.chat.as_ref() {
-        if chat.workspace_report() {
+        if chat.workspace_report()
+            && !request
+                .params
+                .as_ref()
+                .is_some_and(crate::services::guild::requester::goals::call)
+        {
             return app_error_to_rpc(
                 request.id.clone(),
                 &crate::errors::AppError::AssistantTurnRequired,
@@ -3554,7 +3598,10 @@ async fn handle_tools_call_inner(
         }
     }
     use crate::services::guild::worker::authorization;
-    let call = if let Some(chat) = auth.chat.as_ref().filter(|c| c.guild.is_some())
+    let call = if let Some(chat) = auth
+        .chat
+        .as_ref()
+        .filter(|c| c.guild.is_some() && !c.workspace_report())
         && let Some((identity, card)) = request
             .params
             .as_ref()

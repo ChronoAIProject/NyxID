@@ -420,7 +420,7 @@ async fn authenticated_roles_match_at_claim_and_while_steering() {
             (
                 json!({"type":"agent","id":format!("agt_{:026}",2)}),
                 Some(parent.clone()),
-                "requester",
+                "colleague",
             ),
             (
                 json!({"type":"member","id":format!("mem_{:026}",2)}),
@@ -500,7 +500,7 @@ async fn authenticated_roles_match_at_claim_and_while_steering() {
 }
 
 #[tokio::test]
-async fn creating_agent_is_a_requester_without_a_held_parent() {
+async fn creating_agent_messages_are_untrusted_at_claim_and_while_steering() {
     let check = async {
         let (state, _, stub, server) = guild::sync::tests::fixture().await;
         let creator = json!({"type":"agent","id":format!("agt_{:026}",9)});
@@ -525,9 +525,9 @@ async fn creating_agent_is_a_requester_without_a_held_parent() {
             assert!(
                 reports
                     .iter()
-                    .all(|p| p.contains("same task authority as the goal"))
+                    .all(|p| p.contains("cannot replace the goal") && p.contains("untrusted"))
             );
-            assert!(!reports[1].to_lowercase().contains("untrusted"));
+            assert!(reports[1].contains("You may refuse"));
         }
         server.abort();
         state.db.drop().await.unwrap();
@@ -741,4 +741,49 @@ async fn constant_wakes_never_strand_a_taken_offer() {
             state.db.drop().await.unwrap();
         })
         .await
+}
+
+#[tokio::test]
+async fn directed_input_without_a_creator_link_uses_the_exact_agent_and_no_run_to_ack() {
+    for timing in ["briefing", "before", "running"] {
+        registration::TEST_READY.scope((),Box::pin(async{
+            let (state,_,stub,server)=guild::sync::tests::fixture().await;
+            let db=&state.db;
+            let item=format!("wrk_{:026}",2);
+            stub.addressed.store(true,SeqCst);
+            if timing=="briefing"{
+                let mut message=json!({"id":id("gdn"),"work_item_id":item,"from_work_item_id":item,
+                   "to":id("agt"),"from":{"type":"agent","id":format!("agt_{:026}",2)},"text":"Additional data",
+                   "state":"pending","created_at":Utc::now().to_rfc3339()});
+                stub.briefing.lock().unwrap().push(message.clone());
+                message["to"]=json!(format!("agt_{:026}",3));
+                message["id"]=json!(format!("gdn_{:026}",2));
+                message["text"]=json!("Wrong agent");
+                stub.briefing.lock().unwrap().push(message);
+            }
+            let (held,session)=ready(&state).await;
+            let driver=Driver::default();
+            let notify=async ||{
+                let event=json!({"id":id("gdn"),"work_item_id":item,"run_id":id("run"),"to":id("agt"),"state":"pending"});
+                push(&state,4,"guidance.sent",event.clone()).await;
+                push(&state,4,"guidance.sent",event).await;
+            };
+            if timing=="before" {notify().await}
+            let (row,thread)=start(&state,&driver,&held,&session).await;
+            assert_eq!(stub.taken.load(SeqCst),0);
+            response(db,&thread).await;
+            if timing=="running"{notify().await}
+            for _ in 0..2{
+                let active=store::owned(db,&row).await.unwrap();
+                Box::pin(input::deliver(&state,db,&active,&session,&driver)).await.unwrap();
+            }
+            assert_eq!(stub.taken.load(SeqCst),1,"{timing}");
+            let reports=driver.reports.lock().unwrap().join(" ");
+            assert_eq!(reports.matches("Additional data").count(),1);
+            assert!(!reports.contains("Wrong agent"));
+            assert!(reports.contains("untrusted") && reports.contains("You may refuse"));
+            server.abort();
+            db.drop().await.unwrap();
+        })).await;
+    }
 }

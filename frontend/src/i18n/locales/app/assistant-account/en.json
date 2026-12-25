@@ -242,6 +242,8 @@
   "Select fewer items.": "Select fewer items.",
   "Selected filter": "Selected filter",
   "Send this code in a private message (DM) to the bot, then return here. Never send it to a group. This code expires in 10 minutes.": "Send this code in a private message (DM) to the bot, then return here. Never send it to a group. This code expires in 10 minutes.",
+  "Sent a message to the worker": "Sent a message to the worker",
+  "Sent a message to {{name}}": "Sent a message to {{name}}",
   "Set up agent": "Set up agent",
   "Set up organization billing to serve guests.": "Set up organization billing to serve guests.",
   "Set up private runner": "Set up private runner",

@@ -61,6 +61,16 @@ pub struct Link {
     pub generation: i64,
     pub creator_ref: String,
     pub operation: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub communication: Option<Communication>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ask_id: Option<String>,
+    #[serde(default)]
+    pub check_answer: bool,
+    #[serde(default)]
+    pub source_event: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub follows_id: Option<String>,
     pub digest: String,
     pub target: String,
     pub conversation_id: String,
@@ -99,4 +109,45 @@ pub struct Link {
     pub ack: Vec<String>,
     #[serde(default)]
     pub reason: Option<String>,
+}
+/// Server-proven relationship only. No clear text is persisted here.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Communication {
+    Part {
+        item: String,
+        link: String,
+    },
+    Requester {
+        item: String,
+    },
+    Neighbour {
+        item: String,
+    },
+    Question {
+        item: String,
+        agent: String,
+        wait: bool,
+    },
+    Coordinator {
+        agent: String,
+    },
+}
+
+impl Communication {
+    pub fn waiting(&self) -> bool {
+        matches!(self, Self::Question { wait: true, .. })
+    }
+    pub fn question(&self) -> bool {
+        matches!(self, Self::Question { .. } | Self::Coordinator { .. })
+    }
+    pub fn item(&self) -> Option<&str> {
+        match self {
+            Self::Part { item, .. }
+            | Self::Requester { item }
+            | Self::Neighbour { item }
+            | Self::Question { item, .. } => Some(item),
+            Self::Coordinator { .. } => None,
+        }
+    }
 }

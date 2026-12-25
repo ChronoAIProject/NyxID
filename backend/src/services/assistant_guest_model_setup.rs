@@ -1467,6 +1467,16 @@ pub(crate) async fn restrict_callback(
     if chat.guest || !chat.turn_live || chat.turn_stopped {
         return Err(AppError::AssistantTurnRequired);
     }
+    if report && super::guild::requester::live(db).await? {
+        return scoped_generation(
+            true,
+            true,
+            target.service.inference.is_some(),
+            method,
+            path,
+            body,
+        );
+    }
     restrict_generation(
         report,
         target.service.inference.is_some(),
@@ -1478,6 +1488,17 @@ pub(crate) async fn restrict_callback(
 
 pub(crate) fn restrict_generation(
     report: bool,
+    inference: bool,
+    method: &str,
+    path: &str,
+    body: bytes::Bytes,
+) -> AppResult<bytes::Bytes> {
+    scoped_generation(report, false, inference, method, path, body)
+}
+
+fn scoped_generation(
+    report: bool,
+    workspace: bool,
     inference: bool,
     method: &str,
     path: &str,
@@ -1504,6 +1525,28 @@ pub(crate) fn restrict_generation(
         return Err(AppError::Forbidden(
             "Visitor setup requires a generation callback".into(),
         ));
+    }
+    if workspace && let Some(tools) = parsed["tools"].as_array_mut() {
+        tools.retain(|tool| {
+            let name = match path {
+                "chat/completions" => tool["function"]["name"].as_str(),
+                _ => tool["name"].as_str(),
+            };
+            matches!(tool["type"].as_str(), None | Some("function"))
+                && name.is_some_and(|name| {
+                    name == "nyx__call_tool" || super::guild::requester::goals::native(name)
+                })
+        });
+        if !tools.is_empty() {
+            parsed["tool_choice"] = if path == "messages" {
+                json!({"type":"auto"})
+            } else {
+                json!("auto")
+            };
+            return serde_json::to_vec(&parsed)
+                .map(bytes::Bytes::from)
+                .map_err(|_| AppError::AssistantTurnRequired);
+        }
     }
     parsed["tools"] = json!([]);
     parsed["tool_choice"] = if path == "messages" {
@@ -1906,6 +1949,41 @@ async fn org_follow_setup_revocation(change: &str) {
         );
     }
     db.drop().await.unwrap();
+}
+
+#[cfg(test)]
+#[test]
+fn workspace_return_limits_all_generation_formats_to_workspace_functions() {
+    for path in ["responses", "chat/completions", "messages"] {
+        let tool = |name: &str| match path {
+            "messages" => json!({"name":name, "input_schema":{"type":"object"}}),
+            "chat/completions" => json!({"type":"function","function":{"name":name}}),
+            _ => json!({"type":"function","name":name}),
+        };
+        let allowed = tool("nyxid__guild_list_contacts");
+        let wrapper = tool("nyx__call_tool");
+        let mut tools = vec![
+            allowed.clone(),
+            wrapper.clone(),
+            tool("nyxid__machine_command"),
+        ];
+        if path != "messages" {
+            tools.push(json!({"type":"web_search"}));
+        }
+        let body = json!({"model":"example","store":false,"tools":tools});
+        let bytes =
+            scoped_generation(true, true, true, "POST", path, body.to_string().into()).unwrap();
+        let projected: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(projected["tools"], json!([allowed, wrapper]));
+        assert_eq!(
+            projected["tool_choice"],
+            if path == "messages" {
+                json!({"type":"auto"})
+            } else {
+                json!("auto")
+            }
+        );
+    }
 }
 
 #[cfg(test)]

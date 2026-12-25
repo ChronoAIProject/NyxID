@@ -345,14 +345,14 @@ pub(super) async fn admit(
         return Err(invalid());
     }
     let mut child_turns = prior.child_turns;
-    if prior.has_children || prior.round > 0 {
+    if prior.has_children || prior.round > 0 || prior.communication_revision > 0 {
         child_turns.extend(prior.previous_turns);
         child_turns.push(prior.turn_id.ok_or_else(invalid)?);
     }
     if jobs(db)
         .update_one(
             store::live(&row.id, row.epoch, row.generation),
-            doc! {"$set":{"refused_calls":&refused,"approved_call":pending,"child_turns":child_turns}},
+            doc! {"$set":{"refused_calls":&refused,"approved_call":pending,"child_turns":child_turns,"communication_revision":prior.communication_revision}},
         )
         .session(&mut *tx)
         .await?
@@ -361,11 +361,12 @@ pub(super) async fn admit(
     {
         return Err(invalid());
     }
-    if prior.has_children || prior.round > 0 {
+    if prior.has_children || prior.round > 0 || prior.communication_revision > 0 {
         db.collection::<Document>(crate::models::guild_link::COLLECTION_NAME)
             .update_many(
                 doc! {"parent.run":&prior.id,"user_id":&row.user_id,"workspace_id":&row.workspace_id,"conversation_id":thread},
-                doc! {"$set":{"parent.run":&row.id}},
+                vec![doc! {"$set":{"parent.run":&row.id,
+                "due_at":{"$cond":[{"$eq":["$check_answer",true]},"$$NOW","$due_at"]}}}],
             )
             .session(&mut *tx)
             .await?;

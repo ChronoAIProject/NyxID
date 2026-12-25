@@ -40,7 +40,7 @@ const share = z.object({
   tools,
   generation: z.number().int().nonnegative().optional(),
   description: z.string().nullish(),
-  access: assignment.default("owner"), can_choose_access: z.boolean().default(false),
+  access: assignment.default("owner"), can_choose_access: z.boolean().default(false), can_choose_department: z.boolean().default(false),
   can_describe: z.boolean().default(false),
   can_show_details: z.boolean().default(false),
   show_skills: z.boolean().default(false),
@@ -58,7 +58,7 @@ function forWorkspace(data: Selection, id: string): z.infer<typeof share> {
   return {
     ...(row ?? share.parse({ enabled: false, tools: "off", status: "archived", generation: 0, workspace_id: null })),
     workspace_id: row && row.status !== "archived" ? row.workspace_id : null,
-    can_choose_access: data.can_choose_access, can_describe: data.can_describe, can_show_details: data.can_show_details,
+    can_choose_department: data.can_choose_department, can_choose_access: data.can_choose_access, can_describe: data.can_describe, can_show_details: data.can_show_details,
   };
 }
 
@@ -188,6 +188,7 @@ export function GuildAgentDialog({ agent, target }: { readonly agent: AssistantA
       if (confirmed) return <RefreshAgents refresh={target.refresh} close={target.close} />;
     }
     if (target.suggestion && !save.isSuccess && (!current.can_describe || (target.suggestion.access && !current.can_choose_access) ||
+      (target.suggestion.access === "department" && !current.can_choose_department) ||
         current.generation !== target.suggestion.generation)) {
       return <DialogHeader>
         <DialogTitle>{translateUi("Workspace sharing")}</DialogTitle>
@@ -412,7 +413,7 @@ function Disclosure({ form, choice, pending, nyxbot }: {
 }) {
   const { t } = useUiTranslation();
   return <section className="space-y-2">
-    {choice.can_choose_access ? <WorkspaceAssignment nyxbot={nyxbot} value={form.watch("access")} disabled={pending}
+    {choice.can_choose_access ? <WorkspaceAssignment department={choice.can_choose_department} nyxbot={nyxbot} value={form.watch("access")} disabled={pending}
       choose={value => form.setValue("access", value, { shouldDirty: true, shouldValidate: true })} />
       : <p>{t("You and your agents can give it work. You pay for its runs.")}</p>}
     <h3 className="type-secondary-emphasis text-foreground">{t("What members see")}</h3>

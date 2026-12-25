@@ -979,7 +979,12 @@ the untrusted application name. It remains available when personal sharing
 is disabled or the workspace cannot be opened.
 
 Create, assign, routing and decision dialogs share the workspace agent
-picker. It shows the payer before submission and loads additional pages
+picker. It offers only agents allowed by the service for that person and
+the selected item or new work. Agents ready to start appear first on each
+page. A paused or offline agent or one waiting for a workspace connection
+is still selectable when allowed. Show Offline only on an explicit service
+mark and include the last seen time when available. The team and picker
+refresh with existing reads, without a presence timer. The picker shows the payer and loads additional pages
 on request. Agent settings use the same directory as the page for personal
 sharing. An empty board and an empty assignment picker offer the next
 step. An administrator or owner can [turn on agents](14-guild.md#turning-on-agents)
@@ -1028,7 +1033,9 @@ The assistant **Approvals** page combines service requests with the person's
 loaded requests by expiry. History groups decisions and expirations by local
 day. **Open in chat** leads to the source conversation and card or its group,
 including when a different thread received the notification. The chat retains
-its existing review and decision controls. Both tabs offer more chat cards
+its existing review and decision controls. A workspace message card shows
+the recipient, workspace and literal message with spacing and line breaks
+preserved. Long messages use the full review before Allow. Both tabs offer more chat cards
 when the server returns a cursor. A trailing plus on the waiting count marks
 a partial list. Failed reads show a retry instead of claiming the queue is empty.
 The sidebar and page share the Waiting query. Both action-card lists refresh

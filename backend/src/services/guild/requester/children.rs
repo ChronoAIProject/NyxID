@@ -55,20 +55,23 @@ pub(in crate::services::guild) async fn resume(
     if run.round >= limits::SYNTHESIS_ROUNDS {
         return Err(invalid());
     }
+    let max = i64::from(limits::CHILDREN_PER_PARENT) + i64::from(limits::WAITING_QUESTIONS);
     let children: Vec<Link> = links(db)
         .find(
             doc! {"parent.run":&run.id,"parent.round":run.round,"user_id":&run.user_id,
-            "workspace_id":&run.workspace_id,"parent.item":&run.item,"turn_id":{"$in":run.turn_id.iter().chain(&run.child_turns).collect::<Vec<_>>()}},
+            "$or":[{"communication":null},{"communication.wait":true}],"workspace_id":&run.workspace_id,"parent.item":&run.item,"turn_id":{"$in":run.turn_id.iter().chain(&run.child_turns).collect::<Vec<_>>()}},
         )
-        .limit(i64::from(limits::CHILDREN_PER_PARENT) + 1)
+        .limit(max+1)
         .await?
         .try_collect()
         .await?;
     if children.is_empty()
-        || children.len() > limits::CHILDREN_PER_PARENT as usize
-        || children
-            .iter()
-            .any(|c| c.phase == "ended" && create::refusal(c.reason.as_deref()).is_none())
+        || children.len() > max as usize
+        || children.iter().any(|c| {
+            c.phase == "ended"
+                && c.communication.is_none()
+                && create::refusal(c.reason.as_deref()).is_none()
+        })
     {
         return Err(invalid());
     }
@@ -94,6 +97,22 @@ pub(in crate::services::guild) async fn resume(
     for child in children {
         access::local(db, &child, &thread).await?;
         let a = access::Access::load(state, &child).await?;
+        if child.communication.is_some() {
+            let refused = child.phase == "ended";
+            let result = if refused {
+                json!({"question":"refused","reason":child.reason})
+            } else {
+                Box::pin(answers::result(&a, &child)).await?
+            };
+            results.push(result);
+            batches.push(Batch {
+                link: child.id,
+                receipts: vec![],
+                messages: vec![],
+                refused: child.reason,
+            });
+            continue;
+        }
         if child.phase == "ended" {
             // A definitive refusal without run_ended leaves the holder
             // free to explain the missing child and complete its work.
@@ -150,6 +169,7 @@ pub(in crate::services::guild) async fn resume(
             share_generation: run.generation,
         },
         children: batches,
+        directed: vec![],
         guidance: run.delivered.clone(),
         events: run.inputs.clone(),
     };

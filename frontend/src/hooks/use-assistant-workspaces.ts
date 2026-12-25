@@ -15,7 +15,7 @@ type View = "activity" | "usage" | "period_use" | "team" | "work_tree" | "waits"
 export type Session = { user: string; revision: number };
 export type Board = Session & { workspace: string };
 type Request = Session & { workspace?: string; item?: string; view: View; filters?: Partial<
-  Record<"agent" | "root" | "kind" | "department" | "by" | "from" | "to", string>
+  Record<"may_start_for" | "agent" | "root" | "kind" | "department" | "by" | "from" | "to", string>
 > };
 
 export function accountKey({ user, revision }: Session) {

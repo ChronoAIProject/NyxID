@@ -1,0 +1,119 @@
+//! Only signed notifications and the single read after binding the returned
+//! ID schedule reconciliation. No periodic lookup of open questions.
+use super::*;
+use access::Access;
+use guild_client::contract::{
+    ask::{Answer, Ask, AskState},
+    event::AskChanged,
+    ids::AskId,
+};
+
+pub(in crate::services::guild) async fn signal(
+    db: &Database,
+    tx: &mut ClientSession,
+    id: &Identity,
+    ask: &AskChanged,
+) -> AppResult<()> {
+    let Actor::Agent(from) = &ask.from else {
+        return Ok(());
+    };
+    let filter = doc! {"runtime_id":&id.runtime_id,"workspace_id":&id.workspace_id,"remote_id":from.as_str(),
+    "ask_id":ask.id.as_str(),"phase":"linked","terminal":false,"revision":{"$lt":i64::try_from(ask.revision.0).map_err(|_|invalid())?}};
+    links(db).update_one(filter,doc!{"$inc":{"signals":1_i64},"$set":{"check_answer":true},"$currentDate":{"due_at":true}}).session(tx).await?;
+    Ok(())
+}
+
+async fn read(a: &Access, row: &Link) -> AppResult<Ask> {
+    let id = AskId::try_from(row.ask_id.clone().ok_or_else(invalid)?).map_err(|_| invalid())?;
+    let ask = a
+        .client
+        .get_ask(&a.workspace, &id)
+        .await
+        .map_err(|e| a.error(e))?;
+    let edge = row.communication.as_ref().ok_or_else(invalid)?;
+    if ask.id != id
+        || !edge.question()
+        || ask.from != Actor::Agent(a.creator.clone())
+        || ask.work_item_id.as_ref().map(|v| v.as_str()) != edge.item()
+    {
+        return Err(invalid());
+    }
+    Ok(ask)
+}
+
+pub(super) async fn result(a: &Access, row: &Link) -> AppResult<Value> {
+    let ask = read(a, row).await?;
+    if i64::try_from(ask.revision.0).ok() != Some(row.revision) {
+        return Err(deferred());
+    }
+    let answer = match ask.answer {
+        Some(Answer::Question { text }) if ask.state == AskState::Answered => {
+            Some(goals::facts::text(&text, limits::MAX_SUMMARY_CHARS))
+        }
+        None if matches!(ask.state, AskState::Canceled | AskState::Open) => None,
+        _ => return Err(invalid()),
+    };
+    let name = match ask.answered_by {
+        Some(Party::Agent(id)) => Some(
+            contacts::agent_label(a, id.as_str())
+                .await
+                .unwrap_or_else(|_| "Workspace agent".into()),
+        ),
+        Some(Party::Member(_)) => Some("Workspace member".into()),
+        _ => None,
+    };
+    Ok(
+        json!({"state":ask.state,"from":name,"answer":answer,"passed_on":ask.escalated_from.is_some(),"reason":ask.pass_reason}),
+    )
+}
+
+pub(super) async fn refresh(
+    state: &AppState,
+    db: &Database,
+    row: &Link,
+) -> AppResult<Option<Duration>> {
+    let thread = access::thread(db, row).await?;
+    access::local(db, row, &thread).await?;
+    let a = Access::load(state, row).await?;
+    if a.info.stopped.is_some() {
+        return Err(deferred());
+    }
+    let ask = read(&a, row).await?;
+    let revision = i64::try_from(ask.revision.0).map_err(|_| invalid())?;
+    let final_answer = matches!(ask.state, AskState::Answered | AskState::Canceled);
+    let edge = row.communication.as_ref().ok_or_else(invalid)?;
+    let mut update =
+        doc! {"$set":{"check_answer":false,"revision":revision,"terminal":final_answer}};
+    let notify = revision > row.revision
+        && (final_answer || ask.escalated_from.is_some())
+        && !edge.waiting();
+    if notify {
+        let key = digest(&format!("{}:{}:{revision}", row.id, ask.id));
+        let next = Delivery {
+            item: edge.item().unwrap_or_default().to_owned(),
+            event: key.clone(),
+            receipt: key,
+            kind: "answer".into(),
+            ask: row.ask_id.clone(),
+            guidance: None,
+            revision: Some(revision),
+            status: None,
+            turn: None,
+            queued: false,
+            steering: false,
+            boundary_only: false,
+        };
+        update.insert(
+            "$push",
+            doc! {"pending":bson::to_bson(&next).map_err(|_|invalid())?},
+        );
+    }
+    // A newer push during the GET wins and re-arms the read on release.
+    let mut filter = owned(row);
+    filter.insert("signals", 0_i64);
+    links(db).update_one(filter, update).await?;
+    if let Some(config) = &state.guild {
+        let _ = config.wake.send(());
+    }
+    Ok((notify || !row.pending.is_empty()).then_some(Duration::ZERO))
+}

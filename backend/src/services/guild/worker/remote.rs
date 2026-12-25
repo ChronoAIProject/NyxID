@@ -62,7 +62,7 @@ pub(super) async fn eligible(
     let id = AgentId::try_from(row.remote_id.clone()).map_err(|_| invalid())?;
     let a = directory
         .client
-        .get_agent(&workspace, &id)
+        .get_agent(&workspace, &id, &Default::default())
         .await
         .map_err(|e| {
             directory.rejected(&e);
@@ -176,6 +176,19 @@ pub(super) async fn claim(
         return Ok(None);
     }
     let earlier = usage::earlier(db, row, &briefing).await?;
+    let live_messages = requester::live(db).await?;
+    let peers: Vec<_> = briefing
+        .peers
+        .iter()
+        .take(limits::CONTACTS)
+        .map(|peer| {
+            let agent = match &peer.assignee {
+                Some(guild_client::contract::common::Assignee::Agent(id)) => Some(id.to_string()),
+                _ => None,
+            };
+            (peer.work_item_id.to_string(), agent)
+        })
+        .collect();
     let input = input::briefing(&briefing);
     let sealed = store::seal(state, row, "briefing", &input).await?;
     let initial = row.sent_at.ok_or_else(invalid)?.to_chrono()
@@ -188,6 +201,7 @@ pub(super) async fn claim(
             "checkpoint":briefing.continuation.as_deref().and_then(|s|uuid::Uuid::parse_str(s).ok()).map(|id|id.to_string()),
             "external_spend_reporter":r.spend_reporter.is_some(),
             "earlier_usage":bson::to_bson(&earlier).map_err(|_|invalid())?,
+            "live_messages":live_messages,"peers":bson::to_bson(&peers).map_err(|_|invalid())?,
             "creator_hash":input::creator_hash(&w.created_by),
             "parent_hash":w.parent_id.as_ref().map(|id|super::super::routing::digest(id.as_str())),
             "sealed":sealed,"remote_until":DateTime::from_chrono(initial)},

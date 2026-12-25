@@ -1617,6 +1617,8 @@ async fn team_page_only_links_live_owned_agents_on_the_configured_runtime() {
           "runtime_name":"private","external_id":if n==5{"mismatch"}else{&local},
           "capabilities":[],"state":"active","enabled":true,"connected":true,"department_ids":[DEP],
           "department_count":1,"active_runs":1,"max_concurrent_runs":2,
+          "last_seen_at":"2023-01-01T12:00:00Z",
+          "may_start":{"allowed":true,"obstacles":if n==0{vec!["offline"]}else{vec![]}},
           "works_on":[{"work_item_id":ITEM,"root_id":ITEM,"run_id":"run_00000000000000000000000000","key":"T-1","title":"Plan"}]}));
     }
     let team = json!({"departments":[{"id":DEP,"name":"Studio","leader":AGENT,"revision":1,"person":false,
@@ -1624,6 +1626,7 @@ async fn team_page_only_links_live_owned_agents_on_the_configured_runtime() {
         "next_cursor":"more","as_of":"0000000000000000001"});
     Mock::given(path(format!("/api/v1/workspaces/{WS}/team")))
         .and(wiremock::matchers::query_param("limit", "30"))
+        .and(wiremock::matchers::query_param("may_start_for", "new"))
         .respond_with(ResponseTemplate::new(200).set_body_json(team))
         .mount(&server)
         .await;
@@ -1639,6 +1642,18 @@ async fn team_page_only_links_live_owned_agents_on_the_configured_runtime() {
     assert_eq!(result["partial"], true);
     assert_eq!(result["next_cursor"], "more");
     assert_eq!(result["agents"][0]["chat"]["kind"], "nyxbot");
+    assert_eq!(result["agents"][0]["offline"], true);
+    assert_eq!(result["agents"][1]["offline"], false);
+    assert_eq!(
+        result["agents"][0]["last_seen_at"],
+        result["agents"][1]["last_seen_at"]
+    );
+    assert!(
+        result["agents"][0]["last_seen_at"]
+            .as_str()
+            .unwrap()
+            .starts_with("2023-")
+    );
     assert_eq!(
         result["agents"][1]["chat"]["agent"],
         agents[1]["external_id"]
@@ -2055,6 +2070,44 @@ async fn check_share_return_limit() {
         share_return(&state, ended, None).await,
         Err(operations::Error::Refused)
     ));
+}
+
+#[tokio::test]
+async fn work_picker_reads_may_start_for_the_person_and_the_exact_item() {
+    let server = MockServer::start().await;
+    let (state, auth) = fixture(&format!("{}/api", server.uri())).await;
+    let person = Person::authenticated(&auth).unwrap();
+    for (work, allowed, reason) in [("new", true, "disconnected"), (ITEM, false, "originator")] {
+        let decision = json!({"allowed":allowed,"obstacles":[reason]});
+        let row = json!({"id":AGENT,"name":"Reviewer","owner":{"type":"member","id":MEMBER},
+            "runtime_id":"rtm_00000000000000000000000000","access":"department","state":"active","enabled":true,
+            "may_start":decision,"last_seen_at":"2023-01-01T12:00:00Z"});
+        Mock::given(method("GET"))
+            .and(path(format!("/api/v1/workspaces/{WS}/agents")))
+            .and(wiremock::matchers::query_param("may_start_for", work))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"items":[row]})))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let query =
+            serde_json::from_value(json!({"workspace":WS,"view":"agents","may_start_for":work}))
+                .unwrap();
+        let result = operations::read(&state, person, query).await.unwrap();
+        assert_eq!(result["items"][0]["may_start"], decision);
+        assert!(
+            result["items"][0]["last_seen_at"]
+                .as_str()
+                .unwrap()
+                .starts_with("2023-")
+        );
+    }
+    let query = serde_json::from_value(json!({"workspace":WS,"view":"work","may_start_for":"new"}))
+        .unwrap();
+    assert!(matches!(
+        operations::read(&state, person, query).await,
+        Err(operations::Error::Invalid)
+    ));
+    state.db.drop().await.unwrap();
 }
 
 #[tokio::test]

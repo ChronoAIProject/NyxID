@@ -224,6 +224,20 @@ it("explains whole-account access only when opening NyxBot to others", async () 
   expect(api.write).not.toHaveBeenCalled();
 });
 
+it("offers department work only when supported and saves the exact audience", async () => {
+  api.get.mockResolvedValue({ ...on, can_choose_access: true, can_choose_department: true, generation: 4 });
+  const user = userEvent.setup();
+  mount();
+  await user.click(screen.getByRole("button", { name: "Workspace sharing" }));
+  const select = await screen.findByRole("combobox", { name: "Who can assign work" });
+  await user.selectOptions(select, "department");
+  expect(screen.getByRole("option", { name: "People with an agent in the same department" })).toBeVisible();
+  await user.click(screen.getByRole("button", { name: "Save changes" }));
+  await confirmChanges();
+  await waitFor(() => expect(api.write).toHaveBeenCalledWith(path, { method: "PUT",
+    body: { workspace_id: workspace, tools: "off", generation: 4, access: "department" } }));
+});
+
 it("saves the assignment audience for this workspace with the generation the owner reviewed", async () => {
   api.get.mockResolvedValue({ ...on, can_choose_access: true, generation: 4 });
   const user = userEvent.setup();

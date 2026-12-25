@@ -1,16 +1,16 @@
 //! Build a bounded, positive list of facts with the addressed agent's visibility.
-use super::super::assignment::Eligibility;
+use super::super::assignment;
 use super::super::requester::goals::facts::{agent_name, label, work_rows};
 use super::*;
 use guild_client::contract::{
     ask::AskQuery,
     lifecycle::Status,
-    runtime::Agent,
+    org::{Department, Lifecycle},
+    runtime::{Agent, AgentQuery, StartFor},
     view::Team,
-    work::{ReviewPolicy, RunState, WorkItem, WorkItemQuery},
+    work::{RunState, WorkItem, WorkItemQuery},
 };
 use serde_json::{Value, json};
-use std::collections::HashSet;
 
 pub(super) struct Input {
     pub kind: Kind,
@@ -265,7 +265,13 @@ async fn facts(db: &Database, row: &Job, a: &Access, ask: &Ask) -> Facts<Plan> {
         };
         let team = a
             .client
-            .get_team(&a.workspace, &page())
+            .get_team(
+                &a.workspace,
+                &AgentQuery {
+                    limit: Some(200),
+                    ..Default::default()
+                },
+            )
             .await
             .map_err(|e| a.unavailable(e))?;
         if team.coordinator.as_ref() != Some(&a.agent) {
@@ -383,28 +389,20 @@ async fn facts(db: &Database, row: &Job, a: &Access, ask: &Ask) -> Facts<Plan> {
 
 struct Roster {
     agents: Vec<Agent>,
-    policy: Eligibility,
+    departments: Vec<Department>,
+    coordinator: Option<AgentId>,
 }
 
 impl Roster {
-    fn choose(&self, me: &AgentId, w: &WorkItem, excluded: &HashSet<AgentId>) -> Facts<Plan> {
-        let lead = self
-            .agents
-            .iter()
-            .find(|a| &a.id == me)
-            .ok_or(Reason::Stopped)?;
-        let AgentOwner::Member(owner) = &lead.owner else {
-            return Err(Reason::Stopped.into());
-        };
+    fn choose(&self, me: &AgentId, w: &WorkItem) -> Facts<Plan> {
         let own = match &w.assignee {
             Some(Assignee::Department(id)) => Some(
-                self.policy
-                    .departments
+                self.departments
                     .iter()
                     .find(|d| d.id == *id && d.leader == Party::Agent(me.clone()))
                     .ok_or(Reason::Stopped)?,
             ),
-            None if self.policy.coordinator.as_ref() == Some(me) => None,
+            None if self.coordinator.as_ref() == Some(me) => None,
             _ => return Err(Reason::Stopped.into()),
         };
         let local =
@@ -412,14 +410,9 @@ impl Roster {
         let mut agents: Vec<_> = self
             .agents
             .iter()
-            .filter(|a| {
-                self.policy
-                    .check(a, &AgentOwner::Member(owner.clone()), &w.originator)
-                    .is_ok()
-                    && !excluded.contains(&a.id)
-            })
+            .filter(|a| assignment::check(a).is_ok())
             .collect();
-        agents.sort_by_key(|a| (!local(&a.id), !self.policy.connected(&a.id)));
+        agents.sort_by_key(|a| (!local(&a.id), assignment::wait(a).is_some()));
         if own.is_some() && agents.len() == 1 && agents[0].id == *me {
             return Ok(Plan::Direct(me.clone()));
         }
@@ -430,14 +423,16 @@ impl Roster {
             choice["index"] = json!(options.len());
             choice["yourself"] = json!(agent.id == *me);
             choice["own_department"] = json!(local(&agent.id));
-            choice["connected"] = json!(self.policy.connected(&agent.id));
+            if let Some(wait) = assignment::wait(agent) {
+                choice["waiting"] = json!(wait);
+            }
             choice["active_runs"] = json!(agent.active_runs);
             choice["capacity"] = json!(agent.max_concurrent_runs);
             choices.push(choice);
             options.push(Assignee::Agent(agent.id.clone()));
         }
         if own.is_none() {
-            for d in &self.policy.departments {
+            for d in &self.departments {
                 choices.push(
                     json!({"index":options.len(),"department":short(&d.name,100),"description":short(&d.description,DESCRIPTION_CHARS)}),
                 );
@@ -479,43 +474,54 @@ impl Roster {
 }
 
 async fn route(a: &Access, w: &WorkItem) -> Facts<Plan> {
-    let mut excluded = HashSet::new();
-    let mut parent = w.parent_id.clone();
-    let exclude = |review: &ReviewPolicy, set: &mut HashSet<_>| {
-        if let ReviewPolicy::Reviewer {
-            reviewer: Party::Agent(id),
-        } = review
-        {
-            set.insert(id.clone());
-        }
+    // The service checks all reviewer exclusions, including ancestors.
+    let work = StartFor::WorkItem(w.id.clone());
+    let agents = assignment::agents(
+        &a.client,
+        &a.workspace,
+        work,
+        |e| a.unavailable(e),
+        || Reason::CannotJudge.into(),
+    )
+    .await?;
+    let coordinator = if w.assignee.is_none() {
+        a.client
+            .get_team(
+                &a.workspace,
+                &AgentQuery {
+                    limit: Some(1),
+                    ..Default::default()
+                },
+            )
+            .await
+            .map_err(|e| a.unavailable(e))?
+            .coordinator
+    } else {
+        None
     };
-    exclude(&w.review, &mut excluded);
-    for _ in 0..w.depth.min(32) {
-        let id = parent.ok_or(Reason::CannotJudge)?;
-        let p = a.item(id.as_str()).await?;
-        if p.root_id != w.root_id {
-            return Err(Reason::CannotJudge.into());
+    let mut departments = Vec::new();
+    let mut query = page();
+    for _ in 0..16 {
+        let result = a
+            .client
+            .list_departments(&a.workspace, &query)
+            .await
+            .map_err(|e| a.unavailable(e))?;
+        departments.extend(
+            result
+                .items
+                .into_iter()
+                .filter(|d| d.state == Lifecycle::Active),
+        );
+        query.cursor = result.next_cursor;
+        if query.cursor.is_none() {
+            return Roster {
+                agents,
+                departments,
+                coordinator,
+            }
+            .choose(&a.agent, w);
         }
-        exclude(&p.review, &mut excluded);
-        parent = p.parent_id;
     }
-    if parent.is_some() {
-        return Err(Reason::CannotJudge.into());
-    }
-    let policy = Eligibility::load(
-        &a.client,
-        &a.directory.client,
-        &a.workspace,
-        |e| a.unavailable(e),
-        || Reason::CannotJudge.into(),
-    )
-    .await?;
-    let agents = Eligibility::agents(
-        &a.client,
-        &a.workspace,
-        |e| a.unavailable(e),
-        || Reason::CannotJudge.into(),
-    )
-    .await?;
-    Roster { agents, policy }.choose(&a.agent, w, &excluded)
+    Err(Reason::CannotJudge.into())
 }

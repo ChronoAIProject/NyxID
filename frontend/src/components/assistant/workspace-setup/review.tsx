@@ -115,7 +115,7 @@ export function Review({ owner, card, agent, submit, edit, pending, error }: {
     <Grants access={agent.added} />
     {agent.model && <Fact icon={Brain} label={t("Model")}>{agent.model}</Fact>}
     {(card.can_choose_access || agent.access) && agent.kind !== "cma"
-      ? <WorkspaceAssignment nyxbot={agent.kind === "nyxbot"} value={access} choose={submit && !pending && card.can_choose_access ? value => form.setValue("access", value) : undefined} />
+      ? <WorkspaceAssignment department={card.can_choose_department} nyxbot={agent.kind === "nyxbot"} value={access} choose={submit && !pending && card.can_choose_access ? value => form.setValue("access", value) : undefined} />
       : <Fact icon={Users} label={t("Who can assign work")}>{[t("You"), ...assigners].join(" · ")}</Fact>}
     <Fact icon={Coins} label={t("Who pays")}>{payerName(card, owner, agent.payer)}</Fact>
     {mode && <Modes value={mode} choose={submit && !pending ? value => form.setValue("mode", value) : undefined} />}

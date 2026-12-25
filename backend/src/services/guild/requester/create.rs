@@ -122,6 +122,9 @@ pub(super) async fn reserve_for(
 ) -> AppResult<(String, Option<Link>)> {
     let db = &state.db;
     let mut body = body(&request)?;
+    if live(db).await? {
+        body.limits.max_follow_ups = Some(limits::FOLLOW_UPS)
+    }
     let turn = chat::live_turn(thread, Utc::now())
         .filter(|t| !t.stop_requested)
         .ok_or_else(invalid)?;
@@ -190,11 +193,6 @@ pub(super) async fn reserve_for(
         }
         let (depth, originator) = ancestry(&access, &link, &run).await?;
         link.originator = Some(originator);
-        let target = Box::pin(access.target(&link)).await?.agent;
-        let local = target.runtime_id.as_str() == link.runtime_id && target.owner == access.giver;
-        if local && depth + 1 >= super::super::capacity::slots(db, &link.user_id, None).await? {
-            return Err(invalid());
-        }
         let origin = links(db)
             .find_one(
                 doc! {"workspace_id":&link.workspace_id,"user_id":&link.user_id,"item":&run.root},
@@ -210,15 +208,33 @@ pub(super) async fn reserve_for(
             origin_link: origin.map(|l| l.id),
         });
         link.root = Some(run.root);
-    } else {
-        Box::pin(access.target(&link)).await?;
-        if access.info.coordinator.as_ref().unwrap_or(&access.creator) != &request.target
-            || thread.guild_continuation.is_some()
-            || turn.events.iter().any(|e| e.guild_input.is_some())
-        {
+        let target = Box::pin(access.target(&link)).await?.agent;
+        let local = target.runtime_id.as_str() == link.runtime_id && target.owner == access.giver;
+        if local && depth + 1 >= super::super::capacity::slots(db, &link.user_id, None).await? {
             return Err(invalid());
         }
+    } else {
+        Box::pin(access.target(&link)).await?;
+        if access.info.coordinator.as_ref().unwrap_or(&access.creator) != &request.target {
+            return Err(invalid());
+        }
+        if access::cause(thread)?.is_some() {
+            let prior = Box::pin(access::source(db, thread)).await?;
+            if prior.workspace_id != link.workspace_id
+                || prior.generation != link.generation
+                || prior.remote_id != link.remote_id
+                || prior.runtime_id != link.runtime_id
+            {
+                return Err(invalid());
+            }
+            let previous = Box::pin(access.read(&prior)).await?;
+            link.follows_id = Some(previous.id.to_string());
+            body.follows_id = Some(previous.id);
+            link.source_event = turn.origin == TurnOrigin::Event;
+            link.destination = prior.destination;
+        }
         match turn.origin {
+            TurnOrigin::Event if link.source_event => {}
             TurnOrigin::User if thread.channel.is_none() => {}
             TurnOrigin::Channel => {
                 link.destination = Some(
@@ -266,6 +282,7 @@ async fn save(
     access::fence(db, tx, row, thread).await?;
     let mut identity =
         doc! {"user_id":&row.user_id,"conversation_id":&row.conversation_id,"turn_id":&row.turn_id};
+    identity.insert("communication", bson::Bson::Null);
     identity.insert(
         "$or",
         vec![
@@ -284,6 +301,7 @@ async fn save(
     if let Some(old) = matches.next(&mut *tx).await.transpose()? {
         if old.workspace_id != row.workspace_id
             || old.remote_id != row.remote_id
+            || old.follows_id != row.follows_id
             || old.digest != row.digest
             || old.generation != row.generation
             || matches.next(&mut *tx).await.transpose()?.is_some()
@@ -300,6 +318,11 @@ async fn save(
         .session(&mut *tx)
         .await?
         .ok_or_else(invalid)?;
+    if row.parent.is_none()
+        && access::cause(&live)?.map(|i| &i.work_item_id) != row.follows_id.as_ref()
+    {
+        return Err(invalid());
+    }
     if !access::matches(row, &live) {
         return Err(invalid());
     }
@@ -321,7 +344,7 @@ async fn save(
         {
             return Err(invalid());
         }
-        let tree = doc! {"user_id":&row.user_id,"workspace_id":&row.workspace_id,"root":&row.root,"parent":{"$ne":null}};
+        let tree = doc! {"user_id":&row.user_id,"workspace_id":&row.workspace_id,"root":&row.root,"parent":{"$ne":null},"communication":null};
         let mut direct = tree.clone();
         direct.insert("parent.item", &parent.item);
         for (filter, max) in [
@@ -332,8 +355,6 @@ async fn save(
                 return Err(invalid());
             }
         }
-    } else if live.guild_continuation.is_some() {
-        return Err(invalid());
     }
     let actor = audit_service::AuditActor {
         user_id: row.user_id.clone(),
@@ -370,6 +391,9 @@ async fn save(
 
 pub(super) fn refusal(reason: Option<&str>) -> Option<&'static str> {
     Some(match reason? {
+        "limit_reached" => "This line of workspace work reached its limit. Do not retry.",
+        "workspace_stopped" => Refusal::Workspace.message(),
+        "reviewer_refused" => Refusal::Reviewer.message(),
         "target_stopped" => Refusal::Stopped.message(),
         "giver_refused" => Refusal::Giver.message(),
         "requester_refused" => Refusal::Requester.message(),
@@ -386,7 +410,7 @@ pub(super) fn retry(row: &Link, after: Duration) -> Duration {
 
 pub(super) struct Created {
     pub item: WorkItem,
-    pub connected: bool,
+    pub wait: Option<&'static str>,
 }
 
 pub(super) async fn send(
@@ -419,11 +443,13 @@ async fn attempt(
     let thread = access::thread(db, row).await?;
     access::local(db, row, &thread).await?;
     let access = Access::load(state, row).await?;
-    let connected = match Box::pin(access.target(row)).await {
-        Ok(t) => t.connected,
+    let wait = match Box::pin(access.target(row)).await {
+        Ok(t) => t.wait,
         Err(access::TargetError::Retry(after)) => return Ok((Some(after), None)),
         Err(access::TargetError::Refused(r)) => {
             let reason = match r {
+                Refusal::Workspace => "workspace_stopped",
+                Refusal::Reviewer => "reviewer_refused",
                 Refusal::Stopped => "target_stopped",
                 Refusal::Giver => "giver_refused",
                 Refusal::Requester => "requester_refused",
@@ -441,6 +467,11 @@ async fn attempt(
         .decrypt_record(&row.sealed.as_ref().ok_or_else(invalid)?.bytes, &context)
         .await?;
     let body: CreateWorkItem = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
+    if body.follows_id.as_ref().map(|i| i.as_str()) != row.follows_id.as_deref()
+        || (row.follows_id.is_some() && !live(db).await?)
+    {
+        return Err(invalid());
+    }
     let mut client = access.client.clone();
     let mut parent = None;
     if row.parent.is_some() {
@@ -493,7 +524,14 @@ async fn attempt(
             if let Some(wait) = retry {
                 return Ok((Some(wait), None));
             }
-            store::refuse(db, row, "create_refused", inline).await?;
+            let reason = if e.code() == Some(guild_client::contract::error::ErrorCode::LimitReached)
+                && row.parent.is_none()
+            {
+                "limit_reached"
+            } else {
+                "create_refused"
+            };
+            store::refuse(db, row, reason, inline).await?;
             return Ok((None, None));
         }
     };
@@ -511,6 +549,6 @@ async fn attempt(
         .await?;
     Ok((
         None,
-        (result.matched_count == 1).then_some(Created { item: w, connected }),
+        (result.matched_count == 1).then_some(Created { item: w, wait }),
     ))
 }

@@ -24,6 +24,7 @@ pub(in crate::services::guild) async fn ensure_indexes(
         .create_indexes([
             index(doc! {"user_id":1,"_id":1}),
             index(doc! {"runtime_id":1,"due_at":1}),
+            index(doc! {"runtime_id":1,"workspace_id":1,"ask_id":1}),
             index(doc! {"parent.run":1,"parent.round":1}),
             index(doc! {"user_id":1,"workspace_id":1,"root":1,"parent.item":1}),
             unique(
@@ -231,7 +232,7 @@ pub(in crate::services::guild) async fn release(
         .update_one(
             owned(row),
             vec![doc! {"$set":{"lease_until":null,
-            "due_at":{"$cond":[{"$and":[{"$ne":["$phase","creating"]},{"$gt":["$signals",0]}]},"$$NOW",delay]}}}],
+            "due_at":{"$cond":[{"$and":[{"$eq":["$phase","linked"]},{"$gt":["$signals",0]}]},"$$NOW",delay]}}}],
         )
         .await?;
     Ok(())

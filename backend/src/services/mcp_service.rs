@@ -3260,11 +3260,15 @@ pub fn tool_annotations(name: &str, services: &[McpToolService]) -> Option<serde
         "nyxid__check_my_services" => (true, false, true),
         "nyxid__revoke_permission" | "nyxid__end_session" => (false, true, false),
         "nyxid__change_display_name" | "nyxid__update_notifications" => (false, false, false),
-        "nyxid__guild_list_workspaces"
+        "nyxid__guild_list_contacts"
+        | "nyxid__guild_list_workspaces"
         | "nyxid__guild_list_agents"
         | "nyxid__guild_get_work"
         | "nyxid__guild_list_open_work" => (true, false, true),
-        "nyxid__guild_create_work" => (false, false, true),
+        "nyxid__guild_ask_agent"
+        | "nyxid__guild_ask_coordinator"
+        | "nyxid__guild_send_message"
+        | "nyxid__guild_create_work" => (false, false, true),
         "nyxid__skillset_read" => (true, false, true),
         "nyxid__set_agent_operations" => (false, false, false),
         "nyxid__get_settings"
@@ -3332,6 +3336,10 @@ pub fn tool_title(name: &str, services: &[McpToolService]) -> Option<String> {
         "nyxid__guild_get_work" => "Read workspace work",
         "nyxid__guild_list_open_work" => "Check workspace progress and blockers",
         "nyxid__guild_create_work" => "Start workspace work",
+        "nyxid__guild_list_contacts" => "List workspace contacts",
+        "nyxid__guild_send_message" => "Send a workspace message",
+        "nyxid__guild_ask_agent" => "Ask a workspace agent",
+        "nyxid__guild_ask_coordinator" => "Ask the workspace coordinator",
         "nyxid__task_status" => "Read task execution status",
         "nyxid__list_notifications" => "Read NyxBot notifications",
         "nyxid__list_schedules" => "List NyxBot schedules and automations",

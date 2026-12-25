@@ -226,7 +226,7 @@ pub fn is_agent_tool(name: &str) -> bool {
 /// Native tool effects are an explicit, closed contract, never name heuristics.
 pub fn read_only(name: &str) -> bool {
     if goals::TOOLS.contains(&name) {
-        return name != goals::CREATE;
+        return !goals::writes(name);
     }
     matches!(
         name,

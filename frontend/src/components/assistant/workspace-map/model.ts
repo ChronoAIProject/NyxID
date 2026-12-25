@@ -1,7 +1,18 @@
 import { translateUi as t } from "@/i18n/use-ui-translation";
+import { getFormattingLocale } from "@/lib/formatting-locale";
 import type { Actor, Item } from "@/schemas/assistant_workspaces";
 import type { Ask, Team, TreeItem, Wait } from "@/schemas/workspace-map";
 import type { TeamAgent } from "./team";
+
+// Only call for an explicit offline obstacle. The timestamp is display data.
+export function offlineLabel(lastSeen?: string | null) {
+  const minutes = lastSeen ? Math.floor((Date.now() - Date.parse(lastSeen)) / 60_000) : NaN;
+  if (!Number.isFinite(minutes) || minutes < 1) return t("Offline");
+  const unit = minutes >= 1440 ? "day" : minutes >= 60 ? "hour" : "minute";
+  const value = Math.floor(minutes / { day: 1440, hour: 60, minute: 1 }[unit]);
+  const time = new Intl.RelativeTimeFormat(getFormattingLocale()).format(-value, unit);
+  return t("Offline · Last seen {{time}}", { time });
+}
 
 export function passReason(code?: string | null) {
   if (code == null) return undefined;
@@ -97,6 +108,7 @@ export function teamModel(pages: Team[], work: Item[], waits: Wait[], me: string
     let activity: TeamAgent["activity"];
     if (!agent.connected) activity = { text: t("Disconnected"), tone: "offline" };
     else if (!agent.enabled || agent.state !== "active") activity = { text: agent.enabled ? label(agent.state) : t("Disabled"), tone: "paused" };
+    else if (agent.offline) activity = { text: offlineLabel(agent.last_seen_at), tone: "offline" };
     else if (pending || item?.waiting_for || item?.status === "in_review" || item?.status === "waiting") activity = {
       text: pending ?? label(item?.waiting_for?.type ?? item?.status ?? "waiting"), tone: "waiting",
     };

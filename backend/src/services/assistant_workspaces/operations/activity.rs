@@ -41,6 +41,7 @@ pub(super) enum Kind {
     Created,
     Assigned,
     Started,
+    Message,
     Asked,
     Answered,
     HandedOff,
@@ -68,6 +69,7 @@ pub(super) async fn read(state: &AppState, person: Person, q: Read) -> Result<Va
             // Only narrow by type if there is exactly one source. For example
             // assignment can be an edit or a move, both shared with other kinds.
             let kind = match q.kind {
+                Some(Kind::Message) => Some("guidance.sent".into()),
                 Some(Kind::Asked) => Some("ask.created".into()),
                 Some(Kind::Answered) => Some("ask.answered".into()),
                 Some(
@@ -231,6 +233,11 @@ fn actor(event: &Event) -> Option<Party> {
 fn describe(body: &EventBody) -> Option<(Kind, Option<&WorkItemId>, Option<Assignee>)> {
     use EventBody as B;
     let row = match body {
+        B::GuidanceSent(e) => (
+            Kind::Message,
+            Some(&e.work_item_id),
+            e.to.clone().map(Assignee::Agent),
+        ),
         B::WorkItemCreated(e) => (
             Kind::Created,
             Some(&e.work_item.id),
@@ -391,6 +398,13 @@ mod tests {
             }
             assert!(!result.to_string().contains("spend"));
         }
+        let mut message = event("claim", "working");
+        message["type"] = json!("guidance.sent");
+        message["data"] = json!({"id":"gdn_00000000000000000000000000","work_item_id":id,"to":agent,"state":"pending"});
+        let entry = events(&ws, None, Some(Kind::Message), &slice(vec![message])).unwrap();
+        assert_eq!(entry["items"][0]["kind"], "message");
+        assert_eq!(entry["items"][0]["target"]["id"], agent);
+        assert!(entry["items"][0].get("text").is_none());
         let mut row = event("claim", "working");
         assert_eq!(
             events(&ws, Sequence::new(2), None, &slice(vec![row.clone()])),

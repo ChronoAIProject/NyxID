@@ -25,7 +25,7 @@ fn input(row: &Link, d: &Delivery) -> Input {
 
 fn verify(row: &Link, i: &Input) -> AppResult<()> {
     if row.id != i.source_id
-        || row.item.as_ref() != Some(&i.work_item_id)
+        || (row.communication.is_none() && row.item.as_ref() != Some(&i.work_item_id))
         || row.phase != "linked"
         || !i.creator.as_ref().is_some_and(|c| {
             c.creator_ref == row.creator_ref
@@ -42,6 +42,17 @@ fn verify(row: &Link, i: &Input) -> AppResult<()> {
         return Err(invalid());
     }
     Ok(())
+}
+
+async fn at_limit(db: &Database, thread: &AssistantConversation) -> AppResult<bool> {
+    if live(db).await? {
+        Ok(thread
+            .guild_continuation
+            .as_ref()
+            .is_some_and(|c| c.starts >= limits::CHAT_CONTINUATIONS))
+    } else {
+        Ok(thread.event_streak >= team::MAX_EVENT_STREAK)
+    }
 }
 
 fn history(thread: &mut AssistantConversation, i: &Input, started: bool) {
@@ -113,7 +124,7 @@ pub(crate) async fn admit(
     if !matches!(d.kind.as_str(), "terminal" | "wait" | "message") || stale(&row, d) {
         return Err(invalid());
     }
-    if thread.event_streak >= team::MAX_EVENT_STREAK {
+    if at_limit(db, thread).await? {
         return Err(AppError::RateLimited);
     }
     let index = thread
@@ -145,7 +156,7 @@ pub(crate) async fn admit(
 }
 
 fn stale(row: &Link, d: &Delivery) -> bool {
-    d.item != row.item.as_deref().unwrap_or_default()
+    (row.communication.is_none() && d.item != row.item.as_deref().unwrap_or_default())
         || (d.kind == "wait"
             && (row.waits >= limits::WAIT_STARTS
                 || row.pending.iter().any(|p| p.kind == "terminal")))
@@ -204,7 +215,9 @@ pub(crate) async fn steering(
         )
         .session(tx)
         .await?;
-    history(thread, i, false);
+    if row.communication.is_none() {
+        history(thread, i, false);
+    }
     Ok(())
 }
 
@@ -472,7 +485,7 @@ pub(super) async fn process(
     }
     let Some(d) = row.pending.first() else {
         if row.terminal && row.parent.is_none() && row.in_flight.is_none() {
-            store::close(db, row, "delivered").await?
+            store::close(db, row, row.reason.as_deref().unwrap_or("delivered")).await?
         }
         return Ok(None);
     };
@@ -508,7 +521,18 @@ pub(super) async fn process(
         return Ok(Some(limits::RETURN_RETRY));
     }
     let a = Access::load(state, row).await?;
-    let Some(text) = render::text(&a, row, d).await? else {
+    if d.kind == "answer" && d.revision != Some(row.revision) {
+        finish(db, row, d, false).await?;
+        return Ok(None);
+    }
+    let rendered = if d.kind == "limit" && row.communication.is_some() {
+        Some(outgoing::LIMIT_NOTICE.to_owned())
+    } else if d.kind == "answer" {
+        Some(render::quote(&Box::pin(answers::result(&a, row)).await?))
+    } else {
+        render::text(&a, row, d).await?
+    };
+    let Some(text) = rendered else {
         if d.kind == "terminal" {
             // A contradictory snapshot cannot spend the single terminal slot.
             // Reconcile the saved reference on the next authorized read.
@@ -517,9 +541,17 @@ pub(super) async fn process(
         finish(db, row, d, false).await?;
         return Ok(None);
     };
+    let follow_up = row.communication.is_none() && !child && live(db).await?;
+    let for_turn = || {
+        if d.kind == "limit" {
+            text.clone()
+        } else {
+            render::for_turn(&text, follow_up)
+        }
+    };
     let i = input(row, d);
     if let Some(turn) = target {
-        let result = Box::pin(engine.guide(state, row, turn, i, text)).await;
+        let result = Box::pin(engine.guide(state, row, turn, i, for_turn())).await;
         let updated = links(db).find_one(owned(row)).await?.ok_or_else(deferred)?;
         if let Some(first) = updated
             .pending
@@ -542,12 +574,22 @@ pub(super) async fn process(
             .await?;
         return Ok(Some(limits::RETURN_RETRY));
     }
+    if matches!(d.kind.as_str(), "answer" | "limit") {
+        notice(db, row, d, &text).await?;
+        return Ok(None);
+    }
     if child {
         finish(db, row, d, false).await?;
         return Ok(None);
     }
-    if !wakes || thread.event_streak >= team::MAX_EVENT_STREAK {
-        notice(db, row, d, &text).await?;
+    let paused = || {
+        format!(
+            "This chat reached its limit for automatic workspace replies. Send a message here to continue.\n{text}"
+        )
+    };
+    if !wakes || at_limit(db, &thread).await? {
+        let message = if wakes { paused() } else { text };
+        notice(db, row, d, &message).await?;
         return Ok(None);
     }
     if !d.queued {
@@ -557,12 +599,12 @@ pub(super) async fn process(
         input: i,
         epoch: row.epoch,
     };
-    match Box::pin(engine.deliver(state, row, admission, text.clone())).await {
+    match Box::pin(engine.deliver(state, row, admission, for_turn())).await {
         Ok(true) => Ok(None),
         Err(AppError::RateLimited) => {
             let mut d = d.clone();
             d.queued = true;
-            notice(db, row, &d, &text).await?;
+            notice(db, row, &d, &paused()).await?;
             Ok(None)
         }
         _ => Ok(Some(limits::RETURN_RETRY)),

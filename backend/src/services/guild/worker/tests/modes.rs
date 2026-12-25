@@ -680,3 +680,162 @@ async fn approved_workspace_child_uses_the_resumed_lease_once() {
         db.drop().await.unwrap();
     }).await
 }
+
+#[tokio::test]
+async fn ask_every_time_held_messages_bind_neighbours_and_parent_without_a_card_or_run_loss() {
+    registration::TEST_READY.scope((),Box::pin(async{
+        use crate::handlers::assistant_team::execute_tool;
+        let (state,_,stub,server)=guild::sync::tests::fixture().await;
+        let db=&state.db;
+        let parent=format!("wrk_{:026}",2);
+        let neighbour=format!("wrk_{:026}",3);
+        *stub.parent.lock().unwrap()=Some(parent.clone());
+        let mut item=work();
+        item["parent_id"]=json!(parent);
+        *stub.returned.lock().unwrap()=Some(item);
+        *stub.peers.lock().unwrap()=vec![json!({"work_item_id":neighbour,"key":"T-3","title":"Peer","assignee":{"type":"agent","id":format!("agt_{:026}",2)}})];
+        let (held,session)=ready(&state).await;
+        mode(db,&held.agent_id,"ask_every_time").await;
+        let driver=Driver::default();
+        let (row,thread)=start(&state,&driver,&held,&session).await;
+        response(db,&thread).await;
+        let chat=acks::chat_for_conversation(db,&thread).await.unwrap().unwrap();
+        let (list,error)=Box::pin(execute_tool(&state,&chat,"nyxid__guild_list_workspaces",&json!({}))).await;
+        assert!(!error);
+        let ws=&list["workspaces"][0]["workspace"];
+        let (contacts,error)=Box::pin(execute_tool(&state,&chat,"nyxid__guild_list_contacts",&json!({"workspace":ws}))).await;
+        assert!(!error);
+        for (n,relationship) in ["requester","neighbour"].iter().enumerate(){
+            let target=&contacts["contacts"][n];
+            assert_eq!(target["relationship"],*relationship);
+            let data=json!({"workspace":ws,"contact":target["contact"],"text":"Share the public result"});
+            let (sent,error)=Box::pin(execute_tool(&state,&chat,"nyxid__guild_send_message",&data)).await;
+            assert!(!error && sent["sent"]==true,"{}",sent["error"]);
+            let calls=stub.messages.lock().unwrap();
+            assert_eq!(calls[n].1["held"],id("run"));
+            assert_eq!(calls[n].1["to"],if n==0{"requester"}else{"worker"});
+            assert_eq!(calls[n].1["item"],if n==0{id("wrk")}else{neighbour.clone()});
+        }
+        stub.refused.store(409,SeqCst);
+        let data=json!({"workspace":ws,"contact":contacts["contacts"][0]["contact"],"text":"Any progress?"});
+        let (message,error)=Box::pin(execute_tool(&state,&chat,"nyxid__guild_send_message",&data)).await;
+        assert!(error);
+        assert_eq!(message["error"],"limit_reached");
+        // A limit after an uncertain write must reach this run too.
+        stub.refused.store(503,SeqCst);
+        let data=json!({"workspace":ws,"contact":contacts["contacts"][0]["contact"],"text":"Anything else?"});
+        let (message,error)=Box::pin(execute_tool(&state,&chat,"nyxid__guild_send_message",&data)).await;
+        assert!(!error && message["status"]=="pending");
+        stub.refused.store(409,SeqCst);
+        db.collection::<Document>(crate::models::guild_link::COLLECTION_NAME)
+            .update_one(doc!{"phase":"sending","conversation_id":&thread.id},doc!{"$currentDate":{"due_at":true}}).await.unwrap();
+        for _ in 0..4 {
+            let Some(job)=requester::acquire(db,&held.runtime_id).await.unwrap() else{break};
+            Box::pin(requester::drive(&state,db,job,&driver)).await;
+        }
+        assert_eq!(driver.steers.load(SeqCst),1);
+        assert_eq!(db.collection::<Document>(crate::models::assistant_message::COLLECTION_NAME)
+            .count_documents(doc!{"conversation_id":&thread.id,"turn_id":&row.turn_id,"text":{"$regex":"workspace limit refused"}}).await.unwrap(),1);
+        assert_eq!(db.collection::<Document>(ACKS).count_documents(doc!{"conversation_id":&thread.id}).await.unwrap(),0);
+        assert!(jobs(db).find_one(store::live(&row.id,row.epoch,row.generation)).await.unwrap().is_some());
+        server.abort();
+        db.drop().await.unwrap();
+    })).await;
+}
+
+#[tokio::test]
+async fn blocking_question_restarts_synthesis_only_from_an_answer_or_withdrawal() {
+    use crate::handlers::assistant_team::execute_tool;
+    for answered in [true, false] {
+        registration::TEST_READY.scope((),Box::pin(async{
+            let (state,_,stub,server)=guild::sync::tests::fixture().await;
+            let db=&state.db;
+            let (held,session)=ready(&state).await;
+            let driver=Driver::default();
+            let (row,thread)=start(&state,&driver,&held,&session).await;
+            response(db,&thread).await;
+            let chat=acks::chat_for_conversation(db,&thread).await.unwrap().unwrap();
+            let (list,error)=Box::pin(execute_tool(&state,&chat,"nyxid__guild_list_workspaces",&json!({}))).await;
+            assert!(!error);
+            let target=format!("agt_{:026}",2);
+            let args=json!({"workspace":list["workspaces"][0]["workspace"],"agent_id":target,"text":"Which draft?","wait":true});
+            let (reply,error)=Box::pin(execute_tool(&state,&chat,"nyxid__guild_ask_agent",&args)).await;
+            assert!(!error && reply["asked"]==true,"{}",reply["error"]);
+            assert_eq!(stub.messages.lock().unwrap()[0].1["held"],id("run"));
+            let result=engine::TurnResult{text:"Draft".into(),session_id:None,response_id:None,error:None};
+            Box::pin(engine::finish_turn(db,&thread,&thread.credential_api_key_id,&Uuid::new_v4().to_string(),&result)).await.unwrap();
+            let draft=store::owned(db,&row).await.unwrap();
+            let step=async ||{
+                let job=requester::acquire(db,&held.runtime_id).await.unwrap().unwrap();
+                Box::pin(requester::drive(&state,db,job,&driver)).await;
+            };
+            step().await;
+            assert!(draft.has_children && !Box::pin(requester::resume(&state,db,&draft,&driver)).await.unwrap());
+            assert!(requester::acquire(db,&held.runtime_id).await.unwrap().is_none());
+            let path=format!("/v1/workspaces/{}/asks/{}",id("wsp"),id("ask"));
+            let mut snapshot=stub.ask_data.lock().unwrap()[&path].clone();
+            let kind=if answered{"ask.answered"}else{"ask.canceled"};
+            snapshot["revision"]=json!(2);
+            snapshot["state"]=json!(if answered{"answered"}else{"canceled"});
+            if answered{
+                snapshot["answered_by"]=snapshot["to"].clone();
+                snapshot["answer"]=json!({"kind":"question","text":"The second draft."});
+            }
+            stub.ask_data.lock().unwrap().insert(path,snapshot.clone());
+            let event=json!({"id":id("ask"),"work_item_id":id("wrk"),"revision":2,"state":snapshot["state"],
+              "kind":"question","from":party(),"to":snapshot["to"],"answered_by":snapshot["answered_by"]});
+            push(&state,4,kind,event.clone()).await;
+            push(&state,4,kind,event).await;
+            step().await;
+            assert!(Box::pin(requester::resume(&state,db,&draft,&driver)).await.unwrap());
+            assert_eq!(driver.starts.load(SeqCst),2);
+            assert!(driver.reports.lock().unwrap().last().unwrap().contains(if answered{"The second draft."}else{"canceled"}));
+            server.abort();
+            db.drop().await.unwrap();
+        })).await;
+    }
+}
+
+#[tokio::test]
+async fn nonblocking_answer_racing_its_first_read_steers_only_the_asking_run() {
+    use crate::handlers::assistant_team::execute_tool;
+    registration::TEST_READY.scope((),Box::pin(async{
+        let (state,_,stub,server)=guild::sync::tests::fixture().await;
+        let db=&state.db;
+        let (held,session)=ready(&state).await;
+        let driver=Driver::default();
+        let (row,thread)=start(&state,&driver,&held,&session).await;
+        response(db,&thread).await;
+        let chat=acks::chat_for_conversation(db,&thread).await.unwrap().unwrap();
+        let (list,error)=Box::pin(execute_tool(&state,&chat,"nyxid__guild_list_workspaces",&json!({}))).await;
+        assert!(!error);
+        let target=format!("agt_{:026}",2);
+        let args=json!({"workspace":list["workspaces"][0]["workspace"],"agent_id":target,"text":"Which draft?","wait":false});
+        let (reply,error)=Box::pin(execute_tool(&state,&chat,"nyxid__guild_ask_agent",&args)).await;
+        assert!(!error && reply["asked"]==true,"{}",reply["error"]);
+        let path=format!("/v1/workspaces/{}/asks/{}",id("wsp"),id("ask"));
+        let mut snapshot=stub.ask_data.lock().unwrap()[&path].clone();
+        snapshot["revision"]=json!(2);
+        snapshot["state"]=json!("answered");
+        snapshot["answered_by"]=snapshot["to"].clone();
+        snapshot["answer"]=json!({"kind":"question","text":"Use draft number three."});
+        stub.ask_data.lock().unwrap().insert(path,snapshot.clone());
+        let event=json!({"id":id("ask"),"work_item_id":id("wrk"),"revision":2,"state":"answered",
+          "kind":"question","from":party(),"to":snapshot["to"],"answered_by":snapshot["answered_by"]});
+        for sequence in [4,4,5] {
+            push(&state,sequence,"ask.answered",event.clone()).await;
+            for _ in 0..5 {
+                let Some(job)=requester::acquire(db,&held.runtime_id).await.unwrap() else{break};
+                Box::pin(requester::drive(&state,db,job,&driver)).await;
+            }
+        }
+        assert_eq!(driver.steers.load(SeqCst),1);
+        assert_eq!(driver.starts.load(SeqCst),1);
+        assert!(!store::owned(db,&row).await.unwrap().has_children);
+        let messages=db.collection::<Document>(crate::models::assistant_message::COLLECTION_NAME);
+        assert_eq!(messages.count_documents(doc!{"conversation_id":&thread.id,"turn_id":row.turn_id,"role":"event",
+            "text":{"$regex":"Use draft number three"}}).await.unwrap(),1);
+        server.abort();
+        db.drop().await.unwrap();
+    })).await;
+}

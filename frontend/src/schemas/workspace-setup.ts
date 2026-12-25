@@ -73,7 +73,7 @@ const sharing = z.object({
 export type Sharing = z.infer<typeof sharing>;
 export const proposalList = z.object({ proposals: z.array(reference), sharing: sharing.optional() });
 export const proposal = reference.extend({
-  can_choose_access: z.boolean().optional(), needs_review: z.boolean().optional(), changed_agents: z.array(ref).optional(),
+  can_choose_department: z.boolean().optional(), can_choose_access: z.boolean().optional(), needs_review: z.boolean().optional(), changed_agents: z.array(ref).optional(),
   refresh_required: z.boolean().optional(), create_ready: z.boolean().optional(), daily_starts: z.number().int().positive().optional(),
   current_version: version, plan, agents: z.array(resolved), changes: z.array(plan.keyof()),
   audience: named, payer: id, confirmed_agents: z.array(ref), can_approve: z.boolean(),

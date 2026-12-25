@@ -183,6 +183,9 @@ pub struct ActionConfirmation {
     pub image_publication: Option<ImagePublicationReview>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key_request: Option<KeyRequestReview>,
+    /// Private action-card preview. Keep message bodies out of summaries.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_message: Option<WorkspaceMessageReview>,
     /// `read`, `change`, `sensitive` or `destructive`.
     pub risk: String,
     /// The effective access mode for the acting agent; absent when only a
@@ -191,6 +194,17 @@ pub struct ActionConfirmation {
     pub access_mode: Option<super::assistant_settings::AccessMode>,
     /// `access_mode`, `webhook` or `policy`.
     pub reason: String,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceMessageReview {
+    pub text: String,
+}
+
+impl std::fmt::Debug for WorkspaceMessageReview {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("WorkspaceMessageReview { [REDACTED] }")
+    }
 }
 
 /// Server-resolved labels for the existing action card. No credentials or key IDs.

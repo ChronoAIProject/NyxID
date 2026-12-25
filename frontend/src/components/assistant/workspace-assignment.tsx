@@ -4,7 +4,8 @@ import { translateUi as t } from "@/i18n/use-ui-translation";
 import { assignmentLabels } from "@/lib/assistant/nyxbot-labels";
 import { assignment, type Assignment } from "@/schemas/workspace-setup";
 
-export function WorkspaceAssignment({ value, choose, disabled, nyxbot }: {
+export function WorkspaceAssignment({ value, choose, disabled, nyxbot, department }: {
+  department?: boolean;
   nyxbot: boolean;
   value: Assignment;
   choose?: (value: Assignment) => void;
@@ -16,6 +17,7 @@ export function WorkspaceAssignment({ value, choose, disabled, nyxbot }: {
       <span>{t("Who can assign work")}</span>
       <NativeSelect value={value} disabled={disabled} onChange={event => choose(assignment.parse(event.target.value))}>
         <option value="owner">{labels.owner}</option>
+        {(department || value === "department") && <option value="department">{labels.department}</option>}
         <option value="workspace">{labels.workspace}</option>
       </NativeSelect>
     </Label> : <>

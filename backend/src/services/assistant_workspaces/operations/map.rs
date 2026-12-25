@@ -201,6 +201,8 @@ pub(super) async fn snapshot(
             let asks = a.asks.as_ref().map(|rows|rows.iter().map(|q|json!({"kind":q.kind,"count":q.count})).collect::<Vec<_>>());
             json!({"id":a.id,"name":a.name,"chat":chats.get(a.id.as_str()),"capabilities":a.capabilities,
                 "enabled":a.enabled,"connected":a.connected,"state":a.state,"department_ids":a.department_ids,
+                "offline":a.may_start.as_ref().is_some_and(|v| v.obstacles.contains(&guild_client::contract::runtime::StartObstacle::Offline)),
+                "last_seen_at":a.last_seen_at,
                 "department_count":a.department_count,"active_runs":a.active_runs,"work":work,"asks":asks})
         }).collect();
         Ok(

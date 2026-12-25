@@ -2,7 +2,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-libra
 import { afterEach, expect, it, vi } from "vitest";
 import { NyxAgentAcknowledgementCard } from "./nyxagent-acknowledgement-card";
 import { appI18n } from "@/i18n";
-import type { NyxAgentAcknowledgement } from "@/schemas/assistant-nyxagent";
+import { nyxAgentAcknowledgementSchema, type NyxAgentAcknowledgement } from "@/schemas/assistant-nyxagent";
 import * as assistantClient from "@/lib/assistant/assistant-http";
 import { DecisionStack } from "./decision-stack";
 
@@ -43,6 +43,29 @@ it("hides a stale owner ask in Full access while keeping specialist requests rou
   expect(decide).not.toHaveBeenCalled();
   view.rerender(<NyxAgentAcknowledgementCard acknowledgement={{ ...acknowledgement, decider: "orchestrator" }} accessMode="autopilot" deciding={false} onDecision={decide} />);
   expect(screen.getByText("Requested from NyxBot")).toBeVisible();
+  expect(screen.getByRole("button", { name: "Allow" })).toBeVisible();
+});
+
+it.each([false, true])("shows the recipient, workspace and literal message before approval (long=%s)", (long) => {
+  const text = "Keep  both spaces.\n<em>Use plain text</em>" + (long ? "\nMore detail.".repeat(40) : "");
+  const card = nyxAgentAcknowledgementSchema.parse({
+    ...acknowledgement,
+    kind: "action",
+    tool_name: "nyxid__guild_send_message",
+    summary: "Send a message to Ada · T-1 in Research.",
+    confirmation: { risk: "change", reason: "access_mode", access_mode: "ask_every_time", workspace_message: { text } },
+  });
+  render(<DecisionStack items={[{ id: card.id, content:
+    <NyxAgentAcknowledgementCard acknowledgement={card} deciding={false} onDecision={vi.fn()} />,
+  }]} onEmptyFocus={vi.fn()} />);
+  if (long) {
+    expect(screen.queryByRole("button", { name: "Allow" })).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Review full request" }));
+  }
+  expect(screen.getByRole("heading", { name: /Ada · T-1 in Research/ })).toBeVisible();
+  const preview = screen.getByRole("blockquote");
+  expect(preview.textContent).toBe(text);
+  expect(preview).toHaveClass("whitespace-pre-wrap");
   expect(screen.getByRole("button", { name: "Allow" })).toBeVisible();
 });
 
