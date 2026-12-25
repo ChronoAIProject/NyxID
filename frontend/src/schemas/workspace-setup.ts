@@ -1,6 +1,8 @@
 import { z } from "zod";
 import { nyxAgentAccessModeSchema as mode } from "./assistant-nyxagent";
 
+export const assignment = z.enum(["owner", "department", "workspace"]);
+export type Assignment = z.infer<typeof assignment>;
 const id = z.string().min(1);
 const named = z.object({ id, name: z.string() });
 const kind = z.enum(["nyxbot", "specialist", "new_specialist", "connected", "cma"]);
@@ -11,7 +13,7 @@ const version = z.number().int().positive();
 // resolved names, permissions, readiness, or other authority snapshots.
 const agent = z.strictObject({
   ref, kind, job: id, id: id.optional(), name: id.optional(),
-  mode: mode.optional(), model: id.optional(),
+  mode: mode.optional(), model: id.optional(), access: assignment.optional(),
   services: z.array(z.strictObject({ id, endpoint_ids: z.array(id).min(1).optional() })).default([]),
   skill_ids: z.array(id).default([]), machine_ids: z.array(id).default([]),
 });
@@ -46,7 +48,7 @@ export const inventory = resources.extend({
 });
 const resolved = availability.extend({
   ref, kind, name: id, job: id, id: id.nullable(), existing: access, added: access,
-  assigners: z.array(ref), payer: id,
+  assigners: z.array(ref), payer: id, access: assignment.optional(),
   sharing: z.object({ description: z.string(), show_model: z.boolean(), show_skills: z.boolean() }).optional(),
 });
 const progress = z.object({
@@ -65,13 +67,13 @@ const reference = z.object({
 });
 const sharing = z.object({
   id: z.uuid(), agent_id: z.uuid(), agent_name: id, workspace_id: id.nullable(), description: z.string().nullable(),
-  show_skills: z.boolean().optional(), show_model: z.boolean().optional(),
+  show_skills: z.boolean().optional(), show_model: z.boolean().optional(), access: assignment.optional(),
   generation: z.number().int().nonnegative(), expires_at: z.iso.datetime({ offset: true }),
 });
 export type Sharing = z.infer<typeof sharing>;
 export const proposalList = z.object({ proposals: z.array(reference), sharing: sharing.optional() });
 export const proposal = reference.extend({
-  needs_review: z.boolean().optional(), changed_agents: z.array(ref).optional(),
+  can_choose_access: z.boolean().optional(), needs_review: z.boolean().optional(), changed_agents: z.array(ref).optional(),
   refresh_required: z.boolean().optional(), create_ready: z.boolean().optional(), daily_starts: z.number().int().positive().optional(),
   current_version: version, plan, agents: z.array(resolved), changes: z.array(plan.keyof()),
   audience: named, payer: id, confirmed_agents: z.array(ref), can_approve: z.boolean(),
@@ -81,7 +83,7 @@ export const proposal = reference.extend({
     refs.size === card.plan.agents.length && refs.has(card.plan.coordinator) &&
     card.plan.departments.every(d => refs.has(d.lead) && d.agents.every(r => refs.has(r))) &&
     card.plan.agents.every(a => card.agents.some(row => row.ref === a.ref && row.kind === a.kind &&
-      row.id === (a.id ?? null) && row.job === a.job && row.assigners.every(r => refs.has(r))));
+      row.id === (a.id ?? null) && row.job === a.job && row.access === a.access && row.assigners.every(r => refs.has(r))));
 });
 
 export type Plan = z.infer<typeof plan>;

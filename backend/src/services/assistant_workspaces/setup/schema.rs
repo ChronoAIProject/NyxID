@@ -50,6 +50,8 @@ pub(in crate::services::assistant_workspaces) struct Agent {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mode: Option<AccessMode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access: Option<crate::models::guild_share::Assignment>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
     #[serde(default)]
     pub services: Vec<Service>,
@@ -83,6 +85,7 @@ pub(crate) struct Confirm {
     pub version: i64,
     pub digest: String,
     pub agent_ref: String,
+    pub access: Option<crate::models::guild_share::Assignment>,
 }
 
 #[derive(Deserialize)]
@@ -349,8 +352,9 @@ pub(crate) fn tool_schema(name: &str) -> Value {
     let object = |properties: Value, required: Value| json!({"type":"object","properties":properties,"required":required,"additionalProperties":false});
     let string = |max: usize| json!({"type":"string","minLength":1,"maxLength":max});
     let strings = json!({"type":"array","items":string(256),"uniqueItems":true});
+    let access = json!({"type":"string","enum":["owner","workspace"],"description":"Who can assign work. Default owner. Workspace lets other people use this agent's services at the owner's expense. Only the owner can confirm."});
     if name == "draft_workspace_share" {
-        let fields = json!({"agent_id":string(64),"workspace_id":string(30),"workspace_name":string(200),
+        let fields = json!({"access":access,"agent_id":string(64),"workspace_id":string(30),"workspace_name":string(200),
             "description":{"type":"string","maxLength":2000},
             "show_skills":{"type":"boolean"},"show_model":{"type":"boolean"}});
         return object(fields, json!(["agent_id"]));
@@ -373,7 +377,7 @@ pub(crate) fn tool_schema(name: &str) -> Value {
         json!({
             "ref":string(40),"kind":{"type":"string","enum":["nyxbot","specialist","new_specialist","connected","cma"]},
             "id":string(256),"name":string(32),"job":job,"model":string(256),
-            "mode":{"type":"string","enum":["nyxmode","ask_every_time"]},
+            "access":access,"mode":{"type":"string","enum":["nyxmode","ask_every_time"]},
             "services":{"type":"array","items":service,"maxItems":32},"skill_ids":strings,"machine_ids":strings
         }),
         json!(["ref", "kind", "job"]),

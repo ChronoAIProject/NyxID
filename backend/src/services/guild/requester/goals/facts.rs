@@ -113,32 +113,44 @@ pub(super) async fn read(
     let limit = args["limit"].as_u64().unwrap_or(10).min(25) as u32;
     let mut more = false;
     let mut data = if name == "guild_list_agents" {
-        let page = a
-            .client
-            .list_agents(
-                &a.workspace,
-                &PageQuery {
-                    limit: Some(limit),
-                    cursor: pos.cursor.take(),
-                },
-            )
-            .await
-            .map_err(|e| a.error(e))?;
-        pos.cursor = page.next_cursor;
-        more = pos.cursor.is_some();
-        let rows:Vec<_>=page.items.iter().map(|v|{
-            let owned=matches!(&v.owner,AgentOwner::Member(id) if id.as_str()==share.member_id);
+        let beneficiary = Box::pin(a.beneficiary(&state.db, share, c.guild.as_ref())).await?;
+        let policy = Box::pin(a.eligibility()).await?;
+        // Page the eligible, ordered roster. Sorting each service page in isolation
+        // can hide an online worker behind a page of sleeping ones.
+        let mut agents = super::super::super::assignment::Eligibility::agents(
+            &a.client,
+            &a.workspace,
+            |e| a.error(e),
+            deferred,
+        )
+        .await?;
+        agents.sort_by_key(|v| !policy.connected(&v.id));
+        let mut candidates = agents
+            .iter()
+            .filter_map(|v| {
+                let reason = if v.id == a.creator {
+                    Some("This is the assigning agent.")
+                } else {
+                    a.allowed(&policy, v, &beneficiary)
+                        .err()
+                        .map(|r| r.message())
+                };
+                (reason.is_none() || args["include_unavailable"] == true).then_some((v, reason))
+            })
+            .skip(pos.state);
+        let mut incomplete = false;
+        let rows:Vec<_>=candidates.by_ref().take(limit as usize).map(|(v,reason)|{
+            incomplete |= v.description.chars().count() > 200
+                || v.capabilities.len() > 12
+                || v.capabilities.iter().any(|v| v.chars().count() > 48);
             json!({"id":v.id,"name":text(&v.name,80),"description":text(&v.description,200),
                 "capabilities":v.capabilities.iter().take(12).map(|s|text(s,48)).collect::<Vec<_>>(),
                 "capabilities_incomplete":v.capabilities.len()>12,
-                "active_runs":v.active_runs,"capacity":v.max_concurrent_runs,
-                "state":v.state,"enabled":v.enabled,"eligible":owned && v.enabled && v.state==AgentState::Active && v.id!=a.creator})
+                "active_runs":v.active_runs,"capacity":v.max_concurrent_runs,"connected":policy.connected(&v.id),
+                "state":v.state,"enabled":v.enabled,"eligible":reason.is_none(),"reason":reason})
         }).collect();
-        let incomplete = page.items.iter().any(|v| {
-            v.description.chars().count() > 200
-                || v.capabilities.len() > 12
-                || v.capabilities.iter().any(|v| v.chars().count() > 48)
-        });
+        pos.state += rows.len();
+        more = candidates.next().is_some();
         json!({"agents":rows,"coordinator":a.info.coordinator,"details_incomplete":incomplete})
     } else {
         let detail = name == "guild_get_work";

@@ -5,10 +5,7 @@ use crate::services::assistant_acknowledgement_service::ChatAuthority;
 use crate::services::guild::{Authority, GOALS_READINESS};
 use access::Access;
 use futures::TryStreamExt;
-use guild_client::contract::{
-    org::Owner,
-    runtime::{AgentOwner, AgentState},
-};
+use guild_client::contract::{org::Owner, runtime::AgentOwner};
 
 pub(in crate::services::guild) mod facts;
 #[cfg(test)]
@@ -48,6 +45,9 @@ pub(crate) fn schema(name: &str) -> Value {
             required.push("item");
         }
         _ => {
+            if name == "guild_list_agents" {
+                properties["include_unavailable"] = json!({"type":"boolean","description":"Also explain why other agents cannot take this work."});
+            }
             properties["cursor"] = text(2048);
             properties["limit"] = json!({"type":"integer","minimum":1,"maximum":25});
         }
@@ -64,7 +64,7 @@ pub(crate) fn description(name: &str) -> &'static str {
             "Start one workspace goal for the owner. In chat omit agent_id. It goes to the appointed coordinator or NyxBot. During assigned work give a child to an eligible agent_id. Report the key and Map link or the pending receipt. Never poll or repeat a pending create."
         }
         "guild_list_agents" => {
-            "List workspace agents, public capabilities and load. Only eligible agents can take children. Follow next_cursor for more."
+            "List eligible workspace agents, public capabilities and load. Use include_unavailable to explain exclusions. Follow next_cursor for more."
         }
         "guild_list_open_work" => {
             "Read current open workspace goals and parts, including who is doing what, holds and decisions. Follow next_cursor. State visibility limits. Never infer progress from chat."
@@ -376,20 +376,10 @@ pub(crate) async fn prepare(
             (Some(Authority::Worker(m)),Some(id)) if m.round < limits::SYNTHESIS_ROUNDS && id!=a.creator.as_str() => AgentId::try_from(id.to_owned()).map_err(|_|unavailable())?,
             _ => return Err(AppError::ValidationError("Omit the agent in chat. Only assigned work can give a part to another workspace agent.".into())),
         };
-        let agent = a
-            .client
-            .get_agent(&a.workspace, &target)
-            .await
-            .map_err(|e| a.error(e))?;
-        if agent.id != target
-            || !agent.enabled
-            || agent.state != AgentState::Active
-            || !matches!(&agent.owner,AgentOwner::Member(m) if m.as_str()==share.member_id)
-        {
-            return Err(AppError::ValidationError(
-                "The workspace agent must be active and owned by the same person.".into(),
-            ));
-        }
+        let beneficiary = Box::pin(a.beneficiary(&state.db, share, c.guild.as_ref())).await?;
+        let agent = Box::pin(a.eligible_target(&target, &beneficiary))
+            .await?
+            .agent;
         let request = create::Request {
             workspace: Some(a.workspace.clone()),
             operation: Uuid::new_v4(),
@@ -409,13 +399,18 @@ pub(crate) async fn prepare(
             AppError::ValidationError("Use a nonempty workspace goal without credentials.".into())
         })?;
         prepared.summary = Some(format!(
-            "Give {} work in {} ({}). People with access can read it. The agent uses its existing access and its owner pays.",
+            "Give {} work in {} ({}). People with access can read it. The agent uses its existing access and {} pays.",
             facts::text(&agent.name, 80),
             facts::text(&a.info.name, 100),
             if matches!(a.info.owner, Owner::Organization(_)) {
                 "organization"
             } else {
                 "personal"
+            },
+            if agent.owner == AgentOwner::Workspace {
+                "the organization"
+            } else {
+                "its owner"
             }
         ));
         prepared.request = Some(request);
@@ -474,7 +469,7 @@ async fn start(
     let (id, first) = Box::pin(create::reserve_for(state, thread, request, Some(share))).await?;
     let mut created = None;
     if let Some(row) = first {
-        match Box::pin(create::send(state, &db, &row)).await {
+        match Box::pin(create::send(state, &db, &row, true)).await {
             Ok((retry, w)) => {
                 created = w;
                 if let Some(delay) = retry {
@@ -484,17 +479,24 @@ async fn start(
             Err(AppError::AssistantTurnRequired | AppError::NotFound(_)) => {
                 store::close(&db, &row, "access_lost").await?
             }
-            Err(_) => release(&db, &row, Some(limits::RETURN_RETRY)).await?,
+            Err(_) => release(&db, &row, Some(create::retry(&row, Duration::ZERO))).await?,
         }
     }
     let row = links(&db)
         .find_one(doc! {"_id":&id,"user_id":&thread.user_id,"conversation_id":&thread.id})
         .await?
         .ok_or_else(invalid)?;
+    let waiting = created.as_ref().is_some_and(|v| !v.connected);
     let w = match (created, &row.item) {
-        (Some(w), _) => Some(w),
+        (Some(created), _) => Some(created.item),
         (_, Some(_)) => Some(a.read(&row).await?),
         _ if row.phase == "creating" => None,
+        _ if let Some(message) = create::refusal(row.reason.as_deref()) => {
+            return Ok((
+                json!({"error":"workspace_create_refused","message":message}),
+                true,
+            ));
+        }
         _ => {
             return Ok((
                 json!({"error":"workspace_create_unconfirmed","message":"Work could not be confirmed. Do not start it again automatically."}),
@@ -511,7 +513,9 @@ async fn start(
         );
         return Ok((
             json!({"created":true,"id":w.id,"key":w.key,"status":w.status,"map_url":url,
-            "instructions":"Give the key and Map link. Results and requests for a decision return automatically."}),
+            "waiting_for_agent":waiting,
+            "instructions":if waiting {"Give the key and Map link. Explain that the agent is offline and work will start when it reconnects."}
+                else {"Give the key and Map link. Results and requests for a decision return automatically."}}),
             false,
         ));
     }

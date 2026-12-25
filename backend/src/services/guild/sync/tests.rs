@@ -225,7 +225,7 @@ async fn respond(State(stub): State<Arc<Stub>>, req: Request) -> Json<Value> {
             json!({"id":format!("agt_{index:026}"),"revision":1,"runtime_id":runtime,
                 "external_id":if stub.wrong_identity.load(Ordering::SeqCst) {"other"} else {external},
                 "name":body["name"],"description":body["description"],"owner":{"type":"member","id":member},
-                "access":"owner","state":body["state"],"enabled":stub.enabled.load(Ordering::SeqCst),
+                "access":body["access"],"state":body["state"],"enabled":stub.enabled.load(Ordering::SeqCst),
                 "max_concurrent_runs":1,"active_runs":0,"capabilities":[],"model":body["model"],"skills":body["skills"],"created_at":now,"updated_at":now})
         }
     };
@@ -272,6 +272,20 @@ async fn serve(state: &mut AppState, owner: &str) -> (Arc<Stub>, tokio::task::Jo
 
 async fn dispatch(State(stub): State<Arc<Stub>>, req: Request) -> axum::response::Response {
     use axum::response::IntoResponse;
+    if req.method() == "GET" {
+        let mut fault = stub.worker.fail_read.lock().unwrap();
+        if let Some((suffix, status)) = fault.as_ref()
+            && req.uri().path().ends_with(suffix)
+            && (suffix == "/connections"
+                || req.headers()["acting-as"] == guild::worker::tests::id("agt"))
+        {
+            let status = *status;
+            *fault = None;
+            return axum::http::StatusCode::from_u16(status)
+                .unwrap()
+                .into_response();
+        }
+    }
     if stub.worker.handles(&req) {
         return stub.worker.respond(req, &stub.runtime).await;
     }
@@ -320,6 +334,23 @@ async fn fleet_support_does_not_replace_local_configuration_or_consent() {
     readiness::ready_test_replica(db).await;
     let older = readiness::overlapping_test_replica(db).await;
     readiness::remove_test_replica_capability(db, &older, guild::CARD_READINESS).await;
+    readiness::remove_test_replica_capability(db, &older, guild::ASSIGNMENT_READINESS).await;
+    assert!(
+        !registration::get(db, &auth, &agent.id)
+            .await
+            .unwrap()
+            .single
+            .can_choose_access
+    );
+    let wider = serde_json::from_value(
+        json!({"workspace_id":workspace(),"generation":0,"access":"workspace"}),
+    )
+    .unwrap();
+    assert!(
+        registration::update(&configured, &auth, &agent.id, Some(wider))
+            .await
+            .is_err()
+    );
     assert!(registration::enabled(db, &owner).await.unwrap());
     assert!(
         !registration::get(db, &auth, &agent.id)
@@ -445,9 +476,9 @@ async fn held_publish() {
     assert!(consent.enabled && consent.tools == Tools::ReadAndCreate);
     assert!(stub.puts.lock().unwrap().is_empty());
     assert_eq!(state.db.collection::<bson::Document>("security_effect_intents").count_documents(doc!{
-            "event.event_type":"assistant.guild.consent","event.event_data.same_owner_only":true,
+            "event.event_type":"assistant.guild.consent","event.event_data.requires_assignment_access":true,
             "event.event_data.held_parent_only":true,"event.event_data.ask_every_time_wins":true,
-            "event.event_data.policy_version":2,"event.event_data.confirmation":"agent_mode",
+            "event.event_data.policy_version":3,"event.event_data.access":"owner","event.event_data.confirmation":"agent_mode",
             "event.event_data.card_required":"authorization_pause","event.event_data.child_without_card":true,"event.event_data.creation_class":"change"
         }).await.unwrap(),1);
     stub.hold.store(true, Ordering::SeqCst);

@@ -13,6 +13,7 @@ import type { Inventory, Plan, PlanAgent, Proposal } from "@/schemas/workspace-s
 import { AssistantButton as Button } from "../ui/button";
 import { failure, kindName, reasonText } from "./labels";
 import { Problem } from "./common";
+import { WorkspaceAssignment } from "../workspace-assignment";
 import { Modes } from "./review";
 
 const field = "mt-1 rounded-xl border-line-strong bg-field";
@@ -247,6 +248,8 @@ export function Editor({ card, scope, initial, save, pending, error, issue }: {
           <Label className="block">{t("Agent job")}<Input className={field} value={agent.job} maxLength={240}
             onChange={e => update({ ...agent, job: e.target.value })} /></Label>
           {hint(prefix+".job")}
+          {card.can_choose_access && agent.kind !== "cma" && <WorkspaceAssignment nyxbot={agent.kind === "nyxbot"}
+            value={agent.access ?? "owner"} choose={access => update({ ...agent, access })} />}
           {!external && <>
             <Label className="block">{t("Model")}
               <NativeSelect className={field} value={agent.model ?? ""} onChange={e => update({ ...agent, model: e.target.value || undefined })}>

@@ -1,5 +1,5 @@
 use super::*;
-use guild_client::contract::runtime::{AgentAccess, AgentOwner, AgentState};
+use guild_client::contract::runtime::{AgentOwner, AgentState};
 use tokio::time::Instant;
 
 // The first admission freezes the name. Only a freshly checked share
@@ -75,11 +75,11 @@ pub(super) async fn eligible(
             && a.enabled
             && a.state == AgentState::Active
             && a.owner == AgentOwner::Member(binding.member.clone())
-            && a.access == AgentAccess::Owner
             && a.max_concurrent_runs == limits::ACTIVE_PER_AGENT
-            && store::share(db, row)
-                .await?
-                .is_some_and(|s| s.member_id == binding.member.as_str())
+            && store::share(db, row).await?.is_some_and(|s| {
+                s.member_id == binding.member.as_str()
+                    && a.access == super::super::assignment::remote(s.access)
+            })
         {
             Eligibility::Ready
         } else {
@@ -104,12 +104,8 @@ fn matches_run(row: &Run, run: &guild_client::contract::work::Run) -> bool {
         && run.accepts_guidance
 }
 
-pub(in crate::services::guild) fn delay(e: &guild_client::Error) -> Option<Duration> {
-    (super::super::directory::unauthorized(e)
-        || matches!(e, guild_client::Error::Unreadable { .. }))
-    .then_some(Duration::ZERO)
-    .or_else(|| e.repeat())
-    .map(|after| {
+pub(super) fn delay(directory: &Directory, e: &guild_client::Error) -> Option<Duration> {
+    directory.retry_after(e).map(|after| {
         after.saturating_add(Duration::from_millis(
             2000 + u64::from(rand::random::<u16>() % 1000),
         ))
@@ -154,8 +150,7 @@ pub(super) async fn claim(
     {
         Ok(b) => b,
         Err(error) => {
-            directory.rejected(&error);
-            if let Some(wait) = delay(&error) {
+            if let Some(wait) = delay(directory, &error) {
                 defer(db, row, wait).await?
             } else {
                 // A stop can race the eligibility check. The receiver
@@ -344,12 +339,9 @@ impl Session {
                     cutoff: until,
                 })))
             }
-            Err(error) if !ends(&error) => {
-                directory.rejected(&error);
-                Ok(Renewal::Retry(
-                    delay(&error).unwrap_or(Duration::from_secs(5)),
-                ))
-            }
+            Err(error) if !ends(&error) => Ok(Renewal::Retry(
+                delay(&directory, &error).unwrap_or(Duration::from_secs(5)),
+            )),
             _ => Ok(Renewal::Lost),
         }
     }
@@ -547,14 +539,13 @@ pub(super) async fn finish(state: &AppState, db: &Database, row: &Run) -> AppRes
             end(db, row, reason).await
         }
         Err(e) => {
-            directory.rejected(&e);
             if super::super::directory::stopped_conflict(&e) && matches!(action, Finish::Pause(_)) {
                 return stop(state, db, row).await;
             }
             if ends(&e) {
                 return turn::lost(db, row).await;
             }
-            if let Some(wait) = delay(&e) {
+            if let Some(wait) = delay(&directory, &e) {
                 return defer(db, row, wait).await;
             }
             if matches!(action, Finish::Submit(_))

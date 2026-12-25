@@ -1,7 +1,7 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, cleanup, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, expect, it, vi } from "vitest";
 import type { ReactNode } from "react";
 import { getAssistantIdentityRevision } from "@/lib/assistant/identity";
 import { useAuthStore } from "@/stores/auth-store";
@@ -78,6 +78,14 @@ function show() {
 function event(name: string, data = "none") {
   stream.enqueue(new TextEncoder().encode(`event: ${name}\ndata: ${data}\n\n`));
 }
+
+// The page loads these on demand. Loading them here keeps that time out of the
+// first test that opens each one.
+beforeAll(() => Promise.all([
+  import("@/components/assistant/workspace-activity"),
+  import("@/components/assistant/workspace-map"),
+  import("@/components/assistant/workspace-agent-settings"),
+]), 30_000);
 
 beforeEach(() => {
   location.workspace = workspace;
@@ -701,7 +709,7 @@ function sharing(initial = unshared, nyxbot = false) {
       ? [{ ...agent, name: nyxbot ? "NyxBot" : "Writer" }] : [] });
     if (nyxbot && endpoint.endsWith("/agents?include_destroyed=false")) {
       const result = await (await request(args))!.json();
-      Object.assign(result.agents[0], { name: "NyxBot", kind: "nyxbot" });
+      Object.assign(result.agents[0], { name: "NyxBot", kind: "nyxbot", access_mode_override: "nyxmode" });
       return Response.json(result);
     }
     return request(args);
@@ -861,11 +869,11 @@ it("shares NyxBot with one keyboard action and waits for workspace confirmation 
   const { user, dialog } = await pickAgent(true);
   const share = await screen.findByRole("button", { name: "Share" });
   expect(dialog).toHaveAccessibleName("Share NyxBot with Release team");
-  expect(dialog).toHaveTextContent(/Only you and your agents/);
+  expect(dialog).toHaveTextContent(/You and your agents can give it work/);
   expect(dialog).toHaveTextContent(/You pay/);
   expect(dialog).toHaveTextContent(/work history/);
   expect(dialog).toHaveTextContent(/Personal NyxID agent/);
-  expect(dialog).toHaveTextContent(/uses its usual permission mode and pauses for your action cards/);
+  expect(dialog).toHaveTextContent(/Permission mode: Auto. It asks before sensitive or destructive actions./);
   expect(dialog).not.toHaveTextContent(/Guild|Review changes|Save changes/i);
   expect(screen.queryByRole("switch")).toBeNull();
   expect(screen.queryByRole("combobox")).toBeNull();

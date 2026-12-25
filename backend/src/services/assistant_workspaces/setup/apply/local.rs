@@ -294,6 +294,7 @@ pub(super) async fn execute(w: &Work<'_>, ticket: &Ticket, s: &Step) -> Result<O
             previous,
             // An older approved plan did not review a public description.
             w.payload["resolved"]["agents"][i]["sharing"]["description"].as_str(),
+            w.plan.agents[i].access,
         ))
         .await?;
         return Ok(None);

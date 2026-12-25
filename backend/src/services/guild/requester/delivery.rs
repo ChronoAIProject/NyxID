@@ -391,10 +391,25 @@ async fn write_notice(
     d: &Delivery,
     text: &str,
 ) -> AppResult<()> {
+    append_notice(db, tx, row, text, true).await?;
+    complete(db, tx, row, d, true).await
+}
+
+pub(super) async fn append_notice(
+    db: &Database,
+    tx: &mut ClientSession,
+    row: &Link,
+    text: &str,
+    idle: bool,
+) -> AppResult<()> {
+    let mut filter = doc! {"_id":&row.conversation_id,"user_id":&row.user_id};
+    if idle {
+        filter.insert("active_turn", bson::Bson::Null);
+    }
     let thread = db
         .collection::<AssistantConversation>(assistant_conversation::COLLECTION_NAME)
         .find_one_and_update(
-            doc! {"_id":&row.conversation_id,"user_id":&row.user_id,"active_turn":null},
+            filter,
             doc! {"$inc":{"message_count":1_i64},"$currentDate":{"updated_at":true}},
         )
         .session(&mut *tx)
@@ -406,7 +421,7 @@ async fn write_notice(
         "turn_id":&row.turn_id,"seq":thread.message_count+1,"role":"event","text":text,"status":"completed",
         "created_at":DateTime::now(),"origin":"event","activities":[],"attachments":[],"activity_total":0_i64
     }).session(&mut *tx).await?;
-    complete(db, tx, row, d, true).await
+    Ok(())
 }
 
 async fn resolve_steering(db: &Database, row: &Link, d: &Delivery) -> AppResult<()> {

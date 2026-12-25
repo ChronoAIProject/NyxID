@@ -8,6 +8,7 @@ import { confirmChanges } from "@/test-helpers/confirm-changes";
 import { GuildAgentDialog } from "./guild-agent-dialog";
 
 const api = vi.hoisted(() => ({ enabled: true, picker: false, get: vi.fn(), write: vi.fn() }));
+vi.mock("@/hooks/use-nyxbot-agents", () => ({ useNyxBotSettings: () => ({ data: { access_mode: "nyxmode" } }) }));
 vi.mock("@/hooks/use-feature-flag", () => ({ useFeature: (flag: string) => flag === "assistant:workspaces" ? api.picker : api.enabled }));
 vi.mock("@/stores/auth-store", () => ({ useAuthStore: Object.assign(() => "owner", {
   getState: () => ({ user: {id: "owner", capabilities: { enabled_features: ["assistant:workspaces"] } } }),
@@ -19,9 +20,9 @@ const path = "/assistant/nyxagent/agents/agent/guild";
 const off = { enabled: false, workspace_id: null, tools: "off", status: "archived" };
 const on = { enabled: true, workspace_id: workspace, tools: "off", status: "pending" };
 
-function mount() {
+function mount(override?: "ask_every_time" | "autopilot", kind = "specialist") {
   const agent = assistantAgentSchema.parse({
-    id: "agent", name: "editor", kind: "specialist", status: "idle",
+    id: "agent", name: "editor", access_mode_override: override, kind, status: "idle",
     created_at: "2026-10-26T00:00:00Z", last_active_at: "2026-10-26T00:00:00Z",
   });
   render(<QueryClientProvider client={new QueryClient()}><GuildAgentDialog agent={agent} /></QueryClientProvider>);
@@ -44,7 +45,7 @@ it("requires consent before sharing and starts a specialist with no tools", asyn
   const toggle = await screen.findByRole("switch");
   expect(toggle).not.toBeChecked();
   await user.click(toggle);
-  expect(screen.getByText(/uses its usual permission mode and pauses for your action cards/)).toBeVisible();
+  expect(screen.getByText(/Permission mode: Auto. It asks before sensitive or destructive actions/)).toBeVisible();
   expect(screen.getByText(/You pay for its runs/)).toBeVisible();
   expect(screen.getByRole("dialog")).not.toHaveTextContent(/guild/i);
   expect(screen.getByText(/The workspace keeps work history/)).toBeVisible();
@@ -55,6 +56,16 @@ it("requires consent before sharing and starts a specialist with no tools", asyn
   await confirmChanges();
   await waitFor(() => expect(api.write).toHaveBeenCalledWith(path, { method: "PUT", body: { workspace_id: workspace, tools: "off" } }));
 });
+
+it.each([["ask_every_time", "Ask every time"], ["autopilot", "Full access"]] as const)(
+  "uses the agent override %s instead of the inherited mode", async (mode, label) => {
+    api.get.mockResolvedValue(on);
+    mount(mode);
+    await userEvent.setup().click(screen.getByRole("button", { name: "Workspace sharing" }));
+    expect(await screen.findByText(new RegExp("Permission mode: " + label))).toBeVisible();
+    expect(screen.getByText(/They can’t see your chats/)).toBeVisible();
+  },
+);
 
 it("withdraws the existing choice without sending a different workspace", async () => {
   api.get.mockResolvedValueOnce(on).mockResolvedValue(off);
@@ -198,4 +209,34 @@ it("starts another workspace with private defaults and its own archived generati
     method: "PUT", body: { workspace_id: other, generation: 4, description: "", tools: "off", show_model: false, show_skills: false },
   }));
   expect(await screen.findByText("Shared with the workspace.")).toBeVisible();
+});
+
+it("explains whole-account access only when opening NyxBot to others", async () => {
+  api.get.mockResolvedValue({ ...on, can_choose_access: true, generation: 4 });
+  const user = userEvent.setup();
+  mount(undefined, "nyxbot");
+  await user.click(screen.getByRole("button", { name: "Workspace sharing" }));
+  const select = await screen.findByRole("combobox", { name: "Who can assign work" });
+  expect(screen.queryByText(/whole NyxID account/)).toBeNull();
+  await user.selectOptions(select, "workspace");
+  expect(screen.getByText("NyxBot can use your whole NyxID account. Work from others runs with that access, and you pay for its runs.")).toBeVisible();
+  expect(screen.queryByText(/Work from others can use/)).toBeNull();
+  expect(api.write).not.toHaveBeenCalled();
+});
+
+it("saves the assignment audience for this workspace with the generation the owner reviewed", async () => {
+  api.get.mockResolvedValue({ ...on, can_choose_access: true, generation: 4 });
+  const user = userEvent.setup();
+  mount();
+  await user.click(screen.getByRole("button", { name: "Workspace sharing" }));
+  const select = await screen.findByRole("combobox", { name: "Who can assign work" });
+  expect(select).toHaveValue("owner");
+  expect(screen.queryByRole("option", { name: /same department/ })).toBeNull();
+  await user.selectOptions(select, "workspace");
+  expect(screen.getByText(/Work from others can use/)).toBeVisible();
+  await user.click(screen.getByRole("button", { name: "Save changes" }));
+  expect(api.write).not.toHaveBeenCalled();
+  await confirmChanges();
+  await waitFor(() => expect(api.write).toHaveBeenCalledWith(path, { method: "PUT",
+    body: { workspace_id: workspace, tools: "off", generation: 4, access: "workspace" } }));
 });

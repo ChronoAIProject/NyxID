@@ -756,6 +756,7 @@ fn fields_for(collection: &str) -> Result<&'static [&'static str], ExportSpecErr
             "model_label",
         ],
         "guild_shares" => &[
+            "access",
             "user_id",
             "agent_id",
             "workspace_id",

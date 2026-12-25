@@ -82,6 +82,7 @@ pub(super) fn changed(before: &Value, after: &Value, i: usize) -> bool {
         "mode",
         "model",
         "assigners",
+        "access",
         "payer",
         "ready",
         "reason",

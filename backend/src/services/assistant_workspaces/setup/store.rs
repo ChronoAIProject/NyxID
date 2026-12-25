@@ -413,7 +413,14 @@ pub(super) async fn draft_share(
     let db = &state.db;
     let id = args["agent_id"].as_str().ok_or(Error::Invalid)?;
     let description = args["description"].as_str();
+    if let Some(choice) = args.get("access")
+        && (!matches!(choice.as_str(), Some("owner" | "workspace"))
+            || !registration::assignment_ready(db).await?)
+    {
+        return Err(schema::issue("access", "invalid_value"));
+    }
     if description.is_none()
+        && args.get("access").is_none()
         && args.get("show_model").is_none()
         && args.get("show_skills").is_none()
     {
@@ -483,6 +490,9 @@ pub(super) async fn draft_share(
         "workspace_id":workspace,
         "description":description.map(str::trim),
         "generation":existing.map_or(0,|s|s.generation),"expires_at":row.expires_at});
+    if let Some(choice) = args.get("access") {
+        payload["access"] = choice.clone();
+    }
     for key in ["show_skills", "show_model"] {
         if let Some(value) = args[key].as_bool() {
             payload[key] = json!(value);

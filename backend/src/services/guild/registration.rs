@@ -17,7 +17,7 @@ use crate::{
     errors::{AppError, AppResult},
     models::{
         assistant_agent::{AgentKind, COLLECTION_NAME as AGENTS},
-        guild_share::{COLLECTION_NAME, Share, Status, Tools},
+        guild_share::{Assignment, COLLECTION_NAME, Share, Status, Tools},
         user::COLLECTION_NAME as USERS,
     },
     mw::auth::{AuthUser, require_first_party_human},
@@ -71,6 +71,7 @@ pub(crate) struct Choice {
     workspace_id: WorkspaceId,
     #[serde(default)]
     tools: Option<Tools>,
+    access: Option<Assignment>,
     generation: Option<i64>,
     description: Option<String>,
     show_skills: Option<bool>,
@@ -90,6 +91,8 @@ pub(crate) struct Entry {
     pub enabled: bool,
     pub workspace_id: Option<String>,
     pub tools: Tools,
+    pub access: Assignment,
+    pub can_choose_access: bool,
     pub status: Status,
     pub generation: i64,
     pub description: Option<String>,
@@ -235,6 +238,10 @@ pub(super) async fn capability_ready(db: &Database, capability: &str) -> AppResu
     }
 }
 
+pub(crate) async fn assignment_ready(db: &Database) -> AppResult<bool> {
+    capability_ready(db, super::ASSIGNMENT_READINESS).await
+}
+
 pub(crate) async fn multiple(db: &Database) -> AppResult<bool> {
     capability_ready(db, super::MULTI_SHARE_READINESS).await
 }
@@ -314,11 +321,14 @@ pub(crate) async fn get(db: &Database, auth: &AuthUser, id: &str) -> AppResult<S
     agent(db, &owner, id).await?.ok_or_else(absent)?;
     let rows = all(db, &owner, id).await?;
     let can_describe = capability_ready(db, super::CARD_READINESS).await?;
+    let can_choose_access = assignment_ready(db).await?;
     let entry = |row: Option<&Share>| {
         let active = row.filter(|s| s.desired);
         Entry {
             enabled: active.is_some(),
             workspace_id: row.map(|s| s.workspace_id.clone()),
+            access: active.map_or(Assignment::Owner, |s| s.access),
+            can_choose_access,
             tools: active.map_or(Tools::Off, |s| s.tools),
             status: row.map_or(Status::Archived, |s| s.status),
             generation: row.map_or(0, |s| s.generation),
@@ -362,6 +372,7 @@ struct Target {
     workspace_id: String,
     member_id: String,
     tools: Tools,
+    access: Assignment,
     description: Option<String>,
     show_skills: bool,
     show_model: bool,
@@ -428,6 +439,7 @@ pub(crate) async fn share_for_setup(
     ticket: &Ticket,
     previous: Option<i64>,
     description: Option<&str>,
+    access: Option<Assignment>,
 ) -> AppResult<()> {
     let actor = ticket.actor(state).await?;
     update_as(
@@ -437,6 +449,7 @@ pub(crate) async fn share_for_setup(
         Some(Choice {
             workspace_id,
             tools: None,
+            access,
             generation: previous,
             description: description.map(str::to_owned),
             show_skills: None,
@@ -562,7 +575,17 @@ async fn update_as(
             .or_else(|| same.and_then(|s| s.description.as_deref()))
             .filter(|s| !s.is_empty())
             .map(str::to_owned);
+        let access = choice
+            .access
+            .unwrap_or_else(|| same.map_or(Assignment::Owner, |s| s.access));
+        if access == Assignment::Department
+            || access != Assignment::Owner
+                && (choice.generation.is_none() && setup.is_none() || !assignment_ready(db).await?)
+        {
+            return Err(changed());
+        }
         Some(Target {
+            access,
             description,
             show_skills: choice
                 .show_skills
@@ -593,7 +616,11 @@ async fn update_as(
         previous: previous.map(|row| row.generation),
         target,
     };
-    transaction_service::run_db_only(db, &change, |tx, change| Box::pin(apply(tx, change))).await
+    transaction_service::run_db_only(db, &change, |tx, change| Box::pin(apply(tx, change))).await?;
+    if let Some(config) = &state.guild {
+        let _ = config.wake.send(());
+    }
+    Ok(())
 }
 
 async fn apply(tx: &mut ClientSession, change: &Change<'_>) -> AppResult<()> {
@@ -662,6 +689,7 @@ async fn apply(tx: &mut ClientSession, change: &Change<'_>) -> AppResult<()> {
             remote_id: None,
             desired: false,
             tools: Tools::Off,
+            access: Assignment::Owner,
             description: None,
             show_skills: false,
             show_model: false,
@@ -700,6 +728,7 @@ async fn apply(tx: &mut ClientSession, change: &Change<'_>) -> AppResult<()> {
         row.generation += 1;
         row.desired = true;
         row.tools = target.tools;
+        row.access = target.access;
         row.description.clone_from(&target.description);
         row.show_skills = target.show_skills;
         row.show_model = target.show_model;
@@ -732,8 +761,9 @@ async fn apply(tx: &mut ClientSession, change: &Change<'_>) -> AppResult<()> {
             "has_description":change.target.as_ref().is_some_and(|t|t.description.is_some()),
             "show_skills":change.target.as_ref().is_some_and(|t|t.show_skills),
             "show_model":change.target.as_ref().is_some_and(|t|t.show_model),
-            "shared":change.target.is_some(), "tools":tools, "policy_version":2,
-            "child_without_card":tools == Tools::ReadAndCreate, "same_owner_only":true,
+            "shared":change.target.is_some(), "tools":tools, "policy_version":3,
+            "access":change.target.as_ref().map(|t|t.access),
+            "child_without_card":tools == Tools::ReadAndCreate, "requires_assignment_access":true,
             "held_parent_only":true, "creation_class":"change", "ask_every_time_wins":true,
             "confirmation":"agent_mode", "card_required":"authorization_pause",
             "max_depth":limits::MAX_DEPTH, "max_children":limits::CHILDREN_PER_PARENT,
@@ -776,7 +806,7 @@ async fn revoke_matching(
         .update_many(
             filter,
             doc! {
-                "$set":{"desired":false,"tools":"off","status":"archiving",
+                "$set":{"desired":false,"tools":"off","access":"owner","status":"archiving",
                     "description":null,"show_model":false,"show_skills":false},
                 "$inc":{"generation":1_i64}, "$currentDate":{"due_at":true,"updated_at":true}
             },

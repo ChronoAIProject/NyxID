@@ -73,7 +73,7 @@ pub(super) async fn drive(state: &AppState, db: &Database, row: Link, engine: &d
     let work = async {
         ready(db).await?;
         if row.phase == "creating" {
-            return Box::pin(create::send(state, db, &row))
+            return Box::pin(create::send(state, db, &row, false))
                 .await
                 .map(|(retry, _)| retry);
         }
@@ -95,6 +95,7 @@ pub(super) async fn drive(state: &AppState, db: &Database, row: Link, engine: &d
             let outcome=match result{
                 Ok(next)=>release(db,&row,next).await,
                 Err(AppError::AssistantTurnRequired | AppError::NotFound(_))=>store::close(db,&row,"access_lost").await,
+                Err(_) if row.phase=="creating"=>release(db,&row,Some(create::retry(&row,Duration::ZERO))).await,
                 Err(_)=>release(db,&row,Some(limits::RETURN_RETRY)).await
             };
             if outcome.is_err(){tracing::warn!("Workspace delivery checkpoint deferred")}

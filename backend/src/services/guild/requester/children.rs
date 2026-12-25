@@ -11,7 +11,7 @@ pub(crate) struct Batch {
     link: String,
     receipts: Vec<String>,
     messages: Vec<(String, String)>,
-    refused: bool,
+    refused: Option<String>,
 }
 
 pub(in crate::services::guild) async fn consume(
@@ -25,9 +25,9 @@ pub(in crate::services::guild) async fn consume(
         let mut filter = doc! {"_id":&b.link, "user_id":&run.user_id, "parent.run":&run.id,
         "parent.round":run.round,"phase":"linked","terminal":true,
         "$expr":{"$eq":["$pending.receipt",&b.receipts]}};
-        if b.refused {
+        if let Some(reason) = &b.refused {
             filter.remove("terminal");
-            filter.extend(doc! {"phase":"ended","reason":"create_refused"});
+            filter.extend(doc! {"phase":"ended","reason":reason});
         }
         let update = doc! {"$set":{"pending":[],"due_at":null},
         "$addToSet":{"consumed":{"$each":&b.receipts}}};
@@ -68,7 +68,7 @@ pub(in crate::services::guild) async fn resume(
         || children.len() > limits::CHILDREN_PER_PARENT as usize
         || children
             .iter()
-            .any(|c| c.phase == "ended" && c.reason.as_deref() != Some("create_refused"))
+            .any(|c| c.phase == "ended" && create::refusal(c.reason.as_deref()).is_none())
     {
         return Err(invalid());
     }
@@ -97,12 +97,12 @@ pub(in crate::services::guild) async fn resume(
         if child.phase == "ended" {
             // A definitive refusal without run_ended leaves the holder
             // free to explain the missing child and complete its work.
-            results.push(json!({"assignee":child.target,"status":"creation_refused"}));
+            results.push(json!({"assignee":child.target,"status":"creation_refused","reason":create::refusal(child.reason.as_deref())}));
             batches.push(Batch {
                 link: child.id,
                 receipts: vec![],
                 messages: vec![],
-                refused: true,
+                refused: child.reason,
             });
             continue;
         }
@@ -116,7 +116,7 @@ pub(in crate::services::guild) async fn resume(
             link: child.id.clone(),
             receipts: vec![],
             messages: vec![],
-            refused: false,
+            refused: None,
         };
         for d in &child.pending {
             if d.turn.is_some() || d.kind != "message" {

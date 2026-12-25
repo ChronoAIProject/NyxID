@@ -198,11 +198,10 @@ pub(super) async fn resume(state: &AppState, db: &Database, row: &Run) -> AppRes
     {
         Ok(work) if work.id == item && work.workspace_id == held.workspace_id => {}
         Err(error) => {
-            directory.rejected(&error);
             if super::super::directory::stopped_conflict(&error) {
                 return defer(db, row, limits::SYNC_SWEEP).await;
             }
-            if let Some(wait) = remote::delay(&error) {
+            if let Some(wait) = remote::delay(&directory, &error) {
                 return defer(db, row, wait).await;
             }
             if remote::ends(&error) {

@@ -18,7 +18,12 @@ use crate::{AppState, crypto::jwt, models::guild_share::Share, services::service
 use super::limits::{ACTIVE_PER_AGENT, DIRECTORY_TIMEOUT};
 
 /// Do not propagate kit errors. They can include remote messages or URLs.
-pub(super) struct Unavailable;
+pub(super) enum DirectoryError {
+    Unavailable,
+    Retry(std::time::Duration),
+    Refused,
+}
+pub(super) use DirectoryError::Unavailable;
 
 use std::sync::{
     Arc,
@@ -41,7 +46,7 @@ pub(super) fn stopped_conflict(error: &guild_client::Error) -> bool {
             && r.problem.current.as_ref().and_then(serde_json::Value::as_str) == Some("stopped"))
 }
 
-pub(super) fn unauthorized(error: &guild_client::Error) -> bool {
+fn unauthorized(error: &guild_client::Error) -> bool {
     match error {
         guild_client::Error::Refused(r) => r.problem.status == 401,
         guild_client::Error::Status { status, .. } => status.as_u16() == 401,
@@ -66,7 +71,7 @@ pub(super) struct Binding {
 }
 
 impl Directory {
-    pub async fn connect(state: &AppState) -> Result<Self, Unavailable> {
+    pub async fn connect(state: &AppState) -> Result<Self, DirectoryError> {
         let config = state.guild.as_ref().ok_or(Unavailable)?;
         let runtime = RuntimeId::try_from(config.runtime_id.clone()).map_err(|_| Unavailable)?;
         // One cache on the process-wide configuration. Serialize issuance only.
@@ -138,11 +143,23 @@ impl Directory {
         Ok(directory)
     }
 
-    pub(super) fn rejected(&self, error: &guild_client::Error) -> Unavailable {
+    /// Minimum wait before replaying the same operation. A fresh credential
+    /// can resolve a 401. An unreadable success may already have committed.
+    /// The caller adds backoff and keeps the original idempotency key.
+    pub(super) fn retry_after(&self, error: &guild_client::Error) -> Option<std::time::Duration> {
         if unauthorized(error) {
             self.invalid.store(true, Ordering::Release);
+            return Some(std::time::Duration::ZERO);
         }
-        Unavailable
+        if matches!(error, guild_client::Error::Unreadable { .. }) {
+            return Some(std::time::Duration::ZERO);
+        }
+        error.repeat()
+    }
+
+    pub(super) fn rejected(&self, error: &guild_client::Error) -> DirectoryError {
+        self.retry_after(error)
+            .map_or(DirectoryError::Refused, DirectoryError::Retry)
     }
 
     /// None is authoritative disconnection or member removal. Transport
@@ -151,7 +168,7 @@ impl Directory {
         &self,
         workspace: WorkspaceId,
         owner: &str,
-    ) -> Result<Option<Binding>, Unavailable> {
+    ) -> Result<Option<Binding>, DirectoryError> {
         let mut query = PageQuery {
             limit: Some(200),
             cursor: None,
@@ -218,7 +235,7 @@ impl Directory {
         }))
     }
 
-    pub async fn stopped(&self, workspace: &WorkspaceId) -> Result<bool, Unavailable> {
+    pub async fn stopped(&self, workspace: &WorkspaceId) -> Result<bool, DirectoryError> {
         let info = self
             .client
             .get_workspace(workspace)
@@ -230,7 +247,7 @@ impl Directory {
         Ok(info.stopped.is_some())
     }
 
-    pub async fn archive(&self, row: &Share, binding: &Binding) -> Result<(), Unavailable> {
+    pub async fn archive(&self, row: &Share, binding: &Binding) -> Result<(), DirectoryError> {
         if !binding.manage
             || binding.workspace.as_str() != row.workspace_id
             || self.runtime.as_str() != row.runtime_id
@@ -249,7 +266,7 @@ impl Directory {
         row: &Share,
         binding: &Binding,
         card: Option<&super::card::Card>,
-    ) -> Result<(String, bool), Unavailable> {
+    ) -> Result<(String, bool), DirectoryError> {
         if !binding.manage
             || (card.is_some() && !binding.publish)
             || binding.workspace.as_str() != row.workspace_id
@@ -267,7 +284,11 @@ impl Directory {
             name: card.map_or("Archived agent", |c| &c.name).to_owned(),
             description: card.map_or_else(String::new, |c| c.description.clone()),
             owner: NewAgentOwner::Person(row.user_id.clone()),
-            access: Some(AgentAccess::Owner),
+            access: Some(if card.is_some() {
+                super::assignment::remote(row.access)
+            } else {
+                AgentAccess::Owner
+            }),
             state: Some(state),
             max_concurrent_runs: Some(ACTIVE_PER_AGENT),
             capabilities: vec![],
@@ -306,7 +327,7 @@ impl Directory {
             || agent.skills != request.skills
             || agent.owner != AgentOwner::Member(binding.member.clone())
             || agent.state != state
-            || agent.access != AgentAccess::Owner
+            || Some(agent.access) != request.access
             || agent.max_concurrent_runs != ACTIVE_PER_AGENT
             || row
                 .remote_id
@@ -319,7 +340,7 @@ impl Directory {
     }
 }
 
-fn advance(query: &mut PageQuery, cursor: Option<String>) -> Result<bool, Unavailable> {
+fn advance(query: &mut PageQuery, cursor: Option<String>) -> Result<bool, DirectoryError> {
     let Some(cursor) = cursor else {
         return Ok(false);
     };

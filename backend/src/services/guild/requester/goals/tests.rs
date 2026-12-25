@@ -290,6 +290,113 @@ async fn two_workspaces_route_only_to_the_selection_and_withdraw_independently()
 }
 
 #[tokio::test]
+async fn offline_coordinator_accepts_queued_work_but_stopped_coordinator_cannot() {
+    scenario(async |c| {
+        *c.remote.coordinator.lock().unwrap() = Some(other());
+        c.remote.offline_target.store(true, SeqCst);
+        let args = c.goal().await;
+        c.remote.stopped_target.store(true, SeqCst);
+        assert!(c.call(CREATE, &args).await.1);
+        assert!(c.remote.created.lock().unwrap().is_empty());
+        c.remote.stopped_target.store(false, SeqCst);
+        let result = c.ok(CREATE, &args).await;
+        assert_eq!(result["created"], true);
+        assert_eq!(result["waiting_for_agent"], true);
+        assert_eq!(result["status"], "queued");
+        assert_eq!(c.remote.created.lock().unwrap().len(), 1);
+    })
+    .await
+}
+
+#[tokio::test]
+async fn reserved_assignment_refused_once_and_explained_in_the_creating_chat() {
+    for stopped in [false, true] {
+        scenario(async |c| {
+            *c.remote.coordinator.lock().unwrap() = Some(other());
+            c.remote.foreign_target.store(true, SeqCst);
+            c.remote.open_target.store(true, SeqCst);
+            let args = c.goal().await;
+            let prepared = prepare(&c.state, &c.chat, CREATE, &args).await.unwrap();
+            let link = Box::pin(create::reserve(
+                &c.state,
+                &c.thread,
+                prepared.request.unwrap(),
+            ))
+            .await
+            .unwrap();
+            c.settle().await;
+            c.remote.open_target.store(false, SeqCst);
+            c.remote.stopped_target.store(stopped, SeqCst);
+            let db = &c.state.db;
+            let runtime = &c.state.guild.as_ref().unwrap().runtime_id;
+            let job = acquire(db, runtime).await.unwrap().unwrap();
+            let reads = c.remote.team_reads.load(SeqCst);
+            Box::pin(drive(&c.state, db, job.clone(), &Driver::default())).await;
+            let row = links(db)
+                .find_one(doc! {"_id":link})
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(row.phase, "ended");
+            assert_eq!(
+                row.reason.as_deref(),
+                Some(if stopped {
+                    "target_stopped"
+                } else {
+                    "giver_refused"
+                })
+            );
+            assert!(row.sealed.is_none());
+            assert!(acquire(db, runtime).await.unwrap().is_none());
+            assert!(c.remote.created.lock().unwrap().is_empty());
+            assert_eq!(c.remote.team_reads.load(SeqCst), reads + 1);
+            let message = create::refusal(row.reason.as_deref()).unwrap();
+            store::refuse(db, &job, row.reason.as_deref().unwrap(), false)
+                .await
+                .unwrap();
+            assert_eq!(
+                db.collection::<Document>(crate::models::assistant_message::COLLECTION_NAME)
+                    .count_documents(
+                        doc! {"user_id":&c.chat.user_id,"conversation_id":&c.chat.conversation_id,
+                        "turn_id":&row.turn_id,"role":"event","text":message}
+                    )
+                    .await
+                    .unwrap(),
+                1
+            );
+        })
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn external_coordinator_requires_access_and_never_receives_private_chat_or_credentials() {
+    for org in [false, true] {
+        scenario(async |c| {
+            *c.remote.coordinator.lock().unwrap() = Some(other());
+            c.remote.foreign_target.store(true, SeqCst);
+            c.remote.organization_target.store(org, SeqCst);
+            let args = c.goal().await;
+            assert!(c.call(CREATE, &args).await.1);
+            assert!(c.remote.created.lock().unwrap().is_empty());
+            c.remote.open_target.store(true, SeqCst);
+            let result = c.ok(CREATE, &args).await;
+            assert_eq!(result["key"], "T-1");
+            let calls = c.remote.created.lock().unwrap();
+            assert_eq!(calls.len(), 1);
+            assert_eq!(calls[0].1["assignee"]["id"], other());
+            let body = calls[0].1.to_string();
+            assert!(
+                !body.contains(&c.chat.conversation_id)
+                    && !body.contains("Private request")
+                    && !body.contains(&c.chat.user_id)
+            );
+        })
+        .await;
+    }
+}
+
+#[tokio::test]
 async fn same_owner_coordinator_or_nyxbot_one_root_and_exact_return() {
     for coordinator in [false, true] {
         scenario(async |c|{
@@ -559,12 +666,17 @@ async fn roster_redacts_capabilities_and_a_guessed_unrelated_key_fails_closed() 
             "skills":[],"created_at":now,"updated_at":now
         })).collect();
         c.set("agents",json!({"items":agents}));
-        let roster=c.ok("guild_list_agents",&json!({"workspace":args["workspace"],"limit":25})).await;
+        c.remote.offline_target.store(true,SeqCst);
+        let roster=c.ok("guild_list_agents",&json!({"workspace":args["workspace"],"limit":25,"include_unavailable":true})).await;
         assert!(roster.to_string().len()<=MAX_BYTES);
         assert_eq!(roster["details_incomplete"],true);
         assert_eq!(roster["agents"].as_array().unwrap().len(),25);
         assert_eq!(roster["agents"][0]["eligible"],false);
         assert_eq!(roster["agents"][1]["eligible"],true);
+        assert_eq!(roster["agents"][1]["connected"],true);
+        assert_eq!(roster["agents"][24]["id"],other());
+        assert_eq!(roster["agents"][24]["eligible"],true);
+        assert_eq!(roster["agents"][24]["connected"],false);
         assert!(!roster.to_string().contains("private-reference"));
         let mut unseen=work();
         unseen["assignee"]["id"]=json!(other());

@@ -55,6 +55,9 @@ pub struct Link {
     pub workspace_id: String,
     pub remote_id: String,
     pub member_id: String,
+    /// Children inherit the beneficiary of their parent across owners.
+    #[serde(default)]
+    pub originator: Option<String>,
     pub generation: i64,
     pub creator_ref: String,
     pub operation: String,

@@ -147,6 +147,160 @@ impl Case {
     }
 }
 
+async fn retry_reserved_create(read: Option<(&str, u16)>, reply: usize) {
+    registration::TEST_READY
+        .scope((), async {
+            let c = Box::pin(Case::open()).await;
+            c.settle().await;
+            let before = c.row().await;
+            *c.remote.fail_read.lock().unwrap() = read.map(|(path, code)| (path.to_owned(), code));
+            c.remote.create_status.store(reply, SeqCst);
+            c.step().await;
+            assert!(c.remote.fail_read.lock().unwrap().is_none());
+            let pending = c.row().await;
+            assert_eq!(pending.phase, "creating");
+            assert!(
+                pending.reason.is_none()
+                    && pending.sealed.is_some()
+                    && pending.sealed == before.sealed
+            );
+            assert_eq!(
+                c.remote.stored.lock().unwrap().len(),
+                usize::from(reply == 201)
+            );
+            c.due().await;
+            c.step().await;
+            let after = c.row().await;
+            assert_eq!(after.phase, "linked");
+            assert!(after.sealed.is_none());
+            if reply == 401 || matches!(read, Some((_, 401))) {
+                let tokens = c
+                    .state
+                    .db
+                    .collection::<Document>(crate::models::service_account_token::COLLECTION_NAME);
+                assert_eq!(tokens.count_documents(doc! {}).await.unwrap(), 2);
+            }
+            {
+                let stored = c.remote.stored.lock().unwrap();
+                assert_eq!(stored.len(), 1);
+                assert_eq!(stored[&before.id]["id"], after.item.as_deref().unwrap());
+                let calls = c.remote.created.lock().unwrap();
+                assert_eq!(calls.len(), if read.is_some() { 1 } else { 2 });
+                assert!(
+                    calls
+                        .iter()
+                        .all(|call| call == &calls[0] && call.0 == before.id)
+                );
+            }
+            assert_eq!(
+                c.state
+                    .db
+                    .collection::<Document>(assistant_message::COLLECTION_NAME)
+                    .count_documents(doc! {"conversation_id":&c.initial.id,"role":"event"})
+                    .await
+                    .unwrap(),
+                0
+            );
+            c.close().await;
+        })
+        .await
+}
+
+#[tokio::test]
+async fn target_401_retries_the_reserved_create() {
+    retry_reserved_create(Some((&id("agt"), 401)), 0).await
+}
+
+#[tokio::test]
+async fn create_401_retries_the_reserved_create() {
+    retry_reserved_create(None, 401).await
+}
+
+#[tokio::test]
+async fn unreadable_create_recovers_one_committed_item_without_a_refusal_notice() {
+    retry_reserved_create(None, 201).await
+}
+
+#[tokio::test]
+async fn roster_refusal_is_not_a_target_refusal() {
+    retry_reserved_create(Some(("/team", 403)), 0).await;
+    retry_reserved_create(Some(("/departments", 404)), 0).await;
+}
+
+#[tokio::test]
+async fn connection_403_preserves_the_reserved_create() {
+    retry_reserved_create(Some(("/connections", 403)), 0).await
+}
+
+#[tokio::test]
+async fn connection_403_keeps_a_linked_result_for_the_exact_chat() {
+    registration::TEST_READY
+        .scope((), async {
+            let c = Box::pin(Case::open()).await;
+            c.step().await;
+            c.settle().await;
+            c.moved(3, "completed").await;
+            *c.remote.fail_read.lock().unwrap() = Some(("/connections".into(), 403));
+            c.step().await;
+            assert!(c.remote.fail_read.lock().unwrap().is_none());
+            let row = c.row().await;
+            assert_eq!(row.phase, "linked");
+            assert_eq!(row.pending.len(), 1);
+            assert!(c.driver.reports.lock().unwrap().is_empty());
+            c.due().await;
+            c.step().await;
+            assert!(report_only(&c.current().await));
+            assert_eq!(c.driver.reports.lock().unwrap().len(), 1);
+            assert!(c.driver.reports.lock().unwrap()[0].contains("Verified result"));
+            c.close().await;
+        })
+        .await
+}
+
+#[tokio::test]
+async fn partial_roster_retries_with_backoff_and_obeys_retry_after_before_sending() {
+    registration::TEST_READY
+        .scope((), async {
+            let c = Case::open().await;
+            let path = format!("/v1/workspaces/{}/team", id("wsp"));
+            c.remote.ask_data.lock().unwrap().insert(
+                path.clone(),
+                json!({"agents":[],"departments":[],
+            "as_of":"0000000000000000001","partial":true,"next_cursor":"more"}),
+            );
+            for seconds in [2, 4, 43] {
+                if seconds == 43 {
+                    c.remote.ask_data.lock().unwrap().remove(&path);
+                    c.remote.team_throttled.store(true, SeqCst);
+                }
+                let before = DateTime::now().timestamp_millis();
+                c.step().await;
+                let row = c.row().await;
+                assert_eq!(row.phase, "creating");
+                assert!(row.sealed.is_some() && row.reason.is_none());
+                assert!(c.remote.created.lock().unwrap().is_empty());
+                let raw = c
+                    .state
+                    .db
+                    .collection::<Document>(guild_link::COLLECTION_NAME)
+                    .find_one(doc! {"_id":&c.link})
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert!(
+                    raw.get_datetime("due_at").unwrap().timestamp_millis()
+                        >= before + seconds * 1000 - 100
+                );
+                c.due().await;
+            }
+            c.step().await;
+            assert_eq!(c.row().await.phase, "linked");
+            assert_eq!(c.remote.created.lock().unwrap().len(), 1);
+            c.close().await;
+        })
+        .await
+}
+
 #[tokio::test]
 async fn early_terminal_same_key_recovery_and_exactly_one_idle_answer() {
     registration::TEST_READY

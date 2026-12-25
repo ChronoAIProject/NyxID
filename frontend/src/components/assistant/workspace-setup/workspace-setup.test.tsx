@@ -39,7 +39,7 @@ function fixture(version = 1, input = structuredClone(plan)): Proposal {
     plan: input, can_approve: false, changes: ["name", "agents"], confirmed_agents: [],
     audience: { id: owner, name: "Only you" }, payer: owner,
     agents: input.agents.map(a => ({
-      ref: a.ref, kind: a.kind, id: a.id ?? null, job: a.job, name: a.name ?? (a.id === "own" ? "NyxBot" : "Pixel"),
+      ref: a.ref, kind: a.kind, id: a.id ?? null, job: a.job, access: a.access, name: a.name ?? (a.id === "own" ? "NyxBot" : "Pixel"),
       mode: a.mode ?? (a.id === "own" ? "ask_every_time" : "nyxmode"), model: "Mini", ready: true,
       existing: a.id ? { ...empty, account_read: true } : empty,
       added: a.ref === "writer" ? access : empty, payer: owner,
@@ -139,6 +139,31 @@ it("shows only the organization name after People with access", async () => {
   current.audience = { id: "org", name: "Northwind" };
   mount();
   expect(await screen.findByText("People with access · Northwind")).toBeVisible();
+});
+
+it("shows NyxBot's whole-account access when reviewing a wider audience", async () => {
+  current.can_choose_access = true;
+  current.agents[0]!.access = "workspace";
+  current.plan.agents[0]!.access = "workspace";
+  const u = mount();
+  await u.click(await screen.findByRole("button", { name: /NyxBot.*Coordinate/ }));
+  expect(screen.getByText("NyxBot can use your whole NyxID account. Work from others runs with that access, and you pay for its runs.")).toBeVisible();
+  expect(screen.queryByText(/Work from others can use/)).toBeNull();
+  expect(writes).toHaveLength(0);
+});
+
+it("binds the wider assignment choice to the displayed agent and draft", async () => {
+  current.can_choose_access = true;
+  current.agents[2]!.access = "workspace";
+  current.plan.agents[2]!.access = "workspace";
+  const u = mount();
+  await u.click(await screen.findByRole("button", { name: /Writer.*Write/ }));
+  expect(screen.getByRole("combobox", { name: "Who can assign work" })).toHaveValue("workspace");
+  expect(screen.getByText(/Work from others can use/)).toBeVisible();
+  await u.click(click("Confirm access"));
+  await waitFor(() => expect(writes[0]?.data).toEqual({
+    version: 1, digest: "server-1", agent_ref: "writer", access: "workspace",
+  }));
 });
 
 it("confirms the displayed access one agent at a time and requires explicit coordinator approval", async () => {

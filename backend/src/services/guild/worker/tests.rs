@@ -28,6 +28,16 @@ use uuid::Uuid;
 pub(in crate::services::guild) struct Remote {
     pub agent: Mutex<String>,
     pub coordinator: Mutex<Option<String>>,
+    pub shared: std::sync::atomic::AtomicBool,
+    pub offline_target: std::sync::atomic::AtomicBool,
+    pub stopped_target: std::sync::atomic::AtomicBool,
+    pub fail_read: Mutex<Option<(String, u16)>>,
+    pub create_status: AtomicUsize,
+    pub stored: Mutex<std::collections::HashMap<String, Value>>,
+    pub team_reads: AtomicUsize,
+    pub team_throttled: std::sync::atomic::AtomicBool,
+    pub open_target: std::sync::atomic::AtomicBool,
+    pub organization_target: std::sync::atomic::AtomicBool,
     pub foreign_target: std::sync::atomic::AtomicBool,
     pub work_queries: Mutex<Vec<String>>,
     pub ask_writes: Mutex<Vec<Value>>,
@@ -101,6 +111,8 @@ impl Remote {
     pub(in crate::services::guild) fn handles(&self, req: &Request) -> bool {
         let path = req.uri().path();
         self.ask_data.lock().unwrap().contains_key(path)
+            || path.ends_with("/team")
+            || path.ends_with("/departments")
             || path.ends_with("/work-items")
             || path.contains("/asks/")
             || path.ends_with(&format!("agt_{:026}", 2))
@@ -121,12 +133,27 @@ impl Remote {
             }
             w
         };
-        if path.ends_with("/team") && self.team_unavailable.swap(false, SeqCst) {
-            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        if path.ends_with("/team") {
+            self.team_reads.fetch_add(1, SeqCst);
+            if self.team_unavailable.swap(false, SeqCst) {
+                return StatusCode::SERVICE_UNAVAILABLE.into_response();
+            }
+            if self.team_throttled.swap(false, SeqCst) {
+                return (StatusCode::SERVICE_UNAVAILABLE, [("retry-after", "35")]).into_response();
+            }
         }
         if let Some(value) = self.ask_data.lock().unwrap().get(&path) {
             assert_eq!(req.headers()["acting-as"], id("agt"));
             return Json(value.clone()).into_response();
+        }
+        if path.ends_with("/departments") {
+            return Json(json!({"items":[]})).into_response();
+        }
+        if path.ends_with("/team") {
+            let agents:Vec<_>=(1..=25).map(|i| json!({"id":format!("agt_{i:026}"),"name":"Agent","revision":1,"runtime_id":runtime,
+            "runtime_name":"local","external_id":"private","state":"active","enabled":true,"connected":i!=2 || !self.offline_target.load(SeqCst),
+            "department_count":0,"department_ids":[],"capabilities":[],"active_runs":1,"max_concurrent_runs":1})).collect();
+            return Json(json!({"agents":agents,"departments":[],"as_of":"0000000000000000001","partial":false})).into_response();
         }
         let fence = self.fence.load(SeqCst).max(1);
         let run_id = format!("run_{fence:026}");
@@ -145,9 +172,21 @@ impl Remote {
             } else {
                 id("mem")
             };
+            let external = path.ends_with(&other);
+            let open = if external {
+                self.open_target.load(SeqCst)
+            } else {
+                self.shared.load(SeqCst)
+            };
+            let owner = if external && self.organization_target.load(SeqCst) {
+                json!({"type":"workspace"})
+            } else {
+                json!({"type":"member","id":owner})
+            };
+            let enabled = !(external && self.stopped_target.load(SeqCst));
             return Json(json!({"id":if path.ends_with(&other){other}else{id("agt")},"runtime_id":runtime,"revision":1,
                 "external_id":self.agent.lock().unwrap().clone(),"name":"agent","description":"",
-                "owner":{"type":"member","id":owner},"access":"owner","state":"active","enabled":true,
+                "owner":owner,"access":if open {"workspace"}else{"owner"},"state":"active","enabled":enabled,
                 "max_concurrent_runs":1,"active_runs":0,"capabilities":[],"skills":[],"created_at":now,"updated_at":now})).into_response();
         }
         if path.ends_with("/resume") {
@@ -198,10 +237,18 @@ impl Remote {
                     .unwrap(),
             )
             .unwrap();
+            let key = key.unwrap();
             self.created
                 .lock()
                 .unwrap()
-                .push((key.unwrap(), request.clone()));
+                .push((key.clone(), request.clone()));
+            let reply = self.create_status.swap(0, SeqCst);
+            if reply == 401 {
+                return StatusCode::UNAUTHORIZED.into_response();
+            }
+            if let Some(stored) = self.stored.lock().unwrap().get(&key) {
+                return (StatusCode::CREATED, Json(stored.clone())).into_response();
+            }
             if self.uncertain.swap(false, SeqCst) {
                 return StatusCode::SERVICE_UNAVAILABLE.into_response();
             }
@@ -221,6 +268,11 @@ impl Remote {
                     .lock()
                     .unwrap()
                     .get_or_insert_with(|| item.clone());
+            }
+            self.stored.lock().unwrap().insert(key, item.clone());
+            if reply == 201 {
+                // The write committed, but the client cannot decode the response.
+                return (StatusCode::CREATED, "{").into_response();
             }
             return (StatusCode::CREATED, Json(item)).into_response();
         }
@@ -1180,6 +1232,7 @@ async fn child_result_and_directed_message_resume_only_the_held_parent() {
             let (row, thread) = start(&state, &driver, &held, &session).await;
             response(db, &thread).await;
             let operation = Uuid::new_v4();
+            stub.offline_target.store(true, SeqCst);
             let request = || requester::create::Request {
                 workspace: None,
                 operation,
@@ -1214,6 +1267,7 @@ async fn child_result_and_directed_message_resume_only_the_held_parent() {
                 .unwrap();
             assert_eq!(child.phase, "linked");
             assert_eq!(stub.created.lock().unwrap()[0].1["parent_id"], id("wrk"));
+            stub.offline_target.store(false, SeqCst);
             let result = engine::TurnResult {
                 text: "Draft".into(),
                 session_id: None,

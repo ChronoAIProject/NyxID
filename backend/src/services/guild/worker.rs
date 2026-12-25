@@ -39,7 +39,7 @@ use mongodb::{
     Database,
     bson::{self, DateTime, Document, doc},
 };
-pub(super) use remote::{delay, ends as denied, held};
+pub(super) use remote::{ends as denied, held};
 use std::{sync::Arc, time::Duration};
 pub(crate) use store::ensure_indexes;
 pub(super) use store::live;

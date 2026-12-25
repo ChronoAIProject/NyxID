@@ -1,17 +1,16 @@
 //! Build a bounded, positive list of facts with the addressed agent's visibility.
+use super::super::assignment::Eligibility;
 use super::super::requester::goals::facts::{agent_name, label, work_rows};
 use super::*;
 use guild_client::contract::{
     ask::AskQuery,
-    ids::MemberId,
     lifecycle::Status,
-    org::{Department, Lifecycle, Member, Role},
     runtime::Agent,
     view::Team,
     work::{ReviewPolicy, RunState, WorkItem, WorkItemQuery},
 };
 use serde_json::{Value, json};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 pub(super) struct Input {
     pub kind: Kind,
@@ -128,8 +127,7 @@ fn work(w: &WorkItem) -> Value {
 
 impl Access {
     fn unavailable(&self, e: guild_client::Error) -> Failure {
-        self.directory.rejected(&e);
-        if let Some(delay) = e.repeat() {
+        if let Some(delay) = self.directory.retry_after(&e) {
             Failure::Retry(delay.max(limits::RETURN_RETRY))
         } else {
             Failure::Pass(Reason::CannotJudge)
@@ -385,35 +383,10 @@ async fn facts(db: &Database, row: &Job, a: &Access, ask: &Ask) -> Facts<Plan> {
 
 struct Roster {
     agents: Vec<Agent>,
-    departments: Vec<Department>,
-    connected: HashSet<AgentId>,
-    members: HashMap<MemberId, Role>,
-    coordinator: Option<AgentId>,
+    policy: Eligibility,
 }
 
 impl Roster {
-    fn permits(&self, agent: &Agent, id: &MemberId) -> bool {
-        let Some(role) = self.members.get(id) else {
-            return false;
-        };
-        let owner = match &agent.owner {
-            AgentOwner::Member(m) => m == id,
-            AgentOwner::Workspace => *role >= Role::Admin,
-        };
-        match agent.access {
-            AgentAccess::Workspace => true,
-            AgentAccess::Owner => owner,
-            AgentAccess::Department => {
-                owner
-                    || self.departments.iter().any(|d| {
-                        d.members.contains(&Party::Agent(agent.id.clone()))
-                            && d.members.contains(&Party::Member(id.clone()))
-                    })
-            }
-            AgentAccess::Unknown => false,
-        }
-    }
-
     fn choose(&self, me: &AgentId, w: &WorkItem, excluded: &HashSet<AgentId>) -> Facts<Plan> {
         let lead = self
             .agents
@@ -425,12 +398,13 @@ impl Roster {
         };
         let own = match &w.assignee {
             Some(Assignee::Department(id)) => Some(
-                self.departments
+                self.policy
+                    .departments
                     .iter()
                     .find(|d| d.id == *id && d.leader == Party::Agent(me.clone()))
                     .ok_or(Reason::Stopped)?,
             ),
-            None if self.coordinator.as_ref() == Some(me) => None,
+            None if self.policy.coordinator.as_ref() == Some(me) => None,
             _ => return Err(Reason::Stopped.into()),
         };
         let local =
@@ -439,15 +413,13 @@ impl Roster {
             .agents
             .iter()
             .filter(|a| {
-                a.enabled
-                    && a.state == AgentState::Active
-                    && self.connected.contains(&a.id)
-                    && self.permits(a, owner)
-                    && self.permits(a, &w.originator)
+                self.policy
+                    .check(a, &AgentOwner::Member(owner.clone()), &w.originator)
+                    .is_ok()
                     && !excluded.contains(&a.id)
             })
             .collect();
-        agents.sort_by_key(|a| !local(&a.id));
+        agents.sort_by_key(|a| (!local(&a.id), !self.policy.connected(&a.id)));
         if own.is_some() && agents.len() == 1 && agents[0].id == *me {
             return Ok(Plan::Direct(me.clone()));
         }
@@ -458,13 +430,14 @@ impl Roster {
             choice["index"] = json!(options.len());
             choice["yourself"] = json!(agent.id == *me);
             choice["own_department"] = json!(local(&agent.id));
+            choice["connected"] = json!(self.policy.connected(&agent.id));
             choice["active_runs"] = json!(agent.active_runs);
             choice["capacity"] = json!(agent.max_concurrent_runs);
             choices.push(choice);
             options.push(Assignee::Agent(agent.id.clone()));
         }
         if own.is_none() {
-            for d in &self.departments {
+            for d in &self.policy.departments {
                 choices.push(
                     json!({"index":options.len(),"department":short(&d.name,100),"description":short(&d.description,DESCRIPTION_CHARS)}),
                 );
@@ -529,67 +502,20 @@ async fn route(a: &Access, w: &WorkItem) -> Facts<Plan> {
     if parent.is_some() {
         return Err(Reason::CannotJudge.into());
     }
-    // Never infer that a lead is alone from a partial roster.
-    let mut query = page();
-    let mut connected = HashSet::new();
-    let mut coordinator = None;
-    for _ in 0..16 {
-        let team = a
-            .client
-            .get_team(&a.workspace, &query)
-            .await
-            .map_err(|e| a.unavailable(e))?;
-        coordinator = team.coordinator;
-        connected.extend(
-            team.agents
-                .into_iter()
-                .filter(|v| v.enabled && v.connected && v.state == AgentState::Active)
-                .map(|v| v.id),
-        );
-        query.cursor = team.next_cursor;
-        if query.cursor.is_none() {
-            break;
-        }
-    }
-    if query.cursor.is_some() {
-        return Err(Reason::CannotJudge.into());
-    }
-    macro_rules! pages {
-        ($client:expr, $list:ident) => {{
-            let mut query = page();
-            let mut rows = Vec::new();
-            for _ in 0..16 {
-                let response = $client
-                    .$list(&a.workspace, &query)
-                    .await
-                    .map_err(|e| a.unavailable(e))?;
-                rows.extend(response.items);
-                query.cursor = response.next_cursor;
-                if query.cursor.is_none() {
-                    break;
-                }
-            }
-            if query.cursor.is_some() {
-                return Err(Reason::CannotJudge.into());
-            }
-            rows
-        }};
-    }
-    let agents = pages!(a.client, list_agents);
-    let mut departments = pages!(a.client, list_departments);
-    departments.retain(|d| d.state == Lifecycle::Active);
-    let members: Vec<Member> = pages!(a.directory.client, list_members);
-    let members = members
-        .into_iter()
-        .filter(|m| m.active)
-        .map(|m| (m.id, m.role))
-        .collect();
-    Roster {
-        agents,
-        departments,
-        connected,
-        members,
-        coordinator,
-    }
-    .choose(&a.agent, w, &excluded)
+    let policy = Eligibility::load(
+        &a.client,
+        &a.directory.client,
+        &a.workspace,
+        |e| a.unavailable(e),
+        || Reason::CannotJudge.into(),
+    )
+    .await?;
+    let agents = Eligibility::agents(
+        &a.client,
+        &a.workspace,
+        |e| a.unavailable(e),
+        || Reason::CannotJudge.into(),
+    )
+    .await?;
+    Roster { agents, policy }.choose(&a.agent, w, &excluded)
 }

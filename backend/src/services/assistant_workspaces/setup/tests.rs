@@ -74,6 +74,7 @@ pub(super) fn confirm(card: &Value, agent: &str) -> Request {
         version: card["version"].as_i64().unwrap(),
         digest: card["digest"].as_str().unwrap().into(),
         agent_ref: agent.into(),
+        access: None,
     })
 }
 pub(super) fn approve(card: &Value, coordinator: bool) -> Request {
@@ -205,6 +206,32 @@ async fn workspace_setup_draft_and_revision_prompt_a_short_reply_only_on_success
         .unwrap();
     assert!(error);
     assert_eq!(stale, json!({"error":"changed"}));
+}
+
+#[tokio::test]
+async fn workspace_setup_widening_requires_an_explicit_confirmation_of_the_new_draft() {
+    let (f, person) = fixture().await;
+    let proposal = draft(&f).await;
+    let id = proposal_id(&proposal);
+    let state = &f.state;
+    let card = human(state, person, id, Request::Read(None)).await.unwrap();
+    let mut plan = card["plan"].clone();
+    plan["agents"][1]["access"] = json!("workspace");
+    let next = human(state, person, id, edit(&card, plan)).await.unwrap();
+    assert_eq!(next["agents"][1]["access"], "workspace");
+    assert!(
+        human(state, person, id, confirm(&next, "writer"))
+            .await
+            .is_err()
+    );
+    let Request::Confirm(mut choice) = confirm(&next, "writer") else {
+        unreachable!()
+    };
+    choice.access = Some(crate::models::guild_share::Assignment::Workspace);
+    let result = human(state, person, id, Request::Confirm(choice))
+        .await
+        .unwrap();
+    assert_eq!(result["confirmed_agents"], json!(["writer"]));
 }
 
 #[tokio::test]
