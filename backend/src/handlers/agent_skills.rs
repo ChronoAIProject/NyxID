@@ -4,6 +4,7 @@ use crate::{
     errors::{AppError, AppResult, skill_read::SkillReadReason},
     mw::auth::AuthUser,
     services::{
+        agent_skill_preload as preload,
         agent_skill_service::{
             self as skills, OrnnCode, OrnnLocalRefusal, OrnnOutcome, OrnnReader,
         },
@@ -1757,6 +1758,8 @@ pub async fn instructions(
 
 #[derive(Debug, Serialize)]
 pub struct ImproveResponse {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub preload_drops: Option<Value>,
     pub proposal_id: String,
     pub acknowledgement_id: String,
 }
@@ -1797,6 +1800,7 @@ pub async fn improve(
     Ok((
         axum::http::StatusCode::CREATED,
         Json(ImproveResponse {
+            preload_drops: result.get("preload_drops").cloned(),
             proposal_id: text("proposal_id"),
             acknowledgement_id: text("acknowledgement_id"),
         }),
@@ -2144,21 +2148,21 @@ pub(crate) async fn dispatch(
                             Some(pin) => !pin.disabled,
                             None => status.as_ref().is_some_and(|status| status.effective),
                         };
-                    let value = json!({
+                    let mut value = json!({
                         "agent_id": agent.id, "revision": agent.skills_revision,
                         "skill_id": id, "complete": true, "pin": pin,
                         "provenance": provenance, "system_status": status,
                         "effective": effective,
                     });
+                    preload::add_readback(&mut value, &agent, Some(&id));
                     if skills::wire_len(&value) > skills::PAGE_BUDGET {
                         return Err(AppError::ValidationError("This pin cannot fit the targeted readback budget; saved-state verification is incomplete.".into()));
                     }
                     return Ok((value, false));
                 }
-                return Ok((
-                    json!(system::response(db, &chat.user_id, agent).await?),
-                    false,
-                ));
+                let mut value = json!(system::response(db, &chat.user_id, agent.clone()).await?);
+                preload::add_readback(&mut value, &agent, None);
+                return Ok((value, false));
             }
             if name == "set_agent_skills" && target != agent.id {
                 return Err(AppError::ValidationError(
@@ -2230,9 +2234,14 @@ pub(crate) async fn dispatch(
                 crate::services::org_agent_service::require_maintain(db, &chat.user_id, &agent)
                     .await?;
             }
-            let selection: skills::Selection = serde_json::from_value(args["selection"].clone())
-                .map_err(|_| AppError::ValidationError("Invalid skill selection".into()))?;
-            skills::validate(&selection)?;
+            let (selection, choices) = if name == "set_agent_skills" {
+                preload::Choices::parse(args["selection"].clone())?
+            } else {
+                let selection = serde_json::from_value(args["selection"].clone())
+                    .map_err(|_| AppError::ValidationError("Invalid skill selection".into()))?;
+                skills::validate(&selection)?;
+                (selection, preload::Choices::default())
+            };
             if name == "request_agent_skills"
                 && let Some(result) =
                     acks::allowed_skill_request(db, chat, &args["selection"]).await?
@@ -2251,12 +2260,7 @@ pub(crate) async fn dispatch(
                 selection
                     .skills
                     .iter()
-                    .map(|s| format!(
-                        "{} @ {}{}",
-                        s.skill_id,
-                        s.version,
-                        if s.disabled { " (disabled)" } else { "" }
-                    ))
+                    .map(|s| choices.summary(&agent, s))
                     .collect::<Vec<_>>()
                     .join(", ")
             );
@@ -2286,7 +2290,7 @@ pub(crate) async fn dispatch(
                 return Ok((acks::refusal(&card), true));
             }
             match Box::pin(skills::set_for_chat(
-                db, &reader, chat, &agent, &selection, args, &summary,
+                db, &reader, chat, &agent, &selection, &choices, args, &summary,
             ))
             .await?
             {

@@ -66,6 +66,7 @@ impl OrgChain {
         specialist.f.finish_turn(&first.row).await;
         let managing = authenticate_id(&specialist.f, &nyxbot.id).await;
         let mut args = json!({"org":org.org,"agent":agent.id,"selection":{"expected_revision":0,"skills":[published.pin]}});
+        args["selection"]["skills"][0]["preload"] = json!(["SKILL.md"]);
         let card = result(
             call(
                 &specialist.f,
@@ -146,6 +147,24 @@ impl OrgChain {
 async fn org_binding_reads_published_pin_in_next_restricted_turn() {
     Box::pin(async {
         let chain = OrgChain::new("runtime_chain_org").await;
+        let f = &chain.specialist.f;
+        let current = agent(f, &f.chat.agent_id).await;
+        let before = chain.specialist.registry.count().await;
+        let context =
+            crate::handlers::agent_skills::preload_for_turn(&f.state, &chain.turn.row, &current)
+                .await
+                .unwrap();
+        assert!(context.contains(&json!(&chain.published.markdown).to_string()));
+        chain
+            .specialist
+            .registry
+            .assert_download(
+                before,
+                &chain.published,
+                f,
+                &chain.specialist.connection.marker,
+            )
+            .await;
         chain
             .specialist
             .read_files(&chain.turn, &chain.published)

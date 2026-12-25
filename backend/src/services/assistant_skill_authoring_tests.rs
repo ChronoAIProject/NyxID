@@ -1165,6 +1165,7 @@ fn authoring_guidance_uses_three_parts_and_existing_skills_first() {
         "Deny unrelated requests and ask the owner when unsure.",
         "reuse a fit or create a specialist",
         "Only the owner edits your persona.",
+        "For a skill an agent needs in every turn, choose its preload files with nyxid__set_agent_skills.",
         "Never retry a denial.",
     ] {
         assert!(prompt.contains(preserved), "{preserved}");
@@ -1418,6 +1419,7 @@ async fn finish(
         false,
     )
     .await
+    .map(|(card, _)| card)
 }
 
 async fn crash_revision(
@@ -2482,8 +2484,22 @@ async fn authored_approval_uses_signed_person_and_pins_exact_post_then_put_versi
         .delete_many(doc! {})
         .await
         .unwrap();
+    let mut meta = agent.skill_metadata.clone();
+    let preloaded = meta.get_mut(&id).unwrap();
+    preloaded.preload_paths = vec!["SKILL.md".into(), "references/checklist.md".into()];
+    preloaded.preload_bytes = 1234;
+    f.state
+        .db
+        .collection::<bson::Document>(crate::models::assistant_agent::COLLECTION_NAME)
+        .update_one(
+            doc! {"_id":&agent.id},
+            doc! {"$set":{"skill_metadata":bson::to_bson(&meta).unwrap()}},
+        )
+        .await
+        .unwrap();
     let mut revision = input(&f.chat.agent_id);
     revision["base_skill"] = json!({"skill_id":id,"version":"1.0"});
+    revision["files"] = json!([]);
     revision["skill_md"] = "# Improved weekly review".into();
     Mock::given(method("GET"))
         .and(path(format!("/api/v1/skills/{id}/versions")))
@@ -2529,7 +2545,20 @@ async fn authored_approval_uses_signed_person_and_pins_exact_post_then_put_versi
         )
         .await
         .unwrap();
-    finish(&f, next_card, true).await.unwrap();
+    let (used, drops) = crate::handlers::assistant_agent_learning::decide_authored_with_scope(
+        &f.state,
+        &crate::test_utils::test_auth_user(&f.owner),
+        next_card,
+        true,
+        false,
+    )
+    .await
+    .unwrap();
+    assert_eq!(used.status, "used");
+    assert_eq!(
+        drops,
+        Some(json!([{"skill_id":id,"paths":["references/checklist.md"],"reason":"missing_file"}]))
+    );
     assert_eq!(
         f.state
             .db
@@ -2549,6 +2578,9 @@ async fn authored_approval_uses_signed_person_and_pins_exact_post_then_put_versi
         .unwrap();
     assert_eq!(agent.skills.len(), 1);
     assert_eq!(agent.skills[0].version, "1.1");
+    assert_eq!(agent.skill_metadata[&id].preload_paths, ["SKILL.md"]);
+    assert_ne!(agent.skill_metadata[&id].preload_bytes, 1234);
+    assert!(agent.skill_metadata[&id].preload_bytes > 0);
     assert_eq!(
         agent.skills[0].sha256,
         next.publication.as_ref().unwrap().sha256

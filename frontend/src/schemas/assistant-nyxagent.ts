@@ -1,3 +1,4 @@
+import { skillUpdateSchema } from "./agent-skills";
 import { historyEnum, isolateHistoryItems } from "./assistant-history-compat";
 import { groupTaskProposalSchema } from "./group-task";
 import { discordIntakeSchema } from "./channel-bot-health";
@@ -402,7 +403,7 @@ export const nyxAgentAutomationUpdateReviewSchema = z.object({
 });
 export type NyxAgentAutomationUpdateReview = z.infer<typeof nyxAgentAutomationUpdateReviewSchema>;
 
-export const nyxAgentAcknowledgementSchema = z.object({
+export const nyxAgentAcknowledgementSchema = skillUpdateSchema.extend({
   review_path: z.string().optional(),
   connect_own: z.object({
     supported: z.boolean(), catalog_service_id: z.string().optional(), service_slug: z.string().optional(),

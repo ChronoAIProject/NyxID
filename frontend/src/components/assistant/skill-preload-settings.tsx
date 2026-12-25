@@ -71,7 +71,7 @@ export function SkillPreloadSettings({
         footer={
           <>
             <p>{translateUi("Include these skill files automatically in your chats, without a skill lookup by the bot. Guest chats do not receive preloaded skills. Files count toward the model’s context.")}</p>
-            <p id={`preload-help-${skillId}`}>{translateUi("One path per line. Include SKILL.md; add references as needed. Up to 8 files per skill and 64 KiB across this agent. Choosing a new skill version resets preloading for that skill.")}</p>
+            <p id={`preload-help-${skillId}`}>{translateUi("Enter one path per line, including SKILL.md. Choose up to 8 files per skill and 64 KiB across this agent. Updates keep available files within this limit.")}</p>
             {form.formState.errors.paths?.message ? (
               <p
                 id={`preload-error-${skillId}`}

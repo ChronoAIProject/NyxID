@@ -769,7 +769,7 @@ function AgentSkillsManager({
                 <SettingsGroup
                   title={translateApp("Activation & preload")}
                   inset={false}
-                  footer={translateApp("Enter one package path per line, including SKILL.md. Clear all paths to turn preload off. Changing the pinned version resets preload.")}
+                  footer={translateApp("Enter one package path per line, including SKILL.md. Clear all paths to turn preload off. Updates keep available files within the agent’s limit.")}
                 >
                   <SettingsRow
                     label={translateApp("Skill activation")}

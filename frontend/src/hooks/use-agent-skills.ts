@@ -1,9 +1,11 @@
 import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { showPreloadDrops } from "@/lib/assistant/skill-preload";
 import { assistantJson } from "@/lib/assistant/assistant-http";
 import { useAuthStore } from "@/stores/auth-store";
 import { getAuthRevision } from "@/lib/auth-revision";
 import {
   agentSkillsSchema,
+  skillUpdateSchema,
   skillSearchSchema,
   skillVersionsSchema,
   skillPreviewSchema,
@@ -47,13 +49,18 @@ export function useSetAgentSkills(id: string) {
   return useMutation({
     mutationFn: (selection: { expected_revision: number; skills: AgentSkill[] }) =>
       writeAgentSkills(id, selection),
-    onSuccess: () =>
-      Promise.all([
+    onSuccess: (result) => {
+      const update = skillUpdateSchema.safeParse(result);
+      if (update.success && update.data.preload_drops && useAuthStore.getState().user?.id === owner) {
+        showPreloadDrops(update.data);
+      }
+      return Promise.all([
         client.invalidateQueries({ queryKey: ["agent-skills", owner, id] }),
         client.invalidateQueries({
           queryKey: ["agent-skill-history", owner, id],
         }),
-      ]),
+      ]);
+    },
   });
 }
 
@@ -271,10 +278,12 @@ export function useImproveAgentSkill(agentId: string) {
           { method: "POST", body: {} },
         ),
       ),
-    onSuccess: () =>
-      client.invalidateQueries({
+    onSuccess: (result) => {
+      if (result.preload_drops && useAuthStore.getState().user?.id === owner) showPreloadDrops(result);
+      return client.invalidateQueries({
         queryKey: ["agent-learning-proposals", owner, agentId],
-      }),
+      });
+    },
   });
 }
 
