@@ -171,6 +171,7 @@ export function useWorkspaceStream({ user, revision, workspace }: Board, initial
     let retry: number | undefined;
     let refresh: number | undefined;
     let after = start;
+    let connected = false;
     let delay = 1000;
     // A work event can also signal a membership change. Coalesce those
     // directory checks separately, since each uses a service credential.
@@ -228,7 +229,12 @@ export function useWorkspaceStream({ user, revision, workspace }: Board, initial
                 window.clearTimeout(deadline);
                 setState("live");
                 delay = 1000;
-                if (!after) { refreshBoard(); refreshDirectory(true); }
+                if (connected || !after) refreshBoard();
+                connected = true;
+                if (!after) refreshDirectory(true);
+              } else if (frame.event === "capacity") {
+                // Local waits have no position in the workspace history.
+                refreshBoard();
               } else if (frame.event === "changed" || frame.event === "gap") {
                 after = frame.data === "none" ? undefined : position.parse(frame.data);
                 refreshDirectory(frame.event === "gap");

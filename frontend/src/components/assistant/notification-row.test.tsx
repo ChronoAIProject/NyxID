@@ -1,3 +1,4 @@
+import { appI18n } from "@/i18n";
 import { cleanup, render, screen, within } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import {
@@ -309,3 +310,18 @@ it.each([
     expect(container.querySelector("time")).toBeTruthy();
   },
 );
+
+it("translates a private workspace limit notice while preserving ordinary message previews", async () => {
+  const preview = "Your agents reached the hourly start limit in Workspaces. Queued work continues when room opens.";
+  await appI18n.changeLanguage("zh-CN");
+  try {
+    render(<ul>
+      <NotificationRow item={fixture("agent_update", { preview, reason: "workspace_limit" })} onOpen={vi.fn()} />
+      <NotificationRow item={fixture("agent_update", { preview })} onOpen={vi.fn()} />
+    </ul>);
+    expect(screen.getByText(/你的智能体已达到工作区每小时的工作启动上限/)).toBeVisible();
+    expect(screen.getByText(preview)).toBeVisible();
+  } finally {
+    await appI18n.changeLanguage("en");
+  }
+});

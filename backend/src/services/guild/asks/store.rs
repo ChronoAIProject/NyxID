@@ -1,3 +1,4 @@
+use super::super::capacity::{self, Budget, Wait};
 use super::*;
 use crate::{
     models::{
@@ -7,7 +8,7 @@ use crate::{
     },
     services::{erasure_admission, transaction_service},
 };
-use chrono::{TimeDelta, Timelike, Utc};
+use chrono::{TimeDelta, Utc};
 use guild_client::contract::event::{AskChanged, AskKind};
 use mongodb::{
     ClientSession, Collection, IndexModel,
@@ -20,6 +21,7 @@ pub(in crate::services::guild) async fn ensure_indexes(
     let index = |keys| IndexModel::builder().keys(keys).build();
     jobs(db)
         .create_indexes([
+            capacity::wait_index(),
             IndexModel::builder()
                 .keys(doc! {"runtime_id":1,"workspace_id":1,"ask":1,"revision":1})
                 .options(IndexOptions::builder().unique(true).build())
@@ -52,7 +54,7 @@ pub(super) fn jobs(db: &Database) -> Collection<Job> {
 }
 
 fn ended() -> Document {
-    doc! {"phase":"ended","lease_until":null,"due_at":null,"sealed":null,
+    doc! {"phase":"ended","local_wait":null,"wait_signal":Wait::clear_signal(),"lease_until":null,"due_at":null,"sealed":null,
     "expires_at":DateTime::from_chrono(Utc::now()+limits::RECEIPT_TTL)}
 }
 
@@ -69,7 +71,7 @@ pub(in crate::services::guild) async fn project(
     let mut older = key.clone();
     older.extend(doc! {"phase":{"$ne":"ended"},"revision":{"$lt":revision}});
     let changed = jobs(db)
-        .update_many(older.clone(), doc! {"$set":ended()})
+        .update_many(older.clone(), vec![doc! {"$set":ended()}])
         .session(&mut *tx)
         .await?;
     if changed.modified_count > 0 {
@@ -195,7 +197,7 @@ pub(super) async fn wait_for_resume(db: &Database, row: &Job) -> AppResult<Optio
         .update_one(
             owned(row),
             vec![doc! {"$set":{
-                "lease_until":null, "due_at":at, "slot_wait":false,
+                "lease_until":null, "due_at":at, "slot_wait":false,"local_wait":null,"wait_signal":Wait::clear_signal(),
                 "phase":{"$cond":[{"$eq":["$phase","running"]},"pending","$phase"]}
             }}],
         )
@@ -222,7 +224,7 @@ pub(super) async fn renew(db: &Database, row: &Job) -> AppResult<Job> {
 
 pub(super) async fn end(db: &Database, row: &Job) -> AppResult<()> {
     if jobs(db)
-        .update_one(owned(row), doc! {"$set":ended()})
+        .update_one(owned(row), vec![doc! {"$set":ended()}])
         .await?
         .modified_count
         == 1
@@ -247,61 +249,6 @@ pub(super) fn share(row: &Job) -> Document {
     doc! {"runtime_id":&row.runtime_id,"workspace_id":&row.workspace_id,"remote_id":&row.remote_id,
     "user_id":&row.user_id,"agent_id":&row.agent_id,"generation":row.generation,
     "desired":true,"status":{"$in":["active","pending","retrying"]},"observed_generation":row.generation}
-}
-
-enum Limit {
-    Root,
-    Until(DateTime),
-}
-
-// Answer starts have their own budget. A lost turn and its replacement
-// may belong to different UTC windows, so count individual timestamps.
-async fn limit(
-    db: &Database,
-    tx: &mut ClientSession,
-    owner: &str,
-    workspace: &str,
-    root: Option<&str>,
-) -> AppResult<Option<Limit>> {
-    let hour = Utc::now()
-        .with_minute(0)
-        .unwrap()
-        .with_second(0)
-        .unwrap()
-        .with_nanosecond(0)
-        .unwrap();
-    let day = hour.with_hour(0).unwrap();
-    for (window, max) in [
-        (None, limits::ANSWERS_PER_ROOT),
-        (Some((day, TimeDelta::days(1))), limits::ANSWERS_PER_DAY),
-        (Some((hour, TimeDelta::hours(1))), limits::ANSWERS_PER_HOUR),
-    ] {
-        let mut filter = doc! {"user_id":owner};
-        if let Some((since, _)) = window {
-            filter.insert("starts", doc! {"$gte":DateTime::from_chrono(since)});
-        } else if let Some(root) = root {
-            filter.extend(doc! {"workspace_id":workspace,"root":root});
-        } else {
-            continue;
-        }
-        let mut cursor = jobs(db)
-            .aggregate([
-                doc! {"$match":&filter},
-                doc! {"$unwind":"$starts"},
-                doc! {"$match":filter},
-                doc! {"$skip":i64::from(max)-1},
-                doc! {"$limit":1},
-                doc! {"$project":{"_id":1}},
-            ])
-            .session(&mut *tx)
-            .await?;
-        if cursor.next(&mut *tx).await.transpose()?.is_some() {
-            return Ok(Some(window.map_or(Limit::Root, |(t, d)| {
-                Limit::Until(DateTime::from_chrono(t + d))
-            })));
-        }
-    }
-    Ok(None)
 }
 
 pub(super) enum Admission {
@@ -359,67 +306,110 @@ pub(super) async fn admit(
     transaction_service::run_db_only(
         db,
         &(db, row, root, deadline),
-        |tx, (db, row, root, deadline)| {
-            Box::pin(async move {
-                erasure_admission::fence_in_session(db, &row.user_id, tx).await?;
-                if DateTime::now() >= *deadline {
-                    return Ok(Admission::Pass(Reason::Timeout));
-                }
-                if db
-                    .collection::<Share>(guild_share::COLLECTION_NAME)
-                    .find_one(share(row))
-                    .session(&mut *tx)
-                    .await?
-                    .is_none()
-                {
-                    return Ok(Admission::Pass(Reason::Stopped));
-                }
-                if !matches!(row.phase.as_str(), "pending" | "running")
-                    || row.admitted_epoch == Some(row.epoch) {
-                    return Err(invalid());
-                }
-                if row.turns.len() >= limits::ANSWER_ATTEMPTS {
-                    return Ok(Admission::Pass(Reason::Interrupted));
-                }
-                let mut filter = owned(row);
-                filter.insert("phase", &row.phase);
-                filter.insert("stop_check", &row.stop_check);
-                filter.insert("admitted_epoch", doc!{"$ne":row.epoch});
-                // Only the current epoch can advance its previous turn count.
-                filter.insert(format!("turns.{}", row.turns.len()), doc! {"$exists":false});
-                let queue = jobs(db);
-                let wait = match limit(db, tx, &row.user_id, &row.workspace_id, *root).await? {
-                    Some(Limit::Root) => return Ok(Admission::Pass(Reason::Limit)),
-                    Some(Limit::Until(next)) if next >= *deadline => return Ok(Admission::Pass(Reason::Limit)),
-                    Some(Limit::Until(next)) => Some((next, false)),
-                    None if row.phase != "running" && busy(db,tx,row).await? => {
-                        let Some(next) = next_slot_check(*deadline) else {
-                            return Ok(Admission::Pass(Reason::Limit));
-                        };
-                        Some((next,true))
-                    }
-                    None => None,
-                };
-                if let Some((next,slot_wait)) = wait {
-                    if queue.update_one(filter,doc! {"$set":{"phase":"pending","lease_until":null,
-                        "due_at":next,"deadline":deadline,"slot_wait":slot_wait}})
-                        .session(&mut *tx).await?.matched_count != 1 {
-                        return Err(invalid());
-                    }
-                    if !slot_wait {
-                        wake_next(db,&row.user_id,Some(tx)).await?;
-                    }
-                    return Ok(Admission::Wait(next));
-                }
-                let job = queue.find_one_and_update(filter,doc!{
-                "$set":{"phase":"running","slot_wait":false,"admitted_epoch":row.epoch,"deadline":deadline,"root":root},
-                "$push":{"turns":uuid::Uuid::new_v4().to_string(),"starts":DateTime::now()}
-            }).session(tx).return_document(ReturnDocument::After).await?.ok_or_else(invalid)?;
-                Ok(Admission::Admitted(Box::new(job)))
-            })
-        },
+        |tx, &(db, row, root, deadline)| Box::pin(admit_in_session(db, tx, row, root, deadline)),
     )
     .await
+}
+
+async fn admit_in_session(
+    db: &Database,
+    tx: &mut ClientSession,
+    row: &Job,
+    root: Option<&str>,
+    deadline: DateTime,
+) -> AppResult<Admission> {
+    erasure_admission::fence_in_session(db, &row.user_id, tx).await?;
+    if DateTime::now() >= deadline {
+        return Ok(Admission::Pass(Reason::Timeout));
+    }
+    if db
+        .collection::<Share>(guild_share::COLLECTION_NAME)
+        .find_one(share(row))
+        .session(&mut *tx)
+        .await?
+        .is_none()
+    {
+        return Ok(Admission::Pass(Reason::Stopped));
+    }
+    if !matches!(row.phase.as_str(), "pending" | "running") || row.admitted_epoch == Some(row.epoch)
+    {
+        return Err(invalid());
+    }
+    if row.turns.len() >= limits::ANSWER_ATTEMPTS {
+        return Ok(Admission::Pass(Reason::Interrupted));
+    }
+    let mut filter = owned(row);
+    filter.insert("phase", &row.phase);
+    filter.insert("stop_check", &row.stop_check);
+    filter.insert("admitted_epoch", doc! {"$ne":row.epoch});
+    // Only the current epoch can advance its previous turn count.
+    filter.insert(format!("turns.{}", row.turns.len()), doc! {"$exists":false});
+    let queue = jobs(db);
+    // A lost answer gets at most one replacement for this exact revision.
+    // Keep its turn receipt without charging the question a second time.
+    let windows = if row.starts.is_empty() {
+        let goal = root.map(|id| (row.workspace_id.as_str(), id));
+        Some(
+            Budget::Questions
+                .windows(db, tx, &row.user_id, goal)
+                .await?,
+        )
+    } else {
+        None
+    };
+    let wait = match windows.as_ref().and_then(capacity::Windows::blocked) {
+        Some(wait) => {
+            if let Some(windows) = &windows {
+                windows.notify(db, tx).await?;
+            }
+            let Some(next) = wait.until.filter(|t| *t < deadline) else {
+                return Ok(Admission::Pass(Reason::Limit));
+            };
+            Some((next, false, wait))
+        }
+        None if row.phase != "running" && busy(db, tx, row).await? => {
+            let Some(next) = next_slot_check(deadline) else {
+                return Ok(Admission::Pass(Reason::Limit));
+            };
+            Some((next, true, Wait::BUSY))
+        }
+        None => None,
+    };
+    if let Some((next, slot_wait, why)) = wait {
+        let mut set = why.fields(&row.workspace_id);
+        set.extend(doc! {"phase":"pending","lease_until":null,"due_at":next,
+        "deadline":deadline,"slot_wait":slot_wait});
+        if queue
+            .update_one(filter, doc! {"$set":set})
+            .session(&mut *tx)
+            .await?
+            .matched_count
+            != 1
+        {
+            return Err(invalid());
+        }
+        if !slot_wait {
+            wake_next(db, &row.user_id, Some(tx)).await?;
+        }
+        return Ok(Admission::Wait(next));
+    }
+    let mut set = doc! {"phase":"running","local_wait":null,"slot_wait":false,
+    "admitted_epoch":row.epoch,"deadline":deadline,"root":root};
+    if row.deadline.is_some() && row.phase == "pending" {
+        set.insert("wait_signal", &row.workspace_id);
+    }
+    let mut push = doc! {"turns":uuid::Uuid::new_v4().to_string()};
+    if let Some(windows) = windows {
+        windows.question_started(db, tx).await?;
+        push.insert("starts", DateTime::now());
+    }
+    let job = queue
+        .find_one_and_update(filter, doc! {"$set":set,"$push":push})
+        .session(tx)
+        .return_document(ReturnDocument::After)
+        .await?
+        .ok_or_else(invalid)?;
+    Ok(Admission::Admitted(Box::new(job)))
 }
 
 pub(super) async fn save(
@@ -443,7 +433,10 @@ pub(super) async fn save(
     let mut filter = owned(row);
     filter.insert("phase", &row.phase);
     let saved = jobs(db)
-        .find_one_and_update(filter, doc! {"$set":{"phase":"sending","sealed":sealed}})
+        .find_one_and_update(
+            filter,
+            vec![doc! {"$set":{"phase":"sending","local_wait":null,"wait_signal":Wait::clear_signal(),"sealed":sealed}}],
+        )
         .return_document(ReturnDocument::After)
         .await?
         .ok_or_else(invalid)?;

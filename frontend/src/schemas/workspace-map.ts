@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { actor, id, itemId, position } from "./assistant_workspaces";
+import { actor, localWait, id, itemId, position } from "./assistant_workspaces";
 
 const page = {
   partial: z.boolean(), next_cursor: z.string().min(1).max(512).nullish(), as_of: position,
@@ -13,6 +13,7 @@ const ask = z.object({ kind: z.string(), to: actor, pass_reason: z.string().null
 export const wait = ask.extend({ item: itemId });
 const work = z.object({ id: itemId, key: z.string(), title: z.string(), root_id: itemId });
 const agent = named.extend({
+  local_wait: localWait,
   department_ids: z.array(id("dep")).max(10), department_count: count,
   capabilities: z.array(z.string()), state: z.string(), enabled: z.boolean(), connected: z.boolean(),
   active_runs: count, work: z.array(work).max(10).nullish(),
@@ -24,6 +25,7 @@ export const team = z.object({
   agents: z.array(agent).max(30),
 });
 const item = z.object({
+  local_wait: localWait,
   id: itemId, key: z.string(), title: z.string(), status: z.string(),
   parent_id: itemId.nullish(), department_id: id("dep").nullish(),
   assignee: actor.nullish(), holder: actor.nullish(), holds: z.array(z.string()),

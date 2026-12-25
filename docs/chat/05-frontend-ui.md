@@ -836,6 +836,12 @@ health. The optional `item` opens the goal, result, runs, messages, comments,
 child work (plan parts) and questions. Links work at phone widths. This page
 is separate from Sandbox storage.
 
+Show [current waits](14-guild.md#waiting-for-an-agent) beside work, open
+questions, agents, both Map views and activity. Keep an owner's count and
+local estimated restart time private. Shared views explain whether the
+agent is busy or has reached its owner's limit. A capacity hint refreshes
+the board without advancing the event cursor.
+
 List, item details, activity and both Map views show a calm status line
 for an [administrator stop](14-guild.md#administrator-stops), with the
 reason as text and reassurance that nothing is lost. Keep history, chat,

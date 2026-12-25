@@ -1,8 +1,9 @@
 import { z } from "zod";
-import { actor, counter, id, itemId, page, position } from "./assistant_workspaces";
+import { actor, localWait, counter, id, itemId, page, position } from "./assistant_workspaces";
 
 const time = z.iso.datetime({ offset: true });
 const event = z.object({
+  local_wait: localWait,
   position, time, kind: z.string(), actor: actor.nullish(), target: actor.nullish(),
   item: z.object({ id: itemId, key: z.string(), title: z.string(), root_id: itemId }).nullish(),
 });

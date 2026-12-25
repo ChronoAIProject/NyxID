@@ -11,6 +11,7 @@ import { getFormattingLocale } from "@/lib/formatting-locale";
 import type { Actor } from "@/schemas/assistant_workspaces";
 import { history, type Entry } from "@/schemas/workspace-activity";
 import { type Context, Feedback, More } from "./common";
+import { Capacity } from "../workspace-capacity";
 import { Costs } from "./costs";
 
 function categories() {
@@ -70,6 +71,12 @@ export default function WorkspaceActivity(ctx: Context) {
   const [filters, set] = useState<{ agent?: string; root?: string; kind?: string }>({});
   const query = useWorkspaceSnapshot({ ...board, view: "activity", filters }, history);
   const rows = query.isSuccess ? query.data.pages.flatMap(page => page.items) : [];
+  const latest = new Set<string>();
+  const visible = new Set(rows.map(e => e.item?.id));
+  const waiting = work.rows.filter(w => !ctx.workspace.stopped && ctx.workspace.state === "active" && w.local_wait && !visible.has(w.id)
+    && (!filters.agent || filters.agent === w.assignee?.id)
+    && (!filters.root || filters.root === (w.root_id ?? w.id))
+    && (!filters.kind || filters.kind === "waiting"));
   const people = new Map(members.rows.map(m => [m.id, m.display_name]));
   const workers = new Map(agents.rows.map(a => [a.id, a.name]));
   const groups = new Map(departments.rows.map(d => [d.id, d.name]));
@@ -102,18 +109,28 @@ export default function WorkspaceActivity(ctx: Context) {
         <Feedback query={list} problem={problem} /><More query={list} label={label} />
       </div> : null)}
       <Feedback query={query} problem={problem} />
-      {query.isSuccess && !rows.length && <p role="status" className="type-secondary text-muted-foreground">
+      {query.isSuccess && waiting.length > 0 && <section className="space-y-2">
+        <h3 className="type-secondary-emphasis text-text-secondary">{t("Waiting")}</h3>
+        {waiting.map(w => <Link key={w.id} className="block type-body hover:bg-overlay focus-visible:outline-2 focus-visible:outline-violet-deep"
+          to="/assistant/workspaces" search={{ workspace: board.workspace, item: w.id }}>
+          {w.key} · {w.title}<Capacity wait={w.local_wait} />
+        </Link>)}
+      </section>}
+      {query.isSuccess && !rows.length && !waiting.length && <p role="status" className="type-secondary text-muted-foreground">
         {query.hasNextPage ? t("No matches on these pages. Try older events.") : t("No matching events.")}
       </p>}
       <ol className="divide-y divide-hairline">
         {rows.map(e => {
           const actor = name(e.actor);
+          const current = e.item && !latest.has(e.item.id);
+          if (e.item) latest.add(e.item.id);
           const body = <>
             <time dateTime={e.time} className="type-secondary tabular-nums text-muted-foreground sm:w-36 sm:shrink-0"
               title={new Date(e.time).toLocaleString(getFormattingLocale())}>{time.format(new Date(e.time))}</time>
             <span className="flex min-w-0 flex-1 items-start gap-3">
               <span className="pt-0.5"><Icon kind={e.kind} /></span>
-              <span>{actor && <><strong className="font-semibold">{actor}</strong> · </>}{description(e, name(e.target, true))}</span>
+              <span>{actor && <><strong className="font-semibold">{actor}</strong> · </>}{description(e, name(e.target, true))}
+                {current && <Capacity wait={e.local_wait} />}</span>
             </span>
             {e.item && <span className="flex min-w-0 items-center justify-between gap-2 pl-7 type-secondary text-muted-foreground sm:max-w-[35%] sm:pl-0 sm:text-right">
               <span>{e.item.key} · {e.item.title}</span><ChevronRight aria-hidden className="size-4 shrink-0" />

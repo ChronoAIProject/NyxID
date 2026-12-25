@@ -67,7 +67,7 @@ export function teamModel(pages: Team[], work: Item[], waits: Wait[], me: string
   const paused = new Map<string, Item>();
   for (const item of work) {
     if (item.assignee?.type !== "agent" || !item.assignee.id ||
-        !["waiting", "in_review"].includes(item.status)) continue;
+        (!item.local_wait && !["waiting", "in_review"].includes(item.status))) continue;
     if (!paused.has(item.assignee.id) || asks.has(item.id)) paused.set(item.assignee.id, item);
   }
   let incomplete = pages.some(p => p.partial || p.coordinator !== coordinator) ||
@@ -101,11 +101,12 @@ export function teamModel(pages: Team[], work: Item[], waits: Wait[], me: string
       text: pending ?? label(item?.waiting_for?.type ?? item?.status ?? "waiting"), tone: "waiting",
     };
     else if (agent.active_runs) activity = { text: t("In progress"), tone: "working" };
+    else if (agent.local_wait) activity = undefined;
     else if (reviewing) activity = { text: t("Review requested"), tone: "waiting" };
     else activity = { text: t("Idle"), tone: "idle" };
     if (task) tasks.set(agent.id, task.id);
     const more = agent.active_runs > 1 ? " +" + (agent.active_runs - 1) : "";
-    rows.push({ id: agent.id, name: agent.name, kind: agent.chat?.kind, role, task: task && task.title + more, activity });
+    rows.push({ id: agent.id, name: agent.name, kind: agent.chat?.kind, role, task: task && task.title + more, activity, wait: agent.local_wait });
   }
   return { agents, tasks, incomplete, data: { coordinator, departments: [...departments.values()], agents: rows } };
 }

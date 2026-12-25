@@ -69,6 +69,7 @@ struct Position {
 pub(crate) enum Notice {
     Live,
     Changed(Sequence),
+    Capacity,
     Gap(Option<Sequence>),
     Refused,
     Retry,
@@ -147,6 +148,7 @@ async fn start(
 ) -> Result<mpsc::Receiver<Notice>, Error> {
     person.admit(&state).await?;
     let slot = Slot::claim(person.user)?;
+    let mut capacity = state.guild.as_ref().map(|c| c.capacity.subscribe());
     let first = tokio::select! {
         biased;
         () = state.shutdown.intake_stopped() => return Err(Error::Unavailable),
@@ -174,6 +176,19 @@ async fn start(
                             () = sleep_until(verify) => {
                                 person.check(&state).await?;
                                 verify = Instant::now() + check;
+                            }
+                            hint = async {
+                                match &mut capacity {
+                                    Some(rx)=>rx.recv().await,
+                                    None=>std::future::pending().await,
+                                }
+                            } => {
+                                use tokio::sync::broadcast::error::RecvError;
+                                match hint {
+                                    Ok(ws) if ws!=query.workspace.as_str()=>{},
+                                    Err(RecvError::Closed)=>capacity=None,
+                                    _=>sender.try_send(Notice::Capacity).map_err(|_|Error::Unavailable)?,
+                                }
                             }
                             chunk = response.chunk() => {
                                 let Ok(Some(bytes)) = chunk else { break };

@@ -1,4 +1,5 @@
 import { useEffect, useId, useMemo, useRef, useState } from "react";
+import { workspaceLimitNotice } from "@/lib/assistant/nyxbot-labels";
 import { useNavigate } from "@tanstack/react-router";
 import { translateUi, useUiTranslation } from "@/i18n/use-ui-translation";
 import { CalendarClock, Loader2, UserRound, Bell } from "lucide-react";
@@ -191,7 +192,7 @@ export function NotificationRow({
           </span>
           {item.preview ? (
             <span className="mt-0.5 line-clamp-2 break-words type-secondary text-text-tertiary">
-              {item.preview}
+              {item.reason === "workspace_limit" ? workspaceLimitNotice(item.preview) ?? item.preview : item.preview}
             </span>
           ) : null}
           <span className="mt-0.5 flex min-w-0 flex-wrap items-center gap-x-1 gap-y-0.5 type-secondary text-text-tertiary">

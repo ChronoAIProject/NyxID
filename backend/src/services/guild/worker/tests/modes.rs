@@ -319,6 +319,13 @@ async fn roundtrip(allow: bool, early: bool, expire: bool) {
         .unwrap();
     let admitted_after = Utc::now() - chrono::TimeDelta::seconds(1);
     let (next, continued) = start(&state, &driver, &next, &lease).await;
+    assert_eq!(
+        jobs(db)
+            .count_documents(doc! {"admitted_at":{"$type":"date"},"continuation":{"$ne":true}})
+            .await
+            .unwrap(),
+        1
+    );
     {
         // The decision stands in NyxID's note, in the words of an ordinary
         // chat, and is never part of the workspace text.

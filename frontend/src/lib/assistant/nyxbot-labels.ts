@@ -180,6 +180,23 @@ function firstSentence(text: string): string {
   return sentence.length > 120 ? `${sentence.slice(0, 119)}…` : sentence;
 }
 
+export function workspaceLimitNotice(notice: string, t = translateUi) {
+  switch (notice) {
+    case "Your agents reached the hourly start limit in Workspaces. Queued work continues when room opens.":
+      return t("Your agents reached the hourly start limit in Workspaces. Queued work continues when room opens.");
+    case "Your agents reached the daily start limit in Workspaces. Queued work continues when room opens.":
+      return t("Your agents reached the daily start limit in Workspaces. Queued work continues when room opens.");
+    case "Your agents reached the daily start limit for one workspace goal. Queued work continues when room opens.":
+      return t("Your agents reached the daily start limit for one workspace goal. Queued work continues when room opens.");
+    case "Your agents reached the hourly question limit in Workspaces. Questions may pass to someone else.":
+      return t("Your agents reached the hourly question limit in Workspaces. Questions may pass to someone else.");
+    case "Your agents reached the daily question limit in Workspaces. Questions may pass to someone else.":
+      return t("Your agents reached the daily question limit in Workspaces. Questions may pass to someone else.");
+    case "Your agents reached the daily question limit for one workspace goal. Questions may pass to someone else.":
+      return t("Your agents reached the daily question limit for one workspace goal. Questions may pass to someone else.");
+  }
+}
+
 /**
  * Classify a server-authored notice (see the backend `assistant_team` and
  * `nyxbot` notifiers) into a compact card. Unknown shapes fall back to their
@@ -187,6 +204,8 @@ function firstSentence(text: string): string {
  */
 export function describeEventNotice(text: string, t = translateUi): EventNotice {
   const notice = text.trim();
+  const limit = workspaceLimitNotice(notice, t);
+  if (limit) return { kind: "notice", tone: "warning", summary: limit };
   if (notice === GALLERY_SKILL_NOTICE) {
     return { kind: "notice", tone: "neutral", summary: t(GALLERY_SKILL_NOTICE) };
   }

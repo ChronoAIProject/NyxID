@@ -192,7 +192,7 @@ pub(super) async fn reserve_for(
         link.originator = Some(originator);
         let target = Box::pin(access.target(&link)).await?.agent;
         let local = target.runtime_id.as_str() == link.runtime_id && target.owner == access.giver;
-        if local && depth + 1 >= limits::ACTIVE_PER_OWNER {
+        if local && depth + 1 >= super::super::capacity::slots(db, &link.user_id, None).await? {
             return Err(invalid());
         }
         let origin = links(db)

@@ -1,3 +1,4 @@
+import { Capacity, CapacityVisible } from "@/components/assistant/workspace-capacity";
 import { WorkspaceStop } from "@/components/assistant/workspace-stop";
 import { passReason } from "@/components/assistant/workspace-map/model";
 import { PendingSetups } from "@/components/assistant/workspace-setup/progress";
@@ -64,6 +65,7 @@ function PublicDetails({ agent }: { agent: Agent }) {
   return <div className="type-secondary text-text-secondary [overflow-wrap:anywhere]">
     {agent.description && <p className="whitespace-pre-wrap">{agent.description}</p>}
     <ModelLabel model={agent.model} />
+    <Capacity wait={agent.local_wait} />
     {!!agent.skills?.length && <p>{translateUi("Skills")} · <bdi>{agent.skills.map(s => s.name).join(" · ")}</bdi></p>}
   </div>;
 }
@@ -321,6 +323,7 @@ function Workspace({ board, item }: { board: Board; item?: string }) {
       <p className="mt-2">{translateUi("On the device running your agent, sign in with the personal agent key you chose. Select this workspace and start listening for assignments. Keep the key on the device.")}</p>
     </details>}
     <Feedback query={directory} />
+    <CapacityVisible value={!info.data.stopped && info.data.state === "active"}>
     {map ? <Suspense fallback={<p role="status">{translateUi("Loading…")}</p>}>
       <WorkspaceMap board={board} mode={map} tree={!!tree} selected={map === "work" ? item : undefined}
         work={work} workspace={info.data} role={role} label={label} problem={problem}
@@ -329,6 +332,7 @@ function Workspace({ board, item }: { board: Board; item?: string }) {
         back={<Back>{translateUi("Workspaces")}</Back>} />
     </Suspense> : <BoardView board={board} item={item} work={work} initial={work.data?.pages[0]?.as_of}
       workspace={info.data} role={role} activity={!!activity} organization={directory.data?.organizations[info.data.owner.id ?? ""]} places={directory.data?.workspaces ?? []} />}
+    </CapacityVisible>
   </>;
 }
 
@@ -495,6 +499,7 @@ function ItemLink({ board, item, picker }: { board: Board; item: Item; picker: P
     <div className="min-w-0 flex-1">
       <div className="flex flex-wrap items-baseline gap-x-2"><span className={secondary}>{item.key}</span><span className="type-secondary-emphasis">{item.title}</span></div>
       <p className={`mt-1 ${secondary}`}>{[picker.who(item.assignee), waitFor(item, picker)].filter(Boolean).join(" · ")}</p>
+      <Capacity wait={item.local_wait} />
     </div><ChevronRight className="size-4 shrink-0 text-text-tertiary" />
   </Link>;
 }
@@ -570,6 +575,7 @@ function Detail({ board, id, picker, writable }: { board: Board; id: string; pic
         <Network className="size-4" />{translateUi("Show on map")}
       </Link>
       {waitFor(item, picker) && <p className="mt-2 type-secondary text-primary-text">{waitFor(item, picker)}</p>}
+      <Capacity wait={item.local_wait} />
       {canPlan && <div className="mt-3 flex flex-wrap gap-2">
         {canStart && <Change board={board} kind="start" target={id} restart={item.status === "failed"} picker={assign} current={item.assignee} />}
         {["queued", "backlog", "working"].includes(item.status) &&
@@ -635,6 +641,7 @@ function Ask({ board, question: q, picker, answerable }: { board: Board; questio
   const options = q.body.options?.filter((v): v is Decision => ["accept","cancel","continue","reassign"].includes(v));
   return <article className="space-y-2 rounded-lg border border-hairline p-4">
     <p className={secondary}>{who(q.from)} → {who(q.to)} · {label(q.state)}</p>
+    <Capacity wait={q.local_wait} />
     {reason && <p className="type-secondary-emphasis">{[
       q.state === "open" && (q.to.type === "member" && q.to.id === picker.member
         ? translateUi("Waiting for you")

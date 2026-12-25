@@ -753,6 +753,7 @@ async fn apply(tx: &mut ClientSession, change: &Change<'_>) -> AppResult<()> {
         .await?;
         (row.workspace_id, Tools::Off, row.generation + 1)
     };
+    let slots = super::capacity::slots(db, owner, Some(&mut *tx)).await?;
     let intent = audit_service::required::intent(
         Some(&change.actor),
         "assistant.guild.consent",
@@ -769,7 +770,7 @@ async fn apply(tx: &mut ClientSession, change: &Change<'_>) -> AppResult<()> {
             "max_depth":limits::MAX_DEPTH, "max_children":limits::CHILDREN_PER_PARENT,
             "max_descendants":limits::DESCENDANTS_PER_ROOT, "starts_per_root":limits::STARTS_PER_ROOT,
             "starts_per_hour":limits::STARTS_PER_HOUR, "starts_per_day":limits::STARTS_PER_DAY,
-            "active_per_owner":limits::ACTIVE_PER_OWNER, "active_per_agent":limits::ACTIVE_PER_AGENT,
+            "active_per_owner":slots, "active_per_agent":limits::ACTIVE_PER_AGENT,
             "run_minutes":limits::RUN_MINUTES,
         })),
     )?;

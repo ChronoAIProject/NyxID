@@ -489,6 +489,12 @@ async fn live_blockers_have_actors_scoped_pages_and_no_private_fields() {
         w["status"]=json!("waiting"); w["creator_ref"]=json!("hidden");
         w["waiting_for"]=json!({"type":"authorization","reason":"Confirm access","url":"https://private.invalid/"});
         w["blocked_by"]=json!([format!("wrk_{:026}",3)]);
+        let until=DateTime::from_chrono(Utc::now()+chrono::TimeDelta::minutes(42));
+        c.state.db.collection::<Document>(crate::models::guild_answer::COLLECTION_NAME).insert_one(doc!{
+            "user_id":&c.chat.user_id,"runtime_id":&c.state.guild.as_ref().unwrap().runtime_id,
+            "workspace_id":id("wsp"),"item":id("wrk"),"phase":"pending","ask":id("ask"),"revision":1,
+            "local_wait":{"reason":"hour","until":until}
+        }).await.unwrap();
         c.set("work-items/waiting",json!({"items":[w]}));
         c.set("work-items/T-1",w.clone());
         let mut q=work();q["status"]=json!("queued");q["id"]=json!(format!("wrk_{:026}",2));
@@ -498,6 +504,7 @@ async fn live_blockers_have_actors_scoped_pages_and_no_private_fields() {
         let first=c.ok("guild_list_open_work",&read).await;
         let item=&first["items"][0];
         assert_eq!(item["waiting_for"]["reason"],"Confirm access");
+        assert_eq!(item["local_wait"],json!({"work":"question","reason":"hour","limit":240,"resumes_at":until.to_chrono()}));
         assert_eq!(item["assigned_to"]["name"],"Ada");
         assert_eq!(item["asks"][0]["waiting_for"],"you");
         assert_eq!(item["asks"][0]["question"],"Which option?");
@@ -512,6 +519,7 @@ async fn live_blockers_have_actors_scoped_pages_and_no_private_fields() {
         assert!(c.call("guild_list_agents",&read).await.1);
         let detail=c.ok("guild_get_work",&json!({"workspace":args["workspace"],"item":"T-1"})).await;
         assert_eq!(detail["items"][0]["goal"],w["goal"]);
+        assert_eq!(detail["items"][0]["local_wait"],item["local_wait"]);
         *c.remote.coordinator.lock().unwrap()=Some(id("agt"));
         c.team();
         assert!(c.call("guild_list_open_work",&read).await.1);

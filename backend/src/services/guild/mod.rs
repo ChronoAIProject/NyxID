@@ -1,5 +1,6 @@
 mod asks;
 pub(crate) mod assignment;
+pub(crate) mod capacity;
 mod card;
 mod config;
 mod directory;

@@ -24,7 +24,7 @@ use crate::{
     },
     services::{assistant_nyxagent as engine, transaction_service},
 };
-use chrono::{Timelike, Utc};
+use chrono::Utc;
 use futures::{StreamExt, stream::FuturesUnordered};
 use guild_client::{
     Client, Held,
@@ -90,7 +90,11 @@ type Wake = broadcast::Sender<()>;
 
 /// Only watch metadata. Subscriptions are hints; no cursor or in-memory
 /// message is needed to reconstruct the work after a process exits.
-pub(super) async fn listen(db: &Database, wake: &Wake) -> AppResult<()> {
+pub(super) async fn listen(
+    db: &Database,
+    wake: &Wake,
+    capacity: &broadcast::Sender<String>,
+) -> AppResult<()> {
     let mut stream=db.watch().pipeline([
         doc!{"$match":{"$or":[
             {"ns.coll":guild_event::COLLECTION_NAME,"operationType":"insert","fullDocument.event_type":"workspace.updated"},
@@ -98,6 +102,8 @@ pub(super) async fn listen(db: &Database, wake: &Wake) -> AppResult<()> {
             {"ns.coll":crate::models::guild_answer::COLLECTION_NAME,"operationType":"insert"},
             {"ns.coll":crate::models::guild_answer::COLLECTION_NAME,"updateDescription.updatedFields.phase":{"$in":["sending","ended"]}},
             {"ns.coll":crate::models::guild_answer::COLLECTION_NAME,"updateDescription.updatedFields.slot_wait":false},
+            {"ns.coll":{"$in":[COLLECTION_NAME,crate::models::guild_answer::COLLECTION_NAME]},
+                "updateDescription.updatedFields.wait_signal":{"$type":"string"}},
             {"ns.coll":COLLECTION_NAME,"operationType":"insert"},
             {"ns.coll":crate::models::guild_link::COLLECTION_NAME,"operationType":"insert"},
             {"ns.coll":crate::models::guild_link::COLLECTION_NAME,"updateDescription.updatedFields.terminal":true},
@@ -111,10 +117,26 @@ pub(super) async fn listen(db: &Database, wake: &Wake) -> AppResult<()> {
             {"ns.coll":guild_share::COLLECTION_NAME,"updateDescription.updatedFields.status":{"$exists":true}},
             {"ns.coll":COLLECTION_NAME,"updateDescription.updatedFields.response_started":{"$type":"date"}}
         ]}},
-        doc!{"$project":{"ns":1,"operationType":1,"documentKey":1}}
+        doc!{"$project":{"ns":1,"operationType":1,"documentKey":{
+            "_id":"$documentKey._id",
+            "signal":"$updateDescription.updatedFields.wait_signal",
+            "phase":"$updateDescription.updatedFields.phase",
+            "slot":"$updateDescription.updatedFields.slot_wait"
+        }}}
     ]).await?;
     while let Some(event) = stream.next().await {
-        event?;
+        if let Some(change) = event?.document_key
+            && let Ok(signal) = change.get_str("signal")
+        {
+            let workspace = signal.split('/').next().unwrap_or_default();
+            let _ = capacity.send(workspace.to_owned());
+            // A capacity hint alone does not make any worker due.
+            if !matches!(change.get_bool("slot"), Ok(false))
+                && !matches!(change.get_str("phase"), Ok("sending" | "ended"))
+            {
+                continue;
+            }
+        }
         let _ = wake.send(());
     }
     Ok(())
@@ -127,6 +149,7 @@ pub(super) fn spawn(state: AppState, engine: Arc<dyn Engine>) {
     let wake = config.wake.clone();
     super::asks::spawn(state.clone(), runtime.clone(), wake.subscribe());
     let listener = wake.clone();
+    let capacity = config.capacity.clone();
     // Keep the cross-replica change stream alive until the last admitted
     // worker exits, including while the local HTTP listener is draining.
     let (done, mut stopped) = tokio::sync::oneshot::channel::<()>();
@@ -136,7 +159,7 @@ pub(super) fn spawn(state: AppState, engine: Arc<dyn Engine>) {
         loop {
             tokio::select! {
                 _=&mut stopped=>return,
-                _=listen(&watch_db,&listener)=>tracing::warn!("Guild work listener restarting"),
+                _=listen(&watch_db,&listener,&capacity)=>tracing::warn!("Guild work listener restarting"),
             }
             tokio::select! {
                 _=&mut stopped=>return,

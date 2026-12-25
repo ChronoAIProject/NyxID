@@ -1337,6 +1337,8 @@ async fn child_result_and_directed_message_resume_only_the_held_parent() {
                 .unwrap()
                 .unwrap();
             assert_eq!(resumed.round, 1);
+            assert_eq!(resumed.admitted_at, row.admitted_at);
+            assert_eq!(jobs(db).count_documents(doc!{"item":&row.item,"admitted_at":{"$type":"date"},"continuation":{"$ne":true}}).await.unwrap(),1);
             assert!(!resumed.has_children);
             assert_eq!(resumed.conversation_id, row.conversation_id);
             assert_eq!(resumed.previous_turns, vec![row.turn_id.clone().unwrap()]);
@@ -1719,7 +1721,7 @@ async fn stop_on_another_replica_heartbeats_usage_now_and_work_resumes() {
             };
             let other_replica = async {
                 tokio::select! {
-                    _ = listen(db, &signal) => panic!("listener ended"),
+                    _ = listen(db, &signal, &state.guild.as_ref().unwrap().capacity) => panic!("listener ended"),
                     (result, thread) = async { tokio::join!(run, Box::pin(stop)) } => {
                         result.unwrap();
                         thread

@@ -374,6 +374,8 @@ it("starts at the snapshot, refreshes on gaps and resumes a single stream until 
   expect(streams()).toHaveLength(1);
   stream.close();
   await waitFor(() => expect(streams()).toHaveLength(2), { timeout: 3000 });
+  await waitFor(() => expect(reads()).toBe(4));
+  expect(directories()).toBe(2);
   expect(streams()[1]).toContain(`after=${next}`);
   event("refused");
   expect(await screen.findByRole("alert")).toBeVisible();
@@ -1970,4 +1972,81 @@ it.each(["team", "work"] as const)("shows a stop on the %s map and keeps navigat
   else expect(await screen.findByText("Atlas")).toBeVisible();
   expect(screen.queryByRole("button", { name: "Create department" })).toBeNull();
   expect(document.body.textContent).not.toMatch(/Guild/i);
+});
+
+const fullHour = { work: "start", reason: "hour", limit: 120, resumes_at: "2026-12-25T14:20:00Z" };
+
+it("shows the owner's rolling wait on work and the agent card and clears it on a local stream hint", async () => {
+  let paused = true;
+  mapResponses(view => {
+    const local_wait = paused ? fullHour : undefined;
+    if (view === "work") return { items: [{ ...entry, assignee: editor, local_wait }], as_of: position };
+    if (view === "agents") return { items: [{ ...agent, local_wait }] };
+  });
+  show();
+  await waitFor(() => expect(screen.getAllByText(/started work 120 times in the last hour.*The agent can continue around/)).toHaveLength(2));
+  paused = false;
+  act(() => event("capacity"));
+  await waitFor(() => expect(screen.queryByText(/started work 120 times/)).toBeNull());
+  expect(seen.filter(s => s.includes("/events?"))).toHaveLength(1);
+  expect(seen.filter(s => s.includes("view=mine"))).toHaveLength(1);
+});
+
+it("shows the shared explanation without counts, and separates a question wait", async () => {
+  location.item = item;
+  planning = { local_wait: { work: "start", reason: "owner_limit" } };
+  mapResponses(view => view === "questions" ? { items: [{
+    id: "ask_00000000000000000000000000", state: "open", from: person, to: editor,
+    body: { kind: "question", text: "Any changes?" }, local_wait: { work: "question", reason: "busy" },
+  }] } : undefined);
+  show();
+  expect(await screen.findByText(/has reached its owner’s start limit/)).toBeVisible();
+  expect(await screen.findByText(/busy with another question/)).toBeVisible();
+  expect(screen.queryByText(/120 times|The agent can continue around/)).toBeNull();
+});
+
+it.each(["team", "work"] as const)("explains a local wait on the %s map", async mode => {
+  location.map = mode;
+  location.tree = mode === "team" || undefined;
+  if (mode === "work") location.item = item;
+  mapResponses(view => {
+    if (view === "team") return { ...mapTeam, agents: [{ ...chief, local_wait: fullHour }, mapAgent, mapLead] };
+    if (view === "work_tree") return { as_of: position, partial: false, left_out: 0, root_id: item,
+      agents: [mapAgent], outside: [], items: [{ ...entry, local_wait: fullHour, asks: [], handoffs: 0 }] };
+  });
+  show();
+  expect(await screen.findByText(/started work 120 times.*The agent can continue around/)).toBeVisible();
+});
+
+it("shows the current question wait only once in activity", async () => {
+  activityPage(v => v === "activity" ? Response.json({ items: [next, position].map(p => ({
+    position: p, time: "2026-12-24T00:00:00Z", kind: "asked", actor: person, target: editor,
+    item: { ...entry, root_id: item }, local_wait: { ...fullHour, work: "question", limit: 240 },
+  })) }) : undefined);
+  expect(await screen.findByText(/started answering 240 questions.*The agent can continue around/)).toBeVisible();
+});
+
+it("shows a wait in activity before an event is visible on this page", async () => {
+  activityPage(v => v === "work" ? Response.json({ items: [{ ...entry, local_wait: fullHour }], as_of: position })
+    : v === "activity" ? Response.json({ items: [] }) : undefined);
+  expect(await screen.findByText(/started work 120 times/)).toBeVisible();
+  expect(screen.queryByText("No matching events.")).toBeNull();
+});
+
+it("gives an administrator stop precedence over a wait estimate", async () => {
+  mapResponses(v => v === "work" ? { items: [{ ...entry, local_wait: fullHour }], as_of: position }
+    : v === "workspace" ? { ...place, stopped } : undefined);
+  show();
+  expect(await screen.findByText(stopMessage)).toBeVisible();
+  expect(screen.queryByText(/The agent can continue around/)).toBeNull();
+});
+
+it.each([
+  ["start", 48, "started work 48 times on this goal in the last 24 hours."],
+  ["question", 64, "started answering 64 questions on this goal in the last 24 hours."],
+] as const)("shows the owner when this goal can continue after the daily %s limit", async (work, limit, text) => {
+  location.item = item;
+  planning = { local_wait: { ...fullHour, work, reason: "root", limit } };
+  show();
+  expect(await screen.findByText(new RegExp(text + " The agent can continue around"))).toBeVisible();
 });

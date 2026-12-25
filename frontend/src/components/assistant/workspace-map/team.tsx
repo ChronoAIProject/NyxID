@@ -3,6 +3,8 @@ import { Building2, ChevronDown, ChevronRight, Circle, CircleDot, Clock3, Folder
 import { AgentAvatar } from "../nyxbot-agent-avatar";
 import { translateUi as t } from "@/i18n/use-ui-translation";
 import { AssistantButton as Button } from "../ui/button";
+import type { LocalWait } from "@/schemas/assistant_workspaces";
+import { Capacity } from "../workspace-capacity";
 import { Canvas, card, focus } from "./canvas";
 import type { Vertex } from "./layout";
 
@@ -13,6 +15,7 @@ export type TeamAgent = {
   role: string;
   kind?: "specialist" | "nyxbot";
   activity?: Activity;
+  wait?: LocalWait;
   task?: string;
 };
 export type TeamData = {
@@ -88,6 +91,7 @@ export function TeamDiagram({ data, outline, actions, toolbar, incomplete, empty
         {(chief || outline) && action?.(id)}
       </div>
       {(!chief || outline) && <div className={outline ? "pl-10" : ""}>{info}</div>}
+      <Capacity wait={agent.wait} />
       {also && <div className="flex items-center gap-1.5 border-t border-line pt-1.5 type-secondary text-text-tertiary">
         <Link2 className="size-3.5 shrink-0" /><span title={also} className={outline ? "" : "truncate"}>{t("Also in {{name}}", { name: also })}</span>
       </div>}
@@ -103,7 +107,7 @@ export function TeamDiagram({ data, outline, actions, toolbar, incomplete, empty
   if (coordinator) {
     const agent = agents.get(coordinator);
     if (!agent) missing = true;
-    add({ id: "coordinator", width: 416, height: compactAgent ? 68 : 94, parent: root },
+    add({ id: "coordinator", width: 416, height: compactAgent ? 68 : agent?.wait ? 162 : 94, parent: root },
       agent ? agentCard(agent, t("Coordinator"), undefined, true)
         : <p className={`${card} p-4 text-center type-secondary`}>{t("Coordinator details unavailable")}</p>);
   }
@@ -130,7 +134,7 @@ export function TeamDiagram({ data, outline, actions, toolbar, incomplete, empty
       const lead = id === d.lead;
       const also = memberships.get(id)?.filter(group => group.id !== d.id).map(group => group.name).join(", ");
       add({ id: parent + "/" + id, parent: lead || !d.lead ? parent : parent + "/" + d.lead,
-        width: compactAgent ? 334 : lead ? 270 : 222, height: compactAgent ? (also ? 90 : 68) : also ? 154 : 122 },
+        width: compactAgent ? 334 : lead ? 270 : 222, height: compactAgent ? (also ? 90 : 68) : (also ? 154 : 122) + (agent.wait ? 100 : 0) },
       agentCard(agent, lead ? t("Lead") : undefined, also));
     }
   }
@@ -144,7 +148,7 @@ export function TeamDiagram({ data, outline, actions, toolbar, incomplete, empty
     {!departments.length && empty}
     {!!other.length && <section className={compactAgent ? "flex flex-wrap items-center gap-2 p-3" : "flex flex-wrap items-center gap-3 border-t border-line py-4 md:gap-6 md:bg-slab md:px-6"}>
       <h3 className="type-secondary-emphasis text-text-tertiary">{t("No department")}</h3>
-      {other.map(a => outline || a.task || !departments.length
+      {other.map(a => outline || a.task || a.wait || !departments.length
         ? <div key={a.id} className={compactAgent ? "w-full" : "w-full md:w-60"}>{agentCard(a)}</div>
         : <div key={a.id} className="flex min-w-0 items-center gap-2 type-secondary-emphasis">
           <Avatar agent={a} small /><span className="truncate" title={a.role}>{a.name}{a.role && <span className="text-text-tertiary"> · {a.role}</span>}</span>

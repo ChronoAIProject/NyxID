@@ -585,6 +585,38 @@ async fn record_in_session(
     Ok(())
 }
 
+pub(crate) async fn record_workspace_limit(
+    db: &Database,
+    session: &mut ClientSession,
+    thread: &AssistantConversation,
+    message: &str,
+    turn: &str,
+) -> AppResult<()> {
+    record_in_session(
+        db,
+        session,
+        NewRow {
+            user_id: &thread.user_id,
+            kind: NotificationKind::AgentUpdate,
+            source: NotificationSource {
+                source_type: SourceType::Conversation,
+                id: thread.id.clone(),
+                conversation_id: Some(thread.id.clone()),
+                agent_id: thread.agent_id.clone(),
+                message_id: Some(message.into()),
+                turn_id: Some(turn.into()),
+                ..Default::default()
+            },
+            id: None,
+            outcome: None,
+            reason: Some("workspace_limit".into()),
+            card_expires_at: None,
+            push: PushPlan::Pending,
+        },
+    )
+    .await
+}
+
 pub(crate) async fn record_guest_refusal(
     db: &Database,
     session: &mut ClientSession,

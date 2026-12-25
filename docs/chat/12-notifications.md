@@ -18,7 +18,7 @@ must not expose the retained source through the feed.
 | `automation_result` | A trigger run completes, including result delivery | One row per run |
 | `automation_problem` | A run fails, an actionable admission wait expires, result delivery fails or becomes unknown, or a trigger auto-pauses | One row per run or existing pause notice |
 | `needs_decision` | An assistant acknowledgement is pending | One row per card |
-| `agent_update` | Background agent/event replies, specialist reports and public group replies settle | One unread coalesced row per visible source |
+| `agent_update` | Background agent/event replies, specialist reports and public group replies settle, or a private [workspace limit notice](14-guild.md#waiting-for-an-agent) arrives | One unread coalesced row per visible source |
 | `chat_update` | A channel bot's reply settles in a private chat, group or topic | One unread row per channel conversation |
 | `group_mention` | A collaboration message mentions the person | One unread row per group |
 
@@ -30,6 +30,10 @@ notification rather than a second generic agent update. Technical overlap skips,
 missed historical windows and the owner's explicit cancellation do not produce
 an actionable problem. Reason codes come from the existing run and delivery
 states; notifications introduce no replacement failure taxonomy.
+
+A workspace limit uses `agent_update` with reason `workspace_limit`.
+Its source is the fixed event in the agent owner's private NyxBot conversation.
+The notification panel and transcript localize the same fixed message.
 
 For `agent_update`, `chat_update` and `group_mention`, a new event increments
 `count`, replaces only the latest source identifiers, and advances `updated_at`
