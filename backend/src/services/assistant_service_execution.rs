@@ -382,6 +382,9 @@ async fn check_inner(
 ) -> AppResult<Decision> {
     chat.ensure_live_turn(db, None, None, "assistant.service_execution")
         .await?;
+    if chat.workspace_report() && operation["kind"] != "raw_inference" {
+        return Err(AppError::AssistantTurnRequired);
+    }
     let service =
         super::user_service_service::get_user_service(db, effective_owner, connection_id).await?;
     let instruction_covered = instruction::covered(db, chat, &service).await?

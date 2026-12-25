@@ -5117,7 +5117,7 @@ async fn execute_resolved_proxy_inner<'a>(
             || node_route.is_some()
             || streaming_body.is_some()
             || target.service.inference.is_none()
-            || !crate::services::channel_guest_access::guest_tools::stateless_model_request(
+            || !crate::services::channel_guest_access::guest_tools::stateless_report_request(
                 &method,
                 path,
                 query.as_deref(),
@@ -18596,7 +18596,7 @@ mod nyxagent_admission_tests {
 }
 
 #[cfg(test)]
-mod nyxbot_readiness_tests {
+pub(crate) mod nyxbot_readiness_tests {
     use super::*;
     use crate::handlers::credential_record_fixtures::set_catalog_credential;
     use crate::models::downstream_service::{COLLECTION_NAME as SERVICES, DownstreamService};
@@ -18605,6 +18605,118 @@ mod nyxbot_readiness_tests {
     use axum::response::IntoResponse;
     use axum::{Router, body::Body, http::Request, routing::post};
     use uuid::Uuid;
+
+    /// The platform's own model service, connected for `owner`. Returns the
+    /// bodies it received.
+    pub(crate) async fn model_service(
+        state: &AppState,
+        owner: &str,
+    ) -> (
+        std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let db = &state.db;
+        let sent = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let calls = sent.clone();
+        let upstream = Router::new().route(
+            "/{*path}",
+            post(move |body: axum::Json<serde_json::Value>| async move {
+                calls.lock().unwrap().push(body.0);
+                (
+                    [("content-type", "application/json")],
+                    r#"{"id":"resp_1","object":"response","status":"completed","output":[],"usage":{"input_tokens":1,"output_tokens":1,"total_tokens":2}}"#,
+                )
+                    .into_response()
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, upstream).await.unwrap();
+        });
+        let mut model = crate::models::downstream_service::test_helpers::dummy_service();
+        model.id = Uuid::new_v4().to_string();
+        model.slug = "chrono-llm-public".into();
+        model.name = "Chrono LLM (public)".into();
+        model.base_url = format!("http://{address}");
+        // Mirror prod: legacy public master-credential service (bearer master key).
+        model.auth_method = "bearer".into();
+        model.requires_user_credential = false;
+        model.service_category = "internal".into();
+        model.visibility = "public".into();
+        model.platform_key = None;
+        set_catalog_credential(&state.encryption_keys, &mut model, b"operator-secret").await;
+        model.inference = Some(
+            serde_json::from_value(
+                serde_json::json!({"wire_protocol":"openai_responses","model_list":true}),
+            )
+            .unwrap(),
+        );
+        db.collection::<DownstreamService>(SERVICES)
+            .insert_one(&model)
+            .await
+            .unwrap();
+        // Mirror prod: the owner has an auto-connected catalog UserService for it.
+        let endpoint_id = Uuid::new_v4().to_string();
+        let user_service_id = Uuid::new_v4().to_string();
+        db.collection(crate::models::user_endpoint::COLLECTION_NAME)
+            .insert_one(crate::test_utils::test_user_endpoint(
+                &endpoint_id,
+                owner,
+                "chrono-llm-public",
+                &format!("http://{address}"),
+                None,
+                Some(&model.id),
+            ))
+            .await
+            .unwrap();
+        db.collection(crate::models::user_service::COLLECTION_NAME)
+            .insert_one(crate::test_utils::test_user_service(
+                &user_service_id,
+                owner,
+                "chrono-llm-public",
+                &endpoint_id,
+                Some(&model.id),
+                None,
+            ))
+            .await
+            .unwrap();
+        (sent, server)
+    }
+
+    pub(crate) async fn model_call(
+        state: &AppState,
+        auth: &AuthUser,
+        body: String,
+    ) -> AppResult<Response> {
+        let mut request = Request::builder()
+            .method(Method::POST)
+            .uri("/api/v1/proxy/s/chrono-llm-public/responses")
+            .header("content-type", "application/json")
+            .header("user-agent", "codex_cli_rs/0.1")
+            .body(Body::from(body))
+            .unwrap();
+        request.extensions_mut().insert(axum::extract::OriginalUri(
+            "/api/v1/proxy/s/chrono-llm-public/responses"
+                .parse()
+                .unwrap(),
+        ));
+        request.extensions_mut().insert(
+            crate::services::billing::route_inventory::BillingRoutePolicy::Metered(
+                crate::services::billing::BillingIngress::Proxy,
+            ),
+        );
+        let mut resolved_slug = String::new();
+        Box::pin(proxy_request_by_slug_inner(
+            state,
+            auth,
+            "chrono-llm-public",
+            "responses",
+            request,
+            &mut resolved_slug,
+        ))
+        .await
+    }
 
     #[tokio::test]
     async fn conversation_key_model_call_succeeds_with_gated_flags_on_and_readiness_unready() {
@@ -18631,68 +18743,7 @@ mod nyxbot_readiness_tests {
             .unwrap();
         }
 
-        let upstream = Router::new().route(
-            "/{*path}",
-            post(|| async {
-                (
-                    [("content-type", "application/json")],
-                    r#"{"id":"resp_1","object":"response","status":"completed","output":[],"usage":{"input_tokens":1,"output_tokens":1,"total_tokens":2}}"#,
-                )
-                    .into_response()
-            }),
-        );
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let _server = tokio::spawn(async move {
-            axum::serve(listener, upstream).await.unwrap();
-        });
-        let mut model = crate::models::downstream_service::test_helpers::dummy_service();
-        model.id = Uuid::new_v4().to_string();
-        model.slug = "chrono-llm-public".into();
-        model.name = "Chrono LLM (public)".into();
-        model.base_url = format!("http://{address}");
-        // Mirror prod: legacy public master-credential service (bearer master key).
-        model.auth_method = "bearer".into();
-        model.requires_user_credential = false;
-        model.service_category = "internal".into();
-        model.visibility = "public".into();
-        model.platform_key = None;
-        set_catalog_credential(&f.state.encryption_keys, &mut model, b"operator-secret").await;
-        model.inference = Some(
-            serde_json::from_value(
-                serde_json::json!({"wire_protocol":"openai_responses","model_list":true}),
-            )
-            .unwrap(),
-        );
-        db.collection::<DownstreamService>(SERVICES)
-            .insert_one(&model)
-            .await
-            .unwrap();
-        // Mirror prod: the owner has an auto-connected catalog UserService for it.
-        let endpoint_id = Uuid::new_v4().to_string();
-        let user_service_id = Uuid::new_v4().to_string();
-        db.collection(crate::models::user_endpoint::COLLECTION_NAME)
-            .insert_one(crate::test_utils::test_user_endpoint(
-                &endpoint_id,
-                &owner,
-                "chrono-llm-public",
-                &format!("http://{address}"),
-                None,
-                Some(&model.id),
-            ))
-            .await
-            .unwrap();
-        db.collection(crate::models::user_service::COLLECTION_NAME)
-            .insert_one(crate::test_utils::test_user_service(
-                &user_service_id,
-                &owner,
-                "chrono-llm-public",
-                &endpoint_id,
-                Some(&model.id),
-                None,
-            ))
-            .await
-            .unwrap();
+        let (_, server) = model_service(&f.state, &owner).await;
         // Mirror prod: ordinary (non-autopilot) assistant settings.
         db.collection::<mongodb::bson::Document>(
             crate::models::assistant_settings::COLLECTION_NAME,
@@ -18758,34 +18809,9 @@ mod nyxbot_readiness_tests {
             "prompt_cache_key":"thread-1","text":{"verbosity":"medium"}
         })
         .to_string();
-        let mut request = Request::builder()
-            .method(Method::POST)
-            .uri("/api/v1/proxy/s/chrono-llm-public/responses")
-            .header("content-type", "application/json")
-            .header("user-agent", "codex_cli_rs/0.1")
-            .body(Body::from(body))
-            .unwrap();
-        request.extensions_mut().insert(axum::extract::OriginalUri(
-            "/api/v1/proxy/s/chrono-llm-public/responses"
-                .parse()
-                .unwrap(),
-        ));
-        request.extensions_mut().insert(
-            crate::services::billing::route_inventory::BillingRoutePolicy::Metered(
-                crate::services::billing::BillingIngress::Proxy,
-            ),
-        );
-        let mut resolved_slug = String::new();
-        let result = Box::pin(proxy_request_by_slug_inner(
-            &f.state,
-            &auth,
-            "chrono-llm-public",
-            "responses",
-            request,
-            &mut resolved_slug,
-        ))
-        .await;
-        let response = result.expect("conversation-key model call must reach the upstream");
+        let response = model_call(&f.state, &auth, body)
+            .await
+            .expect("conversation-key model call must reach the upstream");
         assert_eq!(response.status(), axum::http::StatusCode::OK);
         let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
             .await
@@ -18802,7 +18828,7 @@ mod nyxbot_readiness_tests {
             0,
             "the successful request must not depend on a readiness heartbeat"
         );
-        _server.abort();
+        server.abort();
         db.drop().await.unwrap();
     }
 }

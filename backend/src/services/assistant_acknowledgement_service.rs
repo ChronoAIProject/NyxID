@@ -78,7 +78,17 @@ pub async fn enforce_turn_gate(
     if let Some(guild) = &fence.guild {
         fence.require_live()?;
         let super::guild::Authority::Worker(guild) = guild else {
-            if !matches!(route, "proxy.uuid" | "proxy.slug") {
+            // A report enters only as a proxied model call. The other names are
+            // later steps of that call, which check its turn again.
+            if !matches!(
+                route,
+                "proxy.uuid"
+                    | "proxy.slug"
+                    | "assistant.model_resolution"
+                    | "assistant.service_execution"
+                    | "assistant.service_egress"
+                    | "assistant.service_failure"
+            ) {
                 return Err(AppError::AssistantTurnRequired);
             }
             let row = super::assistant_nyxagent::get(db, user_id, &fence.conversation_id).await?;
