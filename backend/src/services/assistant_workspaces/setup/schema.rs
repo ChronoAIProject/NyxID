@@ -356,7 +356,10 @@ pub(crate) fn tool_schema(name: &str) -> Value {
         return object(fields, json!(["agent_id"]));
     }
     if name == "inspect_workspace_setup" {
-        return object(json!({"proposal_id":string(36)}), json!([]));
+        return object(
+            json!({"proposal_id":string(36),"workspace_id":string(30)}),
+            json!([]),
+        );
     }
     let service = object(
         json!({"id":string(256),"endpoint_ids":strings}),

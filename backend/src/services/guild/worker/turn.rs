@@ -14,7 +14,7 @@ pub(crate) async fn admit(
     let thread = &conversation.id;
     let m = &claim.marker;
     let mut filter = store::live(&m.run_id, m.worker_epoch, m.share_generation);
-    filter.extend(doc! {"agent_id":agent,"user_id":owner});
+    filter.extend(doc! {"agent_id":agent,"user_id":owner,"stop_check":null});
     let mut update = doc! {"$set":{"phase":"running","conversation_id":thread,"turn_id":turn,"sealed":null,
     "delivered":&claim.guidance,"inputs":&claim.events,"round":m.round,"has_children":false,"response_started":null}};
     if let Some(prior) = &claim.checkpoint {

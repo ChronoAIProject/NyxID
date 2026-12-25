@@ -161,19 +161,23 @@ fn card_filter(prior: &Run) -> AppResult<Document> {
 }
 
 pub(super) async fn resume(state: &AppState, db: &Database, row: &Run) -> AppResult<()> {
-    if row.resume_sent
-        || !row.answered
-        || store::revoked(db, row).await?
-        || store::share(db, row).await?.is_none()
-    {
+    if row.resume_sent || !row.answered || store::revoked(db, row).await? {
+        return turn::lost(db, row).await;
+    }
+    if store::refreshing(db, row).await? {
+        return defer(db, row, limits::SYNC_SWEEP).await;
+    }
+    if store::share(db, row).await?.is_none() {
         return turn::lost(db, row).await;
     }
     if !registration::capability_ready(db, super::super::MODES_READINESS).await? {
         return defer(db, row, limits::SYNC_SWEEP).await;
     }
     let directory = Directory::connect(state).await.map_err(|_| invalid())?;
-    if !remote::eligible(db, row, &directory).await? {
-        return turn::lost(db, row).await;
+    match remote::eligible(db, row, &directory).await? {
+        remote::Eligibility::Stopped => return defer(db, row, limits::SYNC_SWEEP).await,
+        remote::Eligibility::Ineligible => return turn::lost(db, row).await,
+        remote::Eligibility::Ready => {}
     }
     let held = remote::held(row)?;
     let item = WorkItemId::try_from(row.item.clone()).map_err(|_| invalid())?;
@@ -195,6 +199,9 @@ pub(super) async fn resume(state: &AppState, db: &Database, row: &Run) -> AppRes
         Ok(work) if work.id == item && work.workspace_id == held.workspace_id => {}
         Err(error) => {
             directory.rejected(&error);
+            if super::super::directory::stopped_conflict(&error) {
+                return defer(db, row, limits::SYNC_SWEEP).await;
+            }
             if let Some(wait) = remote::delay(&error) {
                 return defer(db, row, wait).await;
             }

@@ -543,7 +543,7 @@ async fn update_as(
         .await
         .unwrap_or(Err(Unavailable))
         .map_err(|_| AppError::Conflict("NyxID could not verify workspace sharing.".into()))?
-        .filter(|b| b.publish)
+        .filter(|b| b.publish && !b.stopped)
         .ok_or_else(|| AppError::BadRequest("Sharing is unavailable in this workspace.".into()))?;
         if !enabled(db, owner).await? {
             return Err(absent());

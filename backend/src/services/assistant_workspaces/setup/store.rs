@@ -461,6 +461,19 @@ pub(super) async fn draft_share(
         }
         first.map(|s| s.workspace_id.as_str())
     };
+    // A disconnected destination can still have a private draft. No draft
+    // grants access, and saving always requires fresh runtime verification.
+    if let Some(id) = workspace
+        && let Ok(status) = super::super::operations::setup_status(
+            state,
+            Actor::Chat(chat),
+            WorkspaceId::try_from(id.to_owned()).map_err(|_| Error::Invalid)?,
+        )
+        .await
+        && status["stopped"] == true
+    {
+        return Ok(status);
+    }
     let existing = shares
         .iter()
         .find(|s| Some(s.workspace_id.as_str()) == workspace);

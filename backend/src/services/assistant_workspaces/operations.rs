@@ -62,6 +62,8 @@ impl Error {
         #[derive(Deserialize)]
         struct Problem {
             code: String,
+            #[serde(default)]
+            current: Value,
         }
         let fallback = Self::status(status);
         let Ok(problem) = parse::<Problem>(bytes) else {
@@ -70,6 +72,7 @@ impl Error {
         let reason = match (status.as_u16(), problem.code.as_str()) {
             (409, "already_answered") => "already_answered",
             (409, "open_children") => "open_children",
+            (409, "invalid_state") if problem.current == "stopped" => "workspace_stopped",
             (409, "invalid_state") => "invalid_state",
             (409, "idempotency_conflict") => "idempotency_conflict",
             (409, "idempotency_in_flight") => "idempotency_in_flight",
@@ -356,6 +359,8 @@ struct Place {
 
 #[derive(Deserialize, Serialize)]
 struct Workspace {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stopped: Option<guild_client::contract::org::Stopped>,
     #[serde(skip_serializing_if = "Option::is_none")]
     limits: Option<activity::Ceilings>,
     id: WorkspaceId,
@@ -687,7 +692,7 @@ impl Call {
 
 // Only this operation may name a person. No browser-supplied fields.
 async fn directory(state: &AppState, person: Person) -> Result<Value> {
-    directory_for(state, DirectoryCaller::Page(person), true).await
+    directory_for(state, DirectoryCaller::Page(person), true, None).await
 }
 
 enum DirectoryCaller<'a> {
@@ -713,7 +718,20 @@ pub(super) async fn setup_directory(
 ) -> Result<Value> {
     tokio::time::timeout(
         Duration::from_secs(15),
-        directory_for(state, DirectoryCaller::Setup(actor), include_personal),
+        directory_for(state, DirectoryCaller::Setup(actor), include_personal, None),
+    )
+    .await
+    .map_err(|_| Error::Unavailable)?
+}
+
+pub(super) async fn setup_status(
+    state: &AppState,
+    actor: super::setup::Actor<'_>,
+    workspace: WorkspaceId,
+) -> Result<Value> {
+    tokio::time::timeout(
+        Duration::from_secs(15),
+        directory_for(state, DirectoryCaller::Setup(actor), true, Some(workspace)),
     )
     .await
     .map_err(|_| Error::Unavailable)?
@@ -723,6 +741,7 @@ async fn directory_for(
     state: &AppState,
     person: DirectoryCaller<'_>,
     include_personal: bool,
+    target: Option<WorkspaceId>,
 ) -> Result<Value> {
     use crate::services::{
         organization_directory::{self, Audience},
@@ -792,6 +811,22 @@ async fn directory_for(
         }
     }
     person.check(state).await?;
+    if let Some(ws) = target {
+        // Chat has no browser session. Only look up an explicit destination
+        // visible to this owner and readable by the connected runtime.
+        if !seen.contains(&ws) {
+            return Err(Error::Refused);
+        }
+        let mut request = call(state, "getWorkspace", Some(&ws), None)?;
+        request.request = request.request.header("Acting-As", &account.runtime_id);
+        let place: Workspace = parse(&request.send_with(bearer).await?)?;
+        person.check(state).await?;
+        if place.id != ws {
+            return Err(Error::Unavailable);
+        }
+        return Ok(json!({"workspace_id":ws,"stopped":place.stopped.is_some(),
+            "reason":place.stopped.map(|s|s.reason)}));
+    }
     let can_create_for: Vec<_> = memberships
         .iter()
         .filter(|row| allowed.contains(&row.org_user_id))

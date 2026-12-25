@@ -1874,3 +1874,92 @@ it("explains canceled questions and never shows unrecognized reason text", async
   expect(await screen.findByText("Pixel · The agent could not answer.")).toBeVisible();
   expect(screen.queryByText(/future_internal_code/)).toBeNull();
 });
+
+const stopped = { at: "2026-12-25T00:00:00Z", reason: "<img src=x> Maintenance" };
+const stopMessage = "This workspace is stopped by a platform administrator.";
+
+it("honors a live stop and resume without losing work or enabling refused controls", async () => {
+  role = "owner";
+  departments = [department];
+  let paused = false;
+  mapResponses(view => view === "workspace" ? { ...place, stopped: paused ? stopped : null } : undefined);
+  show();
+  expect(await screen.findByText("Live")).toBeVisible();
+  expect(await screen.findByRole("button", { name: "Create work" })).toBeVisible();
+  paused = true;
+  act(() => event("changed", next));
+  expect(await screen.findByText(stopMessage)).toBeVisible();
+  expect(screen.getByText(stopped.reason)).toBeVisible();
+  expect(document.querySelector("img")).toBeNull();
+  expect(screen.getByText(/Nothing is lost/)).toBeVisible();
+  expect(screen.getByText(/Prepare notes/)).toBeVisible();
+  expect(screen.queryByRole("button", { name: /Create work|Create department|Edit department|Turn on agents|Share my agent/ })).toBeNull();
+  paused = false;
+  act(() => event("changed", "0000000000000000003"));
+  expect(await screen.findByRole("button", { name: "Create work" })).toBeVisible();
+  expect(screen.queryByText(stopMessage)).toBeNull();
+});
+
+it("keeps previous comments readable during a stop and hides changes and answers", async () => {
+  location.item = item;
+  role = "admin";
+  mapResponses(view => {
+    if (view === "workspace") return { ...place, stopped: { ...stopped, reason: "" } };
+    if (view === "item") return { ...entry, holds: ["stopped"], status: "failed" };
+    if (view === "comments") return { items: [{ id: "cmt_00000000000000000000000000", author: person,
+      text: "Approved earlier", created_at: stopped.at }] };
+  });
+  show();
+  expect(await screen.findByText("Approved earlier")).toBeVisible();
+  expect(screen.getByText(stopMessage)).toBeVisible();
+  expect(screen.getByText(/Workspace stopped/)).toBeVisible();
+  expect(screen.queryByRole("button", { name: /Add comment|Assign work|Start|Cancel work|Accept result|Request changes/ })).toBeNull();
+});
+
+it("allows only reading settings and revoking invitations when stopped", async () => {
+  role = "owner";
+  mapResponses(view => view === "workspace" ? { ...place, stopped } : undefined);
+  const user = userEvent.setup();
+  show();
+  await user.click(await screen.findByRole("button", { name: "Workspace settings" }));
+  expect(screen.queryByLabelText("Workspace name")).toBeNull();
+  await user.click(await screen.findByRole("button", { name: "Invitations" }));
+  await user.click(await screen.findByRole("button", { name: "Revoke" }));
+  expect(screen.queryByRole("button", { name: "Create link" })).toBeNull();
+  expect(actions).toEqual([{kind:"revoke_invitation",invitation:link.id}]);
+});
+
+it.each([true, false])("allows withdrawal without sharing or editing during a stop, sharing address %s", async direct => {
+  const state = sharing(shared, true);
+  mapResponses(view => view === "workspace" ? { ...place, stopped, nyxid_runtime: agent.runtime_id, spend_unit:"credit" } : undefined);
+  const user = userEvent.setup();
+  if (direct) showSharingLink();
+  else show();
+  await user.click(await screen.findByRole("button", { name: "Manage sharing" }));
+  await user.click(await screen.findByRole("button", { name: /NyxBot/ }));
+  const stop = await screen.findByRole("button", { name: "Stop sharing" });
+  expect(screen.queryByRole("button", { name: /^(Share|Save|Share my agent)$/ })).toBeNull();
+  await user.click(stop);
+  await user.click(screen.getByRole("button", { name: "Stop sharing" }));
+  await waitFor(() => expect(state.writes).toEqual([["DELETE", null]]));
+});
+
+it.each(["team", "work"] as const)("shows a stop on the %s map and keeps navigation available", async mode => {
+  role = "owner";
+  location.map = mode;
+  location.tree = true;
+  mapResponses(view => {
+    if (view === "workspace") return { ...place, stopped };
+    if (view === "team") return { ...mapTeam, departments: [] };
+    if (view === "work_tree") return { as_of: position, partial: false, left_out: 0, root_id: item,
+      agents: [], outside: [], items: [{ ...entry, root_id: item, holds: ["stopped"], asks: [], handoffs: 0 }] };
+  });
+  show();
+  expect(await screen.findByText(stopMessage)).toBeVisible();
+  expect(screen.getByText(stopped.reason)).toBeVisible();
+  expect(screen.getByRole("navigation", { name: "Map view" })).toBeVisible();
+  if (mode === "work") expect(await screen.findByText(/Workspace stopped/)).toBeVisible();
+  else expect(await screen.findByText("Atlas")).toBeVisible();
+  expect(screen.queryByRole("button", { name: "Create department" })).toBeNull();
+  expect(document.body.textContent).not.toMatch(/Guild/i);
+});

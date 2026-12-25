@@ -1,7 +1,7 @@
 use super::*;
 use crate::services::guild::{
     sync,
-    worker::tests::{Driver, Remote, complete_offer, id, party, push, work},
+    worker::tests::{Driver, Remote, complete_offer, id, notice, party, push, work},
 };
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex, atomic::Ordering::SeqCst};
@@ -802,6 +802,96 @@ async fn routing_fits_long_cards_and_keeps_only_visible_choices() {
                 assert_eq!(sent(&c)[1]["reason"], "cannot_judge");
             }
         }
+        c.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn stopped_workspace_waits_before_direct_and_paid_answers() {
+    for n in [1, 2] {
+        scenario(async |c| {
+            c.routing(n, false);
+            c.stub.stopped.store(true, SeqCst);
+            c.push(1).await;
+            c.run().await;
+            assert!(generated().is_empty() && sent(&c).is_empty());
+            assert!(c.take().await.is_none());
+            c.stub.stopped.store(false, SeqCst);
+            notice(&c.state, 2, false).await;
+            c.run().await;
+            assert_eq!(sent(&c).len(), 1);
+            assert_eq!(generated().len(), n - 1);
+            c.close().await;
+        })
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn stopped_conflict_preserves_the_decision_and_key_for_answer_and_pass() {
+    for pass in [false, true] {
+        scenario(async |c| {
+            c.routing(2, false);
+            if pass {
+                MODEL.with(|m| *m.response.lock().unwrap() = Err(Reason::NoCredit));
+            }
+            c.push(1).await;
+            c.stub.ask_status.store(409, SeqCst);
+            c.run().await;
+            assert_eq!(sent(&c).len(), 1);
+            if pass {
+                assert_eq!(sent(&c)[0]["reason"], "no_credit");
+            } else {
+                assert!(sent(&c)[0].get("answer").is_some());
+            }
+            assert!(c.take().await.is_none());
+            c.stub.stopped.store(false, SeqCst);
+            notice(&c.state, 2, false).await;
+            c.run().await;
+            let writes = sent(&c);
+            assert_eq!(writes.len(), 2);
+            assert_eq!(writes[0], writes[1]);
+            assert_eq!(generated().len(), 1);
+            c.close().await;
+        })
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn stop_on_another_replica_cancels_the_answer_until_resume() {
+    scenario(async |c| {
+        c.routing(2, false);
+        c.push(1).await;
+        let hold = Arc::new((Notify::new(), Notify::new()));
+        let row = c.take().await.unwrap();
+        let db = &c.state.db;
+        let (signal, receiver) = broadcast::channel(16);
+        let generate = HOLD.scope(hold.clone(), Box::pin(process(&c.state, db, row, receiver)));
+        let stop = async {
+            hold.0.notified().await;
+            c.stub.stopped.store(true, SeqCst);
+            notice(&c.state, 2, true).await;
+            assert!(c.take().await.is_none());
+        };
+        tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::select! {
+                _=worker::listen(db,&signal)=>panic!(),
+                _=async {tokio::join!(generate,stop);}=>{}
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(generated().len(), 1);
+        assert!(sent(&c).is_empty());
+        assert!(c.take().await.is_none());
+        c.stub.stopped.store(false, SeqCst);
+        notice(&c.state, 3, false).await;
+        c.run().await;
+        assert_eq!(generated().len(), 2);
+        assert_eq!(sent(&c).len(), 1);
+        assert!(sent(&c)[0].get("answer").is_some());
         c.close().await;
     })
     .await;

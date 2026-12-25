@@ -2096,3 +2096,38 @@ async fn agent_list_projects_public_description_without_private_metadata() {
     assert!(!result.to_string().contains("private"));
     state.db.drop().await.unwrap();
 }
+
+#[tokio::test]
+async fn workspace_stop_exposes_only_time_and_reason_and_classifies_a_racing_write() {
+    let server = MockServer::start().await;
+    let (state, auth) = fixture(&server.uri()).await;
+    let person = Person::authenticated(&auth).unwrap();
+    let base = format!("/v1/workspaces/{WS}");
+    let at = "2026-12-22T10:00:00Z";
+    Mock::given(path(&base)).respond_with(ResponseTemplate::new(200).set_body_json(json!({
+        "id":WS,"name":"Team","owner":{"type":"person","id":"owner"},"state":"active","revision":2,
+        "stopped":{"at":at,"reason":"<check>","actor":"private"}
+    }))).mount(&server).await;
+    let read = serde_json::from_value(json!({"workspace":WS,"view":"workspace"})).unwrap();
+    let result = operations::read(&state, person, read).await.unwrap();
+    assert_eq!(result["stopped"], json!({"at":at,"reason":"<check>"}));
+    Mock::given(path(format!("{base}/work-items")))
+        .respond_with(
+            ResponseTemplate::new(409).set_body_json(
+                json!({"code":"invalid_state","current":"stopped","detail":"private"}),
+            ),
+        )
+        .mount(&server)
+        .await;
+    let request = serde_json::from_value(json!({"workspace":WS,"key":Uuid::new_v4(),
+        "action":{"kind":"create","title":"One","goal":"Two"}}))
+    .unwrap();
+    assert_eq!(
+        operations::change(&state, person, request).await,
+        Err(operations::Error::Reason(
+            StatusCode::CONFLICT,
+            "workspace_stopped"
+        ))
+    );
+    state.db.drop().await.unwrap();
+}

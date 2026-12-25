@@ -28,6 +28,7 @@ function expiry(iso: string) {
 
 function message(error: unknown) {
   if (error instanceof ApiError) {
+    if (error.errorResponse.error === "workspace_stopped") return t("This workspace is stopped by a platform administrator.");
     if (error.status === 404) return t("This invitation is invalid, expired or already used.");
     if (error.status === 403) return t("Your role does not allow this invitation. Ask a workspace administrator for help.");
     if (error.errorResponse.error === "already_exists") return t("You’re already a member of this workspace.");
@@ -37,23 +38,23 @@ function message(error: unknown) {
   return t("Workspaces cannot be reached right now");
 }
 
-export function InvitationManager({ board, owner }: { board: Board; owner: boolean }) {
+export function InvitationManager({ board, owner, stopped }: { board: Board; owner: boolean; stopped: boolean }) {
   const [open, setOpen] = useState(false);
   return <>
     <Button size="sm" onClick={() => setOpen(true)}>{t("Invitations")}</Button>
     <Dialog open={open} onOpenChange={setOpen}>
       {open && <DialogContent className="max-h-[90dvh] overflow-y-auto">
         <DialogHeader>
-          <DialogTitle>{t("Invite people")}</DialogTitle>
-          <DialogDescription>{t("Each link works once and expires in seven days. Share it privately.")}</DialogDescription>
+          <DialogTitle>{stopped ? t("Invitations") : t("Invite people")}</DialogTitle>
+          <DialogDescription>{stopped ? t("This workspace is stopped by a platform administrator.") : t("Each link works once and expires in seven days. Share it privately.")}</DialogDescription>
         </DialogHeader>
-        <Links key={String(owner)} board={board} owner={owner} />
+        <Links key={String(owner)} board={board} owner={owner} stopped={stopped} />
       </DialogContent>}
     </Dialog>
   </>;
 }
 
-function Links({ board, owner }: { board: Board; owner: boolean }) {
+function Links({ board, owner, stopped }: { board: Board; owner: boolean; stopped: boolean }) {
   const query = useWorkspacePages({ ...board, view: "invitations" }, invitation);
   const client = useQueryClient();
   const [role, setRole] = useState<InviteRole>("viewer");
@@ -84,7 +85,7 @@ function Links({ board, owner }: { board: Board; owner: boolean }) {
     } finally { setBusy(false); }
   }
   return <div className="space-y-4">
-    <div className="flex flex-wrap items-end gap-2">
+    {!stopped && <div className="flex flex-wrap items-end gap-2">
       <Label className="flex-1 space-y-2"><span>{t("Invitation role")}</span>
         <NativeSelect value={role} disabled={busy} onChange={(event) => {
           setRole(invitationRole.parse(event.target.value));
@@ -96,7 +97,7 @@ function Links({ board, owner }: { board: Board; owner: boolean }) {
         </NativeSelect>
       </Label>
       <Button variant="primary" disabled={busy} onClick={() => void save()}>{t("Create link")}</Button>
-    </div>
+    </div>}
     {link && <div className="space-y-2 rounded-lg bg-overlay p-3">
       <p className={caption}>{t("Copy this link now. You won’t be able to see it again.")}</p>
       <input readOnly autoComplete="off" className="w-full rounded-md border border-hairline bg-background p-2 type-secondary"

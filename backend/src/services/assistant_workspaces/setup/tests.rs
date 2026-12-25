@@ -1407,3 +1407,65 @@ async fn setup_reuses_coordinator_lists_shares_and_requires_unambiguous_drafts()
     assert_eq!(card["agents"][0]["ready"], true);
     assert!(card["agents"][0]["reason"].is_null());
 }
+
+#[tokio::test]
+async fn workspace_stop_explained_only_for_a_visible_destination_without_a_draft() {
+    use wiremock::{
+        Mock, ResponseTemplate,
+        matchers::{header, method, path},
+    };
+    let (mut f, _) = fixture().await;
+    let server = directory_fixture(&mut f).await;
+    let ws = format!("wsp_{:026}", 1);
+    let place = json!({"id":ws,"name":"First","owner":{"type":"person","id":f.owner},
+        "state":"active","revision":1,"role":"owner","entered":true});
+    Mock::given(path("/v1/people/workspaces"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!({"workspaces":[place],"can_create_for":[]})),
+        )
+        .mount(&server)
+        .await;
+    let mut info = place;
+    info["stopped"] = json!({"at":"2026-12-22T10:00:00Z","reason":"<check>","private":"discard"});
+    Mock::given(method("GET"))
+        .and(path(format!("/v1/workspaces/{ws}")))
+        .and(header(
+            "Acting-As",
+            f.state.guild.as_ref().unwrap().runtime_id.as_str(),
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(info))
+        .expect(2)
+        .mount(&server)
+        .await;
+    for (tool, args) in [
+        ("inspect_workspace_setup", json!({"workspace_id":ws})),
+        (
+            "draft_workspace_share",
+            json!({"workspace_id":ws,"agent_id":f.chat.agent_id,"description":"Review"}),
+        ),
+    ] {
+        let result = propose(&f.state, &f.chat, tool, &args).await.unwrap();
+        assert_eq!(
+            result,
+            json!({"workspace_id":ws,"stopped":true,"reason":"<check>"})
+        );
+    }
+    assert!(
+        store::sharing(&f.state, &f.owner, &f.chat.conversation_id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(matches!(
+        propose(
+            &f.state,
+            &f.chat,
+            "inspect_workspace_setup",
+            &json!({"workspace_id":format!("wsp_{:026}",2)})
+        )
+        .await,
+        Err(Error::Refused)
+    ));
+    f.state.db.drop().await.unwrap();
+}

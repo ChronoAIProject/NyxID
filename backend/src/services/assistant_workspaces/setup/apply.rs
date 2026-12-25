@@ -582,6 +582,9 @@ async fn execute(w: &Work<'_>, slot: usize) -> Result<()> {
         .await
         .unwrap_or(Err(Error::Unavailable));
     let change = match outcome {
+        // Retain the approved step, session and idempotency key. Recovery
+        // checks the live session and workspace before doing any more work.
+        Err(e @ Error::Reason(_, "workspace_stopped")) => return Err(e),
         Ok(None) => return Ok(()),
         Ok(Some(v)) => doc! {format!("{prefix}.result"):v,format!("{prefix}.reason"):null},
         Err(e) => {
@@ -844,6 +847,9 @@ async fn process(state: &AppState, id: Option<&str>) -> Result<()> {
         return Ok(());
     };
     if let Err(error) = Box::pin(drive(state, &head)).await {
+        if matches!(error, Error::Reason(_, "workspace_stopped")) {
+            return Ok(());
+        }
         if state.shutdown.is_draining() {
             return Err(error);
         }

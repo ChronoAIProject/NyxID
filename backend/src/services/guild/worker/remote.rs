@@ -36,7 +36,17 @@ pub(in crate::services::guild) fn held(row: &Run) -> AppResult<Held> {
     })
 }
 
-pub(super) async fn eligible(db: &Database, row: &Run, directory: &Directory) -> AppResult<bool> {
+pub(super) enum Eligibility {
+    Ready,
+    Stopped,
+    Ineligible,
+}
+
+pub(super) async fn eligible(
+    db: &Database,
+    row: &Run,
+    directory: &Directory,
+) -> AppResult<Eligibility> {
     let workspace = WorkspaceId::try_from(row.workspace_id.clone()).map_err(|_| invalid())?;
     let Some(binding) = directory
         .binding(workspace.clone(), &row.user_id)
@@ -44,8 +54,11 @@ pub(super) async fn eligible(db: &Database, row: &Run, directory: &Directory) ->
         .map_err(|_| invalid())?
         .filter(|b| b.publish)
     else {
-        return Ok(false);
+        return Ok(Eligibility::Ineligible);
     };
+    if binding.stopped {
+        return Ok(Eligibility::Stopped);
+    }
     let id = AgentId::try_from(row.remote_id.clone()).map_err(|_| invalid())?;
     let a = directory
         .client
@@ -55,17 +68,24 @@ pub(super) async fn eligible(db: &Database, row: &Run, directory: &Directory) ->
             directory.rejected(&e);
             invalid()
         })?;
-    Ok(a.id == id
-        && a.runtime_id.as_str() == row.runtime_id
-        && a.external_id == row.agent_id
-        && a.enabled
-        && a.state == AgentState::Active
-        && a.owner == AgentOwner::Member(binding.member.clone())
-        && a.access == AgentAccess::Owner
-        && a.max_concurrent_runs == limits::ACTIVE_PER_AGENT
-        && store::share(db, row)
-            .await?
-            .is_some_and(|s| s.member_id == binding.member.as_str()))
+    Ok(
+        if a.id == id
+            && a.runtime_id.as_str() == row.runtime_id
+            && a.external_id == row.agent_id
+            && a.enabled
+            && a.state == AgentState::Active
+            && a.owner == AgentOwner::Member(binding.member.clone())
+            && a.access == AgentAccess::Owner
+            && a.max_concurrent_runs == limits::ACTIVE_PER_AGENT
+            && store::share(db, row)
+                .await?
+                .is_some_and(|s| s.member_id == binding.member.as_str())
+        {
+            Eligibility::Ready
+        } else {
+            Eligibility::Ineligible
+        },
+    )
 }
 
 fn matches_run(row: &Run, run: &guild_client::contract::work::Run) -> bool {
@@ -138,7 +158,11 @@ pub(super) async fn claim(
             if let Some(wait) = delay(&error) {
                 defer(db, row, wait).await?
             } else {
-                authorization::claim_refused(db, row).await?;
+                // A stop can race the eligibility check. The receiver
+                // reoffers the item with the same checkpoint on resume.
+                if !super::super::directory::stopped_conflict(&error) {
+                    authorization::claim_refused(db, row).await?;
+                }
                 end(db, row, "claim_refused").await?
             }
             return Ok(None);
@@ -331,6 +355,23 @@ impl Session {
     }
 }
 
+/// End local generation before the final metered heartbeat. A concurrent
+/// resume can leave the lease active, so use ordinary interrupted-run
+/// recovery in that case. Never fabricate a revocation from a notice.
+pub(super) async fn stop(state: &AppState, db: &Database, row: &Run) -> AppResult<()> {
+    if row.phase == "running" {
+        if row.reason.is_none() {
+            turn::latch(db, row, "turn_lost").await?;
+        }
+        turn::stop(db, row).await?;
+    }
+    let latest = store::owned(db, row).await?;
+    if Session::resume(state, db, &latest).await?.is_some() {
+        defer(db, &latest, Duration::ZERO).await?;
+    }
+    Ok(())
+}
+
 #[derive(serde::Serialize, serde::Deserialize)]
 enum Finish {
     Submit(Submit),
@@ -507,6 +548,9 @@ pub(super) async fn finish(state: &AppState, db: &Database, row: &Run) -> AppRes
         }
         Err(e) => {
             directory.rejected(&e);
+            if super::super::directory::stopped_conflict(&e) && matches!(action, Finish::Pause(_)) {
+                return stop(state, db, row).await;
+            }
             if ends(&e) {
                 return turn::lost(db, row).await;
             }
