@@ -716,11 +716,8 @@ pub(crate) async fn finish_password_login(
     match client_mode {
         AuthClientMode::BrowserSession => {
             let mut password_transaction = if mfa_completion.is_none() {
-                let mut transaction = state.db.client().start_session().await?;
-                transaction
-                    .start_transaction()
-                    .write_concern(mongodb::options::WriteConcern::majority())
-                    .await?;
+                let mut transaction =
+                    crate::services::erasure_admission::begin_write(&state.db, &user.id).await?;
                 if let Err(error) =
                     auth_service::fence_password_proof(&state.db, &user, &mut transaction).await
                 {
@@ -854,11 +851,8 @@ pub(crate) async fn finish_password_login(
                 crate::services::mfa_service::notify_recovery_use(&state, &user.id, factor);
                 prepared.tokens
             } else {
-                let mut transaction = state.db.client().start_session().await?;
-                transaction
-                    .start_transaction()
-                    .write_concern(mongodb::options::WriteConcern::majority())
-                    .await?;
+                let mut transaction =
+                    crate::services::erasure_admission::begin_write(&state.db, &user.id).await?;
                 if let Err(error) =
                     auth_service::fence_password_proof(&state.db, &user, &mut transaction).await
                 {

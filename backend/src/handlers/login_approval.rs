@@ -246,12 +246,7 @@ async fn complete_identity(
     }
     let ua = extract_user_agent(headers);
     let mut ordinary_transaction = if completion.is_none() {
-        let mut transaction = state.db.client().start_session().await?;
-        transaction
-            .start_transaction()
-            .write_concern(mongodb::options::WriteConcern::majority())
-            .await?;
-        Some(transaction)
+        Some(crate::services::erasure_admission::begin_write(&state.db, &actor.id).await?)
     } else {
         None
     };

@@ -2,6 +2,7 @@
 //! authentication decision: each caller retains its existing ACL/owner checks.
 //! The negative fence outlives source removal, so a held writer cannot recreate
 //! owned data after the account document has gone away.
+use super::service_history::transaction;
 use crate::errors::{AppError, AppResult};
 use bson::{Document, doc};
 use mongodb::{ClientSession, Database};
@@ -10,6 +11,8 @@ use mongodb::{ClientSession, Database};
 pub(crate) struct OwnerFenceCreationRace;
 
 pub(crate) const COLLECTION: &str = "personal_owner_write_fences";
+/// People wait on these writes, sign-in among them.
+const BEGIN_WRITE_LIMIT: std::time::Duration = std::time::Duration::from_secs(10);
 
 fn accepted_filter(owner: &str) -> Document {
     doc! {"_id":owner,"erasure_accepted":true}
@@ -263,17 +266,26 @@ pub(crate) async fn fence_credential_target_in_session(
 
 /// Start a bounded metadata write under the persistent owner barrier. Callers
 /// retain their existing ACL and exact-row predicates and finish this same tx.
+/// Another writer of the same owner only delays the start: nothing else has
+/// been read or consumed yet, so starting again is always safe.
 pub(crate) async fn begin_write(db: &Database, owner: &str) -> AppResult<ClientSession> {
-    let mut tx = db.client().start_session().await?;
-    tx.start_transaction()
-        .read_concern(mongodb::options::ReadConcern::snapshot())
-        .write_concern(mongodb::options::WriteConcern::majority())
-        .await?;
-    if let Err(error) = fence_in_session(db, owner, &mut tx).await {
+    let mut retry = transaction::Retry::within(BEGIN_WRITE_LIMIT);
+    loop {
+        let mut tx = db.client().start_session().await?;
+        tx.start_transaction()
+            .read_concern(mongodb::options::ReadConcern::snapshot())
+            .write_concern(mongodb::options::WriteConcern::majority())
+            .await?;
+        let Err(error) = fence_in_session(db, owner, &mut tx).await else {
+            return Ok(tx);
+        };
         let _ = tx.abort_transaction().await;
-        return Err(error);
+        let contended =
+            matches!(&error, AppError::DatabaseError(cause) if transaction::retryable(cause));
+        if !contended || !retry.pause().await {
+            return Err(error);
+        }
     }
-    Ok(tx)
 }
 
 pub(crate) async fn insert_owned<T: serde::Serialize + Sync>(

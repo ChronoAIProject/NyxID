@@ -326,11 +326,7 @@ pub async fn create_derived_session_tokens(
         db, config, jwt_keys, user_id, ip_address, user_agent, authority,
     )
     .await?;
-    let mut transaction = db.client().start_session().await?;
-    transaction
-        .start_transaction()
-        .write_concern(mongodb::options::WriteConcern::majority())
-        .await?;
+    let mut transaction = super::erasure_admission::begin_write(db, user_id).await?;
     insert_prepared_session(db, &prepared, &mut transaction).await?;
     super::transaction_service::commit(&mut transaction).await?;
     Ok(prepared.tokens)
@@ -1435,10 +1431,7 @@ pub async fn create_mobile_social_tokens(
     exempt: bool,
 ) -> AppResult<IssuedTokens> {
     let prepared = prepare_mobile_social_tokens(db, config, keys, user_id, ip, ua, exempt).await?;
-    let mut tx = db.client().start_session().await?;
-    tx.start_transaction()
-        .write_concern(mongodb::options::WriteConcern::majority())
-        .await?;
+    let mut tx = super::erasure_admission::begin_write(db, user_id).await?;
     insert_prepared_session(db, &prepared, &mut tx).await?;
     super::transaction_service::commit(&mut tx).await?;
     Ok(prepared.tokens)
