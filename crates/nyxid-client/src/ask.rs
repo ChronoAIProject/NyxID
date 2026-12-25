@@ -232,6 +232,7 @@ impl NyxId {
             .await?;
         match status {
             StatusCode::OK => read(&body),
+            StatusCode::UNAUTHORIZED => Err(Error::Misconfigured),
             _ => Err(Error::Unavailable),
         }
     }

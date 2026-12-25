@@ -1219,6 +1219,53 @@ async fn introspection_does_not_call_a_token_inactive_when_a_read_failed() {
     db.drop().await.unwrap();
 }
 
+/// An inactive token signs a person out. A product whose own client is refused must see that instead.
+#[tokio::test]
+async fn introspection_refuses_an_unknown_client_without_judging_the_token() {
+    let f = Fixture::new().await;
+    let token = f.oauth_token(&f.client, &f.grant().await);
+    for (client, secret, expected) in [
+        (
+            f.client.as_str(),
+            Some("fixture-client-secret"),
+            StatusCode::OK,
+        ),
+        (
+            f.client.as_str(),
+            Some("old-secret"),
+            StatusCode::UNAUTHORIZED,
+        ),
+        (f.client.as_str(), None, StatusCode::UNAUTHORIZED),
+        (
+            "unknown",
+            Some("fixture-client-secret"),
+            StatusCode::UNAUTHORIZED,
+        ),
+        ("", None, StatusCode::UNAUTHORIZED),
+    ] {
+        let mut request = serde_json::json!({"client_id": client, "token": token});
+        if let Some(secret) = secret {
+            request["client_secret"] = secret.into();
+        }
+        let response = crate::handlers::oauth::introspect(
+            axum::extract::State(f.state.clone()),
+            axum_extra::extract::Form(serde_json::from_value(request).unwrap()),
+        )
+        .await;
+        assert_eq!(response.status(), expected, "{client} {secret:?}");
+        let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let answer: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        if expected == StatusCode::OK {
+            assert_eq!(answer["active"], true);
+        } else {
+            assert_eq!(answer, serde_json::json!({"error": "invalid_client"}));
+        }
+    }
+    f.state.db.drop().await.unwrap();
+}
+
 /// Products show it to colleagues, so it needs the scope that the person allowed.
 #[tokio::test]
 async fn introspection_names_a_person_who_allowed_their_profile() {

@@ -618,7 +618,7 @@ All RBAC operations (role CRUD, role assignment/revocation, group CRUD, member a
 
 Both the introspection (`POST /oauth/introspect`) and revocation (`POST /oauth/revoke`) endpoints require client authentication via `client_id` and `client_secret` in the request body.
 
-- **Introspection:** Returns `{"active": false}` if client authentication fails (never reveals token validity to unauthorized callers)
+- **Introspection:** Returns 401 `invalid_client` if client authentication fails. The answer is the same for every token, so it never reveals token validity to unauthorized callers
 - **Revocation:** Returns `200 OK` regardless of authentication result (per RFC 7009, to prevent information leakage)
 
 ### Introspection Response Security
@@ -1009,7 +1009,7 @@ Production global, per-IP and per-agent enforcement includes MongoDB-backed shar
 | Disabled user continued access | Live active-user/session checks; ordinary OAuth tokens also check their original consent revision and active client |
 | RBAC system role tampering      | System roles protected from deletion/rename; `is_system` not modifiable via API |
 | Unauthorized RBAC modification  | All RBAC endpoints require `is_admin = true` (database check, not JWT claim) |
-| Token introspection info leak   | Returns `{"active": false}` for unauthenticated callers |
+| Token introspection info leak   | Returns 401 `invalid_client` for unauthenticated callers, the same for every token |
 | Consent IDOR                    | User ID taken from auth context, not request parameters |
 | Delegated token scope escalation | OAuth-client scopes exclude `account:read`; verified claims gate GET-only management parity and denied route classes |
 | Chained token exchange          | Delegated tokens explicitly rejected as subject tokens for exchange |

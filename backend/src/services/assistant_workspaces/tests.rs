@@ -266,7 +266,9 @@ async fn live_admin_token_has_no_operator_authority_and_no_consent_or_refresh() 
         inspect(&app, "another", &other.unwrap(), &token).await,
         inactive
     );
-    assert_eq!(inspect(&app, "receiver", "wrong", &token).await, inactive);
+    let refused = inspection(&app, "receiver", "wrong", &token).await;
+    assert_eq!(refused.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(body(refused).await, json!({"error":"invalid_client"}));
     let mut off = state.clone();
     off.workspaces = None;
     assert!(person.mint(&off).await.is_err());
