@@ -772,11 +772,18 @@ starts at arrival or at the workspace’s latest reservation, whichever is
 later. Skip busy agents and items, blocked roots and registrations waiting
 on a separate retry.
 
+An offer first decides from reads whether it has to keep waiting. Only an
+offer whose turn it is asks the service and takes the owner’s write row, so
+a long line does not delay the owner’s other writes. The first offer that
+meets a full window also takes that row, to record the notice.
+
 Capacity waits keep their place during backoff. When a run ends, parks for
 approval or reserves with another slot free, make one eligible waiter due
-immediately in that same order. The change stream wakes workers and the
-next check is due at the earlier of the estimated release and the 60-second
-safety retry. A wake grants no authority. Reserve a stable claim key
+immediately in that same order. An offer blocked only by its own goal, or
+by an item that another person’s agent still holds, leaves the line until
+its own retry and passes the slot on. The change stream wakes workers and
+the next check is due at the earlier of the estimated release and a safety
+retry after 45 to 60 seconds. A wake grants no authority. Reserve a stable claim key
 and first send time before I/O. Require the exact 201
 and matching active holder, item, workspace, runtime and fence. Store only
 a bounded selection of the briefing in a contextual encrypted envelope.

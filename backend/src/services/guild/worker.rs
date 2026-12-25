@@ -312,6 +312,10 @@ async fn drive(
         if !registration::capability_ready(db, super::MODES_READINESS).await? {
             return defer(db, &row, limits::SYNC_SWEEP).await;
         }
+        // Ask the service about an offer only when it is its turn.
+        if row.phase == "offered" && store::keeps_waiting(db, &row).await? {
+            return Ok(());
+        }
         let directory = Directory::connect(state).await.map_err(|_| invalid())?;
         if !matches!(
             remote::eligible(db, &row, &directory).await?,
