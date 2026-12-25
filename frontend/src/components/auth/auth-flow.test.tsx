@@ -1,4 +1,10 @@
-import { act, render, screen, waitFor } from "@testing-library/react";
+import {
+  act,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+} from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { api, ApiError } from "@/lib/api-client";
@@ -540,5 +546,30 @@ describe("AuthFlow — register", () => {
       await screen.findByText("An account with this email already exists"),
     ).toBeInTheDocument();
     expect(toastFns.info).not.toHaveBeenCalled();
+  });
+});
+
+describe("AuthFlow — focus after switching to sign-in", () => {
+  beforeEach(() => vi.useFakeTimers());
+  afterEach(() => vi.useRealTimers());
+
+  function switchToSignIn() {
+    render(<AuthFlow initialPanel={1} />);
+    fireEvent.click(screen.getAllByRole("button", { name: "Sign in" })[0]!);
+    act(() => vi.advanceTimersByTime(250));
+  }
+
+  it("puts the cursor into the email field", () => {
+    switchToSignIn();
+    act(() => vi.advanceTimersByTime(1_000));
+    expect(screen.getByPlaceholderText("you@example.com")).toHaveFocus();
+  });
+
+  it("leaves someone who already types a password in that field", () => {
+    switchToSignIn();
+    const password = screen.getByPlaceholderText("Enter your password");
+    act(() => password.focus());
+    act(() => vi.advanceTimersByTime(1_000));
+    expect(password).toHaveFocus();
   });
 });

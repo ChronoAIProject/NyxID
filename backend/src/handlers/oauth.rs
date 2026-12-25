@@ -8619,8 +8619,14 @@ mod tests {
             token_inner(None, &state, &tele, &headers, request)
         };
         let (first, second) = tokio::join!(Box::pin(renew()), Box::pin(renew()));
-        let successor = first.unwrap().0.refresh_token.unwrap();
-        assert!(second.unwrap().0.refresh_token.as_deref() == Some(successor.as_str()));
+        // Each answer signs the token itself, so only its ID has to be the same.
+        let token_id = |answer: AppResult<Json<TokenResponse>>| {
+            let token = answer.unwrap().0.refresh_token.unwrap();
+            jwt::verify_token(&state.jwt_keys, &state.config, &token)
+                .unwrap()
+                .jti
+        };
+        assert_eq!(token_id(first), token_id(second));
         let rows = db.collection::<RefreshToken>(REFRESH_TOKENS);
         assert_eq!(
             rows.count_documents(doc! {"client_id":client,"revoked":false})
