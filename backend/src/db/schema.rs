@@ -1352,6 +1352,23 @@ pub(super) async fn ensure_billing_indexes(db: &Database) -> mongodb::error::Res
                 .build(),
         )
         .await?;
+    // Match recover_pending_resale_intents even when no snapshots are pending.
+    // The coordinator leaves this index when materialization unsets the snapshot.
+    usage_meter
+        .create_index(
+            IndexModel::builder()
+                .keys(doc! { "pending_platform_usage": 1 })
+                .options(
+                    IndexOptions::builder()
+                        .name("pending_platform_usage_recovery".to_owned())
+                        .partial_filter_expression(doc! {
+                            "pending_platform_usage": { "$type": "object" }
+                        })
+                        .build(),
+                )
+                .build(),
+        )
+        .await?;
     usage_meter
         .create_index(
             IndexModel::builder()

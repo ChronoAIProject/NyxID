@@ -176,8 +176,11 @@ Each platform component has independent allowance -> grant -> wallet funding,
 settlement, ledger reference and Lago event. The primary transaction identity remains
 unchanged; additional rows append `:component:{metric_code}`. A durable primary-row
 `pending_platform_usage` snapshot lets reconciliation finish partially materialized
-component settlements. Repeated opens/settlements reuse the same identities. Estimates
-use an opt-in bound on ordinary POST text-generation gateway, token-capturing or
+component settlements. The `pending_platform_usage_recovery` partial index on
+`usage_meter.pending_platform_usage` matches the recovery query's BSON object
+predicate. Missing and null snapshots have no entry. Materialization unsets the
+snapshot, removing its entry. Repeated opens/settlements reuse the same identities.
+Estimates use an opt-in bound on ordinary POST text-generation gateway, token-capturing or
 token-resale proxy (including pool gateway ingress), and NyxAgent egress routes:
 chat completions, completions, Responses (including compact), Messages and Gemini
 generate/streamGenerateContent. Input is request bytes / 4 rounded up (minimum one

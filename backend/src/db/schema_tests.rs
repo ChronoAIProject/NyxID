@@ -37,6 +37,60 @@ async fn inventory(db: &Database) -> BTreeMap<String, BTreeMap<String, IndexMode
 }
 
 #[tokio::test]
+async fn pending_platform_index_tracks_snapshots_across_upgrade_and_restart() {
+    let db = connect_transaction_test_database("pending_platform_index").await;
+    let meter = db.collection::<Document>("usage_meter");
+    meter
+        .insert_many([
+            doc! {"transaction_id": "missing"},
+            doc! {"transaction_id": "null", "pending_platform_usage": null},
+            doc! {"transaction_id": "pending", "pending_platform_usage": {"requests": 1, "bytes": 0}},
+        ])
+        .await
+        .unwrap();
+
+    for _ in 0..2 {
+        Box::pin(super::ensure_billing_indexes(&db)).await.unwrap();
+    }
+    let indexes = inventory(&db).await;
+    let name = "pending_platform_usage_recovery";
+    let index = &indexes["usage_meter"][name];
+    assert_eq!(index.keys, doc! {"pending_platform_usage": 1});
+    assert_eq!(
+        index.options.as_ref().unwrap().partial_filter_expression,
+        Some(doc! {"pending_platform_usage": {"$type": "object"}})
+    );
+
+    // Check physical membership independently of the planner's choice on three rows.
+    async fn index_entries(db: &Database, name: &str) -> i64 {
+        let result = db
+            .run_command(doc! {"validate": "usage_meter", "full": true})
+            .await
+            .unwrap();
+        assert!(result.get_bool("valid").unwrap());
+        let count = result
+            .get_document("keysPerIndex")
+            .unwrap()
+            .get(name)
+            .unwrap();
+        count
+            .as_i64()
+            .or_else(|| count.as_i32().map(i64::from))
+            .unwrap()
+    }
+    assert_eq!(index_entries(&db, name).await, 1);
+    meter
+        .update_one(
+            doc! {"transaction_id": "pending"},
+            doc! {"$unset": {"pending_platform_usage": ""}},
+        )
+        .await
+        .unwrap();
+    assert_eq!(index_entries(&db, name).await, 0);
+    db.drop().await.unwrap();
+}
+
+#[tokio::test]
 async fn service_pool_schema_matches_production_indexes_and_excludes_unrelated_domains() {
     let full = connect_transaction_test_database("pool_schema_full").await;
     Box::pin(crate::db::ensure_indexes(&full)).await.unwrap();
