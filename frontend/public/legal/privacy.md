@@ -1,11 +1,11 @@
 ---
 title: Privacy Policy
-effective_date: 2026-11-17
+effective_date: 2026-12-28
 ---
 
 # Privacy Policy
 
-**Effective date: 2026-11-17**
+**Effective date: 2026-12-28**
 
 ## 1. Introduction
 
