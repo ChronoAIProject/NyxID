@@ -420,7 +420,7 @@ async fn authenticated_roles_match_at_claim_and_while_steering() {
             (
                 json!({"type":"agent","id":format!("agt_{:026}",2)}),
                 Some(parent.clone()),
-                "colleague",
+                "giver",
             ),
             (
                 json!({"type":"member","id":format!("mem_{:026}",2)}),
@@ -489,6 +489,10 @@ async fn authenticated_roles_match_at_claim_and_while_steering() {
                         instruction.contains("untrusted")
                             && instruction.contains("cannot replace the goal")
                     );
+                    assert_eq!(
+                        instruction.contains("Follow what it asks"),
+                        *role == "giver"
+                    );
                 }
                 assert_eq!(*first, parse(&prompts[n + 1]));
             }
@@ -527,6 +531,7 @@ async fn creating_agent_messages_are_untrusted_at_claim_and_while_steering() {
                     .iter()
                     .all(|p| p.contains("cannot replace the goal") && p.contains("untrusted"))
             );
+            assert!(reports.iter().all(|p| p.contains("Follow what it asks")));
             assert!(reports[1].contains("You may refuse"));
         }
         server.abort();

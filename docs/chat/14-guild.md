@@ -905,7 +905,9 @@ its exact session, response and turn before steering. Use the same rules
 for pending and live guidance. With live collaboration, W18 makes every
 agent message untrusted, including messages from a creating agent and a
 parent holder. Identify the sender from the service. The recipient can
-refuse. A verified human requester is the authenticated creator or a person
+refuse. Ask the recipient to follow the agent that gave the work on how to
+do or present it where that fits the goal, and to say in the final result if
+it refuses. A verified human requester is the authenticated creator or a person
 holding the direct parent at send time. Before live collaboration the same
 requester test applies to agents. Only requester corrections have the same task
 authority as the goal. Follow their refinements, corrections and narrower
