@@ -4106,15 +4106,25 @@ pub async fn summaries_with_archive(
     reply_chars: usize,
     activity: Option<&AgentActivitySnapshot>,
 ) -> AppResult<(Vec<AgentSummary>, bool)> {
+    let (rows, truncated) = summary_roster(db, owner, include_nyxbot, include_destroyed).await?;
+    Ok((
+        summaries_for_agents(db, owner, rows, reply_chars, activity).await?,
+        truncated,
+    ))
+}
+
+async fn summary_roster(
+    db: &Database,
+    owner: &str,
+    include_nyxbot: bool,
+    include_destroyed: bool,
+) -> AppResult<(Vec<AssistantAgent>, bool)> {
     ensure_nyxbot(db, owner).await?;
     let (mut rows, truncated) = agent_roster(db, owner, include_destroyed).await?;
     if !include_nyxbot {
         rows.retain(|agent| !agent.is_nyxbot());
     }
-    Ok((
-        summaries_for_agents(db, owner, rows, reply_chars, activity).await?,
-        truncated,
-    ))
+    Ok((rows, truncated))
 }
 
 /// Summarize already resolved own/org agents, including an exact archived
@@ -4454,7 +4464,14 @@ pub async fn direct_chats_note(
 
 /// A compact roster of the owner's specialists for NyxBot's instructions.
 pub async fn roster_note(db: &Database, owner: &str) -> AppResult<String> {
-    let rows = delegation_summaries(db, owner, false, 0).await?;
+    let (agents, _) = summary_roster(db, owner, false, false).await?;
+    if agents.is_empty() {
+        // The prompt still needs a ready policy cohort, even with no activity to summarize.
+        model_policy::active(db, owner).await?;
+        return Ok(String::new());
+    }
+    let rows = summaries_for_agents(db, owner, agents, 0, None).await?;
+    let rows = visible_delegations(db, owner, rows).await?;
     if rows.is_empty() {
         return Ok(String::new());
     }
@@ -4509,6 +4526,14 @@ pub async fn delegation_summaries(
     reply_chars: usize,
 ) -> AppResult<Vec<AgentSummary>> {
     let rows = summaries(db, actor, false, include_destroyed, reply_chars).await?;
+    visible_delegations(db, actor, rows).await
+}
+
+async fn visible_delegations(
+    db: &Database,
+    actor: &str,
+    rows: Vec<AgentSummary>,
+) -> AppResult<Vec<AgentSummary>> {
     // Personal-only rosters keep the original summaries read budget. Resolve
     // the per-person rollout flag only when there is org data to filter.
     let org_enabled = rows.iter().any(|row| row.owner_kind == "org")

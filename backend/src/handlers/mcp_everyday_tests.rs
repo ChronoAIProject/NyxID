@@ -176,8 +176,8 @@ async fn everyday_guidance_only_for_a_private_owner_message_to_personal_nyxbot()
         crate::services::assistant_team_service::agent(&f.state.db, &f.owner, &f.chat.agent_id)
             .await
             .unwrap();
-    assert!(tools::guidance(&f.row, Some(&agent)));
-    assert!(!tools::guidance(&f.row, None));
+    assert!(tools::private_owner_message(&f.row, Some(&agent)));
+    assert!(!tools::private_owner_message(&f.row, None));
     for i in 0..4 {
         let mut other = agent.clone();
         match i {
@@ -186,7 +186,7 @@ async fn everyday_guidance_only_for_a_private_owner_message_to_personal_nyxbot()
             2 => other.user_id = "other".into(),
             _ => other.destroyed_at = Some(Utc::now()),
         }
-        assert!(!tools::guidance(&f.row, Some(&other)));
+        assert!(!tools::private_owner_message(&f.row, Some(&other)));
     }
     for i in 0..13 {
         let mut row = f.row.clone();
@@ -205,7 +205,10 @@ async fn everyday_guidance_only_for_a_private_owner_message_to_personal_nyxbot()
             11 => row.active_turn.as_mut().unwrap().stop_requested = true,
             _ => row.active_turn = None,
         }
-        assert!(!tools::guidance(&row, Some(&agent)), "case {i}");
+        assert!(
+            !tools::private_owner_message(&row, Some(&agent)),
+            "case {i}"
+        );
     }
 }
 
@@ -953,7 +956,7 @@ async fn enrolled_owner_message_keeps_private_tools_without_sharing_probe_decisi
     let agent = crate::services::assistant_team_service::agent(&f.state.db, &f.owner, &c.agent_id)
         .await
         .unwrap();
-    assert!(tools::guidance(&f.row, Some(&agent)));
+    assert!(tools::private_owner_message(&f.row, Some(&agent)));
     let mut cancelled = f.row.clone();
     cancelled
         .active_turn
@@ -963,7 +966,7 @@ async fn enrolled_owner_message_keeps_private_tools_without_sharing_probe_decisi
         .as_mut()
         .unwrap()
         .cancelled = true;
-    assert!(!tools::guidance(&cancelled, Some(&agent)));
+    assert!(!tools::private_owner_message(&cancelled, Some(&agent)));
     assert!(tools::visible(&f.state.db, c).await.unwrap());
     let ctx = a.execution_permission.as_ref().unwrap();
     let first = ctx.for_service_check(c).unwrap();
