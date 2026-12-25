@@ -37,7 +37,7 @@ pub enum Assignment {
     Workspace,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Share {
     #[serde(rename = "_id")]
     pub id: String,

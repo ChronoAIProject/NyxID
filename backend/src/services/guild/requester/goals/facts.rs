@@ -91,7 +91,7 @@ pub(super) async fn read(
     name: &str,
     args: &Value,
 ) -> AppResult<Value> {
-    let binding = selection(c, share, a);
+    let binding = selection(chat_of(c), a);
     let fields = ["workspace_tool_page", name, &binding];
     let ctx = RecordContext::new(
         assistant_conversation::COLLECTION_NAME,

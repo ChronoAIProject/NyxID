@@ -228,6 +228,10 @@ async fn work_notices_show_the_result_failure_or_terminal_state() {
                 "“Collect prices” failed in “Test”. Workspace agent “agent” reported “No stock”.",
             ),
             (
+                json!({"status":"completed","assignee":party(),"result":"All prices are in."}),
+                "“Collect prices” is done in “Test”. Workspace agent “agent” reported “All prices are in.”",
+            ),
+            (
                 json!({"status":"failed","failure_code":"cannot_complete","assignee":party(),"failure":"No stock"}),
                 "“Collect prices” could not be completed in “Test”. Workspace agent “agent” reported “No stock”.",
             ),

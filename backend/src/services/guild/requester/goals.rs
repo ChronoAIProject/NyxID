@@ -353,12 +353,18 @@ pub(crate) async fn visible(db: &Database, c: &ChatAuthority) -> AppResult<Vec<&
         .collect())
 }
 
-fn selector(c: &ChatAuthority, share: &Share) -> String {
+type Chat<'a> = [&'a str; 3];
+
+fn chat_of(c: &ChatAuthority) -> Chat<'_> {
+    [&c.user_id, &c.agent_id, &c.conversation_id]
+}
+
+fn selector([user, agent, conversation]: Chat, share: &Share) -> String {
     digest(
         &json!([
-            c.user_id,
-            c.agent_id,
-            c.conversation_id,
+            user,
+            agent,
+            conversation,
             share.id,
             share.runtime_id,
             share.workspace_id,
@@ -370,15 +376,20 @@ fn selector(c: &ChatAuthority, share: &Share) -> String {
     )[..32]
         .to_owned()
 }
-fn selection(c: &ChatAuthority, share: &Share, a: &Access) -> String {
-    let id = selector(c, share);
+fn selection(chat: Chat, a: &Access) -> String {
+    let id = selector(chat, &a.share);
     let route = digest(&json!([id, a.info.coordinator, a.info.owner, a.info.name]).to_string());
     format!("{id}{}", &route[..32])
 }
 
+/// The selection the workspace list returns in the chat that gets this update.
+pub(super) fn returned(row: &Link, a: &Access) -> String {
+    selection([&row.user_id, &row.agent_id, &row.conversation_id], a)
+}
+
 fn unavailable() -> AppError {
     AppError::NotFound(
-        "Workspace access or item unavailable. Check the available workspaces again before acting."
+        "Workspace access or item unavailable. Call nyxid__guild_list_workspaces and use its exact workspace value before acting."
             .into(),
     )
 }
@@ -404,7 +415,7 @@ async fn workspaces(state: &AppState, c: &ChatAuthority, s: &Scope) -> AppResult
             && !stopped
             && !matches!(&c.guild, Some(Authority::Worker(_)))
             && (c.is_orchestrator() || a.info.coordinator.is_some());
-        let mut row = json!({"workspace":selection(c,share,&a),"name":facts::text(&a.info.name,64),
+        let mut row = json!({"workspace":selection(chat_of(c),&a),"name":facts::text(&a.info.name,64),
             "key_prefix":a.info.key_prefix, "audience":if organization {"organization"}else{"personal"},
             "coordinator":a.info.coordinator,"this_agent":a.creator,
             "creation_granted":share.tools==Tools::ReadAndCreate,
@@ -529,7 +540,7 @@ pub(crate) async fn prepare(
         .shares
         .iter()
         .enumerate()
-        .find(|(_, s)| key.starts_with(&selector(c, s)))
+        .find(|(_, s)| key.starts_with(&selector(chat_of(c), s)))
         .ok_or_else(unavailable)?;
     let a = Access::resolve(
         state,
@@ -541,7 +552,7 @@ pub(crate) async fn prepare(
     )
     .await
     .map_err(|_| unavailable())?;
-    if key != selection(c, share, &a) {
+    if key != selection(chat_of(c), &a) {
         return Err(unavailable());
     }
     if a.info.stopped.is_some() && writes(name) {
@@ -715,13 +726,11 @@ impl Prepared {
                 .unavailable
                 .iter()
                 .zip(&self.scope.unavailable)
-                .any(|(x, y)| selector(c, x) != selector(c, y))
+                .any(|(x, y)| selector(chat_of(c), x) != selector(chat_of(c), y))
             || current.incomplete != self.scope.incomplete
-            || current
-                .shares
-                .iter()
-                .zip(&self.scope.shares)
-                .any(|(x, y)| selector(c, x) != selector(c, y) || x.tools != y.tools)
+            || current.shares.iter().zip(&self.scope.shares).any(|(x, y)| {
+                selector(chat_of(c), x) != selector(chat_of(c), y) || x.tools != y.tools
+            })
         {
             return Err(unavailable());
         }

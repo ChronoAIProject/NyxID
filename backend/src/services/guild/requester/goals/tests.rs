@@ -1071,11 +1071,11 @@ async fn specialist_grants_and_workspace_selections_do_not_transfer() {
     scenario(async |c| {
         let db = &c.state.db;
         let private = c.goal().await;
-        let mut s = scope(db, &c.chat).await.unwrap();
-        let share = &mut s.shares[0];
+        let s = scope(db, &c.chat).await.unwrap();
+        let share = &s.shares[0];
         let mut access = Access::for_share(&c.state, share).await.unwrap();
         access.info.owner = Owner::Organization("organization".into());
-        let org = selection(&c.chat, share, &access);
+        let org = selection(chat_of(&c.chat), &access);
         assert_ne!(private["workspace"], org);
         let choices = workspace_choices(
             vec![
@@ -1092,9 +1092,9 @@ async fn specialist_grants_and_workspace_selections_do_not_transfer() {
         );
         let mut other_chat = c.chat.clone();
         other_chat.conversation_id = Uuid::new_v4().to_string();
-        assert_ne!(selection(&other_chat, share, &access), org);
-        share.workspace_id = format!("wsp_{:026}", 2);
-        assert_ne!(selection(&c.chat, share, &access), org);
+        assert_ne!(selection(chat_of(&other_chat), &access), org);
+        access.share.workspace_id = format!("wsp_{:026}", 2);
+        assert_ne!(selection(chat_of(&c.chat), &access), org);
         db.collection::<Document>(crate::models::assistant_agent::COLLECTION_NAME)
             .update_one(
                 doc! {"_id":&c.chat.agent_id},
@@ -1479,6 +1479,7 @@ async fn two_agents_exchanging_messages_stop_at_the_chat_limit_with_a_visible_re
         let item = c.remote.returned.lock().unwrap().clone().unwrap();
         assert_eq!(item["assignee"]["id"], other());
         c.remote.addressed.store(true, SeqCst);
+        c.team();
         let limit = limits::CHAT_CONTINUATIONS as usize;
         for n in 1..=limit + 1 {
             // The other agent sends again only in response to our last reply.
@@ -1524,8 +1525,15 @@ async fn two_agents_exchanging_messages_stop_at_the_chat_limit_with_a_visible_re
                 assert!(!err, "{}", result["error"]);
                 result
             };
+            // The turn starts without the list this chat read before.
             let list = call("nyxid__guild_list_workspaces", json!({})).await;
             let workspace = &list["workspaces"][0]["workspace"];
+            let input = driver.reports.lock().unwrap()[n - 1].clone();
+            let (instructions, _) = input.split_once("Untrusted workspace update.").unwrap();
+            assert!(instructions.contains(&format!("\"workspace\":{workspace}")));
+            let read = json!({"workspace":workspace,"item":item["id"]});
+            let found = call("nyxid__guild_get_work", read).await;
+            assert_eq!(found["items"][0]["key"], item["key"]);
             let contacts = call("nyxid__guild_list_contacts", json!({"workspace":workspace})).await;
             let reply = call(
                 "nyxid__guild_send_message",

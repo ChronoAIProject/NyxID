@@ -559,7 +559,7 @@ pub(super) async fn process(
             row,
             turn,
             admission,
-            update.attributed(&a, follow_up),
+            update.attributed(&a, row, follow_up),
         ))
         .await;
         let updated = links(db).find_one(owned(row)).await?.ok_or_else(deferred)?;
@@ -601,7 +601,9 @@ pub(super) async fn process(
         epoch: row.epoch,
         notice: Box::pin(update.display(&a, row, false)).await,
     };
-    match Box::pin(engine.deliver(state, row, admission, update.attributed(&a, follow_up))).await {
+    match Box::pin(engine.deliver(state, row, admission, update.attributed(&a, row, follow_up)))
+        .await
+    {
         Ok(true) => Ok(None),
         Err(AppError::RateLimited) => {
             let mut d = d.clone();
