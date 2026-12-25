@@ -409,7 +409,7 @@ const REGISTRY: &[Entry] = &[
     Entry {
         collection: "guild_runs",
         adapter: Adapter::GuildRun,
-        fields: &["sealed"],
+        fields: &["sealed", "pending_arguments"],
     },
     Entry {
         collection: "guild_links",
@@ -622,6 +622,16 @@ pub async fn status(db: &Database, keys: &EncryptionKeys) -> AppResult<Option<Re
     }
     let mode: Mode =
         bson::from_bson(row.get("mode").cloned().ok_or_else(invalid)?).map_err(|_| invalid())?;
+    let before_arguments = |entry: &Entry| {
+        (
+            entry.collection,
+            if entry.collection == "guild_runs" {
+                &entry.fields[..1]
+            } else {
+                entry.fields
+            },
+        )
+    };
     let before_identity_events = |entry: &Entry| {
         if entry.collection == "oauth_clients" {
             &entry.fields[..2]
@@ -643,26 +653,29 @@ pub async fn status(db: &Database, keys: &EncryptionKeys) -> AppResult<Option<Re
                 .iter()
                 .map(|entry| (entry.collection, entry.fields)),
         )?,
+        Some("354c526c20c231aef4c64c2047ad3e6ba8a53f4b4e01039b135e63c261e050d2") => {
+            project_labels(&row, REGISTRY.iter().map(before_arguments))?
+        }
         Some("c44c16ce7179ec2113b60aad1c9fa5021e2fff4913688fcf60253c8fe69a90c7") => project_labels(
             &row,
             REGISTRY
                 .iter()
                 .take_while(|entry| entry.collection != "guild_answers")
-                .map(|entry| (entry.collection, entry.fields)),
+                .map(before_arguments),
         )?,
         Some("3741fce98ee0a2fda7230ad9f58c6a07dbed17194f2494ec533eec1eb1ea645b") => project_labels(
             &row,
             REGISTRY
                 .iter()
                 .take_while(|entry| entry.collection != "workspace_proposals")
-                .map(|entry| (entry.collection, entry.fields)),
+                .map(before_arguments),
         )?,
         Some("2358ebeae5a12eed7d75d48ee763e779c2e0157a52674c3f331584e7085b91e7") => project_labels(
             &row,
             REGISTRY
                 .iter()
                 .take_while(|entry| entry.collection != "guild_links")
-                .map(|entry| (entry.collection, entry.fields)),
+                .map(before_arguments),
         )?,
         Some("20af054cee07713d2adfb4cf2bb6666bd56eccbea9b5a21ade9691b1edf3e3fa") => project_labels(
             &row,

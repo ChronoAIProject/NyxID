@@ -38,12 +38,17 @@ async fn retained_fixture(f: &Family, k: &EncryptionKeys, current: bool) -> (Doc
                 }
                 plain = br#"{"content_type":"text/plain","text":"hello","sections":[]}"#.to_vec();
             }
+            Adapter::GuildRun if label == "pending_arguments" => {
+                row.extend(doc! {"card":"choice","pending_call":"digest"});
+                path.extend(["choice", "digest"]);
+                plain = b"{}".to_vec();
+            }
             Adapter::GuildRun => {
                 let (phase, empty, purpose) = match f.entry.collection {
                     "workspace_proposals" => ("proposal", "head", "proposal"),
                     "guild_answers" => ("sending", "ended", "answer"),
                     "guild_links" => ("creating", "ended", "create"),
-                    _ => ("held", "ended", "briefing"),
+                    _ => ("finishing", "ended", "finish"),
                 };
                 row.extend(doc! {"phase":phase, "generation":1_i64});
                 absent.insert("phase", empty);

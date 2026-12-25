@@ -66,6 +66,8 @@ describe("workspace event notices", () => {
       "“Prices” is done", "“Prices”已完成", "「Prices」已完成"],
     ["“Prices” failed in “Store”. The assigned department reported “No stock”.", "task", "destructive",
       "“Prices” failed", "“Prices”执行失败", "「Prices」執行失敗"],
+    ["“Prices” could not be completed in “Store”. Workspace agent “Mara” reported “No stock”.", "task", "destructive",
+      "The agent couldn’t complete “Prices”", "智能体未能完成“Prices”", "代理程式未能完成「Prices」"],
     ["“Prices” was canceled.", "task", "neutral",
       "“Prices” was canceled", "“Prices”已取消", "「Prices」已取消"],
     ["“Prices” was rejected.", "task", "destructive",

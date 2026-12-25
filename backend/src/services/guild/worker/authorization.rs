@@ -1,9 +1,11 @@
 //! An owner decision wakes the paused item. Only a fresh claim can consume it.
 use super::*;
+mod arguments;
 use crate::models::assistant_acknowledgement::{
     AssistantAcknowledgement as Card, COLLECTION_NAME as ACKS,
 };
 use crate::services::{assistant_acknowledgement_service as acks, assistant_links::AssistantPage};
+pub(crate) use arguments::model_note;
 use mongodb::ClientSession;
 
 pub(in crate::services::guild) const WAIT: &str = "authorization";
@@ -20,7 +22,7 @@ pub(in crate::services::guild) async fn invalidate(
         .update_many(
             filter,
             vec![doc! {"$set":{
-                "revoked":true,
+                "revoked":true,"pending_arguments":null,
                 "phase":{"$cond":[{"$eq":["$phase","ended"]},"waiting","$phase"]},
                 "due_at":"$$NOW"
             }}],
@@ -39,7 +41,7 @@ pub(super) async fn claim_refused(db: &Database, row: &Run) -> AppResult<()> {
                 "remote_id":&row.remote_id,"reason":WAIT,"sequence":{"$lt":row.sequence},
                 "phase":{"$in":["waiting","ended"]}
             },
-            doc! {"$set":{"revoked":true,"phase":"waiting"},"$currentDate":{"due_at":true}},
+            doc! {"$set":{"revoked":true,"pending_arguments":null,"phase":"waiting"},"$currentDate":{"due_at":true}},
         )
         .await?;
     Ok(())
@@ -75,13 +77,18 @@ pub(crate) async fn request(
     {
         return Err(AppError::ApprovalUnsupported);
     }
+    let (arguments, too_large) = arguments::save(db, &m.run_id, card).await?;
+    // A worker can still be busy when the owner answers. Admission of
+    // the continuation starts the short action window.
+    card.expires_at = card.created_at + limits::RECEIPT_TTL;
     // The run and card commit together. The reason also fences all further
     // tool calls on this turn and prevents publication of a partial reply.
     let mut filter = turn::execution(m, &chat.user_id, &chat.conversation_id, turn);
     filter.extend(doc! {"agent_id":&chat.agent_id,"card":null});
     let run = jobs(db)
         .find_one_and_update(filter, doc! {"$set":{"card":&card.id,"reason":WAIT,
-            "pending_call":CALL.try_with(|c| c.identity.clone()).ok()},"$currentDate":{"card_at":true}})
+            "pending_arguments":arguments,"arguments_until":DateTime::from_chrono(card.expires_at),
+            "arguments_too_large":too_large,"pending_call":CALL.try_with(|c| c.identity.clone()).ok()},"$currentDate":{"card_at":true}})
         .session(&mut *tx)
         .await?
         .ok_or_else(invalid)?;
@@ -89,9 +96,6 @@ pub(crate) async fn request(
         return Err(invalid());
     }
     card.continuation_receipt_id = Some(run.id);
-    // A worker can still be busy when the owner answers. Admission of
-    // the continuation starts the short action window.
-    card.expires_at = card.created_at + limits::RECEIPT_TTL;
     Ok(())
 }
 
@@ -115,7 +119,7 @@ pub(crate) async fn decide(
         "reason":WAIT,"card":&card.id,"answered":{"$ne":true},"revoked":{"$ne":true},
         "$or":[{"phase":"waiting"},{"$expr":{"$and":[{"$gt":["$remote_until","$$NOW"]},{"$gt":["$deadline","$$NOW"]}]}}],
         "phase":{"$in":["running","settled","finishing","waiting"]}
-    },vec![doc!{"$set":{"answered":true,"due_at":{"$cond":[{"$eq":["$phase","waiting"]},"$$NOW","$due_at"]}}}])
+    },vec![doc!{"$set":{"answered":true,"pending_arguments":{"$cond":[card.status=="allowed","$pending_arguments",null]},"due_at":{"$cond":[{"$eq":["$phase","waiting"]},"$$NOW","$due_at"]}}}])
         .session(&mut *tx).await?.ok_or_else(invalid)?;
     if store::share(db, &row).await?.is_none() || store::revoked(db, &row).await? {
         return Err(invalid());
@@ -142,7 +146,7 @@ pub(super) async fn parked(db: &Database, row: &Run) -> AppResult<()> {
     filter.extend(doc! {"phase":"finishing","reason":WAIT,"card":&row.card});
     let result=jobs(db).update_one(filter,vec![doc!{"$set":{
         "phase":"waiting","active":false,"lease_until":null,"sealed":null,
-        "due_at":{"$cond":[{"$or":["$answered","$revoked"]},"$$NOW",{"$add":["$$NOW",limits::RECEIPT_TTL.num_milliseconds()]}]}
+        "due_at":{"$cond":[{"$or":["$answered","$revoked"]},"$$NOW",{"$ifNull":["$arguments_until",{"$add":["$$NOW",limits::RECEIPT_TTL.num_milliseconds()]}]}]}
     }}]).await?;
     if result.matched_count != 1 {
         return Err(invalid());
@@ -161,7 +165,11 @@ fn card_filter(prior: &Run) -> AppResult<Document> {
 }
 
 pub(super) async fn resume(state: &AppState, db: &Database, row: &Run) -> AppResult<()> {
-    if row.resume_sent || !row.answered || store::revoked(db, row).await? {
+    if row.resume_sent
+        || !row.answered
+        || row.arguments_until.is_some_and(|d| d <= DateTime::now())
+        || store::revoked(db, row).await?
+    {
         return turn::lost(db, row).await;
     }
     if store::refreshing(db, row).await? {
@@ -248,7 +256,11 @@ pub(super) async fn prepare(db: &Database, row: &Run, prior: &Run) -> AppResult<
     .await
 }
 
-pub(super) async fn context(db: &Database, row: &Run) -> AppResult<String> {
+pub(super) async fn context(
+    state: &AppState,
+    db: &Database,
+    row: &Run,
+) -> AppResult<(String, Option<bson::Binary>)> {
     let prior = jobs(db)
         .find_one(doc! {"_id":&row.checkpoint,"reason":WAIT,"answered":true,
         "card":&row.resumed_card,"conversation_id":&row.conversation_id,"revoked":{"$ne":true}})
@@ -262,14 +274,16 @@ pub(super) async fn context(db: &Database, row: &Run) -> AppResult<String> {
     if decision.status == "allowed" && decision.expires_at <= Utc::now() {
         decision.status = "expired".into();
     }
-    Ok(notice(&decision))
+    let args = arguments::transfer(state, &prior, row, &decision).await?;
+    Ok((notice(&decision, prior.arguments_too_large), args))
 }
 
 /// The server's own words about the paused call, its decision and the next
 /// step. The agent trusts a decision only inside NyxID's marked turn context
 /// and in the words of an ordinary chat, so this never joins the workspace text.
-fn notice(decision: &Card) -> String {
+fn notice(decision: &Card, too_large: bool) -> String {
     let next = match (decision.status.as_str(), decision.kind.as_str()) {
+        ("allowed", "action") if too_large => "The original call exceeded the 32 KiB storage limit. NyxID did not save it and retired that approval. Prepare a smaller call without an acknowledgement_id for a new card. Do not guess any missing details.".into(),
         ("allowed", "action") => format!(
             "Make the allowed call now, once, with exactly the same arguments and with acknowledgement_id set to {}, unless the task no longer needs it.",
             decision.id
@@ -281,7 +295,11 @@ fn notice(decision: &Card) -> String {
     };
     format!(
         "This turn continues the same workspace task after it paused for the owner's decision. The paused request was not carried out before the decision.{}\n{next} Do not repeat actions that already finished.",
-        acks::decisions_note(std::slice::from_ref(decision))
+        if too_large && decision.status == "allowed" {
+            String::new()
+        } else {
+            acks::decisions_note(std::slice::from_ref(decision))
+        }
     )
 }
 
@@ -292,6 +310,7 @@ pub(super) async fn admit(
     tx: &mut ClientSession,
     row: &Run,
     conversation: &AssistantConversation,
+    arguments: Option<&bson::Binary>,
 ) -> AppResult<bool> {
     let thread = &conversation.id;
     let prior=jobs(db).find_one_and_update(doc!{
@@ -299,7 +318,7 @@ pub(super) async fn admit(
         "answered":true,"revoked":{"$ne":true},"card":&row.resumed_card,"user_id":&row.user_id,
         "generation":row.generation,"workspace_id":&row.workspace_id,"item":&row.item,"runtime_id":&row.runtime_id,
         "remote_id":&row.remote_id,"agent_id":&row.agent_id,"conversation_id":thread,"fence":{"$lt":row.fence}
-    },doc!{"$set":{"reason":"continued","phase":"ended","lease_until":null,"due_at":null,
+    },doc!{"$set":{"reason":"continued","phase":"ended","pending_arguments":null,"lease_until":null,"due_at":null,
         "expires_at":DateTime::from_chrono(Utc::now()+limits::RECEIPT_TTL)}}).session(&mut *tx).await?.ok_or_else(invalid)?;
     let mut filter = card_filter(&prior)?;
     filter.insert("api_key_id", &conversation.credential_api_key_id);
@@ -321,8 +340,25 @@ pub(super) async fn admit(
     }
     let now = Utc::now();
     let mut pending = None;
+    let mut fresh = None;
+    let mut sealed = None;
+    let mut until = None;
     if decision.status == "allowed" && decision.expires_at > now {
-        if decision.kind == "action" {
+        if decision.kind == "action" && prior.arguments_too_large {
+            filter.insert("status", "allowed");
+            cards
+                .update_one(
+                    filter,
+                    doc! {"$set":{"status":"expired","expiry_reason":"stale"}},
+                )
+                .session(&mut *tx)
+                .await?;
+            fresh = prior.pending_call;
+        } else if decision.kind == "action" {
+            if prior.pending_arguments.is_some() != arguments.is_some() {
+                return Err(invalid());
+            }
+            sealed = arguments.cloned();
             filter.extend(doc!{"status":"allowed","kind":"action","expires_at":{"$gt":DateTime::from_chrono(now)}});
             let expires =
                 DateTime::from_chrono(now + chrono::TimeDelta::seconds(acks::ACTION_SECONDS));
@@ -335,6 +371,7 @@ pub(super) async fn admit(
             {
                 return Err(invalid());
             }
+            until = Some(expires);
             pending = prior.pending_call;
         }
     } else if matches!(decision.status.as_str(), "denied" | "expired" | "allowed") {
@@ -352,7 +389,7 @@ pub(super) async fn admit(
     if jobs(db)
         .update_one(
             store::live(&row.id, row.epoch, row.generation),
-            doc! {"$set":{"refused_calls":&refused,"approved_call":pending,"child_turns":child_turns,"communication_revision":prior.communication_revision}},
+            doc! {"$set":{"refused_calls":&refused,"approved_call":pending,"pending_arguments":sealed,"arguments_until":until,"fresh_card_call":fresh,"child_turns":child_turns,"communication_revision":prior.communication_revision}},
         )
         .session(&mut *tx)
         .await?
@@ -393,7 +430,7 @@ pub(crate) async fn consume(
     let run = jobs(db)
         .find_one_and_update(
             filter,
-            doc! {"$set":{"resumed_card":null,"approved_call":null}},
+            doc! {"$set":{"resumed_card":null,"approved_call":null,"pending_arguments":null}},
         )
         .session(&mut *tx)
         .await?
@@ -469,6 +506,8 @@ pub(crate) async fn review(
 pub(crate) struct Call {
     identity: String,
     retry: bool,
+    fresh: bool,
+    arguments: Option<Arc<arguments::Arguments>>,
 }
 
 tokio::task_local! {
@@ -477,6 +516,10 @@ tokio::task_local! {
 
 pub(crate) fn retrying() -> bool {
     CALL.try_with(|c| c.retry).unwrap_or(false)
+}
+
+pub(crate) fn needs_card() -> bool {
+    CALL.try_with(|c| c.retry || c.fresh).unwrap_or(false)
 }
 
 /// Only a refused request or an outstanding decision constrains the call.
@@ -505,24 +548,27 @@ pub(crate) async fn dispatch(
     let row = jobs(db)
         .clone_with_type::<Document>()
         .find_one(filter)
-        .projection(doc! {"approved_call":1,"resumed_card":1})
+        .projection(doc! {"approved_call":1,"resumed_card":1,"fresh_card_call":1})
         .await?
         .ok_or_else(refused)?;
     let retry = row.get_str("approved_call").ok() == Some(identity.as_str());
     if retry {
         let id = row.get_str("resumed_card").map_err(|_| refused())?;
-        if card.is_some_and(|card| card != id)
-            || db
-                .collection::<Document>(ACKS)
-                .find_one(doc! {
-                    "_id":id,"user_id":&chat.user_id,"conversation_id":&chat.conversation_id,
-                    "api_key_id":&chat.api_key_id,"status":"allowed","decided_by":"user",
-                    "kind":"action","expires_at":{"$gt":DateTime::now()}
-                })
-                .projection(doc! {"_id":1})
-                .await?
-                .is_none()
+        if card.is_some_and(|card| card != id) {
+            return Err(refused());
+        }
+        if db
+            .collection::<Document>(ACKS)
+            .find_one(doc! {
+                "_id":id,"user_id":&chat.user_id,"conversation_id":&chat.conversation_id,
+                "api_key_id":&chat.api_key_id,"status":"allowed","decided_by":"user",
+                "kind":"action","expires_at":{"$gt":DateTime::now()}
+            })
+            .projection(doc! {"_id":1})
+            .await?
+            .is_none()
         {
+            arguments::forget(db, &m.run_id, id).await?;
             return Err(refused());
         }
         if card.is_none() {
@@ -531,5 +577,11 @@ pub(crate) async fn dispatch(
             )));
         }
     }
-    Ok(Call { retry, identity })
+    let fresh = row.get_str("fresh_card_call").ok() == Some(identity.as_str());
+    Ok(Call {
+        retry,
+        identity,
+        fresh,
+        arguments: None,
+    })
 }

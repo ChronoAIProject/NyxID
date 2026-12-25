@@ -39,7 +39,15 @@ pub(super) async fn outcome(a: &Access, w: &WorkItem) -> AppResult<Value> {
                     .unwrap_or("No result was available.")
             )
         }
-        Status::Failed => data["failure"] = json!(w.failure.as_ref().map(|f| f.message.as_str())),
+        Status::Failed => {
+            data["failure"] = json!(w.failure.as_ref().map(|f| f.message.as_str()));
+            if w.failure
+                .as_ref()
+                .is_some_and(|f| f.code == "cannot_complete")
+            {
+                data["failure_code"] = json!("cannot_complete");
+            }
+        }
         Status::Waiting => match &w.waiting_for {
             Some(WaitFor::Asks { ask_ids }) => {
                 let mut questions = Vec::new();

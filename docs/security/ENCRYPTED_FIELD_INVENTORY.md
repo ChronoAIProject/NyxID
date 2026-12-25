@@ -74,7 +74,7 @@ A collection may use separate adapters for different fields.
 | `channel_meta_oauth_sessions` | `assets_encrypted` | [Meta OAuth consent assets](../../backend/src/services/channel_meta_service/asset_record.rs) | Implemented |
 | `channel_messages` | `thread_id` | [Discord guest reply handle](../../backend/src/services/channel_guest_access/relay.rs) | Implemented |
 | `gemini_call_signatures` | `signature_encrypted` | [Gemini function-call storage](../../backend/src/services/platform_model_execution/signatures.rs) | Implemented |
-| `guild_runs` | `sealed` | [Workspace assignments](../chat/14-guild.md#worker-leases-and-input) | Implemented |
+| `guild_runs` | `sealed`, `pending_arguments` | [Workspace assignments](../chat/14-guild.md#worker-leases-and-input) | Implemented |
 | `guild_links` | `sealed` | [Workspace requests](../chat/14-guild.md#work-and-return-routing) | Implemented |
 | `workspace_proposals` | `sealed` | [Workspace proposals](../chat/14-guild.md#workspace-setup-in-chat) | Implemented |
 | `guild_answers` | `sealed` | [Workspace answers](../chat/14-guild.md#answering-workspace-asks) | Implemented |

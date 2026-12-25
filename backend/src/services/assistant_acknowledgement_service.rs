@@ -804,7 +804,7 @@ async fn confirmation_gate(
     };
     // A mode change cannot convert the exact paused action into an
     // unguarded write. Redeem the original decision through its usual gate.
-    if chat.guild.is_some() && !facts.read_only && super::guild::worker::authorization::retrying() {
+    if chat.guild.is_some() && super::guild::worker::authorization::needs_card() {
         return Ok(Gate::Ask(ConfirmationNeed {
             org_instruction,
             class: facts.class,

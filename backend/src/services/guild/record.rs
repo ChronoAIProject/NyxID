@@ -12,15 +12,7 @@ pub(crate) fn path<'a>(purpose: &'a str, generation: &'a str) -> [&'a str; 3] {
     ["sealed", purpose, generation]
 }
 
-pub(crate) struct Material<'a> {
-    id: &'a str,
-    pub owner: &'a str,
-    pub purpose: &'static str,
-    pub generation: String,
-    pub bytes: &'a [u8],
-}
-
-pub(crate) fn material<'a>(collection: &str, row: &'a Document) -> AppResult<Option<Material<'a>>> {
+pub(crate) fn material<'a>(collection: &str, row: &'a Document) -> AppResult<Option<Envelope<'a>>> {
     let invalid = || AppError::AssistantTurnRequired;
     let phase = row.get_str("phase").map_err(|_| invalid())?;
     let purpose = match (collection, phase) {
@@ -52,16 +44,75 @@ pub(crate) fn material<'a>(collection: &str, row: &'a Document) -> AppResult<Opt
         }
         _ => return Err(invalid()),
     };
-    Ok(Some(Material {
+    Ok(Some(Envelope {
         id: row.get_str("_id").map_err(|_| invalid())?,
         owner: row.get_str("user_id").map_err(|_| invalid())?,
-        generation: row
-            .get_i64("generation")
-            .map_err(|_| invalid())?
-            .to_string(),
-        purpose,
+        path: [
+            "sealed".into(),
+            purpose.into(),
+            row.get_i64("generation")
+                .map_err(|_| invalid())?
+                .to_string()
+                .into(),
+        ],
         bytes: row.get_binary_generic("sealed").map_err(|_| invalid())?,
     }))
+}
+
+pub(crate) const ARGUMENTS: &str = "pending_arguments";
+
+pub(crate) fn arguments_path<'a>(card: &'a str, digest: &'a str) -> [&'a str; 3] {
+    [ARGUMENTS, card, digest]
+}
+
+pub(crate) struct Envelope<'a> {
+    id: &'a str,
+    pub owner: &'a str,
+    pub path: [std::borrow::Cow<'a, str>; 3],
+    pub bytes: &'a [u8],
+}
+
+impl Envelope<'_> {
+    pub fn parts(&self) -> [&str; 3] {
+        self.path.each_ref().map(|s| s.as_ref())
+    }
+}
+
+pub(crate) fn envelope<'a>(
+    collection: &str,
+    source: &'a Document,
+    field: &str,
+) -> AppResult<Option<Envelope<'a>>> {
+    if field == "sealed" {
+        return material(collection, source);
+    }
+    let invalid = || AppError::AssistantTurnRequired;
+    if collection != guild_run::COLLECTION_NAME || field != ARGUMENTS {
+        return Err(invalid());
+    }
+    if matches!(source.get(field), None | Some(Bson::Null)) {
+        return Ok(None);
+    }
+    let text = |key| source.get_str(key).map_err(|_| invalid());
+    let (card, digest) = if matches!(source.get("card"), None | Some(Bson::Null)) {
+        (text("resumed_card")?, text("approved_call")?)
+    } else {
+        (text("card")?, text("pending_call")?)
+    };
+    Ok(Some(Envelope {
+        id: text("_id")?,
+        owner: text("user_id")?,
+        path: arguments_path(card, digest).map(Into::into),
+        bytes: source.get_binary_generic(field).map_err(|_| invalid())?,
+    }))
+}
+
+fn fields(collection: &str) -> &'static [&'static str] {
+    if collection == guild_run::COLLECTION_NAME {
+        &["sealed", ARGUMENTS]
+    } else {
+        &["sealed"]
+    }
 }
 
 pub(crate) async fn verify(
@@ -69,12 +120,15 @@ pub(crate) async fn verify(
     keys: &EncryptionKeys,
     source: &Document,
 ) -> AppResult<()> {
-    let Some(data) = material(collection, source)? else {
-        return Ok(());
-    };
-    let parts = path(data.purpose, &data.generation);
-    let context = RecordContext::new(collection, data.id, data.owner, &parts)?;
-    keys.authenticate_current_record(data.bytes, &context).await
+    for &field in fields(collection) {
+        if let Some(data) = envelope(collection, source, field)? {
+            let parts = data.parts();
+            let context = RecordContext::new(collection, data.id, data.owner, &parts)?;
+            keys.authenticate_current_record(data.bytes, &context)
+                .await?;
+        }
+    }
+    Ok(())
 }
 
 pub(crate) async fn rewrap(
@@ -83,30 +137,39 @@ pub(crate) async fn rewrap(
     keys: &EncryptionKeys,
     source: &Document,
 ) -> AppResult<bool> {
-    let Some(data) = material(collection, source)? else {
-        return Ok(false);
-    };
-    let parts = path(data.purpose, &data.generation);
-    let context = RecordContext::new(collection, data.id, data.owner, &parts)?;
-    if keys
-        .authenticate_current_record(data.bytes, &context)
-        .await
-        .is_ok()
-    {
+    let mut update = Document::new();
+    for &field in fields(collection) {
+        let Some(data) = envelope(collection, source, field)? else {
+            continue;
+        };
+        let parts = data.parts();
+        let context = RecordContext::new(collection, data.id, data.owner, &parts)?;
+        if keys
+            .authenticate_current_record(data.bytes, &context)
+            .await
+            .is_ok()
+        {
+            continue;
+        }
+        let plain = keys.decrypt_record(data.bytes, &context).await?;
+        let bytes = keys.encrypt_record(&plain, &context).await?;
+        keys.authenticate_current_record(&bytes, &context).await?;
+        update.insert(
+            field,
+            bson::Binary {
+                subtype: bson::spec::BinarySubtype::Generic,
+                bytes,
+            },
+        );
+    }
+    if update.is_empty() {
         return Ok(false);
     }
-    let plain = keys.decrypt_record(data.bytes, &context).await?;
-    let bytes = keys.encrypt_record(&plain, &context).await?;
-    keys.authenticate_current_record(&bytes, &context).await?;
-    let sealed = bson::Binary {
-        subtype: bson::spec::BinarySubtype::Generic,
-        bytes,
-    };
     let result = transaction_service::durable_database(db)
         .collection::<Document>(collection)
         .update_one(
             record_storage::exact_document_predicate(source),
-            doc! {"$set":{"sealed":sealed}},
+            doc! {"$set":update},
         )
         .await?;
     Ok(result.matched_count == 1)

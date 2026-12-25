@@ -91,7 +91,7 @@ async fn machine_retests_service_rereads_and_separate_result_queries_do_not_writ
         let create = json!({"name":"issues__create","arguments":{"title":"fixture"}});
         let part = |q: &str| json!({"name":"nyx__call_tool","arguments":{"tool_name":"docs__get","arguments":{"id":"one"},"result_query":q}});
         for params in [tests.clone(),tests,list.clone(),create,list,part("First section"),part("Second section")] {
-            let (identity, card) = workspace_call(&params).unwrap();
+            let (identity, card, _) = workspace_call(&params).unwrap();
             let call = authorization::dispatch(db,&chat,identity,card.as_deref()).await.unwrap();
             authorization::CALL.scope(call,async {assert!(!authorization::retrying())}).await;
         }
@@ -103,6 +103,14 @@ async fn machine_retests_service_rereads_and_separate_result_queries_do_not_writ
 }
 
 async fn ask(state: &AppState, thread: &AssistantConversation) -> AssistantAcknowledgement {
+    ask_for(state, thread, "fixture").await
+}
+
+async fn ask_for(
+    state: &AppState,
+    thread: &AssistantConversation,
+    service: &str,
+) -> AssistantAcknowledgement {
     let db = &state.db;
     let chat = acks::chat_for_conversation(db, thread)
         .await
@@ -113,10 +121,12 @@ async fn ask(state: &AppState, thread: &AssistantConversation) -> AssistantAckno
         .unwrap()
         .ask()
         .unwrap();
-    let args = json!({"service_id":"fixture","enabled":false});
-    let call = authorization::dispatch(db, &chat, pending(), None)
+    let args = json!({"service_id":service,"enabled":false});
+    let (identity, _, _) = workspace_call(&json!({"name":TOOL,"arguments":args})).unwrap();
+    let call = authorization::dispatch(db, &chat, identity, None)
         .await
         .unwrap();
+    let call = call.with_arguments(state, json!({"name":TOOL,"arguments":args}));
     let result = authorization::CALL
         .scope(
             call,
@@ -225,6 +235,24 @@ async fn roundtrip(allow: bool, early: bool, expire: bool) {
             .unwrap()
             .is_none()
     );
+    assert_eq!(
+        parked.get_binary_generic("pending_arguments").is_ok(),
+        !early || allow
+    );
+    guild::record::verify(COLLECTION_NAME, &state.encryption_keys, &parked)
+        .await
+        .unwrap();
+    if allow {
+        for key in ["_id", "user_id", "card", "pending_call"] {
+            let mut moved = parked.clone();
+            moved.insert(key, "wrong");
+            assert!(
+                guild::record::verify(COLLECTION_NAME, &state.encryption_keys, &moved)
+                    .await
+                    .is_err()
+            )
+        }
+    }
     parked.insert("sealed", "unexpected");
     assert!(guild::record::material(COLLECTION_NAME, &parked).is_err());
     if !early {
@@ -386,8 +414,15 @@ async fn roundtrip(allow: bool, early: bool, expire: bool) {
                 .unwrap();
         }
     }
+    let note = authorization::model_note(&state, &continued).await;
+    if expire {
+        let note = note.unwrap();
+        assert!(note.contains("expired") && !note.contains("fixture"));
+    } else {
+        assert_eq!(note.unwrap().contains("fixture"), allow);
+    }
     let wrapped = json!({"name":"nyx__call_tool","arguments":{"tool_name":TOOL,"arguments":args}});
-    let (identity, handle) = workspace_call(&wrapped).unwrap();
+    let (identity, handle, _) = workspace_call(&wrapped).unwrap();
     assert_eq!(identity, pending());
     assert_eq!(handle.as_deref(), Some(card.id.as_str()));
     // Without its card the approved call is not sent, but the agent learns
@@ -459,6 +494,13 @@ async fn roundtrip(allow: bool, early: bool, expire: bool) {
         !Box::pin(acks::consume_action(db, &chat, &card.id, TOOL, &args))
             .await
             .unwrap()
+    );
+    assert_eq!(
+        jobs(db)
+            .count_documents(doc! {"pending_arguments":{"$type":"binData"}})
+            .await
+            .unwrap(),
+        0
     );
     turn::lost(db, &next).await.unwrap();
     let history = Box::pin(assistant_action_cards::list(
@@ -623,6 +665,202 @@ async fn lease_loss_before_pause_cannot_be_reversed_by_an_approval() {
         .await;
 }
 
+// A fresh model gets no tool history, original args, or out-of-band card id.
+async fn fresh_model(state: &AppState, thread: &AssistantConversation) -> Value {
+    let note = authorization::model_note(state, thread).await.unwrap();
+    let mut data: Value = serde_json::from_str(note.lines().last().unwrap()).unwrap();
+    let id = note
+        .split_once("acknowledgement_id ")
+        .unwrap()
+        .1
+        .split_once('.')
+        .unwrap()
+        .0;
+    data["arguments"]["acknowledgement_id"] = json!(id);
+    data
+}
+
+async fn finish_model(db: &Database, thread: &AssistantConversation, text: &str) {
+    let result = engine::TurnResult {
+        text: text.into(),
+        session_id: Some("test-session".into()),
+        response_id: Some("test-response".into()),
+        error: None,
+    };
+    Box::pin(engine::finish_turn(
+        db,
+        thread,
+        &thread.credential_api_key_id,
+        &Uuid::new_v4().to_string(),
+        &result,
+    ))
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn oversized_call_gets_a_new_card_and_a_second_pause_has_only_its_own_arguments() {
+    registration::TEST_READY
+        .scope(
+            (),
+            Box::pin(async {
+                let (state, _, stub, server) = guild::sync::tests::fixture().await;
+                let db = &state.db;
+                let (held, session) = ready(&state).await;
+                mode(db, &held.agent_id, "ask_every_time").await;
+                let (mut row, mut thread) =
+                    start(&state, &Driver::default(), &held, &session).await;
+                for step in 0..2 {
+                    response(db, &thread).await;
+                    let service = if step == 0 {
+                        "z".repeat(limits::MAX_ACTION_BYTES)
+                    } else {
+                        "small".to_owned()
+                    };
+                    let card = Box::pin(ask_for(&state, &thread, &service)).await;
+                    Box::pin(finish_model(db, &thread, "Waiting")).await;
+                    row = store::owned(db, &row).await.unwrap();
+                    assert_eq!(row.pending_arguments.is_some(), step == 1);
+                    Box::pin(remote::settle(&state, db, &row, Some(authorization::WAIT)))
+                        .await
+                        .unwrap();
+                    Box::pin(acks::decide(
+                        db,
+                        &thread.user_id,
+                        &thread.id,
+                        &card.id,
+                        true,
+                    ))
+                    .await
+                    .unwrap();
+                    Box::pin(authorization::resume(&state, db, &acquire(&state).await))
+                        .await
+                        .unwrap();
+                    scenarios::reoffer(&state, &stub, 3 + step as u64, 2 + step).await;
+                    let offer = store::reserve(db, &acquire(&state).await)
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    let directory = Directory::connect(&state).await.ok().unwrap();
+                    let next = remote::claim(&state, db, &offer, &directory)
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    let next = recovery::prepare(db, &next).await.unwrap();
+                    let session = remote::Session::resume(&state, db, &next)
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    (row, thread) =
+                        Box::pin(start(&state, &Driver::default(), &next, &session)).await;
+                    if step == 0 {
+                        assert!(
+                            thread
+                                .active_turn
+                                .as_ref()
+                                .unwrap()
+                                .note
+                                .as_deref()
+                                .unwrap()
+                                .contains("32 KiB")
+                        );
+                        assert!(row.approved_call.is_none());
+                        assert!(
+                            authorization::model_note(&state, &thread)
+                                .await
+                                .unwrap()
+                                .is_empty()
+                        );
+                        assert_eq!(
+                            authorization::review(db, &thread, &card.id)
+                                .await
+                                .unwrap()
+                                .unwrap()
+                                .status,
+                            "expired"
+                        );
+                    } else {
+                        let data = fresh_model(&state, &thread).await;
+                        assert_eq!(data["arguments"]["service_id"], "small");
+                        assert_eq!(data["arguments"]["acknowledgement_id"], card.id);
+                    }
+                }
+                turn::lost(db, &row).await.unwrap();
+                assert_eq!(
+                    jobs(db)
+                        .count_documents(doc! {"pending_arguments":{"$type":"binData"}})
+                        .await
+                        .unwrap(),
+                    0
+                );
+                server.abort();
+                db.drop().await.unwrap();
+            }),
+        )
+        .await
+}
+
+#[tokio::test]
+async fn a_blocked_model_result_fails_the_item_instead_of_submitting_it() {
+    let reason = "The required action is unavailable.";
+    let fallback = "This work could not be completed safely.";
+    let raw = r#"{"nyxid_work":"blocked","reason":"The required action is unavailable."}"#;
+    let json = format!("  ```json\n{raw}\n```  ");
+    let plain = format!("```\n{raw}\n```");
+    for (reply, expected) in [
+        (raw, Some(reason)),
+        (&json, Some(reason)),
+        (&plain, Some(reason)),
+        (r#"{"nyxid_work":"done","reason":"ok"}"#, Some(fallback)),
+        (
+            r#"{"nyxid_work":"blocked","reason":"one","extra":true}"#,
+            Some(fallback),
+        ),
+        (r#"{"nyxid_work":"blocked"}"#, Some(fallback)),
+        (
+            "```json\n{\"nyxid_work\":\"blocked\",\"reason\":\"  \"}\n```",
+            Some(fallback),
+        ),
+        (r#"{"nyxid_work":42,"reason":"one"}"#, Some(fallback)),
+        ("The field nyxid_work is documented here.", None),
+        (r#"{"example":"nyxid_work"}"#, None),
+    ] {
+        registration::TEST_READY
+            .scope(
+                (),
+                Box::pin(async {
+                    let (state, _, stub, server) = guild::sync::tests::fixture().await;
+                    let db = &state.db;
+                    let (held, session) = ready(&state).await;
+                    let (row, thread) =
+                        Box::pin(start(&state, &Driver::default(), &held, &session)).await;
+                    response(db, &thread).await;
+                    Box::pin(finish_model(db, &thread, reply)).await;
+                    Box::pin(remote::settle(
+                        &state,
+                        db,
+                        &store::owned(db, &row).await.unwrap(),
+                        None,
+                    ))
+                    .await
+                    .unwrap();
+                    let sent = stub.finishes.lock().unwrap()[0].1.clone();
+                    if let Some(message) = expected {
+                        assert_eq!(sent["failure"]["message"], message);
+                        assert_eq!(sent["failure"]["code"], "cannot_complete");
+                        assert_eq!(sent["retryable"], false);
+                        assert!(sent.get("result").is_none());
+                    } else {
+                        assert_eq!(sent["result"]["summary"], reply);
+                    }
+                    server.abort();
+                    db.drop().await.unwrap();
+                }),
+            )
+            .await
+    }
+}
+
 #[tokio::test]
 async fn approved_workspace_child_uses_the_resumed_lease_once() {
     registration::TEST_READY.scope((), async {
@@ -638,10 +876,10 @@ async fn approved_workspace_child_uses_the_resumed_lease_once() {
         let chat=acks::chat_for_conversation(db,&thread).await.unwrap().unwrap();
         let (data,error)=Box::pin(execute_tool(&state,&chat,"nyxid__guild_list_workspaces",&json!({}))).await;
         assert!(!error,"{}",data["error"]);
-        let mut args=json!({"workspace":data["workspaces"][0]["workspace"],"agent_id":format!("agt_{:026}",2),
-            "title":"Compare","goal":"Compare both options"});
-        let (identity,_)=workspace_call(&json!({"name":CREATE,"arguments":args})).unwrap();
-        let call=authorization::dispatch(db,&chat,identity.clone(),None).await.unwrap();
+        let args=json!({"workspace":data["workspaces"][0]["workspace"],"agent_id":format!("agt_{:026}",2),
+            "title":"Compare","goal":"Compare \"both\" options\n再比較一次。"});
+        let (identity,_,payload)=workspace_call(&json!({"name":"nyx__call_tool","arguments":{"tool_name":CREATE,"arguments_json":args.to_string()}})).unwrap();
+        let call=authorization::dispatch(db,&chat,identity,None).await.unwrap().with_arguments(&state,payload);
         let (reply,error)=authorization::CALL.scope(call,Box::pin(execute_tool(&state,&chat,CREATE,&args))).await;
         assert!(error);
         assert_eq!(reply["error"],"acknowledgement_required");
@@ -653,6 +891,9 @@ async fn approved_workspace_child_uses_the_resumed_lease_once() {
         let row=store::owned(db,&row).await.unwrap();
         Box::pin(remote::settle(&state,db,&row,Some(authorization::WAIT))).await.unwrap();
         Box::pin(acks::decide(db,&thread.user_id,&thread.id,&card.id,true)).await.unwrap();
+        drop(args);
+        drop(driver);
+        let driver=Driver::default();
         Box::pin(authorization::resume(&state,db,&acquire(&state).await)).await.unwrap();
         scenarios::reoffer(&state,&stub,3,2).await;
         let row=store::reserve(db,&acquire(&state).await).await.unwrap().unwrap();
@@ -666,7 +907,16 @@ async fn approved_workspace_child_uses_the_resumed_lease_once() {
         parent["fence"]=json!(next.fence);
         *stub.returned.lock().unwrap()=Some(parent);
         let chat=acks::chat_for_conversation(db,&thread).await.unwrap().unwrap();
-        args["acknowledgement_id"]=json!(card.id);
+        assert!(thread.active_turn.as_ref().unwrap().restart_admission.is_none());
+        assert!(!thread.active_turn.as_ref().unwrap().note.as_ref().unwrap().contains("再比較"));
+        assert!(!driver.reports.lock().unwrap()[0].contains("再比較"));
+        assert!(!stub.finishes.lock().unwrap()[0].1.to_string().contains("再比較"));
+        let restored=Box::pin(fresh_model(&state,&thread)).await;
+        let (identity,handle,_)=workspace_call(&restored).unwrap();
+        let args=restored["arguments"].clone();
+        assert_eq!(restored["name"],CREATE);
+        assert_eq!(handle.as_deref(),Some(card.id.as_str()));
+        assert_eq!(args["goal"],"Compare \"both\" options\n再比較一次。");
         let call=authorization::dispatch(db,&chat,identity,Some(&card.id)).await.unwrap();
         let (reply,error)=authorization::CALL.scope(call,Box::pin(execute_tool(&state,&chat,CREATE,&args))).await;
         assert!(!error,"{} {}",reply["error"],reply["message"]);
@@ -675,6 +925,8 @@ async fn approved_workspace_child_uses_the_resumed_lease_once() {
             .find_one(doc!{"child_card":true}).await.unwrap().unwrap();
         assert_eq!(link.parent.unwrap().run,next.id);
         assert_eq!(stub.created.lock().unwrap().len(),1);
+        assert_eq!(jobs(db).count_documents(doc!{"pending_arguments":{"$type":"binData"}}).await.unwrap(),0);
+        assert!(authorization::model_note(&state,&thread).await.unwrap().is_empty());
         assert!(!Box::pin(acks::consume_action(db,&chat,&card.id,CREATE,&args)).await.unwrap());
         server.abort();
         db.drop().await.unwrap();

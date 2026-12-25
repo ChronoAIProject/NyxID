@@ -40,23 +40,22 @@ fn business_call(params: &Value) -> Option<Value> {
     Some(call)
 }
 
-pub(crate) fn workspace_call(params: &Value) -> Option<(String, Option<String>)> {
-    use crate::services::assistant_acknowledgement_service as acks;
+pub(crate) fn workspace_call(params: &Value) -> Option<(String, Option<String>, Value)> {
     let mut call = business_call(params).unwrap_or_else(|| params.clone());
     let card = call["arguments"]
         .as_object_mut()
         .and_then(|args| args.remove("acknowledgement_id"))
         .and_then(|id| id.as_str().map(str::to_owned));
-    if let Some(name) = call["name"].as_str()
-        && acks::known_action_class(name, &call["arguments"]) == Some(acks::OwnerActionClass::Read)
-        && name != "nyx__call_tool"
-    {
+    // A machine or service policy can require a card even on a read.
+    // Only discovery, which cannot open a card, skips the worker check.
+    if call["name"] == "nyx__search_tools" {
         return None;
     }
     call.as_object_mut()?.remove("result_query");
     Some((
         crate::services::assistant_continuation::canonical_digest(&call),
         card,
+        call,
     ))
 }
 

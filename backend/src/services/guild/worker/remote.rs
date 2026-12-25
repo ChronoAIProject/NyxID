@@ -402,6 +402,42 @@ fn failure(code: &str, usage: Option<Usage>) -> Finish {
     })
 }
 
+/// An explicit result protocol. Never infer success or failure from prose.
+fn blocked(text: &str) -> Option<String> {
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Blocked {
+        nyxid_work: String,
+        reason: String,
+    }
+    let text = text.trim();
+    let body = text
+        .strip_prefix("```")
+        .and_then(|s| s.split_once('\n'))
+        .filter(|(language, _)| {
+            language.trim().is_empty() || language.trim().eq_ignore_ascii_case("json")
+        })
+        .and_then(|(_, s)| s.strip_suffix("\n```"))
+        .map_or(text, str::trim);
+    if !body.starts_with('{') {
+        return None;
+    }
+    let object: serde_json::Value = serde_json::from_str(body).ok()?;
+    object.get("nyxid_work")?;
+    // Reparse strictly so duplicate keys also fail closed.
+    Some(match serde_json::from_str::<Blocked>(body) {
+        Ok(result)
+            if result.nyxid_work == "blocked"
+                && !result.reason.trim().is_empty()
+                && result.reason.chars().count() <= 500
+                && !crate::services::assistant_team_service::looks_secret(&result.reason) =>
+        {
+            result.reason
+        }
+        _ => "This work could not be completed safely.".into(),
+    })
+}
+
 pub(super) async fn settle(
     state: &AppState,
     db: &Database,
@@ -471,16 +507,27 @@ pub(super) async fn settle(
                         && r.text.chars().count() <= limits::MAX_SUMMARY_CHARS
                         && !crate::services::assistant_team_service::looks_secret(&r.text)
                 }) {
-                    Finish::Submit(Submit {
-                        result: Submission {
-                            summary: reply.text,
-                            output: None,
-                        },
-                        artifacts: vec![],
-                        model: None,
-                        usage,
-                        continuation: None,
-                    })
+                    if let Some(reason) = blocked(&reply.text) {
+                        Finish::Fail(Fail {
+                            failure: Failure {
+                                code: "cannot_complete".into(),
+                                message: reason,
+                            },
+                            retryable: false,
+                            usage,
+                        })
+                    } else {
+                        Finish::Submit(Submit {
+                            result: Submission {
+                                summary: reply.text,
+                                output: None,
+                            },
+                            artifacts: vec![],
+                            model: None,
+                            usage,
+                            continuation: None,
+                        })
+                    }
                 } else {
                     failure("turn_failed", usage)
                 }

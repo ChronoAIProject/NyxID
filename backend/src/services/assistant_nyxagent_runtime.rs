@@ -2805,6 +2805,13 @@ async fn execute_turn_inner(
         .and_then(|_| egress.checking_notice(row))
         .map(AbortOnDropHandle::new);
     decisions.push_str(&turn_notes(state, row, agent.as_ref(), previous).await);
+    if row.guild_run_id.is_some() {
+        decisions.push_str(
+            &Box::pin(super::guild::worker::authorization::model_note(state, row))
+                .await
+                .map_err(|_| TurnError::internal("assistant_unavailable", "prepare"))?,
+        );
+    }
     // Authenticated channel provenance is required, including every retained
     // queued source. Never run with a partially rendered or omitted identity.
     let channel_notes = super::channel_turn_context::validated_turn_notes(&state.db, row)

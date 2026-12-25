@@ -13,6 +13,7 @@ pub(crate) struct ClaimInput {
     pub checkpoint: Option<String>,
     /// NyxID's words about the owner's decision, for the trusted turn note.
     pub decision: Option<String>,
+    pub arguments: Option<Box<bson::Binary>>,
     pub guidance: Vec<String>,
     pub directed: Vec<(String, String)>,
     pub events: Vec<String>,
@@ -327,17 +328,20 @@ pub(super) async fn start(
         messages.push(message(row, g, sender));
     }
     let text = stage(brief.work, messages, &updates)?;
-    let (checkpoint, decision) = if row.resumed_card.is_some() {
+    let (checkpoint, decision, arguments) = if row.resumed_card.is_some() {
+        let (notice, sealed) = authorization::context(state, db, row).await?;
         (
             Some(row.checkpoint.clone().ok_or_else(invalid)?),
-            Some(authorization::context(db, row).await?),
+            Some(notice),
+            sealed,
         )
     } else {
-        (None, None)
+        (None, None, None)
     };
     let claim = ClaimInput {
         checkpoint,
         decision,
+        arguments: arguments.map(Box::new),
         marker: Execution {
             run_id: row.id.clone(),
             worker_epoch: row.epoch,

@@ -201,12 +201,14 @@ export function workspaceLimitNotice(notice: string, t = translateUi) {
 // quotes. Match the surrounding sentence, never words inside a name or title.
 // Keep the full text on expansion, including other questions and pause reasons.
 function describeWorkspaceNotice(detail: string, t: typeof translateUi): EventNotice | undefined {
-  const work = /^“([^“”]*)” (is done|failed|was canceled|was rejected|is waiting for a decision)(?: in “[^“”]*”)?\.(?= |$|\n)/.exec(detail);
+  const work = /^“([^“”]*)” (is done|failed|could not be completed|was canceled|was rejected|is waiting for a decision)(?: in “[^“”]*”)?\.(?= |$|\n)/.exec(detail);
   if (work) {
     const [, title, status] = work;
     switch (status) {
       case "is done":
         return { kind: "task", tone: "success", summary: t("“{{title}}” is done", { title }), detail };
+      case "could not be completed":
+        return { kind: "task", tone: "destructive", summary: t("The agent couldn’t complete “{{title}}”", { title }), detail };
       case "failed":
         return { kind: "task", tone: "destructive", summary: t("“{{title}}” failed", { title }), detail };
       case "was canceled":

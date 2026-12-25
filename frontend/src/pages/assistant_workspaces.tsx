@@ -595,8 +595,9 @@ function Detail({ board, id, picker, writable }: { board: Board; id: string; pic
           </ul>}
         </section>
         {(item.result || item.failure) && <section className="space-y-2 rounded-lg bg-overlay p-4">
-          <h2 className="type-section-heading">{translateUi("Result")}</h2>
-          <p className={prose}>{item.result?.summary ?? item.failure?.message}</p>
+          <h2 className="type-section-heading">{item.failure?.code === "cannot_complete"
+            ? translateUi("The agent couldn’t complete this work") : translateUi("Result")}</h2>
+          <p className={prose}>{item.failure?.message ?? item.result?.summary}</p>
         </section>}
         <Section title={translateUi("Questions and reviews")} query={questions} empty={translateUi("No questions yet.")}>
           {questions.rows.map((q) => <Ask key={q.id} board={board} question={q} picker={picker}
@@ -626,6 +627,7 @@ function Detail({ board, id, picker, writable }: { board: Board; id: string; pic
             {run.progress && <p className={prose}>{run.progress.percent != null && `${run.progress.percent}% · `}{run.progress.message}</p>}
             {run.note && <p className={prose}>{run.note}</p>}
             {run.result && <p className={prose}>{run.result.summary}</p>}
+            {run.failure?.code === "cannot_complete" && <p className="type-secondary-emphasis">{translateUi("The agent couldn’t complete this work")}</p>}
             {run.failure && <p className={prose}>{run.failure.message}</p>}
           </div>)}
         </Section>

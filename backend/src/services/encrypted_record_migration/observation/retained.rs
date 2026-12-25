@@ -52,6 +52,15 @@ pub(super) fn source_companions(entry: &Entry) -> Option<&'static [&'static str]
             "state",
             "secret_context_versions",
         ],
+        Adapter::GuildRun if entry.collection == "guild_runs" => &[
+            "user_id",
+            "phase",
+            "generation",
+            "card",
+            "pending_call",
+            "resumed_card",
+            "approved_call",
+        ],
         Adapter::GuildRun => &["user_id", "phase", "generation"],
         Adapter::GeminiCallSignature => &[
             "user_id",
@@ -202,20 +211,27 @@ impl Source<'_> {
             }
             Adapter::GuildRun => {
                 use crate::services::guild::record;
-                let Some(data) = record::material(self.family.entry.collection, self.row)? else {
-                    out.instances.push((field, Storage::Absent));
-                    return Ok(());
-                };
-                self.record(
-                    out,
-                    field,
-                    data.owner,
-                    &record::path(data.purpose, &data.generation),
-                    marked(Some(3)),
-                    data.bytes,
-                    |plain| require(serde_json::from_slice::<serde::de::IgnoredAny>(plain).is_ok()),
-                )
-                .await
+                for &name in self.family.entry.fields {
+                    let Some(data) =
+                        record::envelope(self.family.entry.collection, self.row, name)?
+                    else {
+                        out.instances.push((name, Storage::Absent));
+                        continue;
+                    };
+                    self.record(
+                        out,
+                        name,
+                        data.owner,
+                        &data.parts(),
+                        marked(Some(3)),
+                        data.bytes,
+                        |plain| {
+                            require(serde_json::from_slice::<serde::de::IgnoredAny>(plain).is_ok())
+                        },
+                    )
+                    .await?;
+                }
+                Ok(())
             }
             Adapter::GeminiCallSignature => {
                 let row: crate::models::gemini_call_signature::GeminiCallSignature =

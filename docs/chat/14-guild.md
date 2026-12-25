@@ -669,6 +669,26 @@ original card even if the mode has changed to Full access. Consume it once,
 atomically with the decision check. An unused authorization expires when
 superseded by another pause.
 
+With `assistant:guild-action-arguments-v1` ready, seal the callable tool and
+decoded arguments (excluding the decision handle and wrapper projection) on
+the run in the card transaction. Bind the record to the owner, run, card and
+call digest. On admission move the approved call to the new run under its own
+binding. Only the live continuation receives the JSON as data in NyxID’s
+marked model context. Keep it out of stored notes, audit, card metadata, logs,
+exports and workspace messages. Remove it on denial, expiry, supersession,
+redemption or termination. Older cards have only a digest. A call above 32 KiB
+of UTF-8 JSON receives no replay grant. Tell the agent to prepare a smaller
+call for a fresh card and never infer the missing arguments.
+
+A completed model turn can report a blocked task. When a required step cannot
+be completed or resolved by asking, return only the JSON object
+`{"nyxid_work":"blocked","reason":"brief public reason"}`. The worker accepts
+one optional plain or JSON code fence. A top-level object containing
+`nyxid_work` always fails the item with non-retryable `cannot_complete`.
+Show a reason of at most 500 characters in the work page and the chat notice.
+Use a generic reason for malformed objects, blank, oversized or unsafe reasons.
+Ordinary prose mentioning the field remains a result.
+
 Revoke the checkpoint on withdrawal, reassignment, closure or a refused
 claim. Unanswered and queued cards retain the work receipt's 90-day lifetime.
 A temporary administrator stop is exempt from claim refusal cleanup.

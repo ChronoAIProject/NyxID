@@ -1190,6 +1190,8 @@
   "The agent could not answer.": "The agent could not answer.",
   "The agent could not decide from the available information.": "The agent could not decide from the available information.",
   "The agent couldn't view this image.": "The agent couldn't view this image.",
+  "The agent couldn’t complete this work": "The agent couldn’t complete this work",
+  "The agent couldn’t complete “{{title}}”": "The agent couldn’t complete “{{title}}”",
   "The agent is unavailable.": "The agent is unavailable.",
   "The agent ran out of time.": "The agent ran out of time.",
   "The agent’s owner pays for this work.": "The agent’s owner pays for this work.",

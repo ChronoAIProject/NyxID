@@ -66,7 +66,7 @@ type DepartmentFields = {
 };
 export const connection = z.object({ runtime_id: id("rtm"), delivery_state: z.string(), scopes: z.array(z.string()).default([]) });
 const result = z.object({ summary: z.string() }).nullish();
-const failure = z.object({ message: z.string() }).nullish();
+const failure = z.object({ code: z.string().optional(), message: z.string() }).nullish();
 export const workItem = z.object({
   local_wait: localWait,
   limits,

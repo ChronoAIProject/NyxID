@@ -27,7 +27,8 @@ pub(crate) async fn admit(
             .session(&mut *tx)
             .await?
             .ok_or_else(invalid)?;
-        let children = authorization::admit(db, tx, &next, conversation).await?;
+        let children =
+            authorization::admit(db, tx, &next, conversation, claim.arguments.as_deref()).await?;
         update
             .get_document_mut("$set")
             .map_err(|_| invalid())?
@@ -244,7 +245,8 @@ pub(crate) async fn settled(
     let mut filter = execution(m, &thread.user_id, &thread.id, &turn.turn_id);
     filter.insert("reason", doc! {"$in":[null,authorization::WAIT]});
     let current = jobs(db)
-        .find_one_and_update(filter, doc! {"$set":{"phase":"settled"}})
+        .find_one_and_update(filter, vec![doc! {"$set":{"phase":"settled",
+        "pending_arguments":{"$cond":[{"$eq":["$reason",authorization::WAIT]},"$pending_arguments",null]}}}])
         .session(&mut *tx)
         .await?;
     let Some(row) = current else { return Ok(false) };
@@ -312,7 +314,7 @@ pub(in crate::services::guild) async fn lost(db: &Database, row: &Run) -> AppRes
     let latest = jobs(db)
         .find_one_and_update(
             store::local(row),
-            doc! {"$set":{"reason":"lost","revoked":true}},
+            doc! {"$set":{"reason":"lost","revoked":true,"pending_arguments":null}},
         )
         .return_document(mongodb::options::ReturnDocument::After)
         .await?
