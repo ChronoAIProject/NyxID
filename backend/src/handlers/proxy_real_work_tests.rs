@@ -594,7 +594,8 @@ async fn admission_commands_batch_org_slug_candidates() {
 }
 #[tokio::test]
 async fn admission_commands_chat() {
-    Box::pin(admission_case(Route::Chat, 218)).await;
+    // The organization has no matching connection, so admission skips its profile.
+    Box::pin(admission_case(Route::Chat, 217)).await;
 }
 #[tokio::test]
 async fn admission_commands_mcp() {

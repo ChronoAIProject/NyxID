@@ -145,12 +145,52 @@ pub async fn effective_scope_for_membership(
     db: &mongodb::Database,
     membership: &OrgMembership,
 ) -> AppResult<Option<Vec<String>>> {
+    let inherited = if membership.scope_source == MemberScopeSource::Inherit {
+        get_scope(db, &membership.org_user_id, membership.role).await?
+    } else {
+        None
+    };
+    Ok(resolve_scope(membership, inherited))
+}
+
+fn resolve_scope(
+    membership: &OrgMembership,
+    inherited: Option<OrgRoleScope>,
+) -> Option<Vec<String>> {
     match membership.scope_source {
-        MemberScopeSource::Override => Ok(membership.allowed_service_ids.clone()),
-        MemberScopeSource::Inherit => Ok(get_scope(db, &membership.org_user_id, membership.role)
-            .await?
-            .and_then(|scope| scope.allowed_service_ids)),
+        MemberScopeSource::Override => membership.allowed_service_ids.clone(),
+        MemberScopeSource::Inherit => inherited.and_then(|scope| scope.allowed_service_ids),
     }
+}
+
+/// Resolve one batch of a member's distinct organizations in input order.
+/// Only fetch the exact roles whose defaults are needed for this check.
+pub(super) async fn effective_scopes_for_memberships(
+    db: &mongodb::Database,
+    memberships: &[&OrgMembership],
+) -> AppResult<Vec<Option<Vec<String>>>> {
+    let pairs: Vec<_> = memberships
+        .iter()
+        .filter(|m| m.scope_source == MemberScopeSource::Inherit)
+        .map(|m| doc! {"org_user_id": &m.org_user_id, "role": m.role.as_str()})
+        .collect();
+    let mut inherited = std::collections::HashMap::new();
+    if !pairs.is_empty() {
+        let mut rows = db
+            .collection::<OrgRoleScope>(COLLECTION_NAME)
+            .find(doc! {"$or": pairs})
+            .await?;
+        while let Some(row) = rows.try_next().await? {
+            inherited.insert((row.org_user_id.clone(), row.role), row);
+        }
+    }
+    Ok(memberships
+        .iter()
+        .map(|m| {
+            let scope = inherited.remove(&(m.org_user_id.clone(), m.role));
+            resolve_scope(m, scope)
+        })
+        .collect())
 }
 
 pub fn scope_allows(effective: &Option<Vec<String>>, svc_id: &str) -> bool {
