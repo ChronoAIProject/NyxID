@@ -40,17 +40,69 @@ fn agent(name: Option<&str>) -> String {
 
 async fn sender(a: &Access, actor: &Value) -> String {
     match (actor["type"].as_str(), actor["id"].as_str()) {
-        (Some("agent"), Some(id)) => agent(contacts::agent_label(a, id).await.ok().as_deref()),
+        (Some("agent"), Some(id)) => agent(
+            contacts::agent_label(a, id)
+                .await
+                .ok()
+                .as_ref()
+                .map(|p| p.name.as_str()),
+        ),
         (Some("member"), _) => "A workspace member".into(),
         (Some("department"), _) => "The assigned department".into(),
         _ => "The workspace".into(),
     }
 }
 
-async fn question(a: &Access, title: &str, data: &Value) -> String {
+#[derive(Clone, Default)]
+pub(crate) struct Notice {
+    pub text: String,
+    pub labels: Vec<crate::models::assistant_message::WorkspaceAgentLabel>,
+}
+
+impl Notice {
+    pub fn metadata(&self) -> Option<crate::models::assistant_message::TurnMetadata> {
+        (!self.labels.is_empty()).then(|| crate::models::assistant_message::TurnMetadata {
+            workspace_labels: self.labels.clone(),
+            ..Default::default()
+        })
+    }
+
+    // Capture the exact range as the server adds a sender. Never search
+    // the title or the body for somebody's name when rendering history.
+    fn speaker(&mut self, a: &Access, who: &str, id: Option<&str>) {
+        if let Some(name) = who
+            .strip_prefix("Workspace agent “")
+            .and_then(|s| s.strip_suffix('”'))
+            && let Some(id) = id
+            && let Some(owner) = a
+                .profiles
+                .lock()
+                .unwrap()
+                .get(id)
+                .and_then(|p| p.owner.clone())
+            && let Some(label) = a.label(&owner, &format!("{}Workspace agent “", self.text), name)
+        {
+            self.labels.push(label);
+        }
+        self.text.push_str(who);
+    }
+}
+
+impl From<String> for Notice {
+    fn from(text: String) -> Self {
+        Self {
+            text,
+            ..Default::default()
+        }
+    }
+}
+
+async fn question(a: &Access, title: &str, data: &Value) -> Notice {
     let who = sender(a, &data["sender"]).await;
     let text = quoted(data["question"].as_str().unwrap_or_default());
-    let mut line = format!("{who} asks about {title}. {text}");
+    let mut line = Notice::default();
+    line.speaker(a, &who, data["sender"]["id"].as_str());
+    line.text.push_str(&format!(" asks about {title}. {text}"));
     let choices: Vec<_> = data["choices"]
         .as_array()
         .into_iter()
@@ -59,16 +111,22 @@ async fn question(a: &Access, title: &str, data: &Value) -> String {
         .map(quoted)
         .collect();
     if !choices.is_empty() {
-        line.push_str(&format!(" The choices are {}.", choices.join(", ")));
+        line.text
+            .push_str(&format!(" The choices are {}.", choices.join(", ")));
     }
     line
 }
 
-async fn work(a: &Access, title: &str, data: &Value) -> String {
+async fn work(a: &Access, title: &str, data: &Value) -> Notice {
+    let mut notice = Notice::default();
     let title = quoted(title);
     if let Some(text) = data["message"].as_str() {
         let who = agent(data["name"].as_str());
-        return format!("{who} wrote about {title}. {}", quoted(text));
+        notice.speaker(a, &who, data["sender"]["id"].as_str());
+        notice
+            .text
+            .push_str(&format!(" wrote about {title}. {}", quoted(text)));
+        return notice;
     }
     if data["question"].is_string() {
         return question(a, &title, data).await;
@@ -79,17 +137,31 @@ async fn work(a: &Access, title: &str, data: &Value) -> String {
             let reads = batch.iter().map(|q| question(a, &title, q));
             lines.extend(futures::future::join_all(reads).await);
         }
-        return lines.join("\n");
+        for mut line in lines {
+            if !notice.text.is_empty() {
+                notice.text.push('\n');
+            }
+            let offset = notice.text.len() as u32;
+            for label in &mut line.labels {
+                label.start += offset;
+                label.end += offset;
+            }
+            notice.labels.extend(line.labels);
+            notice.text.push_str(&line.text);
+        }
+        return notice;
     }
     if let Some(reason) = data["authorization_needed"].as_str() {
         let who = sender(a, &data["assignee"]).await;
-        return format!(
-            "{who} needs approval to continue {title}. {}",
+        notice.speaker(a, &who, data["assignee"]["id"].as_str());
+        notice.text.push_str(&format!(
+            " needs approval to continue {title}. {}",
             quoted(reason)
-        );
+        ));
+        return notice;
     }
     if data["decision_needed"] == true {
-        return format!("{title} is waiting for a decision.");
+        return format!("{title} is waiting for a decision.").into();
     }
     match data["status"].as_str() {
         Some("completed" | "failed") => {
@@ -101,16 +173,20 @@ async fn work(a: &Access, title: &str, data: &Value) -> String {
             } else {
                 "failed"
             };
-            let mut line = format!("{title} {status} in {}.", quoted(&a.info.name));
+            notice.text = format!("{title} {status} in {}.", quoted(&a.info.name));
             if let Some(text) = data[if done { "result" } else { "failure" }].as_str() {
                 let who = sender(a, &data["assignee"]).await;
-                line.push_str(&format!(" {who} reported {}.", quoted(text)));
+                notice.text.push(' ');
+                notice.speaker(a, &who, data["assignee"]["id"].as_str());
+                notice
+                    .text
+                    .push_str(&format!(" reported {}.", quoted(text)));
             }
-            line
+            notice
         }
-        Some("canceled") => format!("{title} was canceled."),
-        Some("rejected") => format!("{title} was rejected."),
-        _ => format!("There is an update about {title}."),
+        Some("canceled") => format!("{title} was canceled.").into(),
+        Some("rejected") => format!("{title} was rejected.").into(),
+        _ => format!("There is an update about {title}.").into(),
     }
 }
 
@@ -135,7 +211,12 @@ async fn topic(a: &Access, row: &Link) -> String {
     }
 }
 
-async fn answer(a: &Access, reply: &answers::Reply, topic: &str) -> String {
+async fn answer(a: &Access, reply: &answers::Reply, topic: &str) -> Notice {
+    let mut notice = Notice::default();
+    let id = match &reply.by {
+        Some(Party::Agent(id)) => Some(id.as_str()),
+        _ => None,
+    };
     let data = &reply.data;
     if let Some(text) = reply
         .notice_text
@@ -147,9 +228,13 @@ async fn answer(a: &Access, reply: &answers::Reply, topic: &str) -> String {
             Some(Party::Member(_)) => "A workspace member".into(),
             None => "Someone in the workspace".into(),
         };
-        return format!("{who} answered your question{topic}. {}", quoted(text));
+        notice.speaker(a, &who, id);
+        notice
+            .text
+            .push_str(&format!(" answered your question{topic}. {}", quoted(text)));
+        return notice;
     }
-    let mut line = if data["state"] == "canceled" {
+    notice.text = if data["state"] == "canceled" {
         format!("Your question{topic} was canceled.")
     } else {
         format!("Your question{topic} was passed on.")
@@ -167,22 +252,34 @@ async fn answer(a: &Access, reply: &answers::Reply, topic: &str) -> String {
             "" => "did not answer",
             _ => "could not answer",
         };
-        line.push_str(&format!(" {who} {why}."));
+        notice.text.push(' ');
+        notice.speaker(a, &who, id);
+        notice.text.push_str(&format!(" {why}."));
     }
-    line
+    notice
 }
 
 impl Update {
+    #[cfg(test)]
     pub(in crate::services::guild::requester) async fn notice(
         &self,
         a: &Access,
         row: &Link,
         paused: bool,
     ) -> String {
-        let text = if self.data().is_some_and(|data| !safe(&data.to_string()))
+        self.display(a, row, paused).await.text
+    }
+
+    pub(in crate::services::guild::requester) async fn display(
+        &self,
+        a: &Access,
+        row: &Link,
+        paused: bool,
+    ) -> Notice {
+        let mut notice = if self.data().is_some_and(|data| !safe(&data.to_string()))
             || matches!(self, Self::Work {title, ..} if !safe(title))
         {
-            WITHHELD.into()
+            WITHHELD.to_owned().into()
         } else {
             match self {
                 Self::Work { title, data } => work(a, title, data).await,
@@ -201,6 +298,7 @@ impl Update {
                         "Your {kind}{} could not be sent because the workspace reached its limit.",
                         topic(a, row).await
                     )
+                    .into()
                 }
             }
         };
@@ -209,11 +307,11 @@ impl Update {
         } else {
             String::new()
         };
-        let notice = format!("{text}{suffix}");
-        if safe(&notice) {
+        notice.text.push_str(&suffix);
+        if safe(&notice.text) {
             notice
         } else {
-            format!("{WITHHELD}{suffix}")
+            format!("{WITHHELD}{suffix}").into()
         }
     }
 }

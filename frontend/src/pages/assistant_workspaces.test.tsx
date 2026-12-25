@@ -1138,6 +1138,28 @@ it.each([
   expect(actions).toEqual([{kind:"start", item}]);
 });
 
+it("distinguishes identical agent names in the assignment picker without changing the IDs", async () => {
+  const request = globalThis.__nyxidAssistantHttpMock!;
+  const other = { type: "member", id: member.slice(0, -1) + "2" };
+  globalThis.__nyxidAssistantHttpMock = args => {
+    if (args.endpoint.includes("view=members")) return Response.json({ items: [
+      { ...person, display_name: "Taylor" }, { ...other, display_name: "Mara" },
+    ] });
+    if (args.endpoint.includes("view=agents")) return Response.json({ items: [
+      { ...agent, name: "NyxBot", owner: person }, { ...pixel, name: "NyxBot", owner: other },
+    ] });
+    return request(args);
+  };
+  show();
+  await userEvent.click(await screen.findByRole("button", { name: "Create work" }));
+  const dialog = within(screen.getByRole("dialog"));
+  expect(await dialog.findByRole("option", { name: /NyxBot.*You/ })).toHaveValue(agent.id);
+  const target = dialog.getByRole("option", { name: /NyxBot.*Mara/ });
+  expect(target).toHaveValue(pixel.id);
+  await userEvent.selectOptions(dialog.getByRole("combobox", { name: "Assign to" }), pixel.id);
+  expect(dialog.getByText("Mara")).toBeVisible();
+});
+
 it("uses the service decision for new work and shows the payer and waits", async () => {
   const request = globalThis.__nyxidAssistantHttpMock!;
   globalThis.__nyxidAssistantHttpMock = (args) => {
@@ -1180,7 +1202,7 @@ it.each(["viewer", "member"])("shows departments and shared agents as plain text
   expect(screen.getAllByText(department.description)).toHaveLength(3);
   for (const d of departments) {
     const row = within(screen.getByText(d.name).closest("details")!);
-    expect(row.getByRole("list")).toHaveTextContent("PixelEditor");
+    expect(row.getByRole("list")).toHaveTextContent("Pixel of NorthEditor of North");
   }
   expect(screen.queryByRole("img")).toBeNull();
   expect(screen.queryByRole("button", { name: /Create department|Edit|Archive/ })).toBeNull();
@@ -1502,8 +1524,28 @@ it("shows only agents below the coordinator and opens owned chats and work from 
   expect(screen.queryByText("Taylor")).toBeNull();
   expect(screen.queryByText(/Create department|Edit department|Assign work/)).toBeNull();
   expect(document.querySelector("script")).toBeNull();
-  expect(seen.some(u => /view=(work_tree|agents|departments|runs)/.test(u))).toBe(false);
+  expect(seen.some(u => /view=(work_tree|departments|runs)/.test(u))).toBe(false);
+  expect(seen.filter(u => u.includes("view=agents"))).toHaveLength(1);
   expect(actions).toEqual([]);
+});
+
+it("labels both NyxBots on the team map using their current owners", async () => {
+  location.map = "team";
+  location.tree = true;
+  const other = { type: "member", id: member.slice(0, -1) + "2" };
+  const agents = [{ ...chief, name: "NyxBot", owner: person }, { ...mapLead, name: "NyxBot", owner: other }];
+  mapResponses(view => {
+    if (view === "team") return { ...mapTeam, agents };
+    if (view === "members") return { items: [{ ...other, display_name: "Mara <b>Lee</b>", active: true }] };
+    if (view === "agents") return { items: agents };
+  });
+  show();
+  const mine = await screen.findByText("You");
+  const theirs = await screen.findByText("Mara <b>Lee</b>");
+  expect(mine.closest("article")).toHaveTextContent("NyxBot");
+  expect(theirs.closest("article")).toHaveTextContent("NyxBot");
+  expect(mine.closest("article")).not.toBe(theirs.closest("article"));
+  expect(theirs.querySelector("b")).toBeNull();
 });
 
 it("shows the service offline mark only and reads the team once on opening", async () => {
@@ -1829,6 +1871,13 @@ it("describes reset times, hard stops and missing cost reports without inventing
   expect(screen.queryByText(/^Reported spend/)).toBeNull();
 });
 
+it("labels the actor and the agent filter in Activity", async () => {
+  activityPage();
+  const actor = await screen.findByText("Editor", { selector: "strong" });
+  expect(actor.closest("li")).toHaveTextContent("North");
+  expect(screen.getByRole("option", { name: "Editor of North" })).toBeVisible();
+});
+
 it("never interprets an unknown event as markup or links a workspace-only change to work", async () => {
   activityPage(v => v === "activity" ? Response.json({ items: [
     { kind: "future.event", time: "2026-12-24T01:00:00Z", position },
@@ -1836,7 +1885,7 @@ it("never interprets an unknown event as markup or links a workspace-only change
   ] }) : undefined);
   expect(await screen.findByText("Workspace updated")).toBeVisible();
   expect(screen.queryByText(/future.event/)).toBeNull();
-  expect(screen.getByText("Changed access for Editor").closest("a")).toBeNull();
+  expect(screen.getByText("Changed access for Editor of North").closest("a")).toBeNull();
 });
 
 it("lets the owner edit NyxBot's workspace description without changing tools or sending a profile", async () => {
@@ -1928,7 +1977,7 @@ it("shows the actual next recipient and the reason a routing question moved", as
     escalated_from: lead, pass_reason: "no_credit", body: { kind: "routing" },
   }] } : undefined);
   show();
-  expect(await screen.findByText("Waiting for you · Passed on by Pixel · Not enough credits")).toBeVisible();
+  expect(await screen.findByText("Waiting for you · Passed on by Pixel of North · Not enough credits")).toBeVisible();
 });
 
 it("shows the pass reason from the current work map snapshot", async () => {
@@ -1952,7 +2001,7 @@ it("explains canceled questions and never shows unrecognized reason text", async
     pass_reason: "future_internal_code", body: { kind: "question", text: "Status?" },
   }] } : undefined);
   show();
-  expect(await screen.findByText("Pixel · The agent could not answer.")).toBeVisible();
+  expect(await screen.findByText("Pixel of North · The agent could not answer.")).toBeVisible();
   expect(screen.queryByText(/future_internal_code/)).toBeNull();
 });
 

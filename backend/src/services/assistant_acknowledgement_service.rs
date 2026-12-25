@@ -907,8 +907,19 @@ pub async fn record_auto_allowed_for_activity(
     link: Option<&str>,
     activity_id: Option<String>,
 ) {
-    record_auto_allowed_from_origin(db, chat, tool, args, auto, summary, link, activity_id, None)
-        .await;
+    record_auto_allowed_from_origin(
+        db,
+        chat,
+        tool,
+        args,
+        auto,
+        summary,
+        link,
+        activity_id,
+        None,
+        None,
+    )
+    .await;
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -932,6 +943,31 @@ pub(crate) async fn record_auto_allowed_with_origin(
         link,
         super::machine_activity_service::activity_id(),
         origin,
+        None,
+    )
+    .await;
+}
+
+pub(crate) async fn record_workspace_action(
+    db: &Database,
+    chat: &ChatAuthority,
+    tool: &str,
+    args: &Value,
+    auto: &AutoAllowed,
+    summary: &str,
+    label: crate::models::assistant_message::WorkspaceAgentLabel,
+) {
+    record_auto_allowed_from_origin(
+        db,
+        chat,
+        tool,
+        args,
+        auto,
+        summary,
+        None,
+        super::machine_activity_service::activity_id(),
+        None,
+        Some(Box::new(label)),
     )
     .await;
 }
@@ -947,6 +983,7 @@ async fn record_auto_allowed_from_origin(
     link: Option<&str>,
     activity_id: Option<String>,
     origin: Option<&RequestOrigin>,
+    workspace_label: Option<Box<crate::models::assistant_message::WorkspaceAgentLabel>>,
 ) {
     if chat.guest {
         return;
@@ -979,6 +1016,7 @@ async fn record_auto_allowed_from_origin(
             crate::models::assistant_acknowledgement::ActionConfirmation {
                 mandatory: None,
                 key_request: super::assistant_key_request::card(tool, args),
+                workspace_label,
                 workspace_message: None,
                 image_publication: None,
                 risk: auto.class.as_str().into(),
@@ -1058,6 +1096,7 @@ pub async fn confirm_action(
         summary,
         InvalidCard::Refuse,
         None,
+        None,
     )
     .await
 }
@@ -1080,6 +1119,7 @@ pub async fn confirm_action_for_automation_update(
         summary,
         InvalidCard::Refuse,
         Some(review),
+        None,
     )
     .await
 }
@@ -1103,7 +1143,30 @@ pub async fn confirm_action_with(
     summary: &str,
     on_invalid: InvalidCard,
 ) -> AppResult<Option<Value>> {
-    confirm_action_inner(db, chat, tool, args, need, summary, on_invalid, None).await
+    confirm_action_inner(db, chat, tool, args, need, summary, on_invalid, None, None).await
+}
+
+pub(crate) async fn confirm_workspace_action(
+    db: &Database,
+    chat: &ChatAuthority,
+    tool: &str,
+    args: &Value,
+    need: &ConfirmationNeed,
+    summary: &str,
+    label: crate::models::assistant_message::WorkspaceAgentLabel,
+) -> AppResult<Option<Value>> {
+    confirm_action_inner(
+        db,
+        chat,
+        tool,
+        args,
+        need,
+        summary,
+        InvalidCard::Refuse,
+        None,
+        Some(Box::new(label)),
+    )
+    .await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1116,6 +1179,7 @@ async fn confirm_action_inner(
     summary: &str,
     on_invalid: InvalidCard,
     automation_update: Option<crate::models::assistant_acknowledgement::AutomationUpdateReview>,
+    mut workspace_label: Option<Box<crate::models::assistant_message::WorkspaceAgentLabel>>,
 ) -> AppResult<Option<Value>> {
     super::assistant_everyday::checks::require_interactive()?;
     if chat.workspace_report()
@@ -1226,6 +1290,11 @@ async fn confirm_action_inner(
         return Ok(Some(json!(error.response_body())));
     }
     let summary = if need.webhook {
+        if let Some(label) = &mut workspace_label {
+            let offset = "Webhook automation requests: ".len() as u32;
+            label.start += offset;
+            label.end += offset;
+        }
         format!("Webhook automation requests: {summary}. Review this action before allowing it.")
     } else {
         summary.to_owned()
@@ -1247,6 +1316,7 @@ async fn confirm_action_inner(
                 mandatory: (tool == super::zoho_lark_transfer::chat::TOOL)
                     .then_some(crate::models::assistant_acknowledgement::MandatoryConfirmation::ZohoLarkArchive),
                 key_request: super::assistant_key_request::card(tool, args),
+                workspace_label,
                 workspace_message: if message {
                     Some(crate::models::assistant_acknowledgement::WorkspaceMessageReview {
                         text: args["text"].as_str().ok_or(AppError::AssistantTurnRequired)?.to_owned(),
@@ -5302,7 +5372,7 @@ mod reply_selection_tests {
             if typed {
                 archive.confirmation = Some(crate::models::assistant_acknowledgement::ActionConfirmation {
                     mandatory: Some(crate::models::assistant_acknowledgement::MandatoryConfirmation::ZohoLarkArchive),
-                    key_request: None, workspace_message: None, image_publication: None, risk: "sensitive".into(), access_mode: None,
+                    key_request: None, workspace_message: None, workspace_label: None, image_publication: None, risk: "sensitive".into(), access_mode: None,
                     reason: "policy".into(),
                 });
             }

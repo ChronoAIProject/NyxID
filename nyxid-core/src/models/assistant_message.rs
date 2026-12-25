@@ -169,8 +169,20 @@ pub struct Steering {
     pub http_status: u16,
 }
 
+/// A server-rendered agent name in a card or event. The byte range refers to
+/// the original UTF-8 text. Resolve the owner on read, never snapshot a name.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceAgentLabel {
+    pub workspace: String,
+    pub member: Option<String>,
+    pub start: u32,
+    pub end: u32,
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct TurnMetadata {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub workspace_labels: Vec<WorkspaceAgentLabel>,
     /// Issued by the server, independent of the bounded tool activity tail.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub connect_links: Vec<super::assistant_conversation::HostedConnectReference>,

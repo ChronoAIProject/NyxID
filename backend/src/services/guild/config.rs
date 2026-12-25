@@ -31,6 +31,7 @@ pub struct Config {
     pub(crate) capacity: tokio::sync::broadcast::Sender<String>,
     pub(super) wake: tokio::sync::broadcast::Sender<()>,
     pub(super) token: tokio::sync::Mutex<Option<super::directory::Token>>,
+    pub(super) history_labels: super::owners::HistoryCache,
     pub signing_secrets: Vec<SigningSecret>,
 }
 
@@ -156,6 +157,7 @@ impl Config {
             capacity: tokio::sync::broadcast::channel(64).0,
             wake: tokio::sync::broadcast::channel(32).0,
             token: Default::default(),
+            history_labels: Default::default(),
             signing_secrets,
         })
     }

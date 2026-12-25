@@ -151,7 +151,7 @@ export const assistantApi = {
       historySchema,
       await requestJson(
         assistantHistoryRequestPath(id, beforeSeq, acknowledgementId),
-        { signal },
+        { signal, headers: { "Accept-Language": assistantTitleLanguage() } },
       ),
     );
     if (result.conversation.id !== id)

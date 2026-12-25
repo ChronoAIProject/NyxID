@@ -250,7 +250,7 @@ pub(crate) async fn reserve_input(
     // The handler sends the original input upstream. Persist only the plain
     // notice for a workspace return, including on an uncertain dispatch.
     let text = match &guild {
-        Some((WorkspaceInput::Return(a), _)) => a.notice.as_str(),
+        Some((WorkspaceInput::Return(a), _)) => a.notice.text.as_str(),
         _ => text,
     };
     let db = db.clone();
@@ -335,7 +335,10 @@ pub(crate) async fn reserve_input(
                 error_code: None, created_at: now, activities: vec![], activity_total: 0, attachments: vec![], origin: row.active_turn.as_ref().map(|turn| turn.origin), via: None,
                     retry_of: None,
                         upstream_error_code: None,
-                        turn_metadata: None,
+                        turn_metadata: match &guild {
+                            Some((WorkspaceInput::Return(a),_))=>a.notice.metadata(),
+                            _=>None,
+                        },
                         error_detail: None,
             };
             row.message_count += 1;

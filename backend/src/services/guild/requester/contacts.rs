@@ -4,12 +4,31 @@ use super::*;
 use crate::models::guild_link::Communication;
 use access::Access;
 use futures::{StreamExt, TryStreamExt, stream};
-use guild_client::contract::ids::WorkItemId;
+use guild_client::contract::{ids::WorkItemId, runtime::AgentOwner};
+
+#[derive(Clone)]
+pub(super) struct Label {
+    pub name: String,
+    pub owner: Option<AgentOwner>,
+    suffix: String,
+}
+impl Label {
+    fn unnamed(name: &str) -> Self {
+        Self {
+            name: name.into(),
+            owner: None,
+            suffix: String::new(),
+        }
+    }
+    pub fn text(&self) -> String {
+        format!("{}{}", self.name, self.suffix)
+    }
+}
 
 pub(super) struct Contact {
     pub edge: Communication,
     pub key: String,
-    pub label: String,
+    pub label: Label,
 }
 
 // The first half identifies one local relationship in this conversation.
@@ -118,7 +137,7 @@ pub(super) async fn select(
     Err(invalid())
 }
 
-async fn has_requester(a: &Access, run: &Run) -> AppResult<bool> {
+async fn requester(a: &Access, run: &Run) -> AppResult<Option<WorkItem>> {
     let held = a
         .client
         .get_work_item(&a.workspace, &run.item)
@@ -131,28 +150,53 @@ async fn has_requester(a: &Access, run: &Run) -> AppResult<bool> {
     {
         return Err(invalid());
     }
-    Ok(held.parent_id.is_some() || matches!(&held.created_by,Actor::Agent(id) if *id!=a.creator))
+    Ok(
+        (held.parent_id.is_some() || matches!(&held.created_by,Actor::Agent(id) if *id!=a.creator))
+            .then_some(held),
+    )
 }
 
-async fn label(a: &Access, link: &Link) -> AppResult<Option<String>> {
+// The service resolves a requester to the current parent holder. A
+// missing optional label must not remove the relationship or change it.
+async fn requester_label(a: &Access, held: &WorkItem) -> Option<Label> {
+    let id = if let Some(parent) = &held.parent_id {
+        let item = a
+            .client
+            .get_work_item(&a.workspace, parent.as_str())
+            .await
+            .ok()?;
+        if item.workspace_id != a.workspace || item.id != *parent {
+            return None;
+        }
+        let Some(Assignee::Agent(id)) = item.assignee else {
+            return None;
+        };
+        id
+    } else {
+        let Actor::Agent(id) = &held.created_by else {
+            return None;
+        };
+        id.clone()
+    };
+    agent_label(a, id.as_str()).await.ok()
+}
+
+async fn label(a: &Access, link: &Link) -> AppResult<Option<Label>> {
     let item = match a.read(link).await {
         Ok(w) if !w.status.is_terminal() => w,
         Ok(_) | Err(AppError::AssistantTurnRequired) => return Ok(None),
         Err(e) => return Err(e),
     };
-    let name = if let Some(Assignee::Agent(id)) = &item.assignee {
+    let mut name = if let Some(Assignee::Agent(id)) = &item.assignee {
         if id == &a.creator {
             return Ok(None);
         }
         agent_label(a, id.as_str()).await?
     } else {
-        "Worker".into()
+        Label::unnamed("Worker")
     };
-    Ok(Some(format!(
-        "{} · {}",
-        name,
-        goals::facts::text(&item.key, 80)
-    )))
+    name.suffix = format!(" · {}", goals::facts::text(&item.key, 80));
+    Ok(Some(name))
 }
 
 pub(super) async fn preview(
@@ -161,13 +205,25 @@ pub(super) async fn preview(
     share: &Share,
     a: &Access,
     args: &Value,
-) -> AppResult<String> {
+) -> AppResult<(
+    String,
+    Option<crate::models::assistant_message::WorkspaceAgentLabel>,
+)> {
     for link in parts(db, thread, share, None).await? {
         if args["contact"] == key(thread, share, &part(&link)?)? {
             let recipient = label(a, &link).await?.ok_or_else(invalid)?;
-            return Ok(format!(
-                "Send a message to {recipient} in {}.",
-                goals::facts::text(&a.info.name, 100)
+            let prefix = "Send a message to ";
+            let label = recipient
+                .owner
+                .as_ref()
+                .and_then(|o| a.label(o, prefix, &recipient.name));
+            return Ok((
+                format!(
+                    "{prefix}{} in {}.",
+                    recipient.text(),
+                    goals::facts::text(&a.info.name, 100)
+                ),
+                label,
             ));
         }
     }
@@ -183,14 +239,16 @@ pub(super) async fn list(
 ) -> AppResult<Vec<Contact>> {
     let mut contacts = Vec::new();
     if let Some(run) = run {
-        if has_requester(a, run).await? {
+        if let Some(held) = requester(a, run).await? {
             let edge = Communication::Requester {
                 item: run.item.clone(),
             };
             contacts.push(Contact {
                 key: key(thread, share, &edge)?,
                 edge,
-                label: "Agent that delegated this work".into(),
+                label: Box::pin(requester_label(a, &held))
+                    .await
+                    .unwrap_or_else(|| Label::unnamed("Agent that delegated this work")),
             });
         }
         if run.parent_hash.is_some() {
@@ -199,7 +257,7 @@ pub(super) async fn list(
                 .map(|(item, agent)| async move {
                     let label = match agent {
                         Some(id) => agent_label(a, &id).await?,
-                        None => "Worker of a neighbouring part".into(),
+                        None => Label::unnamed("Worker of a neighbouring part"),
                     };
                     let edge = Communication::Neighbour { item };
                     Ok::<_, AppError>(Contact {
@@ -233,7 +291,10 @@ pub(super) async fn list(
     Ok(contacts)
 }
 
-pub(super) async fn agent_label(a: &Access, id: &str) -> AppResult<String> {
+pub(super) async fn agent_label(a: &Access, id: &str) -> AppResult<Label> {
+    if let Some(profile) = a.profiles.lock().unwrap().get(id) {
+        return Ok(profile.clone());
+    }
     let id = AgentId::try_from(id.to_owned()).map_err(|_| invalid())?;
     let agent = a
         .client
@@ -243,7 +304,16 @@ pub(super) async fn agent_label(a: &Access, id: &str) -> AppResult<String> {
     if agent.id != id {
         return Err(invalid());
     }
-    Ok(goals::facts::text(&agent.name, 80))
+    let profile = Label {
+        name: goals::facts::text(&agent.name, 80),
+        owner: Some(agent.owner),
+        suffix: String::new(),
+    };
+    a.profiles
+        .lock()
+        .unwrap()
+        .insert(id.to_string(), profile.clone());
+    Ok(profile)
 }
 
 pub(super) async fn destination(
@@ -255,7 +325,7 @@ pub(super) async fn destination(
 ) -> AppResult<(WorkItemId, Recipient)> {
     let (item, to) = match edge {
         Communication::Requester { item } if run.is_some_and(|r| r.item == *item) => {
-            if !has_requester(a, run.ok_or_else(invalid)?).await? {
+            if requester(a, run.ok_or_else(invalid)?).await?.is_none() {
                 return Err(invalid());
             }
             (item, Recipient::Requester)

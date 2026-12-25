@@ -13,7 +13,7 @@ import type { Board } from "@/hooks/use-assistant-workspaces";
 import { WorkspaceMessages } from "../workspace-messages";
 import { Avatar } from "./team";
 
-export function WorkDiagram({ pages, board, workspace, outline, incomplete, toolbar, actions, label, me, who, chat }: {
+export function WorkDiagram({ pages, owners, board, workspace, outline, incomplete, toolbar, actions, label, me, who, chat }: {
   board: Board;
   pages: WorkTree[];
   workspace: string;
@@ -24,6 +24,7 @@ export function WorkDiagram({ pages, board, workspace, outline, incomplete, tool
   label: (code: string) => string;
   me?: string | null;
   who: (a: Actor) => string;
+  owners?: Map<string, string>;
   chat: (agent: Named) => ReactNode;
 }) {
   const [hidden, setHidden] = useState(new Set<string>());
@@ -42,7 +43,7 @@ export function WorkDiagram({ pages, board, workspace, outline, incomplete, tool
   for (const i of items.values()) {
     if (!visible(i.id)) continue;
     if (i.id !== root && !i.parent_id) missing = true;
-    nodes.push({ id: i.id, parent: i.parent_id, width: i.id === root ? 306 : 292, height: i.local_wait ? 226 : 146,
+    nodes.push({ id: i.id, parent: i.parent_id, width: i.id === root ? 306 : 292, height: (i.local_wait ? 226 : 146) + (owners?.has(i.holder?.id ?? "") || owners?.has(i.assignee?.id ?? "") ? 22 : 0),
       waits: i.blocked_by.filter(visible) });
     for (const id of i.blocked_by) {
       if (items.has(id) || added.has(id) || !outside.has(id)) continue;
@@ -71,10 +72,12 @@ export function WorkDiagram({ pages, board, workspace, outline, incomplete, tool
     const working = status === "working" && holder?.type === "agent" ? holder : undefined;
     const worker = working ?? assignee;
     const agent = worker?.type === "agent" && worker.id ? agents.get(worker.id) : undefined;
+    const owner = agent && owners?.get(agent.id);
+    const workerName = (actor: Actor) => owner && agent && agent.id === actor.id ? agent.name : who(actor);
     const split = parents.has(id);
     const name = [
-      working && working.id !== assignee?.id && who(working),
-      assignee ? who(assignee) : !working && t("Unassigned"),
+      working && working.id !== assignee?.id && workerName(working),
+      assignee ? workerName(assignee) : !working && t("Unassigned"),
     ].filter(Boolean).join(" · ");
     const by = [name, dept && dept !== assignee?.id && who({ type: "department", id: dept })].filter(Boolean).join(" · ");
     const coordinator = split && holder?.type === "agent" ? t("Coordinator · {{name}}", { name: who(holder) }) : null;
@@ -102,7 +105,9 @@ export function WorkDiagram({ pages, board, workspace, outline, incomplete, tool
       {link(id, <span className={`block type-body-strong ${outline ? "" : "truncate"}`} title={item.title}>{item.title}</span>)}
       <div className="flex min-w-0 items-center gap-1.5 type-secondary text-muted-foreground">
         {agent && <Avatar agent={{ ...agent, kind: agent.chat?.kind }} small />}
-        <span className={outline ? "" : "truncate"} title={by}>{by}</span>
+        <span className="min-w-0"><span className={outline ? "block" : "block truncate"} title={by}>{by}</span>
+          {owner && <bdi className="block truncate" title={owner}>{owner}</bdi>}
+        </span>
         <span className="relative ml-auto flex shrink-0 items-center">
           <WorkspaceMessages compact board={board} item={item} who={who} />
           {agent && chat(agent)}

@@ -38,6 +38,10 @@ pub(in crate::services::guild) struct Remote {
     pub team_reads: AtomicUsize,
     pub contact_reads: AtomicUsize,
     pub label_reads: AtomicUsize,
+    pub member_reads: AtomicUsize,
+    pub owner_display: Mutex<Option<String>>,
+    pub workspace_org: Mutex<Option<String>>,
+    pub fail_member_tail: std::sync::atomic::AtomicBool,
     pub omit_decision: std::sync::atomic::AtomicBool,
     pub target_reads: AtomicUsize,
     pub guidance_sequence: AtomicUsize,
@@ -158,12 +162,19 @@ impl Remote {
             }
             w
         };
-        let target_query = path.contains("/agents/")
-            && req
-                .uri()
-                .query()
-                .is_some_and(|q| q.contains("may_start_for="));
-        if path.ends_with("/agents") || target_query {
+        let eligibility = req
+            .uri()
+            .query()
+            .is_some_and(|q| q.contains("may_start_for="));
+        let target_query = path.contains("/agents/") && eligibility;
+        if path.ends_with("/agents") && !eligibility {
+            // Work status joins a single directory page without asking for assignment rights.
+            let query = url::form_urlencoded::parse(req.uri().query().unwrap().as_bytes())
+                .collect::<std::collections::HashMap<_, _>>();
+            assert_eq!(query["limit"], "200");
+            assert!(!query.contains_key("cursor") && !query.contains_key("originator_subject"));
+            self.team_reads.fetch_add(1, SeqCst);
+        } else if path.ends_with("/agents") || target_query {
             let query = req.uri().query().unwrap();
             assert!(!query.contains("originator_subject"));
             let work = url::form_urlencoded::parse(query.as_bytes())
@@ -192,7 +203,7 @@ impl Remote {
         if path.ends_with("/agents") || target_query {
             assert_eq!(req.headers()["acting-as"], id("agt"));
             let now = Utc::now().to_rfc3339();
-            let agents:Vec<_>=(1..=2).map(|i|{
+            let mut agents:Vec<_>=(1..=2).map(|i|{
                 let foreign=i==2 && self.foreign_target.load(SeqCst);
                 let open=if i==2 {self.open_target.load(SeqCst)}else{self.shared.load(SeqCst)};
                 let owner = if i==2 && self.organization_target.load(SeqCst){json!({"type":"workspace"})}
@@ -222,6 +233,11 @@ impl Remote {
                     agent.as_object_mut().unwrap().remove("may_start");
                 }
                 return Json(agent).into_response();
+            }
+            if !eligibility {
+                for agent in &mut agents {
+                    agent.as_object_mut().unwrap().remove("may_start");
+                }
             }
             return Json(json!({"items":agents})).into_response();
         }

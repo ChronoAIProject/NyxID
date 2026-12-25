@@ -236,20 +236,29 @@ pub(super) struct Access {
     pub creator: AgentId,
     pub giver: AgentOwner,
     pub shared_targets: bool,
+    pub names: super::super::owners::Names,
+    pub profiles: std::sync::Mutex<std::collections::HashMap<String, contacts::Label>>,
     pub info: guild_client::contract::org::Workspace,
 }
 impl Access {
     pub async fn load(state: &AppState, row: &Link) -> AppResult<Self> {
+        Self::read_link(state, row, false).await
+    }
+    pub async fn read_link(state: &AppState, row: &Link, labels: bool) -> AppResult<Self> {
         let share = state
             .db
             .collection::<Share>(guild_share::COLLECTION_NAME)
             .find_one(share_filter(row))
             .await?
             .ok_or_else(invalid)?;
-        Self::for_share(state, &share).await
+        Self::resolve(state, &share, labels).await
     }
 
     pub async fn for_share(state: &AppState, share: &Share) -> AppResult<Self> {
+        Self::resolve(state, share, false).await
+    }
+
+    pub async fn resolve(state: &AppState, share: &Share, labels: bool) -> AppResult<Self> {
         let owner = &share.user_id;
         let member = share.member_id.as_str();
         let agent = share.agent_id.as_str();
@@ -268,13 +277,18 @@ impl Access {
         let workspace = WorkspaceId::try_from(workspace.to_owned()).map_err(|_| invalid())?;
         let creator = AgentId::try_from(remote.to_owned()).map_err(|_| invalid())?;
         let client = directory.client.as_agent(&creator);
-        let b = directory
-            .binding(workspace.clone(), owner)
+        let mut b = directory
+            .lookup(workspace.clone(), owner, labels)
             .await
             .map_err(directory_error)?
             .filter(|b| b.publish && b.member.as_str() == member)
             .ok_or_else(invalid)?;
+        if labels {
+            b.names.organization(&state.db, owner, &b.info.owner).await;
+        }
         let access = Self {
+            names: b.names,
+            profiles: Default::default(),
             directory,
             workspace,
             creator,
@@ -310,6 +324,15 @@ impl Access {
             directory_error(error)
         }
     }
+    pub fn label(
+        &self,
+        owner: &AgentOwner,
+        prefix: &str,
+        name: &str,
+    ) -> Option<crate::models::assistant_message::WorkspaceAgentLabel> {
+        super::super::owners::reference(&self.workspace, &self.giver, owner, prefix, name)
+    }
+
     pub fn allowed(&self, target: &Agent) -> Result<(), Refusal> {
         if !self.shared_targets && target.owner != self.giver {
             return Err(Refusal::Unavailable);

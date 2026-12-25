@@ -1817,6 +1817,7 @@ async fn execute_authorized_tool_impl(
             Some(Box::pin(goals::prepare(state,chat,name,args)).await?)
         } else { None };
         let workspace_summary = goal.as_ref().and_then(|p|p.summary.clone());
+        let workspace_target = goal.as_ref().and_then(|g|g.label.clone());
         let describe = || workspace_summary.clone().unwrap_or_else(||action_summary(name, args, model_label.as_deref()));
         let mut auto_allowed = None;
         let mut delegation_approved = false;
@@ -1917,9 +1918,10 @@ async fn execute_authorized_tool_impl(
                 Some(facts)
             } else { None };
             if let Some(need) = gate.ask() {
+                let mut workspace_label = workspace_target.clone();
                 if name == goals::SEND && args.get("acknowledgement_id").is_none() {
                     let prepared = goal.as_ref().ok_or(AppError::AssistantTurnRequired)?;
-                    summary = Box::pin(prepared.message_preview(&state.db,args)).await?;
+                    (summary,workspace_label) = Box::pin(prepared.message_preview(&state.db,args)).await?;
                 }
                 if let Some(part) = &recovery
                     && args.get("acknowledgement_id").is_none()
@@ -1953,6 +1955,8 @@ async fn execute_authorized_tool_impl(
                             prepared.review.clone(),
                         ))
                         .await?
+                    } else if let Some(label) = workspace_label {
+                        Box::pin(acks::confirm_workspace_action(&state.db, chat, tool_name, args, &need, &summary,label)).await?
                     } else {
                         acks::confirm_action(&state.db, chat, tool_name, args, &need, &summary)
                             .await?
@@ -2032,15 +2036,12 @@ async fn execute_authorized_tool_impl(
             && !settings_noop
             && let Some(auto) = auto_allowed
         {
-            acks::record_auto_allowed(
-                &state.db,
-                chat,
-                tool_name,
-                args,
-                &auto,
-                &channel_preview.as_ref().map(|p| format!("{}\n{}", describe(), p.summary())).unwrap_or_else(describe),
-            )
-            .await;
+            let summary=channel_preview.as_ref().map(|p| format!("{}\n{}", describe(), p.summary())).unwrap_or_else(describe);
+            if let Some(label)=workspace_target {
+                Box::pin(acks::record_workspace_action(&state.db,chat,tool_name,args,&auto,&summary,label)).await;
+            } else {
+                acks::record_auto_allowed(&state.db,chat,tool_name,args,&auto,&summary).await;
+            }
         }
         Ok(outcome)
     }

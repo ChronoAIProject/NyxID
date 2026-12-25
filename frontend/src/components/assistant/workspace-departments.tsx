@@ -21,6 +21,7 @@ type Props = {
   departments: Pages & { rows: Department[] };
   agents: Pages & { rows: Agent[] };
   who: (actor: Actor) => string;
+  owners?: Map<string, string>;
 };
 type Draft = { original?: Department; archive?: boolean };
 const secondary = "type-secondary text-text-secondary";
@@ -112,7 +113,7 @@ export function Departments(props: Props) {
   </section>;
 }
 
-export function DepartmentDialog({ board, original, archive, departments, agents, who, close }: Props & Draft & { close: () => void }) {
+export function DepartmentDialog({ board, original, archive, departments, agents, who, owners, close }: Props & Draft & { close: () => void }) {
   const submit = useWorkspaceChange(board);
   const current = departments.rows.find((row) => row.id === original?.id);
   const stale = (original && (current?.revision !== original.revision || current.state !== "active")) ||
@@ -210,7 +211,12 @@ export function DepartmentDialog({ board, original, archive, departments, agents
             {roster.map((id) => <Label key={id} className="flex min-h-control cursor-pointer items-center gap-2 py-1">
               <Checkbox checked={leader === id || selected.includes(id)} disabled={leader === id || (archived.has(id) && !selected.includes(id))}
                 onCheckedChange={(checked) => form.setValue("members", checked ? [...selected, id] : selected.filter((value) => value !== id))} />
-              <span className="min-w-0 [overflow-wrap:anywhere]">{label(id)}</span>
+              <span className="min-w-0 [overflow-wrap:anywhere]">
+                {owners?.has(id) && !archived.has(id) && counts.get(names.get(id)!) === 1 ? <>
+                  <bdi>{agents.rows.find(a => a.id === id)?.name}</bdi>
+                  <bdi className="block text-muted-foreground">{owners.get(id)}</bdi>
+                </> : label(id)}
+              </span>
             </Label>)}
             {!roster.length && !agents.isPending && !agents.isError &&
               <p className={secondary}>{t("No eligible agents on this page.")}</p>}

@@ -8,7 +8,7 @@ pub(crate) struct Admission {
     pub(crate) input: Input,
     pub(crate) epoch: i64,
     // Display only. The queued event remains a reference and the model gets separate input.
-    pub(crate) notice: String,
+    pub(crate) notice: render::Notice,
 }
 
 fn input(row: &Link, d: &Delivery) -> Input {
@@ -392,7 +392,7 @@ async fn finish(db: &Database, row: &Link, d: &Delivery, taken: bool) -> AppResu
     .await
 }
 
-async fn notice(db: &Database, row: &Link, d: &Delivery, text: &str) -> AppResult<()> {
+async fn notice(db: &Database, row: &Link, d: &Delivery, text: &render::Notice) -> AppResult<()> {
     transaction_service::run_db_only(db, &(db, row, d, text), |tx, (db, row, d, text)| {
         Box::pin(write_notice(db, tx, row, d, text))
     })
@@ -404,9 +404,9 @@ async fn write_notice(
     tx: &mut ClientSession,
     row: &Link,
     d: &Delivery,
-    text: &str,
+    text: &render::Notice,
 ) -> AppResult<()> {
-    append_notice(db, tx, row, text, true).await?;
+    append_notice(db, tx, row, &text.text, true, text.metadata()).await?;
     complete(db, tx, row, d, true).await
 }
 
@@ -416,6 +416,7 @@ pub(super) async fn append_notice(
     row: &Link,
     text: &str,
     idle: bool,
+    metadata: Option<assistant_message::TurnMetadata>,
 ) -> AppResult<()> {
     let mut filter = doc! {"_id":&row.conversation_id,"user_id":&row.user_id};
     if idle {
@@ -431,11 +432,21 @@ pub(super) async fn append_notice(
         .await?
         .ok_or_else(deferred)?;
     access::fence(db, tx, row, &thread).await?;
-    db.collection::<Document>(assistant_message::COLLECTION_NAME).insert_one(doc!{
+    let mut message = doc! {
         "_id":Uuid::new_v4().to_string(),"user_id":&row.user_id,"conversation_id":&thread.id,
         "turn_id":&row.turn_id,"seq":thread.message_count+1,"role":"event","text":text,"status":"completed",
         "created_at":DateTime::now(),"origin":"event","activities":[],"attachments":[],"activity_total":0_i64
-    }).session(&mut *tx).await?;
+    };
+    if let Some(meta) = metadata {
+        message.insert(
+            "turn_metadata",
+            bson::to_bson(&meta).map_err(|_| invalid())?,
+        );
+    }
+    db.collection::<Document>(assistant_message::COLLECTION_NAME)
+        .insert_one(message)
+        .session(&mut *tx)
+        .await?;
     Ok(())
 }
 
@@ -522,7 +533,7 @@ pub(super) async fn process(
     if target.is_none() && active.is_some() && !(child && d.kind == "terminal") {
         return Ok(Some(limits::RETURN_RETRY));
     }
-    let a = Access::load(state, row).await?;
+    let a = Access::read_link(state, row, true).await?;
     if d.kind == "answer" && d.revision != Some(row.revision) {
         finish(db, row, d, false).await?;
         return Ok(None);
@@ -541,10 +552,16 @@ pub(super) async fn process(
         let admission = Admission {
             input: input(row, d),
             epoch: row.epoch,
-            notice: Box::pin(update.notice(&a, row, false)).await,
+            notice: Box::pin(update.display(&a, row, false)).await,
         };
-        let result =
-            Box::pin(engine.guide(state, row, turn, admission, update.for_turn(follow_up))).await;
+        let result = Box::pin(engine.guide(
+            state,
+            row,
+            turn,
+            admission,
+            update.attributed(&a, follow_up),
+        ))
+        .await;
         let updated = links(db).find_one(owned(row)).await?.ok_or_else(deferred)?;
         if let Some(first) = updated
             .pending
@@ -572,7 +589,7 @@ pub(super) async fn process(
         return Ok(None);
     }
     if !wakes || at_limit(db, &thread).await? {
-        let text = Box::pin(update.notice(&a, row, wakes)).await;
+        let text = Box::pin(update.display(&a, row, wakes)).await;
         notice(db, row, d, &text).await?;
         return Ok(None);
     }
@@ -582,14 +599,14 @@ pub(super) async fn process(
     let admission = Admission {
         input: input(row, d),
         epoch: row.epoch,
-        notice: Box::pin(update.notice(&a, row, false)).await,
+        notice: Box::pin(update.display(&a, row, false)).await,
     };
-    match Box::pin(engine.deliver(state, row, admission, update.for_turn(follow_up))).await {
+    match Box::pin(engine.deliver(state, row, admission, update.attributed(&a, follow_up))).await {
         Ok(true) => Ok(None),
         Err(AppError::RateLimited) => {
             let mut d = d.clone();
             d.queued = true;
-            let text = Box::pin(update.notice(&a, row, true)).await;
+            let text = Box::pin(update.display(&a, row, true)).await;
             notice(db, row, &d, &text).await?;
             Ok(None)
         }

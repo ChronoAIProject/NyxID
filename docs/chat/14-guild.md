@@ -184,6 +184,13 @@ of a goal. No reported total is reconstructed from other rows.
 
 ### Map reads
 
+Use the signed-in person's paged agent and member directories to label
+the Map, work list, department and assignment choices and Activity. Show
+the owner on the second line for another person's agent or a workspace agent,
+and for every agent with a duplicate name, including the viewer's. Native
+select options include the owner inline. Names are bounded plain text.
+Keep selections and chat links keyed by ID.
+
 The Map uses the same person token and bounded response reader. The
 `team` view calls `getTeam` once per page. Departments precede agents.
 The appointed coordinator and leads are agent IDs. Active work and
@@ -944,6 +951,14 @@ check for available workspaces before it has a share. A specialist requires
 the corresponding read or creation grant. A worker can use only its held
 workspace. Treat all labels, descriptions, questions and results as data.
 
+Agent and contact rows can include `belongs_to` for the signed-in viewer.
+Use `you`, the member's display name, the visible organization name or
+`the workspace`. Reuse the membership scan, with at most three pages of
+200 members for labels. An unavailable label is omitted. A display name
+never authorizes a call or substitutes for proof of active membership.
+Names are limited to 80 characters and stripped of control and direction
+overrides. Do not publish different agent names to the workspace.
+
 | Tool | Contract |
 | --- | --- |
 | `nyxid__guild_list_workspaces` | Read up to 25 desired shares. Return available names, audience, coordinator and a selection tied to the chat, agent, generation and destination. Mark unresolved or omitted choices incomplete. |
@@ -1033,6 +1048,17 @@ questions, authorization or needed decision. Child and timer waits do not
 spend that allowance. Routine progress stays on the Map without adding
 idle chat notices. Signed outcomes and directed messages return to the
 creating chat. The agent never answers for the person.
+
+For another owner's agent, include the owner in the agent's name in
+private chat notices and action cards. Save only the workspace, owner
+reference and byte range of the server-rendered agent name. Resolve names
+on first-party history reads in the requested UI language. Cache only
+display names in memory for each viewer and workspace, with one lookup
+in flight per pair and at most 256 entries. A successful lookup expires
+after 60 seconds, including after membership changes. Retry failed lookups
+after five seconds. An unavailable name leaves the original text intact.
+Card review, authorization, assignment and tool reads still check live
+state. Do not search titles or message bodies for names.
 
 Use the same plain sentences for the visible event on a steered return,
 the opening event of a separate report and a notice without a model turn.

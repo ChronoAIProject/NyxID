@@ -3189,7 +3189,8 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
         )
         .route(
             "/nyxagent/conversations/{id}",
-            get(handlers::assistant_nyxagent::history).patch(handlers::assistant_nyxagent::rename),
+            get(handlers::assistant_nyxagent::localized_history)
+                .patch(handlers::assistant_nyxagent::rename),
         )
         .route(
             "/nyxagent/conversations/{id}/turns/{turn_id}/events",

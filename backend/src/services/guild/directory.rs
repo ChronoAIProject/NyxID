@@ -64,6 +64,7 @@ pub(super) struct Directory {
 pub(super) struct Binding {
     workspace: WorkspaceId,
     pub member: MemberId,
+    pub names: super::owners::Names,
     pub info: guild_client::contract::org::Workspace,
     pub manage: bool,
     pub publish: bool,
@@ -169,6 +170,15 @@ impl Directory {
         workspace: WorkspaceId,
         owner: &str,
     ) -> Result<Option<Binding>, DirectoryError> {
+        self.lookup(workspace, owner, false).await
+    }
+
+    pub async fn lookup(
+        &self,
+        workspace: WorkspaceId,
+        owner: &str,
+        labels: bool,
+    ) -> Result<Option<Binding>, DirectoryError> {
         let mut query = PageQuery {
             limit: Some(200),
             cursor: None,
@@ -198,22 +208,44 @@ impl Directory {
             return Err(Unavailable);
         }
         query.cursor = None;
-        let member = loop {
-            let page = self
-                .client
-                .list_members(&workspace, &query)
-                .await
-                .map_err(|e| self.rejected(&e))?;
-            if let Some(row) = page
-                .items
-                .into_iter()
-                .find(|m| m.subject == owner && m.active)
-            {
-                break row.id;
+        // Reuse the mandatory membership scan. Extra pages for labels
+        // never affect authorization or turn a partial roster into a refusal.
+        let mut names = super::owners::Names::default();
+        let mut member = None;
+        let mut pages = 0;
+        loop {
+            let page = match self.client.list_members(&workspace, &query).await {
+                Ok(page) => page,
+                Err(e) if member.is_none() => return Err(self.rejected(&e)),
+                Err(_) => {
+                    names = super::owners::Names::unavailable();
+                    break;
+                }
+            };
+            pages += 1;
+            for m in page.items.into_iter().filter(|m| m.active) {
+                if m.subject == owner && member.is_none() {
+                    member = Some(m.id.clone());
+                }
+                if labels && pages <= 3 {
+                    names.add(m.id.as_str(), &m.display_name);
+                }
             }
-            if !advance(&mut query, page.next_cursor)? {
-                return Ok(None);
+            if member.is_some() && (!labels || pages >= 3 || page.next_cursor.is_none()) {
+                break;
             }
+            match advance(&mut query, page.next_cursor) {
+                Ok(true) => (),
+                Ok(false) => return Ok(None),
+                Err(e) if member.is_none() => return Err(e),
+                Err(_) => {
+                    names = super::owners::Names::unavailable();
+                    break;
+                }
+            }
+        }
+        let Some(member) = member else {
+            return Ok(None);
         };
         let manage = connection.scopes.contains(&Scope::AgentsManage);
         let publish = manage
@@ -228,6 +260,7 @@ impl Directory {
         Ok(Some(Binding {
             workspace,
             member,
+            names,
             stopped: info.stopped.is_some(),
             info,
             manage,

@@ -250,7 +250,7 @@ pub(super) async fn refuse(db: &Database, row: &Link, reason: &str, inline: bool
         |tx, (db, row, reason, message)| {
             Box::pin(async move {
                 if end(db, tx, row, owned(row), reason).await? {
-                    delivery::append_notice(db, tx, row, message, false).await?;
+                    delivery::append_notice(db, tx, row, message, false, None).await?;
                 }
                 Ok(())
             })
