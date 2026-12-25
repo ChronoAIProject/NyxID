@@ -18,7 +18,7 @@ pub(crate) struct Request {
     pub coordination: bool,
 }
 
-fn body(request: &Request) -> AppResult<CreateWorkItem> {
+pub(super) fn body(request: &Request) -> AppResult<CreateWorkItem> {
     if request.title.trim().is_empty()
         || request.title.chars().count() > 200
         || request.goal.trim().is_empty()
@@ -101,25 +101,41 @@ async fn ancestry(access: &Access, row: &Link, run: &Run) -> AppResult<u32> {
     Err(invalid())
 }
 
-// PR 6 connects this typed reservation to its authorized tool call.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "Server-only producer until workspace tools are enabled"
-    )
-)]
+#[cfg(test)]
 pub(crate) async fn reserve(
     state: &AppState,
     thread: &AssistantConversation,
     request: Request,
 ) -> AppResult<String> {
+    Ok(reserve_for(state, thread, request, None).await?.0)
+}
+
+/// The tool owns the first attempt from the reservation transaction. If the
+/// caller disappears, the existing leased consumer recovers the same request.
+pub(super) async fn reserve_for(
+    state: &AppState,
+    thread: &AssistantConversation,
+    request: Request,
+    selected: Option<&Share>,
+) -> AppResult<(String, Option<Link>)> {
     let db = &state.db;
     let mut body = body(&request)?;
     let turn = chat::live_turn(thread, Utc::now())
         .filter(|t| !t.stop_requested)
         .ok_or_else(invalid)?;
     let share = access::creator(db, thread, request.workspace.as_ref()).await?;
+    // Recheck the selection used for the card before taking the first send.
+    let inline = selected.is_some();
+    if let Some(expected) = selected
+        && (share.id != expected.id
+            || share.generation != expected.generation
+            || share.remote_id != expected.remote_id
+            || share.member_id != expected.member_id
+            || share.runtime_id != expected.runtime_id
+            || share.tools != Tools::ReadAndCreate)
+    {
+        return Err(invalid());
+    }
     let remote = share.remote_id.as_deref().ok_or_else(invalid)?;
     if !state.encryption_keys.contextual_record_writes()
         || turn.voice_request_id.is_some()
@@ -140,6 +156,9 @@ pub(crate) async fn reserve(
         "operation":request.operation.to_string(),"digest":hash,"target":request.target.as_str(),
         "conversation_id":&thread.id,"turn_id":&turn.turn_id,"credential_id":&thread.credential_api_key_id,
         "created_at":DateTime::now(),"phase":"creating"}).map_err(|_|invalid())?;
+    if inline {
+        link.epoch = 1;
+    }
     let access = Access::load(state, &link).await?;
     let local = access.target(&link).await?;
     if let Some(m) = &turn.guild {
@@ -156,13 +175,15 @@ pub(crate) async fn reserve(
             "workspace_id":&link.workspace_id,"generation":link.generation,"turn_id":&link.turn_id})
             .await?
             .ok_or_else(invalid)?;
-        if crate::services::assistant_acknowledgement_service::effective_mode_for_agent(
-            db,
-            &thread.user_id,
-            &share.agent_id,
-        )
-        .await?
-            == AccessMode::AskEveryTime
+        link.child_card = worker::authorization::retrying();
+        if !link.child_card
+            && crate::services::assistant_acknowledgement_service::effective_mode_for_agent(
+                db,
+                &thread.user_id,
+                &share.agent_id,
+            )
+            .await?
+                == AccessMode::AskEveryTime
         {
             return Err(AppError::ApprovalUnsupported);
         }
@@ -186,7 +207,8 @@ pub(crate) async fn reserve(
         });
         link.root = Some(run.root);
     } else {
-        if thread.guild_continuation.is_some()
+        if access.info.coordinator.as_ref().unwrap_or(&access.creator) != &request.target
+            || thread.guild_continuation.is_some()
             || turn.events.iter().any(|e| e.guild_input.is_some())
         {
             return Err(invalid());
@@ -226,7 +248,8 @@ pub(crate) async fn reserve(
     if let Some(config) = &state.guild {
         let _ = config.wake.send(());
     }
-    Ok(saved)
+    let first = (inline && saved == link.id).then_some(link);
+    Ok((saved, first))
 }
 
 async fn save(
@@ -245,11 +268,17 @@ async fn save(
             doc! {"digest":&row.digest,"workspace_id":&row.workspace_id},
         ],
     );
+    // One root per turn across all workspaces, even if the destination
+    // changes. A held item can have several different children.
+    if row.parent.is_none() {
+        identity.remove("$or");
+    }
     // An operation key from another workspace must fail even when a
     // separate request in this workspace has the same body.
     let mut matches = links(db).find(identity).limit(2).session(&mut *tx).await?;
     if let Some(old) = matches.next(&mut *tx).await.transpose()? {
         if old.workspace_id != row.workspace_id
+            || old.remote_id != row.remote_id
             || old.digest != row.digest
             || old.generation != row.generation
             || matches.next(&mut *tx).await.transpose()?.is_some()
@@ -314,14 +343,19 @@ async fn save(
         Some(json!({
             "agent_id":row.agent_id,"workspace_id":row.workspace_id,"target_agent_id":row.target,
             "generation":row.generation,"link_id":row.id,"creation_class":"change",
-            "decision":if row.parent.is_some(){"standing_child_approval"}else{"authorized_root"},
+            "decision":if row.child_card{"approved_child_card"}else if row.parent.is_some(){"standing_child_approval"}else{"authorized_root"},
             "parent":row.parent.as_ref().map(|p|&p.item)
         })),
     )?;
     security_effect_service::enqueue_in_session(db, tx, &[intent]).await?;
     let mut saved = bson::to_document(row).map_err(|_| invalid())?;
     saved.insert("creator_hash", digest(&row.creator_ref));
-    saved.insert("due_at", DateTime::now());
+    let mut due = DateTime::now();
+    if row.epoch == 1 {
+        due = DateTime::from_millis(due.timestamp_millis() + limits::LOCAL_LEASE_MS);
+        saved.insert("lease_until", due);
+    }
+    saved.insert("due_at", due);
     db.collection::<Document>(guild_link::COLLECTION_NAME)
         .insert_one(saved)
         .session(tx)
@@ -333,12 +367,12 @@ pub(super) async fn send(
     state: &AppState,
     db: &Database,
     row: &Link,
-) -> AppResult<Option<Duration>> {
+) -> AppResult<(Option<Duration>, Option<WorkItem>)> {
     if Utc::now() - row.created_at.to_chrono()
         >= chrono::TimeDelta::days(limits::REPLAY_DAYS) - chrono::TimeDelta::minutes(1)
     {
         store::close(db, row, "create_unknown").await?;
-        return Ok(None);
+        return Ok((None, None));
     }
     let thread = access::thread(db, row).await?;
     access::local(db, row, &thread).await?;
@@ -356,19 +390,29 @@ pub(super) async fn send(
     let mut parent = None;
     if row.parent.is_some() {
         let run = access::parent(db, row).await?;
-        if crate::services::assistant_acknowledgement_service::effective_mode_for_agent(
-            db,
-            &row.user_id,
-            &row.agent_id,
-        )
-        .await?
-            == AccessMode::AskEveryTime
+        if !row.child_card
+            && crate::services::assistant_acknowledgement_service::effective_mode_for_agent(
+                db,
+                &row.user_id,
+                &row.agent_id,
+            )
+            .await?
+                == AccessMode::AskEveryTime
         {
             return Err(invalid());
         }
         ancestry(&access, row, &run).await?;
         client = client.during(&worker::held(&run)?);
         parent = Some(run);
+    } else if access
+        .info
+        .coordinator
+        .as_ref()
+        .unwrap_or(&access.creator)
+        .as_str()
+        != row.target
+    {
+        return Err(invalid());
     }
     if thread
         .active_turn
@@ -389,20 +433,20 @@ pub(super) async fn send(
                 && e.ends_run()
             {
                 worker::lost(db, &run).await?;
-                return Ok(None);
+                return Ok((None, None));
             }
             if let Some(wait) = worker::delay(&e) {
-                return Ok(Some(wait));
+                return Ok((Some(wait), None));
             }
             store::close(db, row, "create_refused").await?;
-            return Ok(None);
+            return Ok((None, None));
         }
     };
     access.check(row, &w)?;
-    if !matches!(w.assignee,Some(Assignee::Agent(a)) if a.as_str()==row.target) {
+    if !matches!(&w.assignee,Some(Assignee::Agent(a)) if a.as_str()==row.target) {
         return Err(invalid());
     }
-    links(db)
+    let result = links(db)
         .update_one(
             owned(row),
             doc! {"$set":{"item":w.id.as_str(),"root":w.root_id.as_str(),"phase":"linked",
@@ -410,5 +454,5 @@ pub(super) async fn send(
             "$pull":{"pending":{"item":{"$ne":w.id.as_str()}}}},
         )
         .await?;
-    Ok(None)
+    Ok((None, (result.matched_count == 1).then_some(w)))
 }

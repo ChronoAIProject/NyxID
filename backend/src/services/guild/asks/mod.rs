@@ -113,7 +113,7 @@ impl Access {
         &self,
         db: &Database,
         row: &Job,
-    ) -> AppResult<Option<guild_client::contract::runtime::Agent>> {
+    ) -> AppResult<Option<(guild_client::contract::runtime::Agent, String)>> {
         let Some(share) = db
             .collection::<Share>(guild_share::COLLECTION_NAME)
             .find_one(store::share(row))
@@ -151,7 +151,7 @@ impl Access {
             && agent.external_id == row.agent_id
             && agent.runtime_id.as_str() == row.runtime_id
             && agent.max_concurrent_runs == limits::ACTIVE_PER_AGENT)
-            .then_some(agent))
+            .then_some((agent, binding.info.name)))
     }
 }
 
@@ -295,7 +295,9 @@ async fn drive(
         None => Err(Reason::Stopped),
         Some(_) if deadline <= DateTime::now() => Err(Reason::Timeout),
         Some(_) if row.turns.len() >= limits::ANSWER_ATTEMPTS => Err(Reason::Interrupted),
-        Some(profile) => context::load(db, row, &access, &ask, &profile, deadline).await,
+        Some((profile, workspace)) => {
+            context::load(db, row, &access, &ask, &profile, &workspace, deadline).await
+        }
     };
     let decision = match plan {
         Ok(context::Plan::Direct(agent)) => Ok(Answer::Routing {

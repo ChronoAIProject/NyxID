@@ -615,3 +615,61 @@ async fn lease_loss_before_pause_cannot_be_reversed_by_an_approval() {
         )
         .await;
 }
+
+#[tokio::test]
+async fn approved_workspace_child_uses_the_resumed_lease_once() {
+    registration::TEST_READY.scope((), async {
+        use crate::handlers::assistant_team::execute_tool;
+        const CREATE:&str="nyxid__guild_create_work";
+        let (state,_,stub,server)=guild::sync::tests::fixture().await;
+        let db=&state.db;
+        let (held,session)=ready(&state).await;
+        mode(db,&held.agent_id,"ask_every_time").await;
+        let driver=Driver::default();
+        let (row,thread)=start(&state,&driver,&held,&session).await;
+        response(db,&thread).await;
+        let chat=acks::chat_for_conversation(db,&thread).await.unwrap().unwrap();
+        let (data,error)=Box::pin(execute_tool(&state,&chat,"nyxid__guild_list_workspaces",&json!({}))).await;
+        assert!(!error,"{}",data["error"]);
+        let mut args=json!({"workspace":data["workspaces"][0]["workspace"],"agent_id":format!("agt_{:026}",2),
+            "title":"Compare","goal":"Compare both options"});
+        let (identity,_)=workspace_call(&json!({"name":CREATE,"arguments":args})).unwrap();
+        let call=authorization::dispatch(db,&chat,identity.clone(),None).await.unwrap();
+        let (reply,error)=authorization::CALL.scope(call,Box::pin(execute_tool(&state,&chat,CREATE,&args))).await;
+        assert!(error);
+        assert_eq!(reply["error"],"acknowledgement_required");
+        let card=db.collection::<AssistantAcknowledgement>(ACKS)
+            .find_one(doc!{"conversation_id":&thread.id,"status":"pending"}).await.unwrap().unwrap();
+        assert!(stub.created.lock().unwrap().is_empty());
+        let result=engine::TurnResult{text:"Waiting".into(),session_id:Some("test-session".into()),response_id:Some("test-response".into()),error:None};
+        Box::pin(engine::finish_turn(db,&thread,&thread.credential_api_key_id,&Uuid::new_v4().to_string(),&result)).await.unwrap();
+        let row=store::owned(db,&row).await.unwrap();
+        Box::pin(remote::settle(&state,db,&row,Some(authorization::WAIT))).await.unwrap();
+        Box::pin(acks::decide(db,&thread.user_id,&thread.id,&card.id,true)).await.unwrap();
+        Box::pin(authorization::resume(&state,db,&acquire(&state).await)).await.unwrap();
+        scenarios::reoffer(&state,&stub,3,2).await;
+        let row=store::reserve(db,&acquire(&state).await).await.unwrap().unwrap();
+        let directory=Directory::connect(&state).await.ok().unwrap();
+        let next=remote::claim(&state,db,&row,&directory).await.unwrap().unwrap();
+        let next=recovery::prepare(db,&next).await.unwrap();
+        let session=remote::Session::resume(&state,db,&next).await.unwrap().unwrap();
+        let (next,thread)=start(&state,&driver,&next,&session).await;
+        let mut parent=work();
+        parent["run_id"]=json!(next.run_id);
+        parent["fence"]=json!(next.fence);
+        *stub.returned.lock().unwrap()=Some(parent);
+        let chat=acks::chat_for_conversation(db,&thread).await.unwrap().unwrap();
+        args["acknowledgement_id"]=json!(card.id);
+        let call=authorization::dispatch(db,&chat,identity,Some(&card.id)).await.unwrap();
+        let (reply,error)=authorization::CALL.scope(call,Box::pin(execute_tool(&state,&chat,CREATE,&args))).await;
+        assert!(!error,"{} {}",reply["error"],reply["message"]);
+        assert_eq!(reply["created"],true);
+        let link=db.collection::<crate::models::guild_link::Link>(crate::models::guild_link::COLLECTION_NAME)
+            .find_one(doc!{"child_card":true}).await.unwrap().unwrap();
+        assert_eq!(link.parent.unwrap().run,next.id);
+        assert_eq!(stub.created.lock().unwrap().len(),1);
+        assert!(!Box::pin(acks::consume_action(db,&chat,&card.id,CREATE,&args)).await.unwrap());
+        server.abort();
+        db.drop().await.unwrap();
+    }).await
+}

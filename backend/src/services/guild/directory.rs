@@ -59,6 +59,7 @@ pub(super) struct Directory {
 pub(super) struct Binding {
     workspace: WorkspaceId,
     pub member: MemberId,
+    pub info: guild_client::contract::org::Workspace,
     pub manage: bool,
     pub publish: bool,
     pub stopped: bool,
@@ -210,9 +211,10 @@ impl Directory {
         Ok(Some(Binding {
             workspace,
             member,
+            stopped: info.stopped.is_some(),
+            info,
             manage,
             publish,
-            stopped: info.stopped.is_some(),
         }))
     }
 

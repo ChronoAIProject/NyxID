@@ -277,7 +277,7 @@ async fn complete(
     if d.kind == "terminal" {
         set.insert("terminal", true);
     }
-    let mut update = doc! {"$set":set,"$inc":{"waits":i32::from(d.kind=="wait")}};
+    let mut update = doc! {"$set":set,"$inc":{"waits":i32::from(d.kind=="wait" && (admitted || d.steering || taken))}};
     if !admitted {
         update.insert("$pop", doc! {"pending":-1});
     }
@@ -481,6 +481,12 @@ pub(super) async fn process(
     let child = row.parent.is_some();
     let wakes = matches!(d.kind.as_str(), "terminal" | "wait" | "message");
     if child && d.kind == "message" && active.is_none() {
+        return Ok(None);
+    }
+    // Routine progress remains visible on the Map. Never turn an idle
+    // requester's transcript into a stream of claim and heartbeat notices.
+    if !child && d.kind == "update" && target.is_none() {
+        finish(db, row, d, false).await?;
         return Ok(None);
     }
     if target.is_none() && active.is_some() && !(child && d.kind == "terminal") {

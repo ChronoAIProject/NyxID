@@ -530,7 +530,10 @@ pub fn known_action_class(tool: &str, args: &Value) -> Option<OwnerActionClass> 
             Sensitive
         });
     }
-    if !team::TOOL_NAMES.contains(&name) && !team::AGENT_TOOL_NAMES.contains(&name) {
+    if !team::TOOL_NAMES.contains(&name)
+        && !team::AGENT_TOOL_NAMES.contains(&name)
+        && !super::guild::requester::goals::TOOLS.contains(&name)
+    {
         return None;
     }
     let grants = |fields: &[&str]| {

@@ -756,10 +756,14 @@ async fn owner_chat_requires_a_destination_and_never_replays_an_operation_across
                 );
                 let mut fresh = task(Uuid::new_v4());
                 fresh.workspace = Some(selected);
-                let link = Box::pin(create::reserve(&c.state, &c.initial, fresh))
-                    .await
-                    .unwrap();
-                assert_ne!(link, row.id);
+                // Changing the operation key cannot create a second root
+                // in the same owner turn, even in a different workspace.
+                assert!(
+                    Box::pin(create::reserve(&c.state, &c.initial, fresh))
+                        .await
+                        .is_err()
+                );
+                assert_eq!(links(db).count_documents(doc! {}).await.unwrap(), 1);
                 c.server.abort();
                 db.drop().await.unwrap();
             }),

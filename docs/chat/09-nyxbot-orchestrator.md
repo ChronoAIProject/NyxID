@@ -146,6 +146,15 @@ collaboration-group, channel-chat and machine-setup tools, `update_settings` (ow
 settings, only when asked) and `channel_setup_guide` (the built-in channel setup
 procedure).
 
+[Workspace goals and live facts](14-guild.md#work-and-return-routing) use
+the actor-specific workspace tools. For stuck work, call
+`nyxid__guild_list_workspaces` first and `nyxid__guild_list_open_work` for
+the selected workspace. Use `nyxid__guild_get_work` for detail. Only a
+complete empty workspace lookup warrants offering setup. For a requested
+goal use `nyxid__guild_create_work` once and report its receipt. The
+server selects the coordinator. The worker can use `nyxid__guild_list_agents`
+to divide its own assignment. Wait for push delivery.
+
 NyxBot only: `spawn_subagent` (name, description, services, account_read,
 specialty, optional model and task), `message_subagent` (runs in the specialist's home
 thread; returns started, busy or pool_full), `wait_for_subagents` (≤ 120 s),

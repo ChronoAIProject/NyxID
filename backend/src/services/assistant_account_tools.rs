@@ -396,6 +396,11 @@ pub async fn virtual_service_for(
             .extend(super::assistant_team_tools::skillset_endpoint());
     }
 
+    if let Ok(names) = Box::pin(super::guild::requester::goals::visible(db, chat)).await {
+        service
+            .endpoints
+            .extend(super::assistant_team_tools::endpoints_for(&names));
+    }
     if Box::pin(super::assistant_workspaces::setup::visible(db, chat))
         .await
         .unwrap_or(false)

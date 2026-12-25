@@ -69,6 +69,9 @@ pub struct Link {
     pub destination: Option<Destination>,
     #[serde(default)]
     pub parent: Option<Parent>,
+    /// The resumed workspace turn consumed the exact one-use action card.
+    #[serde(default)]
+    pub child_card: bool,
     #[serde(default)]
     pub root: Option<String>,
     #[serde(default)]

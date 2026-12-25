@@ -33,6 +33,7 @@ pub(crate) async fn ensure_indexes(db: &mongodb::Database) -> mongodb::error::Re
 
 use crate::models::assistant_conversation::AssistantConversation;
 
+pub const GOALS_READINESS: &str = "assistant:guild-goals-v1";
 pub const REQUESTER_READINESS: &str = "assistant:guild-requester-v1";
 
 /// Request-local only. A report has no assignment, tools or approval path.
