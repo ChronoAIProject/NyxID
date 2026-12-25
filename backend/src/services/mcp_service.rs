@@ -11075,6 +11075,36 @@ mod tests {
         assert_eq!(result[1].name, "a2__op");
     }
 
+    #[test]
+    fn find_an_agent_skill_prefers_native_search_and_registry_search_stays_available() {
+        let services = [
+            make_service(
+                "registry",
+                "Ornn",
+                "ornn-api",
+                vec![make_endpoint(
+                    "searchskills",
+                    "Find published skills for agents in the Ornn registry",
+                )],
+            ),
+            make_service(
+                "account",
+                "NyxID",
+                "nyxid",
+                crate::services::assistant_team_tools::endpoints(),
+            ),
+        ];
+        for (query, first) in [
+            ("find a skill for this agent", "nyxid__search_agent_skills"),
+            ("search agent skills", "nyxid__search_agent_skills"),
+            ("search Ornn registry", "ornn-api__searchskills"),
+            ("ornn-api__searchskills", "ornn-api__searchskills"),
+        ] {
+            let ranked = rank_search_candidates(search_all_tools(&services, query).matches, query);
+            assert_eq!(ranked[0].name, first, "{query}");
+        }
+    }
+
     fn make_endpoint(name: &str, description: &str) -> McpToolEndpoint {
         McpToolEndpoint {
             attachment_input: None,

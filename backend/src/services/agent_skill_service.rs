@@ -744,7 +744,7 @@ pub(crate) fn literal(id: &str, version: &str) -> AppResult<()> {
     }
     Ok(())
 }
-pub(super) fn line(s: &str, max: usize) -> String {
+pub(crate) fn line(s: &str, max: usize) -> String {
     s.chars()
         .map(|c| if c.is_control() { ' ' } else { c })
         .take(max)
@@ -841,6 +841,44 @@ pub async fn versions(reader: &impl OrnnReader, id: &str, page: u32) -> AppResul
     Ok(
         json!({"page":page,"total_pages":items.len().div_ceil(20),"items":items.iter().skip((page as usize - 1) * 20).take(20).map(|v| json!({"version":line(v["version"].as_str().unwrap_or_default(),32),"sha256":line(v["skillHash"].as_str().unwrap_or_default(),64),"deprecated":v["isDeprecated"].as_bool().unwrap_or(false)})).collect::<Vec<_>>() }),
     )
+}
+
+/// Resolve only presentation metadata through this thread's reader. Keep
+/// the exact selector on a miss. Never use the proposed pin's name or infer
+/// a pin from a version consulted for display.
+pub(crate) async fn review_label(
+    reader: &impl OrnnReader,
+    id: &str,
+    version: Option<&str>,
+) -> String {
+    async fn name(reader: &impl OrnnReader, id: &str, version: Option<&str>) -> Option<String> {
+        let page;
+        let lookup = if let Some(v) = version {
+            v
+        } else {
+            page = versions(reader, id, 1).await.ok()?;
+            page["items"][0]["version"].as_str()?
+        };
+        literal(id, lookup).ok()?;
+        let meta = data(reader, &format!("/api/v1/skills/{id}?version={lookup}"))
+            .await
+            .ok()?;
+        if meta["guid"] != id || meta["version"] != lookup {
+            return None;
+        }
+        let name = meta["name"].as_str()?.trim();
+        (!name.is_empty() && name.chars().count() <= 80 && !name.chars().any(char::is_control))
+            .then(|| name.to_owned())
+    }
+    let suffix = version
+        .map(|v| format!(" @ {}", line(v, 32)))
+        .unwrap_or_default();
+    let resolved =
+        tokio::time::timeout(std::time::Duration::from_secs(2), name(reader, id, version)).await;
+    match resolved {
+        Ok(Some(name)) => format!("{name}{suffix}\n  {id}"),
+        _ => format!("{id}{suffix}"),
+    }
 }
 
 pub async fn preview(reader: &impl OrnnReader, id: &str, version: &str) -> AppResult<Preview> {

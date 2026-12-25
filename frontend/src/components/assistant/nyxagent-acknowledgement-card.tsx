@@ -21,6 +21,34 @@ import { cn } from "@/lib/utils";
 import { actionRiskLabel, confirmationReason } from "@/lib/assistant/nyxbot-labels";
 import type { NyxAgentAcknowledgement, NyxAgentAccessMode } from "@/schemas/assistant-nyxagent";
 
+// Only the card's fixed labels are translated. Names, identifiers and
+// preload paths are literal values from the original review.
+function skillReview(translateUi: typeof translate, row: NyxAgentAcknowledgement) {
+  if (row.kind !== "skills" && row.tool_name !== "nyxid__set_agent_skills") return;
+  const [header = "", ...lines] = row.summary.split("\n");
+  const selection = /^Skills for (.+) at revision (\d+):$/.exec(header);
+  const proposal = /^Skill for (.+):$/.exec(header);
+  if (!lines.length || (!selection && !proposal)) return;
+  const heading = selection
+    ? translateUi("Skills for {{agent}} · Revision {{revision}}", { agent: selection[1], revision: selection[2] })
+    : translateUi("Requested skill for {{agent}}", { agent: proposal?.[1] });
+  const details = lines.map((line) => {
+    if (line === "  Disabled") return translateUi("Disabled");
+    if (line === "  Preload off") return translateUi("Preload off");
+    if (line.startsWith("  Preload ")) return translateUi("Preload {{paths}}", { paths: line.slice("  Preload ".length) });
+    if (line.startsWith("  Keep available preload files ")) return translateUi("Keep available preload files {{paths}}", { paths: line.slice("  Keep available preload files ".length) });
+    return line.trimStart();
+  });
+  return {
+    heading,
+    summary: [heading, ...details].join("\n"),
+    preview: <div className="my-2 break-words">
+      {details.map((detail, i) => <p key={i} dir="auto" className={lines[i]?.startsWith("  ")
+        ? "type-secondary text-muted-foreground" : "mt-2 type-row-title text-foreground"}>{detail}</p>)}
+    </div>,
+  };
+}
+
 function title(translateUi: typeof translate, row: NyxAgentAcknowledgement): string {
   const key = row.confirmation?.key_request;
   if (key) {
@@ -94,13 +122,14 @@ export function NyxAgentAcknowledgementCard({
   const messagePreview = message && (
     <blockquote dir="auto" className="my-3 whitespace-pre-wrap break-words border-l-2 border-line pl-3 type-body text-foreground">{message}</blockquote>
   );
-  const label = title(translateUi, acknowledgement);
+  const skills = skillReview(translateUi, acknowledgement);
+  const label = skills?.heading ?? title(translateUi, acknowledgement);
   const routed = acknowledgement.decider === "orchestrator";
   if (acknowledgement.status !== "pending" || confirmationsBypassed || expired) {
     const row = expired && !confirmationsBypassed ? { ...acknowledgement, status: "expired" as const } : acknowledgement;
     const receiptSummary = row.automation_update
       ? translateUi("Update automation: {{name}}", { name: row.automation_update.current.label })
-      : key ? translateUi("Agent Key “{{name}}”", { name: key.name }) : undefined;
+      : key ? translateUi("Agent Key “{{name}}”", { name: key.name }) : skills?.summary;
     return <section lang={language} className={`${STATUS_CARD_MAX_W} ml-[30px] space-y-2`}>
       <DecisionReceipt acknowledgement={row} summary={receiptSummary}
         retired={confirmationsBypassed && acknowledgement.status === "pending"} />
@@ -160,6 +189,7 @@ export function NyxAgentAcknowledgementCard({
       </div>
       <h3 className="mt-2.5 break-words type-assistant-request-title-compact text-foreground">{label}</h3>
       {messagePreview}
+      {skills?.preview}
       {acknowledgement.confirmation?.image_publication ? <div className="mt-3"><PublicationPreview preview={acknowledgement.confirmation.image_publication} /></div> : null}
       {acknowledgement.confirmation ? (
         <p className="mt-1.5 break-words text-15 text-muted-foreground">
@@ -223,7 +253,7 @@ export function NyxAgentAcknowledgementCard({
         <div className="mb-3.5 space-y-2"><ConnectOwnAction slug={acknowledgement.connect_own.service_slug} /></div>
       ) : null}
   </>;
-  const reviewText = message ? [label, message].join("\n") : label;
+  const reviewText = message ? [label, message].join("\n") : skills?.summary ?? label;
   if (pinned && (key?.services.length || acknowledgement.kind === "account" || reviewText.length > 200 || reviewText.split("\n").length > 3)) {
     return <DecisionReview title={translateUi("Review action")} busy={deciding} onDeny={() => void decide("deny")} actions={actions}
       summary={<><p className="line-clamp-2 break-words">{label}</p>{error ? <p role="alert" className="text-destructive">{translateUi(error)}</p> : null}</>}

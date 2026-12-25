@@ -1165,6 +1165,8 @@ fn authoring_guidance_uses_three_parts_and_existing_skills_first() {
         "Deny unrelated requests and ask the owner when unsure.",
         "reuse a fit or create a specialist",
         "Only the owner edits your persona.",
+        "To find a skill for an agent, use nyxid__search_agent_skills first",
+        "Use raw Ornn search only for an explicit request about the registry itself.",
         "For a skill an agent needs in every turn, choose its preload files with nyxid__set_agent_skills.",
         "Never retry a denial.",
     ] {

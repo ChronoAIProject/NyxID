@@ -46,6 +46,27 @@ it("hides a stale owner ask in Full access while keeping specialist requests rou
   expect(screen.getByRole("button", { name: "Allow" })).toBeVisible();
 });
 
+it.each([
+  ["en", "Skills for Mira · Revision 2", "Preload", "Requested skill for Mira"],
+  ["zh-CN", "Mira 的技能 · 修订版 2", "预加载", "为 Mira 申请的技能"],
+  ["zh-TW", "Mira 的技能 · 修訂版 2", "預先載入", "為 Mira 申請的技能"],
+])("shows the registry name and pin above its ID on %s skill cards", async (language, heading, preload, proposal) => {
+  await act(async () => { await appI18n.changeLanguage(language); });
+  const id = "b25e589b-3fa1-4739-b7ff-af38cfce2a85";
+  const card = (kind: "skills" | "action", summary: string) =>
+    <NyxAgentAcknowledgementCard acknowledgement={{ ...acknowledgement, kind, summary,
+      tool_name: kind === "action" ? "nyxid__set_agent_skills" : null }}
+      deciding={false} onDecision={vi.fn()} />;
+  const view = render(card("action", 'Skills for Mira at revision 2:\nresearch @ 1.2\n  ' + id + '\n  Preload ["SKILL.md"]\nmissing-id @ 2.0'));
+  for (const text of [heading, "research @ 1.2", id, preload + ' ["SKILL.md"]', "missing-id @ 2.0"]) {
+    expect(screen.getByText(text)).toBeVisible();
+  }
+  view.rerender(card("skills", "Skill for Mira:\nresearch\n  " + id));
+  for (const text of [proposal, "research", id]) expect(screen.getByText(text)).toBeVisible();
+  view.rerender(card("skills", "Legacy summary"));
+  expect(screen.getByText(/Legacy summary/)).toBeVisible();
+});
+
 it.each([false, true])("shows the recipient, workspace and literal message before approval (long=%s)", (long) => {
   const text = "Keep  both spaces.\n<em>Use plain text</em>" + (long ? "\nMore detail.".repeat(40) : "");
   const card = nyxAgentAcknowledgementSchema.parse({
