@@ -311,3 +311,6 @@ async fn channel_delivery_reads_in_pages_and_checks_a_later_route() {
     }
     db.drop().await.unwrap();
 }
+
+#[path = "gateway_page_tests.rs"]
+mod gateway;

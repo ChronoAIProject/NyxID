@@ -3,14 +3,18 @@
 use super::*;
 use crate::models::nyxbot_channel::GatewayThreadSupport;
 
-pub(super) async fn discover(state: &AppState, row: &mut NyxbotChannel) -> AppResult<()> {
-    if !matches!(row.platform.as_str(), "lark" | "feishu")
-        || row.gateway_bot_id.is_none()
-        || row
+pub(super) fn discovery_due(row: &NyxbotChannel, now: chrono::DateTime<Utc>) -> bool {
+    matches!(row.platform.as_str(), "lark" | "feishu")
+        && row.gateway_bot_id.is_some()
+        && row.gateway_channel_id.is_some()
+        && row
             .gateway_threads
             .checked_at
-            .is_some_and(|at| at + ChronoDuration::minutes(10) > Utc::now())
-    {
+            .is_none_or(|at| at <= now - ChronoDuration::minutes(10))
+}
+
+pub(super) async fn discover(state: &AppState, row: &mut NyxbotChannel) -> AppResult<()> {
+    if !discovery_due(row, Utc::now()) {
         return Ok(());
     }
     let Some(id) = &row.gateway_channel_id else {
@@ -43,44 +47,99 @@ pub(super) async fn discover(state: &AppState, row: &mut NyxbotChannel) -> AppRe
     Ok(())
 }
 
+pub(super) const CHAT_LIMIT: usize = 256;
+
+pub(super) fn parent_filter() -> bson::Document {
+    doc! {"kind":{"$in":["group","channel"]},
+    "record_scope":{"$ne":crate::services::channel_thread_follow_service::SCOPE}}
+}
+
+pub(super) fn active_filter() -> bson::Document {
+    doc! {"record_scope":crate::services::channel_thread_follow_service::SCOPE,
+    "follow_state":"active","follow_expires_at":{"$gt":bson::DateTime::now()}}
+}
+
 pub(super) async fn desired(
     state: &AppState,
     row: &NyxbotChannel,
 ) -> AppResult<GatewayThreadSupport> {
+    let enabled =
+        row.gateway_threads.supported && thread_follow::enabled(state, &row.user_id).await?;
+    if !needs_chats(row, enabled) {
+        return Ok(desired_for_chats(row, enabled, &[], &[]));
+    }
+    let scoped = |mut filter: bson::Document| {
+        filter.insert("channel_id", &row.id);
+        filter.insert("user_id", &row.user_id);
+        filter
+    };
+    let parents: Vec<PolicyChat> = state
+        .db
+        .collection::<NyxbotThread>(THREADS)
+        .find(scoped(parent_filter()))
+        .sort(doc! {"_id":1})
+        .limit(CHAT_LIMIT as i64 + 1)
+        .await?
+        .map_ok(PolicyChat::from)
+        .try_collect()
+        .await?;
+    let active: Vec<PolicyChat> = state
+        .db
+        .collection::<NyxbotThread>(THREADS)
+        .find(scoped(active_filter()))
+        .limit(CHAT_LIMIT as i64)
+        .await?
+        .map_ok(PolicyChat::from)
+        .try_collect()
+        .await?;
+    Ok(desired_for_chats(row, enabled, &parents, &active))
+}
+
+#[derive(serde::Deserialize)]
+pub(super) struct PolicyChat {
+    platform_chat_id: Option<String>,
+    platform_thread_id: Option<String>,
+    threads: Option<String>,
+}
+
+impl From<NyxbotThread> for PolicyChat {
+    fn from(chat: NyxbotThread) -> Self {
+        Self {
+            platform_chat_id: chat.platform_chat_id,
+            platform_thread_id: chat.platform_thread_id,
+            threads: chat.follow.threads,
+        }
+    }
+}
+
+pub(super) fn needs_chats(row: &NyxbotChannel, enabled: bool) -> bool {
+    row.gateway_threads.supported && (enabled || row.gateway_threads.version.is_some())
+}
+
+pub(super) fn desired_for_chats(
+    row: &NyxbotChannel,
+    enabled: bool,
+    parents: &[PolicyChat],
+    active: &[PolicyChat],
+) -> GatewayThreadSupport {
     let mut next = row.gateway_threads.clone();
     if !next.supported {
         next.version = None;
         next.enabled = false;
         next.follow_chat_ids.clear();
         next.excluded_chat_ids.clear();
-        return Ok(next);
+        return next;
     }
-    next.enabled = thread_follow::enabled(state, &row.user_id).await?;
-    if !next.enabled && next.version.is_none() {
-        return Ok(next);
+    next.enabled = enabled;
+    if !needs_chats(row, enabled) {
+        return next;
     }
     next.version = Some(1);
-    let parents: Vec<NyxbotThread> = state
-        .db
-        .collection(THREADS)
-        .find(doc! {
-            "channel_id":&row.id,"user_id":&row.user_id,"kind":{"$in":["group","channel"]},
-            "record_scope":{"$ne":crate::services::channel_thread_follow_service::SCOPE},
-        })
-        .sort(doc! {"_id":1})
-        .limit(257)
-        .await?
-        .try_collect()
-        .await?;
-    let active: Vec<NyxbotThread> = state.db.collection(THREADS).find(doc! {
-        "channel_id":&row.id,"user_id":&row.user_id,"record_scope":crate::services::channel_thread_follow_service::SCOPE,
-        "follow_state":"active","follow_expires_at":{"$gt":bson::DateTime::now()},
-    }).limit(256).await?.try_collect().await?;
     // If the bounded snapshot cannot represent every explicit exclusion,
     // process only the positively selected chats. Never add follow work to a
     // non-follow chat whose settings fell outside the snapshot.
     let flag_enabled = next.enabled;
-    next.enabled &= parents.len() <= 256;
+    next.enabled &= parents.len() <= CHAT_LIMIT;
     // Active children have priority over default-enabled chats at the cap.
     next.follow_chat_ids = active
         .iter()
@@ -90,10 +149,10 @@ pub(super) async fn desired(
     next.follow_chat_ids.dedup();
     for parent in parents
         .iter()
-        .filter(|p| flag_enabled && p.follow.threads.as_deref().is_none_or(|m| m == "follow"))
+        .filter(|p| flag_enabled && p.threads.as_deref().is_none_or(|m| m == "follow"))
     {
         if let Some(chat) = &parent.platform_chat_id
-            && next.follow_chat_ids.len() < 256
+            && next.follow_chat_ids.len() < CHAT_LIMIT
             && !next.follow_chat_ids.contains(chat)
         {
             next.follow_chat_ids.push(chat.clone());
@@ -103,14 +162,13 @@ pub(super) async fn desired(
     next.excluded_chat_ids = parents
         .iter()
         .filter(|p| {
-            p.platform_thread_id.is_none()
-                && p.follow.threads.as_deref().is_some_and(|m| m != "follow")
+            p.platform_thread_id.is_none() && p.threads.as_deref().is_some_and(|m| m != "follow")
         })
         .filter_map(|p| p.platform_chat_id.clone())
         .collect();
     next.excluded_chat_ids.sort();
     next.excluded_chat_ids.dedup();
-    Ok(next)
+    next
 }
 
 pub(super) fn policy(support: &GatewayThreadSupport) -> Value {
