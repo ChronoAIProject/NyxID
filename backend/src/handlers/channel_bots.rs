@@ -511,6 +511,12 @@ pub async fn admin_list(
     let intake = crate::services::channel_bot_health::discord::load(&state.db, &bots).await?;
     let nyxbot_rows = latest_nyxbot_rows(&state.db, &bots).await?;
     let billing = org_guest_billing_for_rows(&state.db, &bots, &nyxbot_rows).await?;
+    let pending = crate::services::channel_bot_health::unconfirmed_handoffs(
+        &state.db,
+        &bots,
+        state.config.channel_relay_callback_timeout_secs,
+    )
+    .await?;
     let mut nyxbot_states = std::collections::HashMap::new();
     for row in nyxbot_rows.values() {
         if let Some(code) = nyxbot_health_state(&state, row).await {
@@ -520,7 +526,7 @@ pub async fn admin_list(
     Ok(Json(
         bots.iter()
             .map(|bot| {
-                health_with_nyxbot(
+                let mut response = health_with_nyxbot(
                     bot,
                     gateway.contains(&bot.id),
                     false,
@@ -528,7 +534,11 @@ pub async fn admin_list(
                     nyxbot_rows.get(&bot.id),
                     nyxbot_states.get(&bot.id).map(String::as_str),
                     billing.get(&bot.id).copied(),
-                )
+                );
+                if let Some(&time) = pending.get(&bot.id) {
+                    show_unconfirmed(&mut response, time);
+                }
+                response
             })
             .collect(),
     ))
@@ -648,7 +658,7 @@ pub(crate) async fn health_loaded(
     } else {
         None
     };
-    Ok(health_with_nyxbot(
+    let mut response = health_with_nyxbot(
         bot,
         gateway,
         can_write,
@@ -656,7 +666,37 @@ pub(crate) async fn health_loaded(
         nyxbot_rows.get(&bot.id),
         nyxbot_state.as_deref(),
         billing.get(&bot.id).copied(),
-    ))
+    );
+    if let Some(&time) = crate::services::channel_bot_health::unconfirmed_handoffs(
+        &state.db,
+        std::slice::from_ref(bot),
+        state.config.channel_relay_callback_timeout_secs,
+    )
+    .await?
+    .get(&bot.id)
+    {
+        show_unconfirmed(&mut response, time);
+    }
+    Ok(response)
+}
+
+fn show_unconfirmed(response: &mut ChannelBotHealthResponse, time: chrono::DateTime<chrono::Utc>) {
+    let code = crate::services::channel_bot_health::HANDOFF_PENDING;
+    response
+        .diagnostics
+        .failure_reason
+        .get_or_insert_with(|| code.into());
+    let text = format!(
+        "Delivery to the agent is unconfirmed. The most recent affected message was recorded at {}. NyxID will not resend it. Check the original chat before taking action.",
+        time.format("%Y-%m-%d %H:%M:%S UTC")
+    );
+    if response.recommended_action == "none" {
+        response.recommendation_cause = Some(code.into());
+        response.recommended_action_text = text;
+    } else {
+        response.recommended_action_text.push(' ');
+        response.recommended_action_text.push_str(&text);
+    }
 }
 
 use crate::services::channel_bot_health::nyxbot::{NyxbotHealthRow, latest_nyxbot_rows};

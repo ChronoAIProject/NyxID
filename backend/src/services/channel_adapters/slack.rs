@@ -470,7 +470,7 @@ impl PlatformAdapter for SlackAdapter {
         use super::super::channel_platform::WebhookPolicy;
         match self.handle_challenge(body) {
             Some(challenge) => WebhookPolicy::Challenge(challenge),
-            None => WebhookPolicy::Immediate(None),
+            None => WebhookPolicy::Inline,
         }
     }
 

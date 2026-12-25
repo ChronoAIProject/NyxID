@@ -1138,10 +1138,6 @@ impl PlatformAdapter for XAdapter {
         self.send_post_reply(http, credentials, target, reply).await
     }
 
-    fn webhook_policy(&self, _body: &[u8]) -> crate::services::channel_platform::WebhookPolicy {
-        crate::services::channel_platform::WebhookPolicy::Immediate(None)
-    }
-
     fn validate_platform_subscription(
         &self,
         query: &std::collections::HashMap<String, String>,
@@ -1214,7 +1210,10 @@ impl PlatformAdapter for XAdapter {
         body: &[u8],
     ) -> AppResult<Vec<String>> {
         webhooks::verify(credentials, headers, body)?;
-        Ok(webhooks::target(body)?.into_iter().collect())
+        Ok(webhooks::target(body)
+            .map_err(|_| AppError::ValidationError("Invalid X webhook target".into()))?
+            .into_iter()
+            .collect())
     }
 
     async fn verify_webhook(
@@ -1229,7 +1228,11 @@ impl PlatformAdapter for XAdapter {
             headers,
             body,
         )?;
-        if webhooks::target(body)?.as_deref() != Some(bot.platform_bot_id.as_str()) {
+        if webhooks::target(body)
+            .map_err(|_| webhooks::rejected(None, "invalid_target"))?
+            .as_deref()
+            != Some(bot.platform_bot_id.as_str())
+        {
             return Err(webhooks::rejected(Some(&bot.id), "account_mismatch"));
         }
         let envelope: Value = serde_json::from_slice(body).map_err(|_| protocol_error())?;

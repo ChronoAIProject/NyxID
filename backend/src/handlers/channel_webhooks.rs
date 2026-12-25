@@ -24,7 +24,150 @@ use crate::models::api_key::COLLECTION_NAME as API_KEYS;
 use crate::services::channel_bot_service;
 use crate::services::channel_inbound_diagnostics::{self as inbound_diagnostics, Outcome};
 
-use crate::services::channel_inbound_service::InboundDeps as WebhookHandlerDeps;
+use crate::errors::AppError;
+use crate::services::channel_inbound_service::{InboundDeps as WebhookHandlerDeps, WebhookBatch};
+
+fn retry() -> axum::response::Response {
+    (StatusCode::SERVICE_UNAVAILABLE, [("retry-after", "1")]).into_response()
+}
+
+fn refusal_status(error: &(dyn std::error::Error + Send + Sync + 'static)) -> StatusCode {
+    if error.is::<crate::services::channel_forwarding::Failed>() {
+        return StatusCode::BAD_GATEWAY;
+    }
+    match error.downcast_ref::<AppError>() {
+        Some(AppError::ChannelWebhookVerificationFailed(_)) => StatusCode::UNAUTHORIZED,
+        Some(AppError::BadRequest(_)) => StatusCode::BAD_REQUEST,
+        Some(error) if crate::services::channel_billing_service::blocks_channel(error) => {
+            StatusCode::OK
+        }
+        Some(
+            AppError::ValidationError(_)
+            | AppError::ChannelBotNotFound(_)
+            | AppError::ChannelBotInactive(_)
+            | AppError::ChannelMediaUnsupported
+            | AppError::Forbidden(_)
+            | AppError::ChannelConversationNotReachable(_),
+        ) => StatusCode::OK,
+        _ => StatusCode::SERVICE_UNAVAILABLE,
+    }
+}
+
+// Only enqueue after deciding to reject. The tracked worker flushes the
+// throttled counter after releasing the HTTP waiter.
+fn count_rejection(
+    batch: &mut WebhookBatch,
+    db: &mongodb::Database,
+    platform: &str,
+    reason: &'static str,
+) {
+    let db = db.clone();
+    let platform = platform.to_owned();
+    batch.defer(async move {
+        crate::services::channel_bot_health::record_webhook_rejection(&db, &platform, reason).await;
+    });
+}
+
+fn failure(error: &(dyn std::error::Error + Send + Sync + 'static)) -> axum::response::Response {
+    match refusal_status(error) {
+        StatusCode::SERVICE_UNAVAILABLE => retry(),
+        status => status.into_response(),
+    }
+}
+
+/// Only the waiter times out. A disconnected platform cannot cancel a commit
+/// or discard earlier successful members of the same batch.
+async fn receive<F>(platform: String, admit: F) -> axum::response::Response
+where
+    F: for<'a> FnOnce(
+            &'a mut WebhookBatch,
+        ) -> futures::future::BoxFuture<'a, axum::response::Response>
+        + Send
+        + 'static,
+{
+    let start = tokio::time::Instant::now();
+    let deadline = start + ADMISSION_BUDGET;
+    let (sender, receiver) = tokio::sync::oneshot::channel();
+    let work = async move {
+        let mut batch = WebhookBatch::default();
+        let answer = admit(&mut batch).await;
+        let _ = sender.send((answer, batch.forward.take()));
+        #[cfg(test)]
+        if matches!(
+            crate::services::channel_inbound_service::WEBHOOK_TEST.try_with(Clone::clone),
+            Ok(crate::services::channel_inbound_service::WebhookTest::Stop)
+        ) {
+            return;
+        }
+        batch.dispatch().await;
+        #[cfg(test)]
+        if let Ok(crate::services::channel_inbound_service::WebhookTest::Drained(done)) =
+            crate::services::channel_inbound_service::WEBHOOK_TEST.try_with(Clone::clone)
+        {
+            done.notify_one();
+        }
+    };
+    #[cfg(test)]
+    let work = {
+        use crate::services::channel_inbound_service::WEBHOOK_TEST;
+        let fault = WEBHOOK_TEST.try_with(Clone::clone).ok();
+        let graph = crate::services::channel_adapters::meta::test_graph_base();
+        async move {
+            let work = async move {
+                match fault {
+                    Some(f) => WEBHOOK_TEST.scope(f, work).await,
+                    None => work.await,
+                }
+            };
+            match graph {
+                Some(base) => {
+                    crate::services::channel_adapters::meta::with_test_graph_base(base, work).await
+                }
+                None => work.await,
+            }
+        }
+    };
+    crate::services::platform_native_reply_service::spawn_in_native_scope(work);
+    let Ok(Ok((response, forward))) = tokio::time::timeout_at(deadline, receiver).await else {
+        tracing::warn!(
+            platform,
+            reason = "admission_unconfirmed",
+            "Channel webhook refused"
+        );
+        return retry();
+    };
+    // timeout_at may poll a ready receiver after the deadline on a busy executor.
+    if tokio::time::Instant::now() >= deadline {
+        tracing::warn!(
+            platform,
+            reason = "admission_timeout",
+            "Channel webhook refused"
+        );
+        return retry();
+    }
+    if !response.status().is_success() {
+        tracing::warn!(
+            platform,
+            reason = response.status().as_str(),
+            "Channel webhook refused"
+        );
+        return response;
+    }
+    // Only an already admitted Lark/Feishu request can wait longer, for
+    // the independent raw receiver. Neither timeout cancels the worker.
+    if let Some(forward) = forward {
+        let until = start + std::time::Duration::from_millis(2650);
+        if !matches!(
+            tokio::time::timeout_at(until, forward).await,
+            Ok(Ok(Ok(())))
+        ) {
+            return StatusCode::BAD_GATEWAY.into_response();
+        }
+    }
+    response
+}
+
+const ADMISSION_BUDGET: std::time::Duration = std::time::Duration::from_secs(2);
 
 // ---------------------------------------------------------------------------
 // Adapter-driven webhook handlers
@@ -109,6 +252,79 @@ pub(crate) async fn channel_webhook_with_producers(
     if !adapter.registration().enabled || !adapter.registration().webhook_ingestion {
         return StatusCode::NOT_FOUND.into_response();
     }
+    let policy = adapter.webhook_policy(&body);
+    if matches!(policy, WebhookPolicy::RetryAwareInline) {
+        let Ok(axum::extract::Query(query)) =
+            axum::extract::Query::<std::collections::HashMap<String, String>>::try_from_uri(&uri)
+        else {
+            return StatusCode::BAD_REQUEST.into_response();
+        };
+        let context = crate::services::channel_retry_ingress::IngressContext {
+            db: &state.db,
+            config: &state.config,
+            jwt_keys: &state.jwt_keys,
+            encryption_keys: &state.encryption_keys,
+            rate_limiter: &state.per_channel_event_limiter,
+        };
+        return match tokio::time::timeout(
+            std::time::Duration::from_secs(25),
+            adapter.retryable_webhook(&context, &bot_id, &headers, &query, &body),
+        )
+        .await
+        .unwrap_or_else(|_| Err(crate::services::channel_retry_ingress::retry_later()))
+        {
+            Ok(Some(challenge)) => (
+                [(axum::http::header::CONTENT_TYPE, "text/plain")],
+                challenge,
+            )
+                .into_response(),
+            Ok(None) => StatusCode::OK.into_response(),
+            Err(error) => {
+                // Never return 422: Aurinko interprets it as unsubscribe.
+                let status = match error {
+                    crate::errors::AppError::ChannelWebhookVerificationFailed(_) => {
+                        StatusCode::UNAUTHORIZED
+                    }
+                    crate::errors::AppError::BadRequest(_)
+                    | crate::errors::AppError::ValidationError(_) => StatusCode::BAD_REQUEST,
+                    _ => StatusCode::SERVICE_UNAVAILABLE,
+                };
+                (status, [("retry-after", "10")]).into_response()
+            }
+        };
+    }
+    let telegram_api_base = telegram_api_base.to_owned();
+    receive(platform.clone(), move |batch| {
+        Box::pin(admit_bot(
+            state,
+            platform,
+            bot_id,
+            headers,
+            body,
+            telegram_api_base,
+            producers,
+            adapter,
+            policy,
+            batch,
+        ))
+    })
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn admit_bot(
+    state: AppState,
+    platform: String,
+    bot_id: String,
+    headers: HeaderMap,
+    body: Bytes,
+    telegram_api_base: String,
+    producers: Option<ManagerProducers>,
+    adapter: Box<dyn crate::services::channel_platform::PlatformAdapter>,
+    policy: crate::services::channel_platform::WebhookPolicy,
+    batch: &mut WebhookBatch,
+) -> axum::response::Response {
+    use crate::services::channel_platform::WebhookPolicy;
     if matches!(platform.as_str(), "telegram" | "telegram-new") {
         match crate::services::platform_runtime_service::managed(&state.db, &bot_id).await {
             Ok(true) => {
@@ -129,11 +345,12 @@ pub(crate) async fn channel_webhook_with_producers(
                     return StatusCode::UNAUTHORIZED.into_response();
                 }
                 let Ok(update) = serde_json::from_slice::<serde_json::Value>(&body) else {
-                    return StatusCode::BAD_REQUEST.into_response();
+                    inbound_diagnostics::invalid_payload(&state.db, &bot).await;
+                    return StatusCode::OK.into_response();
                 };
                 let api = crate::services::telegram_new_api::TelegramApi {
                     http: &state.http_client,
-                    base_url: telegram_api_base,
+                    base_url: &telegram_api_base,
                 };
                 if let Err(error) = crate::services::platform_customer_service::dispatch_verified(
                     &state, &bot_id, &update, &api,
@@ -141,7 +358,8 @@ pub(crate) async fn channel_webhook_with_producers(
                 .await
                 {
                     tracing::warn!(
-                        error_code = error.error_code(),
+                        platform,
+                        reason = error.error_code(),
                         "Native public child effect refused"
                     );
                     return super::telegram_new::native_dispatch_status(&error).into_response();
@@ -170,7 +388,9 @@ pub(crate) async fn channel_webhook_with_producers(
                 crate::errors::AppError::ChannelWebhookVerificationFailed(_)
                 | crate::errors::AppError::Forbidden(_),
             )) => return StatusCode::UNAUTHORIZED.into_response(),
-            Ok(Err(_)) | Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+            // Missing or unreadable verification state is not a signed
+            // exclusion. Preserve the Discord authentication contract.
+            Ok(Err(_)) | Err(_) => return retry(),
         }
     }
     if platform == "discord" {
@@ -195,106 +415,44 @@ pub(crate) async fn channel_webhook_with_producers(
             _ => {}
         }
     }
+    if let WebhookPolicy::Challenge(response) = policy {
+        return Json(response).into_response();
+    }
     let empty_ack_is_text = adapter.registration().empty_ack_is_text;
-    match adapter.webhook_policy(&body) {
-        WebhookPolicy::RetryAwareInline => {
-            let Ok(axum::extract::Query(query)) = axum::extract::Query::<
-                std::collections::HashMap<String, String>,
-            >::try_from_uri(&uri) else {
-                return StatusCode::BAD_REQUEST.into_response();
-            };
-            let context = crate::services::channel_retry_ingress::IngressContext {
-                db: &state.db,
-                config: &state.config,
-                jwt_keys: &state.jwt_keys,
-                encryption_keys: &state.encryption_keys,
-                rate_limiter: &state.per_channel_event_limiter,
-            };
-            match tokio::time::timeout(
-                std::time::Duration::from_secs(25),
-                adapter.retryable_webhook(&context, &bot_id, &headers, &query, &body),
-            )
-            .await
-            .unwrap_or_else(|_| Err(crate::services::channel_retry_ingress::retry_later()))
-            {
-                Ok(Some(challenge)) => (
-                    [(axum::http::header::CONTENT_TYPE, "text/plain")],
-                    challenge,
-                )
-                    .into_response(),
-                Ok(None) => StatusCode::OK.into_response(),
-                Err(error) => {
-                    // Never return 422: Aurinko interprets it as unsubscribe.
-                    let status = match error {
-                        crate::errors::AppError::ChannelWebhookVerificationFailed(_) => {
-                            StatusCode::UNAUTHORIZED
-                        }
-                        crate::errors::AppError::BadRequest(_)
-                        | crate::errors::AppError::ValidationError(_) => StatusCode::BAD_REQUEST,
-                        _ => StatusCode::SERVICE_UNAVAILABLE,
-                    };
-                    (status, [("retry-after", "10")]).into_response()
-                }
-            }
+    // A WABA override can cover several numbers. Use the same verified
+    // target selection as the shared route.
+    let shared = if adapter.platform_webhook() {
+        match channel_bot_service::get_bot(&state.db, &bot_id).await {
+            Ok(bot) => bot.platform == platform && bot.credential_source == "platform",
+            Err(error) => return failure(&error),
         }
-        WebhookPolicy::Challenge(response) => Json(response).into_response(),
-        WebhookPolicy::Immediate(response) => {
-            crate::services::platform_native_reply_service::spawn_in_native_scope(async move {
-                // A WABA override covers all of its numbers. Managed callbacks
-                // fan out through the same verified dispatcher as the app route.
-                if adapter.platform_webhook()
-                    && channel_bot_service::get_bot(&state.db, &bot_id)
-                        .await
-                        .is_ok_and(|bot| {
-                            bot.platform == platform && bot.credential_source == "platform"
-                        })
-                {
-                    if dispatch_platform_webhook_with_producers(
-                        &state,
-                        &platform,
-                        &headers,
-                        &body,
-                        producers.clone(),
-                    )
-                    .await
-                    .is_err()
-                    {
-                        tracing::warn!(bot_id = %bot_id, platform = %platform, "managed channel webhook processing failed");
-                    }
-                    return;
-                }
-                if let Err(e) = handle_webhook_inner_with_producers(
-                    &state, &bot_id, &platform, &headers, &body, producers,
-                )
-                .await
-                {
-                    tracing::warn!(bot_id = %bot_id, platform = %platform, error_code = ?e.downcast_ref::<crate::errors::AppError>().map(|error| error.error_code()), "channel webhook processing failed (suppressed)");
-                }
-            });
-            webhook_response(response, empty_ack_is_text)
-        }
-        WebhookPolicy::Inline => {
-            match handle_webhook_inner_with_producers(
-                &state, &bot_id, &platform, &headers, &body, producers,
-            )
-            .await
-            {
-                Ok(response) => webhook_response(response, empty_ack_is_text),
-                Err(e) => {
-                    if e.is::<crate::services::channel_forwarding::Failed>() {
-                        return StatusCode::BAD_GATEWAY.into_response();
-                    }
-                    if matches!(
-                        e.downcast_ref::<crate::errors::AppError>(),
-                        Some(crate::errors::AppError::SecurityReadinessUnavailable)
-                    ) {
-                        return (StatusCode::SERVICE_UNAVAILABLE, [("retry-after", "1")])
-                            .into_response();
-                    }
-                    tracing::warn!(bot_id = %bot_id, platform = %platform, error_code = ?e.downcast_ref::<crate::errors::AppError>().map(|error| error.error_code()), "channel webhook processing failed (suppressed)");
-                    webhook_response(None, empty_ack_is_text)
-                }
-            }
+    } else {
+        false
+    };
+    let result: WebhookResult = if shared {
+        dispatch_platform_webhook_with_producers(
+            &state, &platform, &headers, &body, producers, batch,
+        )
+        .await
+        .map(|()| None)
+        .map_err(Into::into)
+    } else {
+        handle_webhook_inner_with_producers_and_bot(
+            &state, &bot_id, &platform, &headers, &body, producers, None, batch,
+        )
+        .await
+    };
+    match result {
+        Ok(response) => webhook_response(
+            match policy {
+                WebhookPolicy::Deferred(deferred) => Some(deferred),
+                _ => response,
+            },
+            empty_ack_is_text,
+        ),
+        Err(error) => {
+            tracing::warn!(bot_id = %bot_id, platform = %platform, error_code = ?error.downcast_ref::<AppError>().map(|error| error.error_code()), "channel webhook processing failed");
+            failure(error.as_ref())
         }
     }
 }
@@ -366,15 +524,19 @@ pub async fn platform_webhook(
     {
         return StatusCode::NOT_FOUND.into_response();
     }
-    crate::services::platform_native_reply_service::spawn_in_native_scope(async move {
-        if dispatch_platform_webhook_with_producers(&state, &platform, &headers, &body, producers)
+    receive(platform.clone(), move |batch| {
+        Box::pin(async move {
+            match dispatch_platform_webhook_with_producers(
+                &state, &platform, &headers, &body, producers, batch,
+            )
             .await
-            .is_err()
-        {
-            tracing::warn!(platform = %platform, "platform channel webhook processing failed");
-        }
-    });
-    StatusCode::OK.into_response()
+            {
+                Ok(()) => StatusCode::OK.into_response(),
+                Err(error) => failure(&error),
+            }
+        })
+    })
+    .await
 }
 
 #[cfg(test)]
@@ -384,7 +546,12 @@ pub(super) async fn dispatch_platform_webhook(
     headers: &HeaderMap,
     body: &[u8],
 ) -> crate::errors::AppResult<()> {
-    dispatch_platform_webhook_with_producers(state, platform, headers, body, None).await
+    let mut batch = WebhookBatch::default();
+    let outcome =
+        dispatch_platform_webhook_with_producers(state, platform, headers, body, None, &mut batch)
+            .await;
+    batch.dispatch().await;
+    outcome
 }
 
 #[cfg(test)]
@@ -420,7 +587,7 @@ pub(crate) async fn dispatch_platform_webhook_with_pause(
     SHARED_DISPATCH_PAUSE
         .scope(
             pause,
-            dispatch_platform_webhook_with_producers(state, platform, headers, body, None),
+            dispatch_platform_webhook(state, platform, headers, body),
         )
         .await
 }
@@ -454,6 +621,7 @@ pub(crate) async fn dispatch_platform_webhook_with_producers(
     headers: &HeaderMap,
     body: &[u8],
     producers: Option<ManagerProducers>,
+    batch: &mut WebhookBatch,
 ) -> crate::errors::AppResult<()> {
     let adapter = resolve_adapter(platform, &state.token_exchange_cache)?;
     let descriptor = adapter
@@ -465,14 +633,7 @@ pub(crate) async fn dispatch_platform_webhook_with_producers(
         &descriptor,
     )
     .await
-    .inspect_err(|error| {
-        tracing::warn!(
-            platform,
-            stage = "credentials",
-            error_code = error.error_code(),
-            "platform webhook rejected"
-        )
-    })?;
+    .inspect_err(|_| tracing::warn!(platform, reason = "credentials", "Channel webhook refused"))?;
     let targets = match adapter
         .platform_webhook_targets(&credentials, headers, body)
         .await
@@ -485,20 +646,12 @@ pub(crate) async fn dispatch_platform_webhook_with_producers(
                 error_code = error.error_code(),
                 "platform webhook rejected"
             );
-            // Platform-level failures name no bot; count them per platform.
-            crate::services::channel_bot_health::record_webhook_rejection(
-                &state.db,
-                platform,
-                if matches!(
-                    error,
-                    crate::errors::AppError::ChannelWebhookVerificationFailed(_)
-                ) {
-                    "signature"
-                } else {
-                    "target"
-                },
-            )
-            .await;
+            let reason = if matches!(error, AppError::ChannelWebhookVerificationFailed(_)) {
+                "signature"
+            } else {
+                "target"
+            };
+            count_rejection(batch, &state.db, platform, reason);
             return Err(error);
         }
     };
@@ -508,6 +661,7 @@ pub(crate) async fn dispatch_platform_webhook_with_producers(
     } else {
         "platform"
     };
+    let mut incomplete = false;
     for target in targets {
         let bot =
             channel_bot_service::find_active_webhook_bot(&state.db, platform, source, &target)
@@ -534,12 +688,7 @@ pub(crate) async fn dispatch_platform_webhook_with_producers(
                     inbound_diagnostics::authenticated(&state.db, &bot).await;
                     inbound_diagnostics::record(&state.db, &bot, Outcome::BotInactive).await;
                 } else {
-                    crate::services::channel_bot_health::record_webhook_rejection(
-                        &state.db,
-                        platform,
-                        "bot_unavailable",
-                    )
-                    .await;
+                    count_rejection(batch, &state.db, platform, "bot_unavailable");
                 }
             }
             tracing::warn!(
@@ -554,31 +703,31 @@ pub(crate) async fn dispatch_platform_webhook_with_producers(
         pause_shared_dispatch_after_lookup(&bot.id).await;
         let observed_meta_hold = meta_delivery_hold_observed(&bot);
         // Keep a hold seen at lookup so a concurrent resume cannot admit DMs from this batch.
-        let result = if observed_meta_hold {
-            handle_webhook_inner_with_producers_and_bot(
-                state,
-                &bot.id,
-                platform,
-                headers,
-                body,
-                producers.clone(),
-                Some(bot.clone()),
-            )
-            .await
-        } else {
-            handle_webhook_inner_with_producers(
-                state,
-                &bot.id,
-                platform,
-                headers,
-                body,
-                producers.clone(),
-            )
-            .await
-        };
-        if result.is_err() {
-            tracing::warn!(platform, bot_id = %bot.id, "platform webhook bot processing failed");
+        let result = handle_webhook_inner_with_producers_and_bot(
+            state,
+            &bot.id,
+            platform,
+            headers,
+            body,
+            producers.clone(),
+            observed_meta_hold.then(|| bot.clone()),
+            batch,
+        )
+        .await;
+        if let Err(error) = result {
+            tracing::warn!(platform,bot_id = %bot.id,"platform webhook bot processing failed");
+            // The shared signature already passed. A stale target or tag
+            // cannot authenticate this bot, even on a later attempt.
+            incomplete |= matches!(
+                refusal_status(error.as_ref()),
+                StatusCode::SERVICE_UNAVAILABLE | StatusCode::BAD_GATEWAY
+            );
         }
+    }
+    if incomplete {
+        return Err(AppError::ChannelPlatformError(
+            "Webhook batch admission incomplete".into(),
+        ));
     }
     Ok(())
 }
@@ -636,14 +785,7 @@ pub async fn channel_subscription(
 // Shared inner handler
 // ---------------------------------------------------------------------------
 
-/// Generic webhook processing logic shared by all platform handlers.
-///
-/// Looks up the bot, verifies the webhook signature via the platform adapter,
-/// parses inbound messages, resolves agent routing, forwards callbacks, and
-/// optionally sends synchronous replies back to the platform.
-///
-/// Returns errors for logging; the outer platform handler suppresses them and
-/// always returns 200 OK to prevent platforms from retrying failed deliveries.
+/// Test driver that also drains work outside the response deadline.
 #[cfg(test)]
 async fn handle_webhook_inner(
     state: &AppState,
@@ -655,6 +797,7 @@ async fn handle_webhook_inner(
     handle_webhook_inner_with_producers(state, bot_id, expected_platform, headers, body, None).await
 }
 
+#[cfg(test)]
 pub(crate) async fn handle_webhook_inner_with_producers(
     state: &AppState,
     bot_id: &str,
@@ -663,7 +806,8 @@ pub(crate) async fn handle_webhook_inner_with_producers(
     body: &[u8],
     producers: Option<ManagerProducers>,
 ) -> Result<Option<serde_json::Value>, Box<dyn std::error::Error + Send + Sync>> {
-    handle_webhook_inner_with_producers_and_bot(
+    let mut batch = WebhookBatch::default();
+    let result = handle_webhook_inner_with_producers_and_bot(
         state,
         bot_id,
         expected_platform,
@@ -671,10 +815,14 @@ pub(crate) async fn handle_webhook_inner_with_producers(
         body,
         producers,
         None,
+        &mut batch,
     )
-    .await
+    .await;
+    batch.dispatch().await;
+    result
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_webhook_inner_with_producers_and_bot(
     state: &AppState,
     bot_id: &str,
@@ -683,6 +831,7 @@ async fn handle_webhook_inner_with_producers_and_bot(
     body: &[u8],
     producers: Option<ManagerProducers>,
     looked_up_bot: Option<crate::models::channel_bot::ChannelBot>,
+    batch: &mut WebhookBatch,
 ) -> Result<Option<serde_json::Value>, Box<dyn std::error::Error + Send + Sync>> {
     let intercepted = crate::services::platform_entry_ingress_service::intercept(
         state,
@@ -691,6 +840,7 @@ async fn handle_webhook_inner_with_producers_and_bot(
         headers,
         body,
         producers,
+        batch,
     )
     .await;
     if let Err(error) = &intercepted
@@ -711,12 +861,14 @@ async fn handle_webhook_inner_with_producers_and_bot(
         )
         .await;
     }
-    match intercepted? {
-        crate::services::platform_entry_ingress_service::NativeWebhook::Ordinary => {}
+    let looked_up_bot = match intercepted? {
+        crate::services::platform_entry_ingress_service::NativeWebhook::Ordinary(current) => {
+            Some(looked_up_bot.unwrap_or(*current))
+        }
         crate::services::platform_entry_ingress_service::NativeWebhook::Consumed(response) => {
             return Ok(response);
         }
-    }
+    };
     handle_webhook_inner_with_deps_and_bot(
         WebhookHandlerDeps::from(state),
         bot_id,
@@ -724,7 +876,7 @@ async fn handle_webhook_inner_with_producers_and_bot(
         headers,
         body,
         looked_up_bot,
-        Some(state),
+        Some((state, batch)),
     )
     .await
 }
@@ -788,7 +940,7 @@ fn handle_webhook_inner_with_deps_and_bot<'a>(
     headers: &'a HeaderMap,
     body: &'a [u8],
     looked_up_bot: Option<crate::models::channel_bot::ChannelBot>,
-    app: Option<&'a AppState>,
+    app: Option<(&'a AppState, &'a mut WebhookBatch)>,
 ) -> futures::future::BoxFuture<'a, WebhookResult> {
     // Construct the large dispatch future outside caller poll frames, including
     // concurrent deliveries. Signature verification and admission stay inside.
@@ -810,17 +962,18 @@ async fn handle_webhook_inner_impl(
     headers: &HeaderMap,
     body: &[u8],
     looked_up_bot: Option<crate::models::channel_bot::ChannelBot>,
-    app: Option<&AppState>,
+    mut app: Option<(&AppState, &mut WebhookBatch)>,
 ) -> WebhookResult {
     // Look up the bot
     let bot = match looked_up_bot {
         Some(bot) => bot,
         None => match channel_bot_service::get_bot(state.db, bot_id).await {
             Ok(b) => b,
-            Err(_) => {
+            Err(AppError::ChannelBotNotFound(_)) => {
                 tracing::debug!(bot_id = %bot_id, "webhook for unknown bot");
                 return Ok(None);
             }
+            Err(error) => return Err(Box::new(error)),
         },
     };
 
@@ -832,13 +985,9 @@ async fn handle_webhook_inner_impl(
             actual = %bot.platform,
             "webhook platform mismatch"
         );
-        // Unauthenticated: count per platform, never on the bot row.
-        crate::services::channel_bot_health::record_webhook_rejection(
-            state.db,
-            expected_platform,
-            "platform_mismatch",
-        )
-        .await;
+        if let Some((_, batch)) = &mut app {
+            count_rejection(batch, state.db, expected_platform, "platform_mismatch");
+        }
         return Ok(None);
     }
 
@@ -870,13 +1019,15 @@ async fn handle_webhook_inner_impl(
         },
     )?;
 
+    let adapter: std::sync::Arc<dyn crate::services::channel_platform::PlatformAdapter> =
+        adapter.into();
     #[cfg(test)]
     let adapter = crate::services::assistant_channel_media::TEST_ADAPTERS
         .lock()
         .unwrap()
         .get(bot_id)
         .cloned()
-        .unwrap_or_else(|| std::sync::Arc::from(adapter));
+        .unwrap_or(adapter);
 
     let snapshot_required = adapter.records_verification_result()
         || crate::services::channel_adapters::meta::is_meta(&bot.platform);
@@ -902,10 +1053,7 @@ async fn handle_webhook_inner_impl(
             &bot,
         )
         .await
-    }
-    .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> {
-        format!("failed to prepare webhook secrets: {e}").into()
-    })?;
+    }?;
 
     let prepared = match adapter
         .prepare_webhook(&bot, Some(&verify_secrets), headers, body)
@@ -925,14 +1073,14 @@ async fn handle_webhook_inner_impl(
                 inbound_diagnostics::record(state.db, &bot, outcome).await;
                 return Ok(None);
             }
-            // Unauthenticated: a forged POST must not write the bot row.
-            crate::services::channel_bot_health::record_webhook_rejection(
-                state.db,
-                &bot.platform,
-                "signature",
-            )
-            .await;
-            return Err(format!("webhook verification failed: {error}").into());
+            if matches!(error, AppError::ValidationError(_)) {
+                inbound_diagnostics::invalid_payload(state.db, &bot).await;
+                return Ok(None);
+            }
+            if let Some((_, batch)) = &mut app {
+                count_rejection(batch, state.db, &bot.platform, "signature");
+            }
+            return Err(Box::new(error));
         }
     };
 
@@ -957,19 +1105,25 @@ async fn handle_webhook_inner_impl(
         return Ok(Some(challenge_response));
     }
 
-    let forward = async {
-        if adapter.supports_verified_forwarding() && bot.forward_url_encrypted.is_some() {
-            crate::services::channel_forwarding::deliver(
-                state.db,
-                state.encryption_keys,
-                &bot,
-                headers,
-                body,
-            )
-            .await?;
-        }
-        Ok::<_, crate::services::channel_forwarding::Failed>(())
-    };
+    let forwarding = adapter.supports_verified_forwarding() && bot.forward_url_encrypted.is_some();
+    if forwarding && let Some((app, batch)) = &mut app {
+        let app = (*app).clone();
+        let (bot, headers, body) = (bot.clone(), headers.clone(), body.to_vec());
+        batch.forward = Some(
+            crate::services::platform_native_reply_service::spawn_in_native_scope(async move {
+                crate::services::channel_forwarding::deliver(
+                    &app.db,
+                    &app.encryption_keys,
+                    &bot,
+                    &headers,
+                    &body,
+                )
+                .await
+            }),
+        );
+    }
+    #[cfg(test)]
+    let inline_forward = (app.is_none() && forwarding).then_some((state.db, state.encryption_keys));
     let local = async {
         inbound_diagnostics::authenticated(state.db, &bot).await;
         if bot.credential_source == "connection" {
@@ -1095,10 +1249,9 @@ async fn handle_webhook_inner_impl(
 
         let messages = match adapter.parse_inbound(&prepared.body).await {
             Ok(messages) => messages,
-            Err(error) => {
-                inbound_diagnostics::record(state.db, &bot, Outcome::InvalidPayload).await;
-                tracing::warn!(platform = %bot.platform, bot_id, stage = "payload", "channel webhook payload rejected");
-                return Err(Box::new(error));
+            Err(_) => {
+                inbound_diagnostics::invalid_payload(state.db, &bot).await;
+                return Ok(None);
             }
         };
         if crate::services::channel_adapters::meta::is_meta(&bot.platform) && messages.is_empty() {
@@ -1117,44 +1270,38 @@ async fn handle_webhook_inner_impl(
             }
         }
 
-        // A customer callback may take longer than the provider's ACK window.
-        // The existing atomic message claim belongs to this task across retries.
-        if let Some(app) = app
-            && adapter.supports_verified_forwarding()
-            && bot.forward_url_encrypted.is_some()
-        {
-            let owned = app.clone();
-            let local_bot = bot.clone();
-            let local_adapter = resolve_adapter(&bot.platform, state.token_exchange_cache)?;
-            crate::services::platform_native_reply_service::spawn_in_native_scope(async move {
-                if crate::services::channel_inbound_service::process_inbound_messages(
-                    crate::services::channel_inbound_service::InboundSource::Webhook,
-                    WebhookHandlerDeps::from(&owned),
-                    &local_bot,
-                    local_adapter.as_ref(),
-                    &messages,
-                )
-                .await
-                .is_err()
-                {
-                    tracing::warn!(bot_id=%local_bot.id,"channel webhook processing incomplete");
-                }
-            });
-            return Ok(None);
+        if let Some((app, batch)) = app {
+            if !crate::services::channel_inbound_service::admit_webhook(
+                app,
+                &bot,
+                adapter.clone(),
+                &messages,
+                batch,
+            )
+            .await?
+            {
+                return Err(Box::new(AppError::ChannelPlatformError(
+                    "Webhook admission incomplete".into(),
+                ))
+                    as Box<dyn std::error::Error + Send + Sync>);
+            }
+        } else {
+            crate::services::channel_inbound_service::process_inbound_messages(
+                crate::services::channel_inbound_service::InboundSource::Webhook,
+                state,
+                &bot,
+                adapter.as_ref(),
+                &messages,
+            )
+            .await?;
         }
-        crate::services::channel_inbound_service::process_inbound_messages(
-            crate::services::channel_inbound_service::InboundSource::Webhook,
-            state,
-            &bot,
-            adapter.as_ref(),
-            &messages,
-        )
-        .await
-    .inspect_err(|_| tracing::warn!(platform = %bot.platform, bot_id, stage = "admission_or_delivery", "channel webhook processing incomplete"))?;
         Ok(None)
     };
-    let (sent, result): (Result<_, _>, WebhookResult) = tokio::join!(forward, local);
-    sent?;
+    let result = local.await;
+    #[cfg(test)]
+    if let Some((db, keys)) = inline_forward {
+        crate::services::channel_forwarding::deliver(db, keys, &bot, headers, body).await?;
+    }
     result
 }
 
@@ -1620,6 +1767,7 @@ mod tests {
             for index in 0..2 {
                 let body = if index == 1 {
                     let mut edited = payload.clone();
+                    edited["update_id"] = serde_json::json!(2);
                     edited["edited_message"] =
                         edited.as_object_mut().unwrap().remove("message").unwrap();
                     serde_json::to_vec(&edited).unwrap()
@@ -1695,7 +1843,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn duplicate_telegram_delivery_still_stores_and_dispatches_twice() {
+    async fn telegram_edit_with_a_new_update_id_stores_and_dispatches_twice() {
         assert_duplicate_delivery_counts("telegram", 2, false, "delivered", false).await;
     }
 
@@ -1847,7 +1995,7 @@ mod tests {
                 expected
             );
         }
-        // Invalid signatures and malformed JSON are still immediately acknowledged.
+        // Reject a missing signature before parsing the body.
         let response = router
             .oneshot(
                 Request::builder()
@@ -1858,7 +2006,7 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
         assert!(
             to_bytes(response.into_body(), 1024)
                 .await
@@ -2789,6 +2937,13 @@ mod tests {
             payload["message_id"].as_str().expect("payload message id")
         );
         assert_eq!(claims.platform, platform);
+        let current = channel_bot_service::get_bot(&db, &bot_id).await.unwrap();
+        crate::services::channel_bot_health::assert_healthy_handoff(
+            &db,
+            &current,
+            crate::models::channel_message::COLLECTION_NAME,
+        )
+        .await;
 
         let _ = shutdown_tx.send(());
 
@@ -3204,3 +3359,7 @@ mod whatsapp_activation_tests {
 #[cfg(test)]
 #[path = "channel_webhook_diagnostics_tests.rs"]
 mod diagnostics_tests;
+
+#[cfg(test)]
+#[path = "channel_webhook_admission_tests.rs"]
+mod admission_tests;

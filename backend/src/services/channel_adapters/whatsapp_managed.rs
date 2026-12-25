@@ -521,7 +521,8 @@ pub fn targets(
     body: &[u8],
 ) -> AppResult<Vec<String>> {
     verify_signature(Some(credentials), headers, body)?;
-    let payload: Value = serde_json::from_slice(body).map_err(|_| protocol_error())?;
+    let payload: Value = serde_json::from_slice(body)
+        .map_err(|_| AppError::ValidationError("Invalid WhatsApp webhook JSON".into()))?;
     let mut ids = BTreeSet::new();
     if payload["object"] == "whatsapp_business_account" {
         for entry in payload["entry"].as_array().into_iter().flatten() {

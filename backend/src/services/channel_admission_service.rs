@@ -2,13 +2,112 @@
 
 use super::coordination_service::{EventDedupClaim, EventDedupClaimResult, EventDedupStore};
 use crate::errors::{AppError, AppResult};
-#[cfg(test)]
 use crate::models::channel_message::COLLECTION_NAME;
 use crate::models::channel_message::ChannelMessage;
 use crate::models::coordination::EVENT_DEDUP_COLLECTION_NAME;
 use bson::{Document, doc};
 
 use super::channel_platform::PlatformAdapter;
+
+/// Snapshot unfinished handoffs under the owner or native profile write
+/// fence. This orders admissions across replicas without sorting by clocks,
+/// UUIDs or provider message IDs (which can be reused for edits).
+#[derive(Default)]
+pub(super) struct Predecessors {
+    ids: Vec<String>,
+    newest: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+const MAX_WAIT_SECONDS: u32 = 60;
+
+impl Predecessors {
+    fn unsettled(seconds: u32) -> Document {
+        let cutoff = chrono::Utc::now() - chrono::Duration::seconds(i64::from(seconds));
+        doc! {
+            "callback_status":{"$in":["pending","dispatching"]},
+            "callback_disposition":null,
+            // The receiver records "received" before it queues or declines.
+            "nyxbot_admission.disposition":{"$in":[bson::Bson::Null, "received"]},
+            "callback_failure_reason":{"$ne":super::channel_bot_health::HANDOFF_INTERRUPTED},
+            "created_at":{"$gt":bson::DateTime::from_chrono(cutoff)},
+        }
+    }
+
+    pub(super) async fn capture(
+        db: &mongodb::Database,
+        tx: &mut mongodb::ClientSession,
+        message: &mut ChannelMessage,
+    ) -> mongodb::error::Result<Self> {
+        if !matches!(
+            message.platform.as_str(),
+            "telegram" | "telegram-new" | "lark" | "feishu"
+        ) {
+            return Ok(Self::default());
+        }
+        let mut filter = Self::unsettled(MAX_WAIT_SECONDS);
+        filter.extend(doc! {
+            "channel_bot_id":&message.channel_bot_id,"user_id":&message.user_id,
+            "platform":&message.platform,"direction":"inbound",
+            "platform_conversation_id":&message.platform_conversation_id,
+            "$or":[{"agent_api_key_id":{"$type":"string"}},{"callback_failure_reason":super::channel_bot_health::HANDOFF_PENDING}],
+        });
+        let mut rows = db
+            .collection::<Document>(COLLECTION_NAME)
+            .find(filter)
+            .projection(doc! {"_id":1,"created_at":1})
+            .session(&mut *tx)
+            .await?;
+        let mut earlier = Self::default();
+        while let Some(row) = rows.next(&mut *tx).await.transpose()? {
+            if let (Ok(id), Ok(at)) = (row.get_str("_id"), row.get_datetime("created_at")) {
+                earlier.ids.push(id.to_owned());
+                earlier.newest = earlier.newest.max(Some(at.to_chrono()));
+            }
+        }
+        // Start the handoff window at admission, after routing and claim
+        // contention. The ordinary message timestamp is the only clock needed.
+        message.created_at = chrono::Utc::now();
+        Ok(earlier)
+    }
+
+    /// Wait until every earlier handoff has settled or its own time is over.
+    /// The message is already acknowledged, so a failed read only means "not
+    /// known yet" and never drops it. The pauses grow with the time waited, so
+    /// a receiver that hangs does not turn its queue into a stream of reads.
+    pub(super) async fn wait(&self, db: &mongodb::Database, timeout: u32) {
+        let Some(newest) = self.newest else {
+            return;
+        };
+        let seconds = timeout.min(MAX_WAIT_SECONDS);
+        let window = chrono::Duration::seconds(i64::from(seconds));
+        let remaining = window - (chrono::Utc::now() - newest).max(chrono::Duration::zero());
+        let Ok(budget) = remaining.to_std() else {
+            return;
+        };
+        let rows = super::transaction_service::durable_database(db)
+            .collection::<Document>(COLLECTION_NAME);
+        let started = tokio::time::Instant::now();
+        let wait = async {
+            loop {
+                let mut filter = Self::unsettled(seconds);
+                filter.insert("_id", doc! {"$in":&self.ids});
+                let read = rows.find_one(filter).projection(doc! {"_id":1}).await;
+                if matches!(read, Ok(None)) {
+                    return;
+                }
+                tokio::time::sleep(Self::pause(started.elapsed())).await;
+            }
+        };
+        let _ = tokio::time::timeout(budget, wait).await;
+    }
+
+    fn pause(waited: std::time::Duration) -> std::time::Duration {
+        (waited / 10).clamp(
+            std::time::Duration::from_millis(25),
+            std::time::Duration::from_secs(1),
+        )
+    }
+}
 
 struct AdmissionKey<'a> {
     namespace: &'static str,
@@ -59,7 +158,17 @@ pub(crate) async fn admit(
     claim: &EventDedupClaim,
     message: &ChannelMessage,
 ) -> AppResult<bool> {
-    admit_fenced(db, claim, message, None).await
+    Ok(matches!(
+        admit_fenced(db, claim, message, None).await?,
+        Admission::Inserted(_)
+    ))
+}
+
+enum Admission {
+    Inserted(Predecessors),
+    Duplicate,
+    Excluded,
+    Unconfirmed,
 }
 
 async fn admit_fenced(
@@ -67,15 +176,15 @@ async fn admit_fenced(
     claim: &EventDedupClaim,
     message: &ChannelMessage,
     fence: Option<&super::discord_gateway::Fence>,
-) -> AppResult<bool> {
-    let result: Result<bool, mongodb::error::Error> = async {
+) -> AppResult<Admission> {
+    let result: Result<Admission, mongodb::error::Error> = async {
         let mut session = db.client().start_session().await?;
         session.start_transaction().write_concern(mongodb::options::WriteConcern::majority()).and_run(
             (db.clone(), claim.clone(), message.clone(), fence.cloned()),
             |session, (db, claim, message, fence)| {
                 Box::pin(async move {
                     if let Some(fence) = fence
-                        && !fence.touch(db, session).await? { return Ok(false); }
+                        && !fence.touch(db, session).await? { return Ok(Admission::Unconfirmed); }
                     // Contend with accepted personal erasure/account closure,
                     // including a webhook authenticated before that transition.
                     // A dedup claim alone conveys no current owner authority.
@@ -84,18 +193,18 @@ async fn admit_fenced(
                             doc! {"_id":&message.user_id,"is_active":true,"platform_personal_deleting":{"$ne":true}},
                             doc! {"$inc":{"channel_metadata_admission_revision":1_i64}},
                         ).session(&mut *session).await?;
-                    if owner.matched_count != 1 { return Ok(false); }
+                    if owner.matched_count != 1 { return Ok(Admission::Excluded); }
                     let mut meta_grant = None;
                     if let Some(authority) = &message.meta_authority {
                         let bot = db.collection::<Document>(crate::models::channel_bot::COLLECTION_NAME).update_one(
                             doc! {"_id":&message.channel_bot_id,"user_id":&message.user_id,"is_active":true,"meta_binding.generation":authority.generation,"meta_binding.subscription":"active"},
                             doc! {"$inc":{"meta_admission_revision":1_i64}},
                         ).session(&mut *session).await?;
-                        if bot.matched_count != 1 {return Ok(false);}
+                        if bot.matched_count != 1 {return Ok(Admission::Excluded);}
                         let live = db.collection::<crate::models::channel_bot::ChannelBot>(crate::models::channel_bot::COLLECTION_NAME)
                             .find_one(doc! {"_id":&message.channel_bot_id}).session(&mut *session).await?
                             .ok_or_else(||mongodb::error::Error::custom("Meta admission parent is unavailable"))?;
-                        if authority.grant_id.as_ref().is_some_and(|grant|live.meta_binding.as_ref().is_none_or(|binding|&binding.grant_id != grant)) {return Ok(false);}
+                        if authority.grant_id.as_ref().is_some_and(|grant|live.meta_binding.as_ref().is_none_or(|binding|&binding.grant_id != grant)) {return Ok(Admission::Excluded);}
                         // Preserve MongoDB's transient transaction label when Pages share the administrator fence.
                         meta_grant = Some(super::api_key_mutation_service::transaction_result(
                             super::channel_meta_service::scopes::fence_current(db, session, &live).await
@@ -107,7 +216,7 @@ async fn admit_fenced(
                                 "$and":[super::channel_adapters::meta::control_scope(live.meta_binding.as_ref().ok_or_else(||mongodb::error::Error::custom("Meta binding unavailable"))?)]},
                             doc! {"$inc":{"admission_revision":1_i64}},
                         ).session(&mut *session).await?;
-                        if control.matched_count != 1 {return Ok(false);}
+                        if control.matched_count != 1 {return Ok(Admission::Excluded);}
                     }
                     let mut committed = doc! {"state":"committed", "updated_at":"$$NOW", "expires_at":{"$dateAdd":{"startDate":"$$NOW", "unit":"day", "amount":30}}};
                     if message.meta_authority.is_some() {
@@ -119,16 +228,17 @@ async fn admit_fenced(
                             doc! {"_id":&claim.id, "claim_id":&claim.claim_id, "state":"claimed", "$expr":{"$gt":["$expires_at", "$$NOW"]}},
                             vec![doc! {"$set":committed}],
                         ).session(&mut *session).await?;
-                    if fenced.matched_count != 1 { return Ok(false); }
+                    if fenced.matched_count != 1 { return Ok(Admission::Unconfirmed); }
                     let existing = db.collection::<ChannelMessage>(super::channel_activity_service::collection(message))
                         .find_one(doc! {
                             "channel_bot_id":&message.channel_bot_id, "user_id":&message.user_id,
                             "platform":&message.platform, "direction":"inbound", "platform_message_id":&message.platform_message_id,
                         }).session(&mut *session).await?;
-                    if existing.is_some() { return Ok(false); }
+                    if existing.is_some() { return Ok(Admission::Duplicate); }
                     super::api_key_mutation_service::transaction_result(
                         super::channel_guest_access::relay::bind_in_session(db, session, message).await,
                     )?;
+                    let earlier=Predecessors::capture(db,session,message).await?;
                     if let Some(grant) = meta_grant {
                         let mut stored=bson::to_document(message).map_err(mongodb::error::Error::custom)?;
                         stored.insert("meta_grant",bson::to_bson(&grant).map_err(mongodb::error::Error::custom)?);
@@ -137,7 +247,7 @@ async fn admit_fenced(
                         db.collection::<ChannelMessage>(super::channel_activity_service::collection(message))
                             .insert_one(&*message).session(&mut *session).await?;
                     }
-                    Ok(true)
+                    Ok(Admission::Inserted(earlier))
                 })
             },
         ).await
@@ -163,27 +273,120 @@ pub(crate) async fn store_atomic(
     }
 }
 
-/// A poll can skip a routed item only after durable admission. A competing
-/// claim and a failed transaction fence can both leave no committed marker.
-pub(crate) async fn store_polled(
+/// Keep the provider's identity and all existing claim namespaces. Telegram
+/// edits reuse the original chat and message IDs. Slack timestamps are local
+/// to a channel. Both need the update-aware owner transaction.
+pub(super) async fn store_webhook(
     adapter: &dyn PlatformAdapter,
     db: &mongodb::Database,
     message: ChannelMessage,
+    inbound: &super::channel_platform::InboundMessage,
+    telegram_group: bool,
+    earlier: &mut Predecessors,
 ) -> AppResult<Option<ChannelMessage>> {
-    let key = admission_key(adapter, &message)?;
-    if let EventDedupClaimResult::Claimed(claim) = key.claim(db).await? {
-        if admit(db, &claim, &message).await? {
-            return Ok(Some(message));
+    let db = &super::transaction_service::durable_database(db);
+    let event = match adapter.platform_id() {
+        "telegram" | "telegram-new" => message.native_event_id.as_deref(),
+        "slack" => inbound
+            .raw_data
+            .get("event_id")
+            .and_then(serde_json::Value::as_str)
+            .filter(|v| !v.is_empty()),
+        _ => {
+            return store_confirmed(
+                adapter,
+                db,
+                message,
+                super::channel_inbound_service::InboundSource::Webhook,
+                earlier,
+            )
+            .await;
         }
+    };
+    let fallback;
+    let event = if let Some(event) = event {
+        event
+    } else {
+        fallback = serde_json::to_string(&(&inbound.conversation_id, &inbound.platform_message_id))
+            .map_err(|_| AppError::ValidationError("Invalid webhook identity".into()))?;
+        &fallback
+    };
+    let key = AdmissionKey {
+        namespace: if message.platform == "slack" {
+            "slack-event"
+        } else {
+            "telegram-bot-update"
+        },
+        scope: serde_json::to_string(&(&message.channel_bot_id, &message.user_id))
+            .map_err(|_| AppError::ValidationError("Invalid webhook scope".into()))?,
+        event,
+    };
+    let EventDedupClaimResult::Claimed(claim) = key.claim(db).await? else {
+        return confirmed_duplicate(&key, db).await;
+    };
+    #[cfg(test)]
+    super::channel_inbound_service::pause_after_claim().await;
+    let result = store_owner_message(
+        db,
+        message,
+        Some(claim.clone()),
+        Some(earlier),
+        telegram_group,
+    )
+    .await;
+    if result.is_err() {
         let _ = EventDedupStore::release(db, &claim).await;
     }
+    result
+}
+
+async fn confirmed_duplicate(
+    key: &AdmissionKey<'_>,
+    db: &mongodb::Database,
+) -> AppResult<Option<ChannelMessage>> {
     if key.committed(db).await? {
         Ok(None)
     } else {
         Err(AppError::ChannelPlatformError(
-            "Channel poll admission pending".into(),
+            "Channel admission pending".into(),
         ))
     }
+}
+
+/// A webhook or poll can skip a routed item only after durable admission. A competing
+/// claim and a failed transaction fence can both leave no committed marker.
+pub(super) async fn store_confirmed(
+    adapter: &dyn PlatformAdapter,
+    db: &mongodb::Database,
+    message: ChannelMessage,
+    source: super::channel_inbound_service::InboundSource,
+    earlier: &mut Predecessors,
+) -> AppResult<Option<ChannelMessage>> {
+    let key = admission_key(adapter, &message)?;
+    if let EventDedupClaimResult::Claimed(claim) = key.claim(db).await? {
+        #[cfg(test)]
+        super::channel_inbound_service::pause_after_claim().await;
+        match admit_fenced(db, &claim, &message, None).await? {
+            Admission::Inserted(previous) => {
+                *earlier = previous;
+                return Ok(Some(message));
+            }
+            // The transaction committed the marker against legacy metadata.
+            Admission::Duplicate => return Ok(None),
+            Admission::Excluded
+                if source == super::channel_inbound_service::InboundSource::Webhook =>
+            {
+                // A closed owner or revoked Meta control is a terminal refusal.
+                // Polling still requires a commit before moving its cursor.
+                let _ = EventDedupStore::release(db, &claim).await;
+                return Ok(None);
+            }
+            Admission::Excluded | Admission::Unconfirmed => {
+                let _ = EventDedupStore::release(db, &claim).await;
+            }
+        }
+    }
+    confirmed_duplicate(&key, db).await
 }
 
 pub(crate) async fn store_gateway(
@@ -212,7 +415,10 @@ pub(crate) async fn store_gateway(
             }
         }
         EventDedupClaimResult::Claimed(claim) => {
-            if admit_fenced(db, &claim, &message, Some(fence)).await? {
+            if matches!(
+                admit_fenced(db, &claim, &message, Some(fence)).await?,
+                Admission::Inserted(_)
+            ) {
                 Ok(Some(message))
             } else if key.committed(db).await? {
                 Ok(None)
@@ -292,44 +498,72 @@ pub(crate) async fn store_current_owner(
     db: &mongodb::Database,
     message: ChannelMessage,
 ) -> AppResult<Option<ChannelMessage>> {
-    store_owner_message(db, message, None).await
+    store_owner_message(db, message, None, None, false).await
 }
 
 pub(super) async fn store_owner_message(
     db: &mongodb::Database,
     message: ChannelMessage,
-    manager_claim: Option<EventDedupClaim>,
+    update_claim: Option<EventDedupClaim>,
+    earlier: Option<&mut Predecessors>,
+    report_telegram_owner: bool,
 ) -> AppResult<Option<ChannelMessage>> {
     // Concurrent deliveries contend on the same live-owner fence. Retry only
     // definitely aborted DB work; callback I/O stays outside this transaction.
     let context = OwnerAdmission {
         db: db.clone(),
         message,
-        manager_claim,
+        update_claim,
         inserted: std::sync::atomic::AtomicBool::new(false),
+        earlier: earlier.as_ref().map(|_| std::sync::Mutex::default()),
     };
-    run_owner_admission(&context).await
+    let stored = run_owner_admission(&context).await?;
+    if let (Some(previous), Some(snapshot)) = (earlier, context.earlier) {
+        *previous = snapshot.into_inner().expect("admission snapshot");
+    }
+    if stored.owner_closed
+        && report_telegram_owner
+        && let Some(bot_id) = context.message.channel_bot_id.as_deref()
+    {
+        super::channel_inbound_diagnostics::telegram_outcome(
+            db,
+            bot_id,
+            &context.message.user_id,
+            "telegram_group_owner_unavailable",
+            Some(&context.message.conversation_id),
+        )
+        .await;
+    }
+    Ok(stored.message)
+}
+
+#[derive(Default)]
+struct OwnerResult {
+    message: Option<ChannelMessage>,
+    owner_closed: bool,
 }
 
 struct OwnerAdmission {
     db: mongodb::Database,
     message: ChannelMessage,
-    manager_claim: Option<EventDedupClaim>,
+    update_claim: Option<EventDedupClaim>,
     // Local to this one invocation. Never recover a different request's send.
     inserted: std::sync::atomic::AtomicBool,
+    earlier: Option<std::sync::Mutex<Predecessors>>,
 }
 
-async fn run_owner_admission(context: &OwnerAdmission) -> AppResult<Option<ChannelMessage>> {
+async fn run_owner_admission(context: &OwnerAdmission) -> AppResult<OwnerResult> {
     super::transaction_service::run_db_only(&context.db, context, |tx, context| {
         Box::pin(async move {
             let OwnerAdmission {
                 db,
                 message,
-                manager_claim,
+                update_claim,
                 inserted,
+                earlier,
             } = context;
-            if let Some(claim) = manager_claim {
-                match commit_manager_update(
+            if let Some(claim) = update_claim {
+                match commit_update(
                     db,
                     tx,
                     claim,
@@ -338,28 +572,44 @@ async fn run_owner_admission(context: &OwnerAdmission) -> AppResult<Option<Chann
                 )
                 .await?
                 {
-                    ManagerUpdate::New => {}
-                    ManagerUpdate::Duplicate => return Ok(None),
-                    ManagerUpdate::Recovered(stored) => return Ok(Some(*stored)),
+                    UpdateAdmission::New => {}
+                    UpdateAdmission::Duplicate => return Ok(OwnerResult::default()),
+                    UpdateAdmission::Recovered(stored) => {
+                        return Ok(OwnerResult {
+                            message: Some(*stored),
+                            owner_closed: false,
+                        });
+                    }
                 }
             }
-            // A closed owner is a terminal refusal. Keep the manager receipt
+            // A closed owner is a terminal refusal. Keep the update receipt
             // in the transaction, without binding a guest or storing a message.
             if !fence_owner(db, tx, &message.user_id).await? {
-                return Ok(None);
+                return Ok(OwnerResult {
+                    message: None,
+                    owner_closed: true,
+                });
             }
             if message.telegram_media_callback.is_some()
                 && super::telegram_media_notice::closed_in_session(db, tx, message).await?
             {
-                return Ok(None);
+                return Ok(OwnerResult::default());
             }
             super::channel_guest_access::relay::bind_in_session(db, tx, message).await?;
-            db.collection::<ChannelMessage>(super::channel_activity_service::collection(message))
-                .insert_one(message)
+            let mut stored = message.clone();
+            if let Some(earlier) = earlier {
+                let snapshot = Predecessors::capture(db, tx, &mut stored).await?;
+                *earlier.lock().expect("admission snapshot") = snapshot;
+            }
+            db.collection::<ChannelMessage>(super::channel_activity_service::collection(&stored))
+                .insert_one(&stored)
                 .session(&mut *tx)
                 .await?;
             inserted.store(true, std::sync::atomic::Ordering::Relaxed);
-            Ok(Some(message.clone()))
+            Ok(OwnerResult {
+                message: Some(stored),
+                owner_closed: false,
+            })
         })
     })
     .await
@@ -367,19 +617,19 @@ async fn run_owner_admission(context: &OwnerAdmission) -> AppResult<Option<Chann
 
 pub(super) const MANAGER_RECEIPT_DAYS: i64 = 30;
 
-enum ManagerUpdate {
+enum UpdateAdmission {
     New,
     Duplicate,
     Recovered(Box<ChannelMessage>),
 }
 
-async fn commit_manager_update(
+async fn commit_update(
     db: &mongodb::Database,
     tx: &mut mongodb::ClientSession,
     claim: &EventDedupClaim,
     message: &ChannelMessage,
     inserted: bool,
-) -> AppResult<ManagerUpdate> {
+) -> AppResult<UpdateAdmission> {
     let collection = super::channel_activity_service::collection(message);
     let result = db.collection::<Document>(EVENT_DEDUP_COLLECTION_NAME)
         .update_one(
@@ -412,9 +662,9 @@ async fn commit_manager_update(
                 .session(&mut *tx)
                 .await?
         {
-            return Ok(ManagerUpdate::Recovered(Box::new(stored)));
+            return Ok(UpdateAdmission::Recovered(Box::new(stored)));
         }
-        return Err(AppError::Conflict("Manager admission claim lost".into()));
+        return Err(AppError::Conflict("Channel admission claim lost".into()));
     }
     #[cfg(test)]
     {
@@ -455,9 +705,9 @@ async fn commit_manager_update(
         .session(tx)
         .await?;
     Ok(if prior.is_none() {
-        ManagerUpdate::New
+        UpdateAdmission::New
     } else {
-        ManagerUpdate::Duplicate
+        UpdateAdmission::Duplicate
     })
 }
 
@@ -541,6 +791,23 @@ mod tests {
         }
     }
 
+    #[test]
+    fn pauses_between_order_checks_grow_with_the_wait_and_stay_bounded() {
+        use std::time::Duration;
+        for (waited, pause) in [
+            (0, 25),
+            (250, 25),
+            (1_000, 100),
+            (4_000, 400),
+            (30_000, 1_000),
+        ] {
+            assert_eq!(
+                Predecessors::pause(Duration::from_millis(waited)),
+                Duration::from_millis(pause)
+            );
+        }
+    }
+
     async fn acquire(db: &mongodb::Database, message: &ChannelMessage) -> EventDedupClaim {
         seed_owner(db, &message.user_id).await;
         match claim(db, message).await.unwrap() {
@@ -581,12 +848,21 @@ mod tests {
         let mut context = OwnerAdmission {
             db: db.clone(),
             message: incoming,
-            manager_claim: Some(claim),
+            update_claim: Some(claim),
             inserted: std::sync::atomic::AtomicBool::new(false),
+            earlier: None,
         };
         // Model a successful commit whose response never reached the caller.
-        let original = run_owner_admission(&context).await.unwrap().unwrap();
-        let recovered = run_owner_admission(&context).await.unwrap().unwrap();
+        let original = run_owner_admission(&context)
+            .await
+            .unwrap()
+            .message
+            .unwrap();
+        let recovered = run_owner_admission(&context)
+            .await
+            .unwrap()
+            .message
+            .unwrap();
         assert_eq!(original.id, recovered.id);
         assert_eq!(
             db.collection::<Document>(COLLECTION_NAME)
@@ -598,7 +874,7 @@ mod tests {
         context.message.id = uuid::Uuid::new_v4().to_string();
         assert!(run_owner_admission(&context).await.is_err());
         context.message.id = original.id;
-        context.manager_claim.as_mut().unwrap().claim_id = uuid::Uuid::new_v4().to_string();
+        context.update_claim.as_mut().unwrap().claim_id = uuid::Uuid::new_v4().to_string();
         assert!(run_owner_admission(&context).await.is_err());
     }
 

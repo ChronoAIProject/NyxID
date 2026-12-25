@@ -420,7 +420,7 @@ pub(crate) async fn forward_native(
         std::time::Duration::from_secs(5),
         state.db.collection::<ChannelMessage>(MESSAGES).update_one(
             doc! {"_id":&receipt.id,"callback_status":"dispatching"},
-            doc! {"$set":{"callback_status":if delivery.result.is_ok(){"delivered"}else{"failed"}}},
+            doc! {"$set":{"callback_status":if delivery.result.is_ok(){"delivered"}else{"failed"}},"$unset":{"callback_failure_reason":""}},
         ),
     )
     .await;

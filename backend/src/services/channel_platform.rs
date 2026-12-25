@@ -511,12 +511,12 @@ pub struct PreparedWebhook {
     pub activate_bot: bool,
 }
 
-/// Challenge-only responses perform no relay work. Immediate acknowledgments
-/// dispatch processing in the background; inline adapters can verify challenges.
+/// Ordinary and deferred responses wait for admission. Challenge-only
+/// responses perform no relay work. RetryAwareInline owns a separate protocol.
 pub enum WebhookPolicy {
     Inline,
     RetryAwareInline,
-    Immediate(Option<serde_json::Value>),
+    Deferred(serde_json::Value),
     Challenge(serde_json::Value),
 }
 

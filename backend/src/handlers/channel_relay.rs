@@ -8349,4 +8349,4 @@ mod activity_tests;
 
 #[cfg(test)]
 #[path = "channel_meta_integration_tests.rs"]
-mod meta_integration_tests;
+pub(in crate::handlers) mod meta_integration_tests;
