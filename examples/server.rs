@@ -104,7 +104,7 @@ fn refuse(error: Error) -> Response {
     eprintln!("{error}");
     match error {
         Error::Refused(_) => StatusCode::UNAUTHORIZED,
-        Error::Unavailable | Error::Misconfigured => StatusCode::SERVICE_UNAVAILABLE,
+        Error::Unavailable | Error::Busy | Error::Misconfigured => StatusCode::SERVICE_UNAVAILABLE,
     }
     .into_response()
 }
