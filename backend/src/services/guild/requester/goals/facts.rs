@@ -134,12 +134,14 @@ pub(super) async fn read(
             incomplete |= v.description.chars().count() > 200
                 || v.capabilities.len() > 12
                 || v.capabilities.iter().any(|v| v.chars().count() > 48);
-            json!({"id":v.id,"name":text(&v.name,80),"description":text(&v.description,200),
+            let mut row=json!({"id":v.id,"name":text(&v.name,80),"description":text(&v.description,200),
                 "capabilities":v.capabilities.iter().take(12).map(|s|text(s,48)).collect::<Vec<_>>(),
                 "capabilities_incomplete":v.capabilities.len()>12,
                 "active_runs":v.active_runs,"capacity":v.max_concurrent_runs,"connected":assignment::connected(v),"waiting":assignment::wait(v),
                 "last_seen_at":v.last_seen_at,
-                "state":v.state,"enabled":v.enabled,"eligible":reason.is_none(),"reason":reason})
+                "state":v.state,"enabled":v.enabled,"eligible":reason.is_none(),"reason":reason});
+            a.names.attach(&mut row, &a.giver, &v.owner);
+            row
         }).collect();
         pos.state += rows.len();
         more = candidates.next().is_some();
@@ -238,6 +240,7 @@ fn fit(data: &mut Value) -> AppResult<()> {
         &["description", "capabilities", "goal", "result", "failure"][..],
         &["title", "asks", "dependencies", "waiting_for"][..],
         &["assigned_to", "not_before"][..],
+        &["belongs_to"][..],
     ] {
         if data.to_string().len() <= BUDGET {
             return Ok(());
@@ -336,7 +339,7 @@ async fn describe(a: &Access, share: &Share, items: &[WorkItem], detail: bool) -
     }
     let asks = asks.map_err(|e| a.error(e))?;
     let mut incomplete = team.partial || team.next_cursor.is_some() || asks.next_cursor.is_some();
-    let rows = work_rows(
+    let mut rows = work_rows(
         &team,
         &asks.items,
         items,
@@ -344,6 +347,26 @@ async fn describe(a: &Access, share: &Share, items: &[WorkItem], detail: bool) -
         detail,
         &mut incomplete,
     );
+    // Team snapshots identify participants but do not necessarily include
+    // their owners. Join just the visible IDs against one bounded roster.
+    if let Ok(page) = a.client.list_agents(&a.workspace, &page).await {
+        let owners: std::collections::HashMap<_, _> = page
+            .items
+            .iter()
+            .map(|agent| (agent.id.as_str(), &agent.owner))
+            .collect();
+        let qualify = |actor: &mut Value| {
+            if let Some(owner) = actor["agent"].as_str().and_then(|id| owners.get(id)) {
+                a.names.attach(actor, &a.giver, owner);
+            }
+        };
+        for row in &mut rows {
+            qualify(&mut row["assigned_to"]);
+            for ask in row["asks"].as_array_mut().into_iter().flatten() {
+                qualify(&mut ask["waiting_for"]);
+            }
+        }
+    }
     Ok(json!({"items":rows,"details_incomplete":incomplete,"visibility":visibility(a)}))
 }
 

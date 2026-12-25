@@ -6,6 +6,7 @@ mod config;
 mod directory;
 pub(crate) mod ingress;
 mod limits;
+pub(crate) mod owners;
 mod receipts;
 pub(crate) mod record;
 pub(crate) mod registration;

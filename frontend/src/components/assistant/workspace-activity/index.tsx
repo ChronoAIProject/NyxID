@@ -1,3 +1,4 @@
+import { workspaceLabels } from "@/lib/assistant/workspace-labels";
 import { useState } from "react";
 import { Link } from "@tanstack/react-router";
 import {
@@ -79,8 +80,8 @@ export default function WorkspaceActivity(ctx: Context) {
     && (!filters.agent || filters.agent === w.assignee?.id)
     && (!filters.root || filters.root === (w.root_id ?? w.id))
     && (!filters.kind || filters.kind === "waiting"));
-  const people = new Map(members.rows.map(m => [m.id, m.display_name]));
-  const workers = new Map(agents.rows.map(a => [a.id, a.name]));
+  const { names: workers, lines, people } = workspaceLabels(agents.rows, members.rows, me, ctx.organization);
+  const raw = new Map(agents.rows.map(a => [a.id, a.name]));
   const groups = new Map(departments.rows.map(d => [d.id, d.name]));
   function name(ref?: Actor | null, object = false) {
     if (!ref?.id) return "";
@@ -123,7 +124,8 @@ export default function WorkspaceActivity(ctx: Context) {
       </p>}
       <ol className="divide-y divide-hairline">
         {rows.map(e => {
-          const actor = name(e.actor);
+          const id = e.actor?.type === "agent" ? e.actor.id ?? "" : "";
+          const actor = raw.get(id) ?? name(e.actor);
           const current = e.item && !latest.has(e.item.id);
           if (e.item) latest.add(e.item.id);
           const body = <>
@@ -132,6 +134,7 @@ export default function WorkspaceActivity(ctx: Context) {
             <span className="flex min-w-0 flex-1 items-start gap-3">
               <span className="pt-0.5"><Icon kind={e.kind} /></span>
               <span>{actor && <><strong className="font-semibold">{actor}</strong> · </>}{description(e, name(e.target, true))}
+                {lines.has(id) && <bdi className="block type-secondary text-muted-foreground">{lines.get(id)}</bdi>}
                 {current && <Capacity wait={e.local_wait} />}</span>
             </span>
             {e.item && <span className="flex min-w-0 items-center justify-between gap-2 pl-7 type-secondary text-muted-foreground sm:max-w-[35%] sm:pl-0 sm:text-right">

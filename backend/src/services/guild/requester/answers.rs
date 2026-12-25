@@ -63,6 +63,7 @@ pub(super) async fn result(a: &Access, row: &Link) -> AppResult<Reply> {
         Some(Party::Agent(id)) => Some(
             contacts::agent_label(a, id.as_str())
                 .await
+                .map(|p| p.name)
                 .unwrap_or_else(|_| "Workspace agent".into()),
         ),
         Some(Party::Member(_)) => Some("Workspace member".into()),

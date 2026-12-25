@@ -1363,11 +1363,38 @@ impl From<engine::ChatApproval> for ChatApprovalResponse {
         }
     }
 }
+pub async fn localized_history(
+    state: State<AppState>,
+    auth: AuthUser,
+    path: Path<String>,
+    query: Query<HistoryQuery>,
+    headers: axum::http::HeaderMap,
+) -> AppResult<Json<HistoryResponse>> {
+    let language = headers
+        .get("accept-language")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split([',', ';']).next())
+        .and_then(crate::services::assistant_title_service::language)
+        .unwrap_or_default();
+    Box::pin(history_page(state, auth, path, query, &language)).await
+}
+
+#[cfg(test)]
 pub async fn history(
+    state: State<AppState>,
+    auth: AuthUser,
+    path: Path<String>,
+    query: Query<HistoryQuery>,
+) -> AppResult<Json<HistoryResponse>> {
+    localized_history(state, auth, path, query, Default::default()).await
+}
+
+async fn history_page(
     State(state): State<AppState>,
     auth: AuthUser,
     Path(id): Path<String>,
     Query(query): Query<HistoryQuery>,
+    language: &str,
 ) -> AppResult<Json<HistoryResponse>> {
     let user_id = auth.user_id.to_string();
     let features = engine::require_enabled_features(&state.db, &user_id).await?;
@@ -1389,13 +1416,21 @@ pub async fn history(
             .await?
     {
         super::login_client_context::require_first_party_human(&auth)?;
-        let card = Box::pin(crate::services::guild::worker::authorization::review(
+        let mut card = Box::pin(crate::services::guild::worker::authorization::review(
             &state.db,
             &thread,
             &card.to_string(),
         ))
         .await?
         .ok_or_else(|| AppError::NotFound("Card not found".into()))?;
+        Box::pin(crate::services::guild::owners::present(
+            &state,
+            &user_id,
+            &mut [],
+            std::slice::from_mut(&mut card),
+            language,
+        ))
+        .await;
         thread.active_turn = None;
         let mut conversation = ConversationResponse::from_row(thread, false);
         conversation.message_count = 0;
@@ -1596,6 +1631,16 @@ pub async fn history(
             turn.attachments
                 .retain(|a| a.origin != "generated_artifact");
         }
+    }
+    if super::login_client_context::require_first_party_human(&auth).is_ok() {
+        Box::pin(crate::services::guild::owners::present(
+            &state,
+            &user_id,
+            &mut rows,
+            &mut acknowledgements,
+            language,
+        ))
+        .await;
     }
     // Platform names in an old notice follow the same live entitlement as the current selection.
     let mut public_labels = std::collections::HashMap::new();
@@ -2160,6 +2205,7 @@ impl From<crate::models::assistant_acknowledgement::AssistantAcknowledgement>
         let mandatory = acknowledgements::mandatory_confirmation(&row);
         if let Some(confirmation) = &mut row.confirmation {
             confirmation.mandatory = mandatory;
+            confirmation.workspace_label = None;
         }
         let status = acknowledgements::presentation_status(&row).to_owned();
         Self {

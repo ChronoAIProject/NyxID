@@ -177,6 +177,8 @@ pub enum MandatoryConfirmation {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ActionConfirmation {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_label: Option<Box<super::assistant_message::WorkspaceAgentLabel>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mandatory: Option<MandatoryConfirmation>,
     /// Server-derived immutable publication preview, retained with the card.
     #[serde(default, skip_serializing_if = "Option::is_none")]

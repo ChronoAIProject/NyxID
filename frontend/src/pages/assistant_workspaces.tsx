@@ -1,3 +1,4 @@
+import { workspaceLabels } from "@/lib/assistant/workspace-labels";
 import { Capacity, CapacityVisible } from "@/components/assistant/workspace-capacity";
 import { WorkspaceStop } from "@/components/assistant/workspace-stop";
 import { offlineLabel, passReason } from "@/components/assistant/workspace-map/model";
@@ -325,7 +326,7 @@ function Workspace({ board, item }: { board: Board; item?: string }) {
     <Feedback query={directory} />
     <CapacityVisible value={!info.data.stopped && info.data.state === "active"}>
     {map ? <Suspense fallback={<p role="status">{translateUi("Loading…")}</p>}>
-      <WorkspaceMap board={board} mode={map} tree={!!tree} selected={map === "work" ? item : undefined}
+      <WorkspaceMap organization={directory.data?.organizations[info.data.owner.id ?? ""]} board={board} mode={map} tree={!!tree} selected={map === "work" ? item : undefined}
         work={work} workspace={info.data} role={role} label={label} problem={problem}
         header={<><div className="min-w-0 flex-1"><div className={secondary}>{ownerLabel(info.data.owner)}{role && ` · ${label(role)}`}{info.data.state !== "active" && ` · ${label(info.data.state)}`}</div>
           <h1 className={heading}>{info.data.name}</h1></div><BoardSwitch workspace={board.workspace} map /></>}
@@ -362,10 +363,8 @@ function BoardView({ board, work, item, initial, workspace, role, places, activi
   const setup = (emptyPicker: boolean) => participant && <PersonalWorkspaceAgents onShare={setShareFrom} workspace={workspace}
     manage={manage} connections={connections.rows} complete={connections.isSuccess && !connections.hasNextPage}
     connect={connect} empty={noAgents || emptyPicker} />;
-  const names = new Map([
-    ...agents.rows.map((a) => [a.id, a.name] as const),
-    ...members.rows.map((m) => [m.id, m.display_name] as const),
-  ]);
+  const labels = workspaceLabels(agents.rows, members.rows, identity.data, organization);
+  const names = new Map([...labels.names, ...labels.people]);
   const who: Names = (actor) => {
     if (!actor) return translateUi("Unassigned");
     if (actor.type === "department") {
@@ -377,7 +376,7 @@ function BoardView({ board, work, item, initial, workspace, role, places, activi
     return found || [label(actor.type), actor.id?.slice(-6)].filter(Boolean).join(" · ");
   };
   const picker: Picker = {
-    agents, departments, who, setup: setup(true), connections, runtime: workspace.nyxid_runtime, manage,
+    agents, departments, who, labels, setup: setup(true), connections, runtime: workspace.nyxid_runtime, manage,
     member: identity.isSuccess ? identity.data : null,
   };
   if (live === "refused") return <><Back>{translateUi("Workspaces")}</Back><p role="alert">{translateUi("You don’t have access to this workspace or action.")}</p></>;
@@ -441,7 +440,7 @@ function BoardView({ board, work, item, initial, workspace, role, places, activi
         </div>
         <aside className="min-w-0 lg:border-l lg:border-hairline lg:pl-6">
           <Departments board={board} editable={writable && manage} departments={departments}
-            agents={agents} who={who} />
+            agents={agents} who={who} owners={labels.lines} />
           <h2 className="mb-2 type-section-heading">{translateUi("Agents")}</h2>
           {!empty && setup(false)}
           <Feedback query={agents} /><Feedback query={connections} />
@@ -451,6 +450,7 @@ function BoardView({ board, work, item, initial, workspace, role, places, activi
             return <div key={a.id} className={row}>
               <Bot className="size-4 shrink-0 text-text-tertiary" />
               <div className="min-w-0"><p className="type-secondary-emphasis">{a.name}</p>
+                {labels.lines.has(a.id) && <p className={secondary}><bdi>{labels.lines.get(a.id)}</bdi></p>}
                 <PublicDetails agent={a} />
                 <p className={secondary}>{a.enabled ? label(a.state) : translateUi("Disabled")} · {connection ? label(connection.delivery_state) : translateUi("Connection unknown")}</p>
               </div>
@@ -541,6 +541,7 @@ function ResumeWork({ board, item, run }: { board: Board; item: string; run: str
 }
 
 type Picker = {
+  labels: ReturnType<typeof workspaceLabels>;
   setup: ReactNode;
   connections: Pages;
   agents: Pages & { rows: Agent[] };
@@ -676,7 +677,7 @@ function agentChoices(picker: Picker, current?: Actor | null) {
 }
 
 function agentLabel(agent: Agent, picker: Picker, duplicate: boolean) {
-  const owner = agent.owner.type === "workspace" ? translateUi("Organization") : picker.who(agent.owner);
+  const owner = picker.labels.lines.get(agent.id) ?? (agent.owner.type === "workspace" ? translateUi("the workspace") : picker.who(agent.owner));
   const product = agent.runtime_id === picker.runtime ? translateUi("NyxID") : translateUi("Other product");
   const obstacles = agent.may_start?.obstacles;
   const wait = obstacles?.includes("paused") ? translateUi("Paused")
@@ -818,6 +819,9 @@ function Change({ board, kind, target = "", picker, choices = [], options = [], 
             </p>}
             {startingAgent && !selected && !picker.agents.hasNextPage && !picker.agents.isPending && !picker.agents.isError &&
               <p role="alert" className={secondary}>{translateUi("The assignee is no longer available.")}</p>}
+            {pick && agent && picker.labels.lines.has(agent.id) && <p className={secondary}>
+              <bdi>{picker.labels.lines.get(agent.id)}</bdi>
+            </p>}
             {agent && <PublicDetails agent={agent} />}
             {agent && <p role="status" className={secondary}>
               {agent.owner.type === "workspace"

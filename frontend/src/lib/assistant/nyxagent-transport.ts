@@ -647,7 +647,7 @@ export class NyxAgentTransport {
     const controller = new AbortController();
     this.requests.add(controller);
     const fetchHistory = (url: string) => subscriptionDeadline(
-      assistantJson(url, { signal: controller.signal }), 15_000, controller,
+      assistantJson(url, { signal: controller.signal, headers: { "Accept-Language": assistantTitleLanguage() } }), 15_000, controller,
     );
     let response: unknown;
     try {

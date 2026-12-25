@@ -184,12 +184,20 @@ async fn respond(State(stub): State<Arc<Stub>>, req: Request) -> Json<Value> {
                 .stopped
                 .load(Ordering::SeqCst)
                 .then(|| json!({"at":now,"reason":"Maintenance"}));
-            json!({"id":wsp,"revision":1,"name":if wsp==other{"Studio"}else{"Test"},"owner":{"type":"person","id":stub.owner},"stopped":stopped,
+            let owner = match stub.worker.workspace_org.lock().unwrap().as_deref() {
+                Some(id) => json!({"type":"organization","id":id}),
+                None => json!({"type":"person","id":stub.owner}),
+            };
+            json!({"id":wsp,"revision":1,"name":if wsp==other{"Studio"}else{"Test"},"owner":owner,"stopped":stopped,
                 "coordinator":*stub.worker.coordinator.lock().unwrap(),
                 "state":"active","key_prefix":"T","escalation_contact":member,"spend_unit":"credit",
                 "limits":{},"created_at":now,"updated_at":now})
         } else if path == format!("/v1/workspaces/{wsp}/members") {
+            if req.uri().query().is_some_and(|q| q.contains("cursor=tail")) {
+                return Json(json!({"malformed":true}));
+            }
             if !next {
+                stub.worker.member_reads.fetch_add(1, Ordering::SeqCst);
                 return Json(json!({"items":[],"next_cursor":"next"}));
             }
             let mut items = vec![
@@ -199,7 +207,10 @@ async fn respond(State(stub): State<Arc<Stub>>, req: Request) -> Json<Value> {
             if let Some(subject) = stub.second.lock().unwrap().as_deref() {
                 items.push(json!({"id":format!("mem_{:026}",2),"revision":1,"subject":subject,"display_name":"Second","role":"member","active":true,"created_at":now}));
             }
-            json!({"items":items})
+            if let Some(name) = stub.worker.owner_display.lock().unwrap().as_deref() {
+                items.push(json!({"id":format!("mem_{:026}",2),"revision":1,"subject":"other","display_name":name,"role":"member","active":true,"created_at":now}));
+            }
+            json!({"items":items,"next_cursor":stub.worker.fail_member_tail.load(Ordering::SeqCst).then_some("tail")})
         } else {
             assert_eq!(req.method(), "PUT");
             let external = path

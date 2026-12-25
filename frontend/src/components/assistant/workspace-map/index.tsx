@@ -1,3 +1,4 @@
+import { workspaceLabels } from "@/lib/assistant/workspace-labels";
 import { useState, type ReactNode } from "react";
 import { Link, useNavigate } from "@tanstack/react-router";
 import { ListTree, MessageCircle, Network } from "lucide-react";
@@ -26,6 +27,7 @@ type Props = {
   workspace: Pick<ReturnType<typeof schema.workspace.parse>, "name" | "state" | "stopped">;
   work: ReturnType<typeof useWorkspacePages<schema.Item>>;
   role?: string;
+  organization?: string;
   mode: "team" | "work";
   tree: boolean;
   selected?: string;
@@ -37,14 +39,12 @@ type Props = {
 
 const route = "/assistant/workspaces";
 
-function CreateDepartment({ board, close }: { board: Board; close: () => void }) {
+function CreateDepartment({ board, ...props }: Omit<React.ComponentProps<typeof DepartmentDialog>, "departments" | "editable">) {
   const departments = useWorkspacePages({ ...board, view: "departments" }, schema.department);
-  const agents = useWorkspacePages({ ...board, view: "agents" }, schema.agent);
-  return <DepartmentDialog board={board} agents={agents} departments={departments} editable close={close}
-    who={a => agents.rows.find(agent => agent.id === a.id)?.name ?? t("Agent")} />;
+  return <DepartmentDialog board={board} departments={departments} editable {...props} />;
 }
 
-export default function WorkspaceMap({ board, workspace, work, role, mode, tree, selected, header, back, problem, label }: Props) {
+export default function WorkspaceMap({ board, workspace, organization, work, role, mode, tree, selected, header, back, problem, label }: Props) {
   const id = board.workspace;
   const navigate = useNavigate();
   const desktop = useMediaQuery("(min-width: 768px)");
@@ -55,6 +55,7 @@ export default function WorkspaceMap({ board, workspace, work, role, mode, tree,
   const first = work.rows[0];
   const item = selected ?? first?.root_id ?? first?.id;
   const identity = useWorkspaceRead({ ...board, view: "identity" }, schema.memberId.nullable());
+  const directory = useWorkspacePages({ ...board, view: "agents" }, schema.agent);
   const members = useWorkspacePages({ ...board, view: "members" }, schema.member);
   const groups = useWorkspaceSnapshot({ ...board, view: "team" }, team, isTeam, { staleTime: 0 });
   const waits = useWorkspaceSnapshot({ ...board, view: "waits" }, schema.page(wait), isTeam);
@@ -65,7 +66,7 @@ export default function WorkspaceMap({ board, workspace, work, role, mode, tree,
   const live = useWorkspaceStream(board, work.data?.pages[0]?.as_of);
   if (live === "refused") return <>{back}<p role="alert">{t("You don’t have access to this workspace or action.")}</p></>;
   const queries = [
-    work, members, ...(isTeam ? [groups, waits] : item ? [plans, departments] : []),
+    work, members, directory, ...(isTeam ? [groups, waits] : item ? [plans, departments] : []),
   ];
   const errors = [...queries, identity].filter(q => q.isError);
   const denied = errors.find(q => q.error instanceof ApiError && [401, 403].includes(q.error.status));
@@ -75,10 +76,15 @@ export default function WorkspaceMap({ board, workspace, work, role, mode, tree,
   const incomplete = !!errors.length || !!more.length || queries.some(q => q.interrupted);
   const teamPages = isTeam ? groups.data?.pages ?? [] : [];
   const pages = isTeam ? [] : plans.data?.pages ?? [];
+  // Keep the snapshot's agent name and use the directory just for ownership.
+  const snapshot = new Map([...teamPages.flatMap(p => p.agents), ...pages.flatMap(p => p.agents)]
+    .map(a => [a.id, a.name]));
+  const labels = workspaceLabels(directory.rows.map(a => ({ ...a, name: snapshot.get(a.id) ?? a.name })),
+    members.rows, identity.data, organization);
   const names = new Map([
-    ...members.rows.map(m => [m.id, m.display_name] as const),
-    ...teamPages.flatMap(p => p.agents).map(a => [a.id, a.name] as const),
-    ...pages.flatMap(p => p.agents).map(a => [a.id, a.name] as const),
+    ...labels.people,
+    ...snapshot,
+    ...labels.names,
     ...(departments.data?.pages ?? []).flatMap(p => p.items).map(d => [d.id, d.name] as const),
   ]);
   const who = (actor: schema.Actor) => names.get(actor.id ?? "") || (actor.type === "member" ? t("A person") : label(actor.type));
@@ -126,7 +132,7 @@ export default function WorkspaceMap({ board, workspace, work, role, mode, tree,
   function hierarchy() {
     const model = teamModel(teamPages, work.rows, waits.data?.pages.flatMap(p => p.items) ?? [], identity.data, who, label);
     const { agents, tasks } = model;
-    return <TeamDiagram data={{ ...model.data, name: workspace.name }} outline={outline} toolbar={toolbar} actions={actions}
+    return <TeamDiagram owners={labels.lines} data={{ ...model.data, name: workspace.name }} outline={outline} toolbar={toolbar} actions={actions}
       incomplete={incomplete || model.incomplete || loading}
       empty={!groups.hasNextPage && !model.incomplete && <div className="flex flex-wrap items-center justify-center gap-3 px-3 pb-4 type-secondary text-text-tertiary">
         {agents.size ? t("No departments yet.") : workspace.stopped ? t("No agents in this workspace.") : t("No agents yet. Open List to see how to add one.")}
@@ -165,13 +171,13 @@ export default function WorkspaceMap({ board, workspace, work, role, mode, tree,
       {!ready || (main?.isError && !main.isFetchNextPageError) ? <div className="flex flex-wrap items-center gap-3 p-4">
         {toolbar}{!ready && <span role="status">{t("Loading…")}</span>}
       </div> : isTeam ? hierarchy() :
-        <WorkDiagram key={item} board={board} workspace={id} who={who} me={identity.data} label={label} pages={pages} chat={chat}
+        <WorkDiagram owners={labels.lines} key={item} board={board} workspace={id} who={who} me={identity.data} label={label} pages={pages} chat={chat}
           outline={outline} toolbar={toolbar} actions={actions} incomplete={incomplete || loading} />}
       {!!more.length && <div className="flex justify-center py-3">
         <Button variant="quiet" disabled={more.some(q => q.isFetching)}
           onClick={() => more.forEach(q => void q.fetchNextPage())}>{t("Load more")}</Button>
       </div>}
     </section>
-    {editable && create && isTeam && <CreateDepartment board={board} close={() => setCreate(false)} />}
+    {editable && create && isTeam && <CreateDepartment board={board} agents={directory} who={who} owners={labels.lines} close={() => setCreate(false)} />}
   </>;
 }

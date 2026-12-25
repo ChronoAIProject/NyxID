@@ -1,0 +1,32 @@
+import { translateUi as t } from "@/i18n/use-ui-translation";
+import type { Agent } from "@/schemas/assistant_workspaces";
+
+// Use text only. A member's chosen name never determines whose agent this is.
+function displayName(raw?: string) {
+  return Array.from(raw ?? "").filter(c => !/[\p{Cc}\p{Bidi_Control}\u2028\u2029]/u.test(c))
+    .slice(0, 80).join("").trim();
+}
+
+export function workspaceLabels(
+  agents: Pick<Agent, "id" | "owner" | "name">[],
+  members: { id: string; display_name: string }[],
+  me?: string | null,
+  organization?: string,
+) {
+  const people = new Map(members.map(m => [m.id, displayName(m.display_name)]));
+  const counts = new Map<string, number>();
+  for (const agent of agents) counts.set(agent.name, (counts.get(agent.name) ?? 0) + 1);
+  const names = new Map<string, string>();
+  const lines = new Map<string, string>();
+  for (const agent of agents) {
+    const { id, owner, name } = agent;
+    const mine = owner.type === "member" && !!me && owner.id === me;
+    const person = owner.type === "workspace" ? displayName(organization) || t("the workspace")
+      : mine ? t("You") : people.get(owner.id ?? "");
+    const duplicate = (counts.get(name) ?? 0) > 1;
+    if (person && (!mine || duplicate)) lines.set(id, person);
+    names.set(id, !person || (mine && !duplicate) ? name
+      : mine ? t("{{agent}} (you)", { agent: name }) : t("{{agent}} of {{owner}}", { agent: name, owner: person }));
+  }
+  return { names, lines, people };
+}

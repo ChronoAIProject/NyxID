@@ -4082,7 +4082,7 @@ async fn begin_owner_turn_with_handoff(
             // A workspace event is queued by reference. Its visible message is
             // rendered at delivery. turn_input still sends the wrapped data.
             let text = if let Some(admission) = returning {
-                admission.notice.clone()
+                admission.notice.text.clone()
             } else {
                 event_turn_text(
                     &events,
@@ -5298,6 +5298,9 @@ async fn begin_owner_turn_with_handoff(
         media_bound: None,
         turn_metadata: row.active_turn.as_ref().map(|turn| {
             crate::models::assistant_message::TurnMetadata {
+                workspace_labels: returning
+                    .map(|a| a.notice.labels.clone())
+                    .unwrap_or_default(),
                 desktop_handoff_turn_id: handoff.map(|handoff| handoff.note.turn_id.to_string()),
                 connect_links: Vec::new(),
                 model_policy_reason: row.policy_reason.clone(),
@@ -6710,6 +6713,7 @@ pub(crate) async fn finish_turn_inner(
                             }
                             error.metadata = Some(Box::new(crate::models::assistant_message::TurnMetadata {
                                 desktop_handoff_turn_id: None,
+                                workspace_labels: vec![],
                                 connect_links: Vec::new(),
                                 channel_credit_notice: saved.turn_metadata.as_ref().and_then(|m| m.channel_credit_notice.clone()),
                                 machine_handoff: None,

@@ -10647,6 +10647,9 @@ It includes that acknowledgement in the history response even when the card is
 outside the normal recent-card window. The caller must have access to the
 conversation, and the selected card must belong to that same authorized
 conversation. Omitting `card` preserves the existing history request behavior.
+First-party history can qualify a workspace agent name in an event or
+card. `Accept-Language` selects the wording. The display label can take
+up to 60 seconds to reflect a name or membership change.
 A private workspace message card can include `confirmation.workspace_message.text`
 for the owner's [exact review](chat/08-nyxagent-engine.md#acknowledgements).
 For a [workspace authorization](chat/14-guild.md#permission-modes-and-waiting-for-a-person),

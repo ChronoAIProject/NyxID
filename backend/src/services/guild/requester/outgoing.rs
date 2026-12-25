@@ -44,7 +44,12 @@ pub(super) async fn tool(
                         Communication::Requester { .. } => "requester",
                         _ => "neighbour",
                     };
-                    json!({"contact":c.key,"name":c.label,"relationship":kind})
+                    let mut row =
+                        json!({"contact":c.key,"name":c.label.text(),"relationship":kind});
+                    if let Some(owner) = &c.label.owner {
+                        a.names.attach(&mut row, &a.giver, owner);
+                    }
+                    row
                 })
                 .collect();
             return Ok((json!({"contacts":destinations}), false));
