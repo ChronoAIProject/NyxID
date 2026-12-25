@@ -5,12 +5,15 @@ use mongodb::{
     Database,
     bson::{self, doc},
 };
-use serde::Deserialize;
-use serde_json::json;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 
 use crate::{
     errors::{AppError, AppResult},
-    models::assistant_agent::AssistantAgent,
+    models::{
+        assistant_agent::{AgentSkillMetadata, AssistantAgent},
+        catalog_skill_revision::SkillReference,
+    },
 };
 
 use super::{
@@ -95,6 +98,165 @@ fn selected_files(
         selected.insert(path.clone(), text.to_owned());
     }
     Ok((selected, size))
+}
+
+/// Tool-only input. Strip the extra field from a copy so the stored pin,
+/// specialist request and REST DTOs stay closed. The original call (including
+/// omission vs []) is what acknowledgement validation binds.
+#[derive(Default)]
+pub(crate) struct Choices(BTreeMap<String, Vec<String>>);
+
+impl Choices {
+    pub(crate) fn parse(mut value: Value) -> AppResult<(skills::Selection, Self)> {
+        let mut choices = Self::default();
+        if let Some(roots) = value.get_mut("skills").and_then(Value::as_array_mut) {
+            for root in roots {
+                if let Some(raw) = root.as_object_mut().and_then(|r| r.remove("preload")) {
+                    let id = root["skill_id"]
+                        .as_str()
+                        .ok_or_else(|| invalid("Invalid skill selection"))?;
+                    let mut paths: Vec<String> = serde_json::from_value(raw)
+                        .map_err(|_| invalid("Preload must be a list of package paths"))?;
+                    validate_paths(&paths)?;
+                    if root["disabled"] == true && !paths.is_empty() {
+                        return Err(invalid("Enable the skill before configuring preloading"));
+                    }
+                    paths.sort();
+                    choices.0.insert(id.to_owned(), paths);
+                }
+            }
+        }
+        let selection =
+            serde_json::from_value(value).map_err(|_| invalid("Invalid skill selection"))?;
+        skills::validate(&selection)?;
+        Ok((selection, choices))
+    }
+
+    pub(super) fn paths(&self, pin: &SkillReference) -> Option<&[String]> {
+        self.0.get(&pin.skill_id).map(Vec::as_slice)
+    }
+
+    pub(super) fn adds_files(&self, agent: &AssistantAgent) -> bool {
+        self.0.iter().any(|(id, paths)| {
+            paths.iter().any(|path| {
+                !agent
+                    .skill_metadata
+                    .get(id)
+                    .is_some_and(|m| m.preload_paths.contains(path))
+            })
+        })
+    }
+
+    pub(crate) fn summary(&self, agent: &AssistantAgent, pin: &SkillReference) -> String {
+        let mut text = format!(
+            "{} @ {}{}",
+            pin.skill_id,
+            pin.version,
+            if pin.disabled { " (disabled)" } else { "" }
+        );
+        match self.paths(pin) {
+            Some([]) => text.push_str(" (preload off)"),
+            Some(paths) => text.push_str(&format!(" (preload {})", json!(paths))),
+            None => {
+                if let Some(meta) = agent
+                    .skill_metadata
+                    .get(&pin.skill_id)
+                    .filter(|m| !m.preload_paths.is_empty())
+                {
+                    text.push_str(&format!(
+                        " (keep available preload files {})",
+                        json!(meta.preload_paths)
+                    ));
+                }
+            }
+        }
+        text
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct PreloadDrop {
+    skill_id: String,
+    paths: Vec<String>,
+    reason: &'static str,
+}
+
+/// Only the selected, verified root package contributes files. Nothing in a
+/// dependency archive or in another skill with the same name is inherited.
+pub(super) fn carry(
+    id: &str,
+    previous: &[String],
+    files: &BTreeMap<String, Vec<u8>>,
+    remaining: usize,
+    metadata: &mut AgentSkillMetadata,
+    drops: &mut Vec<PreloadDrop>,
+) {
+    let mut report = |paths: Vec<String>, reason| {
+        if !paths.is_empty() {
+            drops.push(PreloadDrop {
+                skill_id: id.to_owned(),
+                paths,
+                reason,
+            });
+        }
+    };
+    let (kept, missing): (Vec<_>, _) = previous
+        .iter()
+        .cloned()
+        .partition(|p| files.contains_key(p));
+    if !kept.iter().any(|p| p == "SKILL.md") {
+        report(previous.to_vec(), "missing_skill_md");
+        return;
+    }
+    report(missing, "missing_file");
+    match selected_files(files, &kept, remaining) {
+        Ok((_, size)) => {
+            metadata.preload_paths = kept;
+            metadata.preload_bytes = size;
+        }
+        Err(_) if kept.iter().map(|p| files[p].len()).sum::<usize>() > remaining => {
+            report(kept, "byte_limit")
+        }
+        Err(_) => report(kept, "invalid_text"),
+    }
+}
+
+pub(super) fn select(
+    paths: &[String],
+    files: &BTreeMap<String, Vec<u8>>,
+    remaining: usize,
+    metadata: &mut AgentSkillMetadata,
+) -> AppResult<()> {
+    let (_, size) = selected_files(files, paths, remaining)?;
+    metadata.preload_paths = paths.to_vec();
+    metadata.preload_bytes = size;
+    Ok(())
+}
+
+/// Keep zero-selection readbacks byte-identical. Targeted reads never disclose
+/// other roots' paths, even when reporting the whole agent's byte budget.
+pub(crate) fn add_readback(value: &mut Value, agent: &AssistantAgent, target: Option<&str>) {
+    let mut paths = BTreeMap::new();
+    let mut used = 0usize;
+    for pin in &agent.skills {
+        if let Some(meta) = agent
+            .skill_metadata
+            .get(&pin.skill_id)
+            .filter(|m| !m.preload_paths.is_empty())
+        {
+            paths.insert(pin.skill_id.as_str(), &meta.preload_paths);
+            used = used.saturating_add(meta.preload_bytes);
+        }
+    }
+    if paths.is_empty() {
+        return;
+    }
+    value["preload"] = match target {
+        Some(id) => json!(paths.get(id).map_or(&[][..], |paths| paths.as_slice())),
+        None => json!(paths),
+    };
+    value["preload_bytes"] = json!(used);
+    value["preload_limit_bytes"] = json!(MAX_PRELOAD_BYTES);
 }
 
 pub fn enabled(agent: &AssistantAgent, guest: bool) -> bool {

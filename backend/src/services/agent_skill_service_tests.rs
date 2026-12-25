@@ -1326,6 +1326,7 @@ async fn full_access_set_agent_skills_attaches_with_receipt_while_auto_asks() {
             &f.chat,
             &agent,
             &selection,
+            &preload::Choices::default(),
             &args,
             "Attach example 1.0 to NyxBot",
         )
@@ -1355,6 +1356,80 @@ async fn full_access_set_agent_skills_attaches_with_receipt_while_auto_asks() {
             assert_eq!(rows[0].confirmation.as_ref().unwrap().reason, "access_mode");
         }
         f.state.db.drop().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn preload_only_additions_follow_change_mode_and_webhook_policy() {
+    use crate::models::{assistant_settings::AccessMode::*, trigger_schedule::ConfirmationPolicy};
+    use crate::services::{
+        assistant_acknowledgement_service as acks, assistant_settings_service as settings,
+    };
+    for (mode, webhook, asks) in [
+        (Nyxmode, false, false),
+        (AskEveryTime, false, true),
+        (Autopilot, false, false),
+        (Nyxmode, true, true),
+    ] {
+        let mut f = orchestrator_fixture("preload_change_mode").await;
+        let db = &f.state.db;
+        settings::update(
+            db,
+            &f.owner,
+            settings::Update {
+                access_mode: Some(mode),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        f.chat.confirmation_policy = webhook.then_some(ConfirmationPolicy::Changes);
+        let reader = Registry::new();
+        let id = &f.chat.agent_id;
+        let pin = reader.reference();
+        set(
+            db,
+            &reader,
+            &f.owner,
+            id,
+            &Selection {
+                expected_revision: 0,
+                skills: vec![pin.clone()],
+            },
+            true,
+        )
+        .await
+        .unwrap();
+        let current = team::agent(db, &f.owner, id).await.unwrap();
+        let mut args = json!({"agent": id,"selection":{"expected_revision":1,"skills":[pin]}});
+        args["selection"]["skills"][0]["preload"] = json!(["SKILL.md"]);
+        let (selection, choices) = preload::Choices::parse(args["selection"].clone()).unwrap();
+        let summary = choices.summary(&current, &pin);
+        let result = set_for_chat(
+            db, &reader, &f.chat, &current, &selection, &choices, &args, &summary,
+        )
+        .await
+        .unwrap();
+        let saved = team::agent(db, &f.owner, id).await.unwrap();
+        let rows = acks::history(db, &f.owner, &f.row.id).await.unwrap();
+        if asks {
+            let card = result.unwrap_err();
+            assert_eq!(card["error"], "acknowledgement_required");
+            assert!(card["summary"].as_str().unwrap().contains("SKILL.md"));
+            assert_eq!(saved.skills_revision, 1);
+            assert!(saved.skill_metadata[ID].preload_paths.is_empty());
+        } else {
+            assert_eq!(result.unwrap().revision, 2);
+            assert_eq!(saved.skill_metadata[ID].preload_paths, ["SKILL.md"]);
+        }
+        if asks || mode == Autopilot {
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].status, if asks { "pending" } else { "allowed" });
+            assert_eq!(rows[0].confirmation.as_ref().unwrap().risk, "change");
+        } else {
+            assert!(rows.is_empty());
+        }
+        db.drop().await.unwrap();
     }
 }
 
@@ -1393,6 +1468,7 @@ async fn full_access_failed_skill_attach_writes_no_receipt() {
             &f.chat,
             &agent,
             &selection,
+            &preload::Choices::default(),
             &args,
             "Attach example 1.0"
         )
@@ -1811,4 +1887,257 @@ async fn the_publisher_kind_comes_from_nyxid_accounts() {
     let anonymous = preview(&outline_registry(skill), ID, "1.0").await.unwrap();
     assert_eq!(publisher_kind(db, &anonymous).await, None);
     f.state.db.drop().await.unwrap();
+}
+
+#[test]
+fn preload_is_only_a_setter_root_argument_and_legacy_metadata_defaults_off() {
+    use crate::services::assistant_team_tools::validate as validate_tool;
+    let pin = Registry::new().reference();
+    let mut selection = json!({"expected_revision":0,"skills":[pin]});
+    selection["skills"][0]["preload"] = json!(["SKILL.md"]);
+    let args = json!({"agent":ID,"selection":selection});
+    validate_tool("set_agent_skills", &args).unwrap();
+    assert!(validate_tool("request_agent_skills", &args).is_err());
+    assert!(serde_json::from_value::<Selection>(selection.clone()).is_err());
+    let mut dep = json!(pin);
+    dep.as_object_mut().unwrap().remove("dependencies");
+    dep["preload"] = json!([]);
+    let mut nested = selection.clone();
+    nested["skills"][0]["dependencies"] = json!([dep]);
+    assert!(preload::Choices::parse(nested).is_err());
+    for paths in [
+        Value::Null,
+        json!(["ref.md"]),
+        json!(["SKILL.md", "../x.md"]),
+        json!(["SKILL.md", "SKILL.md"]),
+        json!(vec!["SKILL.md"; 9]),
+    ] {
+        selection["skills"][0]["preload"] = paths;
+        assert!(preload::Choices::parse(selection.clone()).is_err());
+    }
+    selection["skills"][0]["preload"] = json!(["SKILL.md"]);
+    selection["skills"][0]["disabled"] = json!(true);
+    assert!(preload::Choices::parse(selection).is_err());
+    let old: AgentSkillMetadata =
+        bson::from_document(doc! {"description":"old","size_bytes":7}).unwrap();
+    assert!(old.preload_paths.is_empty());
+    assert_eq!(old.preload_bytes, 0);
+}
+
+#[tokio::test]
+async fn preload_attach_and_changes_are_atomic_and_old_setter_bytes_match() {
+    let f = fixture("preload_attach").await;
+    let db = &f.state.db;
+    let id = &f.chat.agent_id;
+    let registry = Registry {
+        bytes: archive(&[
+            ("SKILL.md", b"old"),
+            ("ref.txt", b"text"),
+            ("bad.md", &[0xff]),
+            ("huge.txt", &vec![b'a'; 65536]),
+        ]),
+        ..Registry::new()
+    };
+    let pin = registry.reference();
+    let mut raw = json!({"expected_revision":0,"skills":[pin]});
+    let initial = team::agent(db, &f.owner, id).await.unwrap();
+    for path in ["missing.md", "bad.md", "huge.txt"] {
+        raw["skills"][0]["preload"] = json!(["SKILL.md", path]);
+        let (selection, choices) = preload::Choices::parse(raw.clone()).unwrap();
+        assert!(
+            set_with_preloads(db, &registry, &f.owner, id, &selection, &choices, true)
+                .await
+                .is_err()
+        );
+        let agent = team::agent(db, &f.owner, id).await.unwrap();
+        assert_eq!(agent.skills_revision, 0);
+        assert!(agent.skills.is_empty() && agent.skill_metadata.is_empty());
+        assert_eq!(agent.updated_at, initial.updated_at);
+    }
+    raw["skills"][0].as_object_mut().unwrap().remove("preload");
+    let (selection, choices) = preload::Choices::parse(raw.clone()).unwrap();
+    let saved = set_with_preloads(db, &registry, &f.owner, id, &selection, &choices, true)
+        .await
+        .unwrap();
+    let old = json!({"agent_id":id,"revision":1,"skills":[pin],"metadata":{(ID):{
+        "description":"Useful guidance","size_bytes":registry.bytes.len(),"preload_paths":[],"preload_bytes":0
+    }},"skillsets":[],"skillset_metadata":{}});
+    assert_eq!(
+        serde_json::to_vec(&json!(saved)).unwrap(),
+        serde_json::to_vec(&old).unwrap()
+    );
+    let mut listed = json!(saved);
+    preload::add_readback(
+        &mut listed,
+        &team::agent(db, &f.owner, id).await.unwrap(),
+        None,
+    );
+    assert_eq!(
+        serde_json::to_vec(&listed).unwrap(),
+        serde_json::to_vec(&old).unwrap()
+    );
+    raw["expected_revision"] = json!(1);
+    raw["skills"][0]["preload"] = json!(["ref.txt", "SKILL.md"]);
+    let (selection, choices) = preload::Choices::parse(raw.clone()).unwrap();
+    let changed = set_with_preloads(db, &registry, &f.owner, id, &selection, &choices, false)
+        .await
+        .unwrap();
+    assert_eq!(changed.revision, 2);
+    assert_eq!(changed.metadata[ID].preload_bytes, 7);
+    assert_eq!(changed.metadata[ID].preload_paths, ["SKILL.md", "ref.txt"]);
+    assert!(matches!(
+        set_with_preloads(db, &registry, &f.owner, id, &selection, &choices, true).await,
+        Err(AppError::Conflict(_))
+    ));
+    let denied = Registry {
+        deny: true,
+        ..Registry::new()
+    };
+    raw["expected_revision"] = json!(2);
+    let (selection, choices) = preload::Choices::parse(raw.clone()).unwrap();
+    assert_eq!(
+        set_with_preloads(db, &denied, &f.owner, id, &selection, &choices, false)
+            .await
+            .unwrap()
+            .revision,
+        2
+    );
+    raw["skills"][0]["preload"] = json!([]);
+    let (selection, choices) = preload::Choices::parse(raw).unwrap();
+    let off = set_with_preloads(db, &denied, &f.owner, id, &selection, &choices, false)
+        .await
+        .unwrap();
+    assert_eq!(off.revision, 3);
+    assert_eq!(off.metadata[ID].preload_bytes, 0);
+    assert!(off.metadata[ID].preload_paths.is_empty());
+    assert!(denied.calls.lock().unwrap().is_empty());
+    db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn preload_repin_verifies_new_root_and_closure_carries_by_id_and_counts_utf8() {
+    let f = fixture("preload_repin").await;
+    let db = &f.state.db;
+    let id = &f.chat.agent_id;
+    let first = Registry {
+        bytes: archive(&[
+            ("SKILL.md", b"old"),
+            ("ref.txt", b"text"),
+            ("obsolete.md", b"obsolete"),
+        ]),
+        ..Registry::new()
+    };
+    let mut raw = json!({"expected_revision":0,"skills":[first.reference()]});
+    raw["skills"][0]["preload"] = json!(["ref.txt", "SKILL.md", "obsolete.md"]);
+    let (selection, choices) = preload::Choices::parse(raw).unwrap();
+    let saved = set_with_preloads(db, &first, &f.owner, id, &selection, &choices, true)
+        .await
+        .unwrap();
+    assert_eq!(saved.revision, 1);
+    assert_eq!(saved.metadata[ID].preload_bytes, 15);
+    assert_eq!(first.calls.lock().unwrap().len(), 3);
+    let mut next = Registry {
+        bytes: archive(&[("SKILL.md", "新".as_bytes()), ("ref.txt", b"new reference")]),
+        meta: json!({"version":"2.0"}),
+        ..Registry::new()
+    };
+    let dep = "338393f3-d528-4ce2-b197-f1b13cb8fd5b";
+    let mut pin = next.reference();
+    pin.version = "2.0".into();
+    pin.dependencies.push(SkillPin {
+        source: "ornn".into(),
+        skill_id: dep.into(),
+        name: "other".into(),
+        version: "1.0".into(),
+        sha256: pin.sha256.clone(),
+    });
+    let mut update = Selection {
+        expected_revision: 1,
+        skills: vec![pin.clone()],
+    };
+    assert!(set(db, &next, &f.owner, id, &update, true).await.is_err());
+    next.closure
+        .push(json!({"guid":dep,"name":"other","version":"1.0","skillHash":pin.sha256}));
+    next.bad_hash = true;
+    assert!(set(db, &next, &f.owner, id, &update, true).await.is_err());
+    next.bad_hash = false;
+    let updated = set(db, &next, &f.owner, id, &update, true).await.unwrap();
+    assert_eq!(updated.revision, 2);
+    assert_eq!(updated.metadata[ID].preload_bytes, 16);
+    assert_eq!(updated.metadata[ID].preload_paths, ["SKILL.md", "ref.txt"]);
+    assert_eq!(
+        json!(updated)["preload_drops"],
+        json!([{"skill_id":ID,"paths":["obsolete.md"],"reason":"missing_file"}])
+    );
+    let other = Registry {
+        meta: json!({"guid":dep}),
+        ..Registry::new()
+    };
+    let mut other_pin = other.reference();
+    other_pin.skill_id = dep.into();
+    update.skills = vec![other_pin];
+    update.expected_revision = 2;
+    let replaced = set(db, &other, &f.owner, id, &update, true).await.unwrap();
+    assert_eq!(replaced.metadata.len(), 1);
+    assert!(replaced.metadata[dep].preload_paths.is_empty());
+    assert_eq!(replaced.metadata[dep].preload_bytes, 0);
+    db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn preload_repin_reserves_disabled_pins_even_when_they_follow_the_update() {
+    use crate::services::feature_flag_service as flags;
+    let f = fixture("preload_budget").await;
+    let db = &f.state.db;
+    let id = &f.chat.agent_id;
+    flags::set_platform_override(
+        db,
+        flags::SKILL_PIN_DISABLE_FLAG_KEY,
+        &flags::FlagTarget::User(f.owner.clone()),
+        true,
+        &f.owner,
+    )
+    .await
+    .unwrap();
+    let reader = Registry::new();
+    let mut old = reader.reference();
+    old.version = "0.9".into();
+    old.disabled = true;
+    let mut other = old.clone();
+    other.skill_id = uuid::Uuid::new_v4().to_string();
+    other.name = "other".into();
+    let meta = |size| AgentSkillMetadata {
+        preload_paths: vec!["SKILL.md".into()],
+        preload_bytes: size,
+        ..Default::default()
+    };
+    let metadata = BTreeMap::from([
+        (ID.to_owned(), meta(1)),
+        (other.skill_id.clone(), meta(65535)),
+    ]);
+    db.collection::<bson::Document>(COLLECTION_NAME).update_one(doc!{"_id":id}, doc!{"$set":{"skills":bson::to_bson(&vec![old,other.clone()]).unwrap(),"skill_metadata":bson::to_bson(&metadata).unwrap()}}).await.unwrap();
+    let mut pin = reader.reference();
+    let mut raw = json!({"expected_revision":0,"skills":[pin,other]});
+    raw["skills"][0]["preload"] = json!(["SKILL.md"]);
+    let (selection, choices) = preload::Choices::parse(raw).unwrap();
+    assert!(
+        set_with_preloads(db, &reader, &f.owner, id, &selection, &choices, true)
+            .await
+            .is_err()
+    );
+    pin.disabled = true;
+    let update = Selection {
+        expected_revision: 0,
+        skills: vec![pin, other.clone()],
+    };
+    let saved = set(db, &reader, &f.owner, id, &update, true).await.unwrap();
+    assert!(saved.skills[0].disabled);
+    assert_eq!(saved.metadata[&other.skill_id].preload_bytes, 65535);
+    assert_eq!(saved.metadata[ID].preload_bytes, 0);
+    assert!(saved.metadata[ID].preload_paths.is_empty());
+    assert_eq!(
+        json!(saved)["preload_drops"],
+        json!([{"skill_id":ID,"paths":["SKILL.md"],"reason":"byte_limit"}])
+    );
+    db.drop().await.unwrap();
 }

@@ -2040,7 +2040,11 @@ When creating or improving an agent, use description for role/scope, persona for
 tone/style, and Ornn skills for repeatable procedures, checklists, domain
 reference, output templates and multi-step workflows. NyxBot searches existing
 skills, previews exact versions, then proposes attachment with `set_agent_skills`
-and its owner card. With `assistant:agent-learning` enabled for the person,
+and its owner card. For skills used every turn, NyxBot can select files in
+`selection.skills[].preload` and report what it saved. The card shows the
+files and binds the exact selection. See [Preloading](../AGENT_SKILLS.md#preloading)
+for limits, readback and how updates retain files.
+With `assistant:agent-learning` enabled for the person,
 `draft_agent_skill` covers procedures no existing skill fits. The name emphasizes
 that this is a draft, not model-authorized publication. Specialists draft their
 own skills the same way (only for their own agent) and request other skills

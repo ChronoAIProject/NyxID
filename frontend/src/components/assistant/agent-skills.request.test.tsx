@@ -1,3 +1,4 @@
+import { toast } from "sonner";
 import { api, authored, calls, failure, fetchMock, json, pin, proposals, replies, show, signIn } from "./agent-skills.request-fixture";
 import { confirmChanges } from "@/test-helpers/confirm-changes";
 import { GroupedFormScope, GroupedFormBar } from "@/components/ui/grouped-form";
@@ -407,4 +408,35 @@ it("discards an existing preload draft through the shared bar and keeps it prist
   await user.click(screen.getByRole("button", { name: "History" }));
   expect(screen.queryByRole("region", { name: "Unsaved changes" })).toBeNull();
   expect(calls("PUT", `${api}/skills/skill-id/preload`)).toEqual([]);
+});
+
+it("names the files dropped by a successful web re-pin", async () => {
+  const notify = vi.spyOn(toast, "info").mockReturnValue("notice");
+  const user = userEvent.setup();
+  const next = { ...pin, version: "2.0", sha256: "b".repeat(64) };
+  const catalog = "/api/v1/assistant/nyxagent/skills/catalog?skill=skill-id";
+  replies[`GET ${catalog}&page=1`] = Array(3).fill({
+    status: 200, body: { items: [{ version: next.version, sha256: next.sha256, deprecated: false }] },
+  });
+  replies[`GET ${catalog}&version=2.0`] = [{ status: 200, body: { reference: next, description: "Updated", size_bytes: 900 } }];
+  replies[`PUT ${api}/skills`] = [{ status: 200, body: {
+    revision: 5, skills: [next], metadata: {},
+    preload_drops: [{ skill_id: pin.skill_id, paths: ["references/shop.txt"], reason: "missing_file" }],
+  } }];
+  try {
+    await show();
+    await user.click(await screen.findByRole("button", { name: "Newer version available: 2.0" }));
+    await user.click(screen.getByRole("combobox", { name: "Skill version" }));
+    await user.click(screen.getByRole("option", { name: "2.0" }));
+    const save = screen.getByRole("button", { name: "Re-pin skill" });
+    await waitFor(() => expect(save).toBeEnabled());
+    await user.click(save);
+    await waitFor(() => expect(notify).toHaveBeenCalledWith(
+      expect.stringContaining("missing from the new version"),
+      expect.objectContaining({ description: "references/shop.txt" }),
+    ));
+    expect(calls("PUT", `${api}/skills`)).toHaveLength(1);
+  } finally {
+    notify.mockRestore();
+  }
 });

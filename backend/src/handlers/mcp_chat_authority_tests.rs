@@ -3566,7 +3566,9 @@ async fn assistant_skills_card_is_one_use_and_cannot_be_bypassed() {
     .await
     .unwrap();
     let auth = authenticate_id(&f, &f.nyxbot_thread).await;
-    let args = json!({"agent":f.chat.agent_id,"selection":{"expected_revision":0,"skills":[pin]}});
+    let mut args =
+        json!({"agent":f.chat.agent_id,"selection":{"expected_revision":0,"skills":[pin]}});
+    args["selection"]["skills"][0]["preload"] = json!(["SKILL.md"]);
     let card = result(
         call(&f, &auth, "nyxid__set_agent_skills", args.clone()).await,
         true,
@@ -3574,6 +3576,12 @@ async fn assistant_skills_card_is_one_use_and_cannot_be_bypassed() {
     .await;
     assert_eq!(card["kind"], "action");
     assert_eq!(card["decider"], "user");
+    assert!(card["summary"].as_str().unwrap().contains("SKILL.md"));
+    let cards = acks::history(&f.state.db, &f.owner, &f.nyxbot_thread)
+        .await
+        .unwrap();
+    assert_eq!(cards.len(), 1);
+    assert_eq!(cards[0].confirmation.as_ref().unwrap().risk, "sensitive");
     let ack = card["acknowledgement_id"].as_str().unwrap();
     acks::decide(&f.state.db, &f.owner, &f.nyxbot_thread, ack, true)
         .await
@@ -3588,18 +3596,49 @@ async fn assistant_skills_card_is_one_use_and_cannot_be_bypassed() {
     )
     .await;
     assert_eq!(invalid["error"], "acknowledgement_invalid");
+    let mut other_files = confirmed.clone();
+    other_files["selection"]["skills"][0]["preload"] = json!([]);
+    let invalid = result(
+        call(&f, &auth, "nyxid__set_agent_skills", other_files).await,
+        true,
+    )
+    .await;
+    assert_eq!(invalid["error"], "acknowledgement_invalid");
     let applied = result(
         call(&f, &auth, "nyxid__set_agent_skills", confirmed.clone()).await,
         false,
     )
     .await;
     assert_eq!(applied["revision"], 1);
+    assert_eq!(
+        applied["metadata"][&id]["preload_paths"],
+        json!(["SKILL.md"])
+    );
     let replay = result(
         call(&f, &auth, "nyxid__set_agent_skills", confirmed).await,
         true,
     )
     .await;
     assert!(replay.get("error").is_some());
+    for query in [
+        json!({"agent":f.chat.agent_id}),
+        json!({"agent":f.chat.agent_id, "skill_id":id}),
+    ] {
+        let targeted = query.get("skill_id").is_some();
+        let saved = result(
+            call(&f, &auth, "nyxid__get_agent_skills", query).await,
+            false,
+        )
+        .await;
+        assert_eq!(saved["preload_bytes"], b"Pinned guidance only".len());
+        assert_eq!(saved["preload_limit_bytes"], 65536);
+        let paths = if targeted {
+            &saved["preload"]
+        } else {
+            &saved["preload"][&id]
+        };
+        assert_eq!(*paths, json!(["SKILL.md"]));
+    }
     let specialist = authenticate(&f).await;
     let read = result(
         call(&f, &specialist, "nyxid__skill_read", json!({"skill":id})).await,

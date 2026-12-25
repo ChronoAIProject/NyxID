@@ -370,3 +370,21 @@ async fn preload_route_rejects_non_human_credentials_before_reading_a_skill() {
         assert!(result.is_err());
     }
 }
+
+#[test]
+fn carry_switches_off_an_incomplete_or_non_text_selection() {
+    let paths = vec!["SKILL.md".into(), "ref.txt".into()];
+    let mut files = BTreeMap::from([("ref.txt".into(), b"reference".to_vec())]);
+    for reason in ["missing_skill_md", "invalid_text"] {
+        let mut meta = AgentSkillMetadata::default();
+        let mut drops = Vec::new();
+        carry(ID, &paths, &files, MAX_PRELOAD_BYTES, &mut meta, &mut drops);
+        assert_eq!(meta.preload_bytes, 0);
+        assert!(meta.preload_paths.is_empty());
+        assert_eq!(
+            json!(drops),
+            json!([{"skill_id":ID,"paths":paths,"reason":reason}])
+        );
+        files.insert("SKILL.md".into(), vec![0xff]);
+    }
+}

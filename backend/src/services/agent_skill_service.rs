@@ -1,4 +1,5 @@
 //! Pinned, untrusted Ornn guidance. This service never grants execution authority.
+use super::agent_skill_preload as preload;
 use crate::{
     errors::{AppError, AppResult},
     models::{
@@ -577,6 +578,8 @@ pub use crate::models::assistant_agent::SkillSelection as Selection;
 
 #[derive(Debug, Serialize)]
 pub struct SkillsResponse {
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub preload_drops: Vec<preload::PreloadDrop>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub system_skills: Vec<super::assistant_system_skills_service::SystemSkillStatus>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -592,6 +595,7 @@ pub struct SkillsResponse {
 impl From<AssistantAgent> for SkillsResponse {
     fn from(agent: AssistantAgent) -> Self {
         Self {
+            preload_drops: vec![],
             system_skills: vec![],
             system_skills_for_specialists: None,
             agent_id: agent.id,
@@ -867,7 +871,9 @@ pub async fn preview_checked(
     id: &str,
     version: &str,
 ) -> Result<Preview, PreviewFailure> {
-    preview_matching(reader, id, version, None).await
+    verified_package(reader, id, version, None)
+        .await
+        .map(VerifiedPackage::preview)
 }
 
 // Ornn returns current display names even for old versions. Compare package
@@ -906,17 +912,43 @@ pub(crate) async fn preview_pinned(
     reader: &impl OrnnReader,
     pin: &SkillReference,
 ) -> AppResult<Preview> {
-    preview_matching(reader, &pin.skill_id, &pin.version, Some(pin))
+    verified_package(reader, &pin.skill_id, &pin.version, Some(pin))
         .await
+        .map(VerifiedPackage::preview)
         .map_err(PreviewFailure::into_error)
 }
 
-async fn preview_matching(
+/// Retain the verified root only while preparing a write. Ordinary previews
+/// project just SKILL.md and never serialize package contents.
+pub(super) struct VerifiedPackage {
+    pub preview: Preview,
+    pub files: BTreeMap<String, Vec<u8>>,
+}
+
+impl VerifiedPackage {
+    fn preview(mut self) -> Preview {
+        self.preview.skill_md = self
+            .files
+            .remove("SKILL.md")
+            .and_then(|content| String::from_utf8(content).ok());
+        self.preview
+    }
+
+    pub(super) fn metadata(&self) -> AgentSkillMetadata {
+        AgentSkillMetadata {
+            description: self.preview.description.clone(),
+            size_bytes: self.preview.size_bytes,
+            ..Default::default()
+        }
+    }
+}
+
+pub(super) async fn verified_package(
     reader: &impl OrnnReader,
     id: &str,
     version: &str,
     pinned: Option<&SkillReference>,
-) -> Result<Preview, PreviewFailure> {
+) -> Result<VerifiedPackage, PreviewFailure> {
     use PreviewFailure::{Mismatch, Read};
     literal(id, version).map_err(Mismatch)?;
     let meta = data(reader, &format!("/api/v1/skills/{id}?version={version}"))
@@ -971,20 +1003,20 @@ async fn preview_matching(
         )));
     }
     let bytes = download_checked(reader, id, version, &reference.sha256).await?;
-    let skill_md = package(&bytes)
-        .map_err(Mismatch)?
-        .remove("SKILL.md")
-        .and_then(|content| String::from_utf8(content).ok());
+    let files = package(&bytes).map_err(Mismatch)?;
     for d in &reference.dependencies {
         package(&download_checked(reader, &d.skill_id, &d.version, &d.sha256).await?)
             .map_err(Mismatch)?;
     }
-    Ok(Preview {
-        reference,
-        description: line(meta["description"].as_str().unwrap_or_default(), 200),
-        size_bytes: bytes.len(),
-        skill_md,
-        author: OrnnAuthor::from_meta(&meta),
+    Ok(VerifiedPackage {
+        files,
+        preview: Preview {
+            reference,
+            description: line(meta["description"].as_str().unwrap_or_default(), 200),
+            size_bytes: bytes.len(),
+            skill_md: None,
+            author: OrnnAuthor::from_meta(&meta),
+        },
     })
 }
 
@@ -1491,12 +1523,13 @@ pub fn needs_confirmation(agent: &AssistantAgent, selection: &Selection) -> bool
 
 /// Apply the same owner gate for skill attachment from every native call.
 #[allow(clippy::too_many_arguments)]
-pub async fn set_for_chat(
+pub(crate) async fn set_for_chat(
     db: &Database,
     reader: &impl OrnnReader,
     chat: &super::assistant_acknowledgement_service::ChatAuthority,
     agent: &AssistantAgent,
     selection: &Selection,
+    choices: &preload::Choices,
     args: &Value,
     summary: &str,
 ) -> AppResult<Result<SkillsResponse, Value>> {
@@ -1510,10 +1543,12 @@ pub async fn set_for_chat(
     } else {
         false
     };
-    let gate = if !confirmed
-        && (needs_confirmation(agent, selection)
-            || acks::webhook_confirmation_required(chat, false, false))
-    {
+    let sensitive = needs_confirmation(agent, selection);
+    let gate = if confirmed {
+        acks::Gate::Proceed
+    } else if !sensitive && choices.adds_files(agent) {
+        acks::confirmation_for_recorded_change(db, chat).await?
+    } else if sensitive || acks::webhook_confirmation_required(chat, false, false) {
         acks::confirmation_needed(
             db,
             chat,
@@ -1529,12 +1564,13 @@ pub async fn set_for_chat(
     {
         return Ok(Err(refusal));
     }
-    let updated = Box::pin(set(
+    let updated = Box::pin(set_with_preloads(
         db,
         reader,
         &chat.user_id,
         &agent.id,
         selection,
+        choices,
         confirmed || gate.auto_allowed().is_some(),
     ))
     .await?;
@@ -1550,6 +1586,27 @@ pub async fn set(
     owner: &str,
     id: &str,
     selection: &Selection,
+    confirmed: bool,
+) -> AppResult<SkillsResponse> {
+    set_with_preloads(
+        db,
+        reader,
+        owner,
+        id,
+        selection,
+        &preload::Choices::default(),
+        confirmed,
+    )
+    .await
+}
+
+async fn set_with_preloads(
+    db: &Database,
+    reader: &impl OrnnReader,
+    owner: &str,
+    id: &str,
+    selection: &Selection,
+    choices: &preload::Choices,
     confirmed: bool,
 ) -> AppResult<SkillsResponse> {
     validate(selection)?;
@@ -1578,40 +1635,65 @@ pub async fn set(
         ));
     }
     let mut metadata = BTreeMap::new();
-    for r in &selection.skills {
-        if let Some(_existing) = agent
+    let mut drops = Vec::new();
+    let mut remaining = preload::MAX_PRELOAD_BYTES;
+    let changed = agent.skills != selection.skills;
+    // Reserve unchanged pins first, then explicit selections, before inherited
+    // choices on re-pins. Removed pins and replaced byte counts cost nothing.
+    let mut pending = Vec::new();
+    for pin in &selection.skills {
+        let previous = agent
             .skills
             .iter()
-            .find(|current| same_pin_ignoring_disabled(current, r))
-        {
-            metadata.insert(
-                r.skill_id.clone(),
-                agent
-                    .skill_metadata
-                    .get(&r.skill_id)
-                    .cloned()
-                    .unwrap_or_default(),
-            );
+            .find(|p| p.source == pin.source && p.skill_id == pin.skill_id);
+        let same = previous.is_some_and(|p| same_pin_ignoring_disabled(p, pin));
+        let old = previous.and_then(|_| agent.skill_metadata.get(&pin.skill_id));
+        let paths = choices.paths(pin);
+        if same && paths.is_none_or(|p| p == old.map_or(&[][..], |m| &m.preload_paths)) {
+            let meta = old.cloned().unwrap_or_default();
+            remaining = remaining.saturating_sub(meta.preload_bytes);
+            metadata.insert(pin.skill_id.clone(), meta);
         } else {
-            let p = preview(reader, &r.skill_id, &r.version).await?;
-            if p.reference != *r {
+            pending.push((pin, same, old, paths));
+        }
+    }
+    if !changed && pending.is_empty() {
+        return super::assistant_system_skills_service::response(db, owner, agent).await;
+    }
+    pending.sort_by_key(|(_, _, _, paths)| paths.is_none());
+    for (pin, same, old, paths) in pending {
+        let (mut meta, files) = if same {
+            let files = if paths.is_some_and(|p| !p.is_empty()) {
+                pinned_files(reader, pin).await?
+            } else {
+                BTreeMap::new()
+            };
+            (old.cloned().unwrap_or_default(), files)
+        } else {
+            let package = verified_package(reader, &pin.skill_id, &pin.version, None)
+                .await
+                .map_err(PreviewFailure::into_error)?;
+            if !same_pin_ignoring_disabled(&package.preview.reference, pin) {
                 return Err(invalid(
                     "Skill pin or dependency closure changed; preview it again",
                 ));
             }
-            metadata.insert(
-                r.skill_id.clone(),
-                AgentSkillMetadata {
-                    description: p.description,
-                    size_bytes: p.size_bytes,
-                    preload_paths: vec![],
-                    preload_bytes: 0,
-                },
+            (package.metadata(), package.files)
+        };
+        if let Some(paths) = paths {
+            preload::select(paths, &files, remaining, &mut meta)?;
+        } else if let Some(old) = old.filter(|m| !m.preload_paths.is_empty()) {
+            preload::carry(
+                &pin.skill_id,
+                &old.preload_paths,
+                &files,
+                remaining,
+                &mut meta,
+                &mut drops,
             );
         }
-    }
-    if agent.skills == selection.skills {
-        return super::assistant_system_skills_service::response(db, owner, agent).await;
+        remaining -= meta.preload_bytes;
+        metadata.insert(pin.skill_id.clone(), meta);
     }
     let revision = selection
         .expected_revision
@@ -1635,11 +1717,8 @@ pub async fn set(
             }},
         )
         .await?;
-    if result.is_none() {
-        return Err(AppError::Conflict(
-            "Skills changed; reload the current revision".into(),
-        ));
-    }
+    let saved = result
+        .ok_or_else(|| AppError::Conflict("Skills changed; reload the current revision".into()))?;
     let _ = super::audit_service::log_actor_event(
         db.clone(),
         &super::audit_service::AuditActor { user_id: owner.into(), ip_address: None, user_agent: None, api_key_id: None, api_key_name: None },
@@ -1649,12 +1728,9 @@ pub async fn set(
             "skills": selection.skills.iter().map(|s| json!({"id": s.skill_id, "name": s.name, "version": s.version, "disabled": s.disabled})).collect::<Vec<_>>(),
         })),
     ).await;
-    super::assistant_system_skills_service::response(
-        db,
-        owner,
-        super::assistant_team_service::agent(db, owner, id).await?,
-    )
-    .await
+    let mut response = super::assistant_system_skills_service::response(db, owner, saved).await?;
+    response.preload_drops = drops;
+    Ok(response)
 }
 
 /// Persist pins already verified by preview, sharing the B2 revision fence with
