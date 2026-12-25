@@ -1,0 +1,347 @@
+use super::*;
+use crate::{
+    mw::auth::AuthUser,
+    services::{
+        assistant_workspaces::{
+            self, Person,
+            setup::{self, reconnect},
+        },
+        feature_flag_service as flags, security_readiness_service, token_service,
+    },
+    test_utils::test_auth_user,
+};
+use std::sync::Mutex;
+
+const REQUEST: &str = "Start a goal in Test: compare the two drafts.\n保留原文。";
+const DRAFT: &str = "draft_workspace_share";
+
+async fn enable(c: &mut Case) -> AuthUser {
+    c.state.workspaces = Some(assistant_workspaces::Config::for_test(
+        c.state.guild.as_ref().unwrap().url.as_str(),
+    ));
+    c.state.shutdown = Default::default();
+    let db = &c.state.db;
+    security_readiness_service::ready_test_replica(db).await;
+    setup::ensure_indexes(db).await.unwrap();
+    let owner = &c.chat.user_id;
+    for key in [flags::WORKSPACES_FLAG_KEY, flags::WORKSPACE_SETUP_FLAG_KEY] {
+        flags::set_platform_override(
+            db,
+            key,
+            &flags::FlagTarget::User(owner.clone()),
+            true,
+            owner,
+        )
+        .await
+        .unwrap();
+    }
+    let mut auth = test_auth_user(owner);
+    let session = token_service::create_session(db, owner, None, None)
+        .await
+        .unwrap();
+    auth.session_id = Some(session.session_id.parse().unwrap());
+    auth
+}
+
+async fn sync(c: &Case) {
+    c.share(doc! {"$currentDate":{"due_at":true}}).await;
+    assert!(guild::publish_one(&c.state).await.unwrap());
+}
+
+async fn share(c: &Case) -> Share {
+    registration::current(&c.state.db, &c.chat.user_id, &c.chat.agent_id, &id("wsp"))
+        .await
+        .unwrap()
+        .unwrap()
+}
+
+fn draft(c: &Case) -> Value {
+    json!({"agent_id":c.chat.agent_id,"workspace_id":id("wsp"),"reconnect":true})
+}
+
+async fn problem(c: &Case, reason: &str) {
+    let reply = c.ok(LIST, &json!({})).await;
+    let issue = &reply["sharing_issues"][0];
+    assert_eq!(issue["reason"], reason, "{reply}");
+    assert_eq!(issue["reconnect"], reason == "reconnect");
+    assert!(issue["message"].as_str().unwrap().len() > 24);
+    assert!(reply["workspaces"].as_array().unwrap().is_empty());
+}
+
+#[derive(Default)]
+struct Chat(Mutex<Option<AssistantConversation>>);
+#[async_trait::async_trait]
+impl reconnect::Driver for Chat {
+    async fn resume(&self, state: &AppState, ticket: reconnect::Resume) -> AppResult<()> {
+        let owner = ticket.owner().to_owned();
+        let start = ticket.clone().start();
+        let thread = Box::pin(chat::begin_turn(
+            &state.db,
+            &owner,
+            &start,
+            &state.encryption_keys,
+        ))
+        .await?;
+        assert_eq!(chat::turn_input(&thread, &start), REQUEST);
+        assert!(start.note.as_ref().unwrap().contains("unfinished"));
+        assert!(self.0.lock().unwrap().replace(thread).is_none());
+        assert!(
+            Box::pin(chat::begin_turn(
+                &state.db,
+                &owner,
+                ticket.start(),
+                &state.encryption_keys
+            ))
+            .await
+            .is_err()
+        );
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn leave_rejoin_review_and_continue_the_original_goal_once() {
+    scenario_with(REQUEST, async |c| {
+        let auth = enable(c).await;
+        let person = Person::authenticated(&auth).unwrap();
+        c.remote.departed.store(true, SeqCst);
+        sync(c).await;
+        assert!(share(c).await.status == guild_share::Status::Blocked);
+        problem(c, "membership").await;
+        c.remote.new_member.store(true, SeqCst);
+        c.remote.departed.store(false, SeqCst);
+        sync(c).await;
+        let before = share(c).await;
+        assert!(before.status == guild_share::Status::Retrying);
+        problem(c, "reconnect").await;
+        let board = guild::sharing::board(&c.state, &c.chat.user_id, &id("wsp"))
+            .await
+            .unwrap();
+        assert_eq!(board[0]["reason"], "reconnect");
+        let mut widened = draft(c);
+        widened["access"] = json!("workspace");
+        assert!(c.call(DRAFT, &widened).await.1);
+        let proposal = c.ok(DRAFT, &draft(c)).await;
+        assert_eq!(proposal["owner_review_required"], true);
+        c.settle().await;
+        let card = setup::human(
+            &c.state,
+            person,
+            "",
+            setup::Request::List(c.chat.conversation_id.clone()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(card["sharing"]["workspace_id"], id("wsp"));
+        assert_eq!(card["sharing"]["id"], proposal["draft_id"]);
+        assert_eq!(card["sharing"]["reconnect"], true);
+        assert!(!card.to_string().contains("compare the two drafts"));
+        assert_eq!(share(c).await.member_id, before.member_id);
+        let save = || {
+            serde_json::from_value(
+                json!({"workspace_id":id("wsp"),"generation":before.generation,
+            "reconnect_draft":proposal["draft_id"]}),
+            )
+            .unwrap()
+        };
+        registration::update(&c.state, &auth, &c.chat.agent_id, Some(save()))
+            .await
+            .unwrap();
+        assert!(
+            registration::update(&c.state, &auth, &c.chat.agent_id, Some(save()))
+                .await
+                .is_err()
+        );
+        assert!(guild::publish_one(&c.state).await.unwrap());
+        let after = share(c).await;
+        assert_ne!(before.member_id, after.member_id);
+        assert_eq!(after.generation, before.generation + 1);
+        assert!(after.status == guild_share::Status::Active);
+        let model = Chat::default();
+        // A temporary stop after publication must preserve the request.
+        c.remote.stopped.store(true, SeqCst);
+        Box::pin(reconnect::sweep(&c.state, &model)).await.unwrap();
+        assert!(model.0.lock().unwrap().is_none());
+        c.remote.stopped.store(false, SeqCst);
+        let drafts = c.state.db.collection::<Document>(crate::models::workspace_proposal::COLLECTION_NAME);
+        let saved = doc! {"_id":proposal["draft_id"].as_str().unwrap(),"reconnect.generation":after.generation};
+        assert_eq!(drafts.update_one(saved.clone(), doc!{"$currentDate":{"reconnect.due_at":true}})
+            .await.unwrap().matched_count, 1);
+        Box::pin(reconnect::sweep(&c.state, &model)).await.unwrap();
+        assert!(drafts.find_one(saved).await.unwrap().is_none());
+        c.thread = model.0.lock().unwrap().take().expect("continued");
+        c.chat = Box::pin(acks::chat_for_conversation(&c.state.db, &c.thread))
+            .await
+            .unwrap()
+            .unwrap();
+        let mut args = c.goal().await;
+        args["goal"] = json!("Compare the two drafts");
+        let result = c.ok(CREATE, &args).await;
+        assert_eq!(result["created"], true);
+        let link = links(&c.state.db)
+            .find_one(doc! {"user_id":&c.chat.user_id,"phase":"linked","item":id("wrk")})
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(link.member_id, after.member_id);
+        assert_eq!(link.generation, after.generation);
+        c.settle().await;
+        Box::pin(reconnect::sweep(&c.state, &model)).await.unwrap();
+        assert!(model.0.lock().unwrap().is_none());
+        assert_eq!(c.remote.created.lock().unwrap().len(), 1);
+    })
+    .await
+}
+
+#[tokio::test]
+async fn sharing_reasons_follow_reinvite_role_organization_archive_and_stop() {
+    scenario_with(REQUEST, async |c| {
+        let auth = enable(c).await;
+        c.remote.departed.store(true, SeqCst);
+        sync(c).await;
+        c.remote.departed.store(false, SeqCst);
+        // No delivery after a re-invitation. A retained membership can be used again.
+        problem(c, "reconnect").await;
+        c.remote.organization_lost.store(true, SeqCst);
+        problem(c, "membership").await;
+        assert_ne!(c.ok(DRAFT, &draft(c)).await["owner_review_required"], true);
+        c.remote.organization_lost.store(false, SeqCst);
+        problem(c, "reconnect").await;
+        c.remote.viewer.store(true, SeqCst);
+        problem(c, "permission").await;
+        assert_eq!(c.ok(DRAFT, &draft(c)).await["reason"], "permission");
+        let save =
+            || serde_json::from_value(json!({"workspace_id":id("wsp"),"generation":1})).unwrap();
+        assert!(
+            registration::update(&c.state, &auth, &c.chat.agent_id, Some(save()))
+                .await
+                .is_err()
+        );
+        c.remote.viewer.store(false, SeqCst);
+        c.remote.archived_workspace.store(true, SeqCst);
+        problem(c, "archived").await;
+        assert_eq!(c.ok(DRAFT, &draft(c)).await["reason"], "archived");
+        c.remote.archived_workspace.store(false, SeqCst);
+        c.remote.stopped.store(true, SeqCst);
+        problem(c, "stopped").await;
+        assert_eq!(c.ok(DRAFT, &draft(c)).await["reason"], "stopped");
+        c.remote.stopped.store(false, SeqCst);
+        sync(c).await;
+        assert!(share(c).await.status == guild_share::Status::Active);
+        c.goal().await;
+        c.remote.stopped.store(true, SeqCst);
+        let list = c.ok(LIST, &json!({})).await;
+        let place = &list["workspaces"][0];
+        assert_eq!(place["stopped"], true);
+        assert_eq!(place["can_start_goal"], false);
+        assert!(place["workspace"].is_string());
+        assert!(list.get("sharing_issues").is_none());
+        c.remote.stopped.store(false, SeqCst);
+        *c.remote.workspace_org.lock().unwrap() = Some("organization".into());
+        c.remote.organization_lost.store(true, SeqCst);
+        problem(c, "membership").await;
+        c.remote.organization_lost.store(false, SeqCst);
+        c.goal().await;
+    })
+    .await
+}
+
+#[tokio::test]
+async fn withdrawn_share_invalidates_a_reconnect_card_and_never_returns() {
+    scenario_with(REQUEST, async |c| {
+        let auth = enable(c).await;
+        c.remote.departed.store(true, SeqCst);
+        sync(c).await;
+        c.remote.departed.store(false, SeqCst);
+        let draft_id = c.ok(DRAFT, &draft(c)).await["draft_id"].clone();
+        let old = share(c).await;
+        registration::withdraw(
+            &c.state,
+            &auth,
+            &c.chat.agent_id,
+            id("wsp").try_into().unwrap(),
+            old.generation,
+        )
+        .await
+        .unwrap();
+        sync(c).await;
+        sync(c).await;
+        assert!(!share(c).await.desired);
+        assert!(share(c).await.status == guild_share::Status::Archived);
+        let save = serde_json::from_value(json!({"workspace_id":id("wsp"),
+            "generation":old.generation,"reconnect_draft":draft_id}))
+        .unwrap();
+        assert!(
+            registration::update(&c.state, &auth, &c.chat.agent_id, Some(save))
+                .await
+                .is_err()
+        );
+        assert!(c.call(DRAFT, &draft(c)).await.1);
+        let found = c.ok(LIST, &json!({})).await;
+        assert!(found.get("sharing_issues").is_none());
+        assert_eq!(found["workspaces"], json!([]));
+    })
+    .await
+}
+
+#[tokio::test]
+async fn withdrawing_after_save_cancels_the_unfinished_goal() {
+    scenario_with(REQUEST, async |c| {
+        let auth = enable(c).await;
+        c.remote.new_member.store(true, SeqCst);
+        // The local row still says active because the leave delivery was lost.
+        problem(c, "reconnect").await;
+        let old = share(c).await;
+        let draft_id = c.ok(DRAFT, &draft(c)).await["draft_id"].clone();
+        c.settle().await;
+        let save = serde_json::from_value(json!({"workspace_id":id("wsp"),
+            "generation":old.generation,"reconnect_draft":draft_id}))
+        .unwrap();
+        registration::update(&c.state, &auth, &c.chat.agent_id, Some(save))
+            .await
+            .unwrap();
+        sync(c).await;
+        let next = share(c).await;
+        assert!(next.status == guild_share::Status::Active);
+        registration::withdraw(
+            &c.state,
+            &auth,
+            &c.chat.agent_id,
+            id("wsp").try_into().unwrap(),
+            next.generation,
+        )
+        .await
+        .unwrap();
+        let model = Chat::default();
+        Box::pin(reconnect::sweep(&c.state, &model)).await.unwrap();
+        assert!(model.0.lock().unwrap().is_none());
+        assert!(c.remote.created.lock().unwrap().is_empty());
+        assert!(!share(c).await.desired);
+    })
+    .await
+}
+
+#[tokio::test]
+async fn withdrawal_after_a_missed_leave_clears_the_old_publication() {
+    scenario_with(REQUEST, async |c| {
+        let auth = enable(c).await;
+        c.remote.new_member.store(true, SeqCst);
+        let old = share(c).await;
+        assert!(old.may_be_live);
+        registration::withdraw(
+            &c.state,
+            &auth,
+            &c.chat.agent_id,
+            id("wsp").try_into().unwrap(),
+            old.generation,
+        )
+        .await
+        .unwrap();
+        sync(c).await;
+        let gone = share(c).await;
+        assert!(!gone.desired && !gone.may_be_live);
+        assert!(gone.status == guild_share::Status::Archived);
+        assert_eq!(gone.member_id, old.member_id);
+    })
+    .await
+}

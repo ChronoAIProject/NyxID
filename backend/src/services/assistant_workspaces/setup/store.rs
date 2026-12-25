@@ -23,6 +23,10 @@ pub(crate) async fn ensure_indexes(db: &Database) -> mongodb::error::Result<()> 
     db.collection::<Proposal>(COLLECTION_NAME)
         .create_indexes([
             index(doc! {"user_id":1,"_id":1}),
+            IndexModel::builder()
+                .keys(doc! {"reconnect.due_at":1})
+                .options(IndexOptions::builder().sparse(true).build())
+                .build(),
             index(doc! {"creation.paused":1,"creation.complete":1,"creation.due_at":1}),
             index(doc! {"user_id":1,"conversation_id":1,"phase":1,"created_at":-1}),
             IndexModel::builder()
@@ -74,7 +78,7 @@ pub(super) async fn current(db: &Database, owner: &str, id: &str) -> Result<Prop
     Ok(head)
 }
 
-fn digest(row: &Proposal, payload: &Value) -> String {
+pub(super) fn digest(row: &Proposal, payload: &Value) -> String {
     canonical_digest(&json!([
         row.user_id,
         row.proposal_id,
@@ -135,7 +139,7 @@ async fn seal(state: &AppState, row: &mut Proposal, payload: &Value) -> Result<(
     Ok(())
 }
 
-async fn unseal(state: &AppState, row: &Proposal) -> Result<Value> {
+pub(super) async fn unseal(state: &AppState, row: &Proposal) -> Result<Value> {
     let sealed = row.sealed.as_ref().ok_or(Error::Unavailable)?;
     let plain = state
         .encryption_keys
@@ -169,6 +173,7 @@ pub(super) fn initial(chat: &ChatAuthority) -> Result<Proposal> {
         confirmed: vec![],
         draft_expires_at: None,
         creation: None,
+        reconnect: None,
         approved_at: None,
         created_at: now,
         expires_at: now + chrono::Duration::days(7),
@@ -419,7 +424,15 @@ pub(super) async fn draft_share(
     {
         return Err(schema::issue("access", "invalid_value"));
     }
-    if description.is_none()
+    let reconnect = args["reconnect"] == true;
+    if reconnect
+        && (args["workspace_id"].as_str().is_none()
+            || args.as_object().is_none_or(|v| v.len() != 3))
+    {
+        return Err(Error::Invalid);
+    }
+    if !reconnect
+        && description.is_none()
         && args.get("access").is_none()
         && args.get("show_model").is_none()
         && args.get("show_skills").is_none()
@@ -470,7 +483,8 @@ pub(super) async fn draft_share(
     };
     // A disconnected destination can still have a private draft. No draft
     // grants access, and saving always requires fresh runtime verification.
-    if let Some(id) = workspace
+    if !reconnect
+        && let Some(id) = workspace
         && let Ok(status) = super::super::operations::setup_status(
             state,
             Actor::Chat(chat),
@@ -484,12 +498,26 @@ pub(super) async fn draft_share(
     let existing = shares
         .iter()
         .find(|s| Some(s.workspace_id.as_str()) == workspace);
+    if reconnect {
+        let share = existing.filter(|s| s.desired).ok_or(Error::Changed)?;
+        let issue = reconnect::issues(state, chat, vec![share], vec![])
+            .await?
+            .pop()
+            .ok_or(Error::Changed)?;
+        if issue["reconnect"] != true {
+            return Ok(issue);
+        }
+    }
     let mut row = initial(chat)?;
     row.phase = "proposal".into();
     let mut payload = json!({"id":row.id,"agent_id":id,"agent_name":agent.name,
         "workspace_id":workspace,
         "description":description.map(str::trim),
         "generation":existing.map_or(0,|s|s.generation),"expires_at":row.expires_at});
+    if reconnect {
+        payload["reconnect"] = json!(true);
+        payload["source_agent"] = json!(chat.agent_id);
+    }
     if let Some(choice) = args.get("access") {
         payload["access"] = choice.clone();
     }
@@ -515,7 +543,7 @@ pub(super) async fn draft_share(
         ))
     })
     .await?;
-    Ok(json!({"draft_id":row.id,"owner_review_required":true}))
+    Ok(json!({"draft_id":row.id,"owner_review_required":true,"continue_after_save":reconnect}))
 }
 
 pub(super) async fn sharing(
@@ -537,7 +565,7 @@ pub(super) async fn sharing(
     if state.guild.is_none() || !registration::can_draft(&state.db, owner).await? {
         return Ok(None);
     }
-    let draft = unseal(state, &row).await?;
+    let mut draft = unseal(state, &row).await?;
     if digest(&row, &draft) != row.digest {
         return Err(Error::Unavailable);
     }
@@ -550,6 +578,14 @@ pub(super) async fn sharing(
         || registration::agent(&state.db, owner, id).await?.is_none()
     {
         return Ok(None);
+    }
+    if draft["reconnect"] == true
+        && (row.reconnect.is_some() || !reconnect::latest(&state.db, &row).await?)
+    {
+        return Ok(None);
+    }
+    if let Some(object) = draft.as_object_mut() {
+        object.remove("source_agent");
     }
     Ok(Some(draft))
 }

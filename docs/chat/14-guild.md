@@ -629,6 +629,36 @@ seven days and never appears in proposal version history. The tool returns
 only a reference. Only a first-party owner may open the draft, select a
 destination and save using the ordinary sharing API. Reject stale generations.
 
+A missing or changed membership is not permission to move a share. A
+returning owner can reconnect through the same sharing review, in every
+permission mode. Check the exact active member, the right to publish,
+the connection, stop and the current consent generation again on Save.
+A new member ID requires a fresh, versioned decision for the same person,
+agent, runtime and workspace, with no publication in flight. Never rebind
+a withdrawn choice. The normal worker can still reconcile an unchanged
+binding. Viewers cannot publish. A disabled agent stays disabled until
+the workspace enables it. After a missed departure, withdrawal can still
+archive the exact runtime and external agent without publishing under
+the replacement membership.
+
+In a private owner chat, list sharing problems separately from usable
+workspace selections. Explain missing membership, insufficient rights,
+disconnection, archive and stop. Offer reconnect only for an existing
+desired share that can publish again. A reconnect draft names one agent
+and destination, proposes no edits and refers to the original owner turn.
+The owner can review the same choices on the Workspaces page. Only saving
+the chat card asks NyxBot to continue. Bind that request to the owner's
+session and new generation in the consent transaction. Once publication
+is confirmed, resume only the unfinished workspace request in that private
+chat. Consume the request in the turn transaction. A new owner request,
+a withdrawn or changed choice, expired draft or lost session invalidates
+the continuation. Normal goal selection, tool checks and approvals apply.
+Require fleet capability `assistant:workspace-reconnect-v1` for the chat
+card and continuation. The setup sweep checks up to eight due drafts every
+15 seconds. A busy chat, full pool or temporary stop keeps the draft for another attempt
+after 30 seconds, within the original seven-day lifetime. The draft stores
+references. Read the request text from the original owner message.
+
 Both sharing dialogs name the agent’s effective permission mode and explain
 what it asks before doing. The agent’s choice overrides the account setting. Sharing gives no new services or
 permissions. Record the policy version, owner, agent, workspace, grant,
@@ -963,7 +993,7 @@ overrides. Do not publish different agent names to the workspace.
 
 | Tool | Contract |
 | --- | --- |
-| `nyxid__guild_list_workspaces` | Read up to 25 desired shares. Return available names, audience, coordinator and a selection tied to the chat, agent, generation and destination. Mark unresolved or omitted choices incomplete. |
+| `nyxid__guild_list_workspaces` | Read up to 25 desired shares. Return available names, audience, coordinator and a selection tied to the chat, agent, generation and destination. Mark unresolved or omitted choices incomplete. A stopped workspace stays readable and cannot start goals. List recoverable sharing issues separately in private owner chat. |
 | `nyxid__guild_list_agents` | Read eligible public agent labels, capabilities and availability. Set `include_unavailable` to explain exclusions. Never return private resources or key references. |
 | `nyxid__guild_list_open_work` | Read waiting, queued, in-review, working and backlog items with assignments, holds, dependencies and visible open decisions. Show who must act when known. |
 | `nyxid__guild_get_work` | Read one authorized ID or key, including the goal, result or failure. Missing and inaccessible work look alike. |

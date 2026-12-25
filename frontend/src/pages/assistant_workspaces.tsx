@@ -6,7 +6,7 @@ import { PendingSetups } from "@/components/assistant/workspace-setup/progress";
 import { lazy, Suspense, useState, type ReactNode } from "react";
 import { InvitationLanding, InvitationManager } from "@/components/assistant/workspace-invitations";
 import { DepartmentRouting, Departments, DirectoryStatus } from "@/components/assistant/workspace-departments";
-import { PersonalWorkspaceAgents, WorkspaceShareActions, WorkspaceAgentPicker } from "@/components/assistant/workspace-agents";
+import { PersonalWorkspaceAgents, WorkspaceShareActions, WorkspaceAgentPicker, WorkspaceSharingIssues } from "@/components/assistant/workspace-agents";
 import { toast } from "sonner";
 import { Link, useNavigate, useSearch } from "@tanstack/react-router";
 import { History, List, Network, ArrowLeft, Bot, Building2, CheckCircle2, ChevronRight, Circle, CircleDashed, CircleDot, Clock3, Layers3, Plus, UserRound } from "lucide-react";
@@ -389,6 +389,7 @@ function BoardView({ board, work, item, initial, workspace, role, places, activi
       </span>
     </div>
     <WorkspaceStop stopped={workspace.stopped} />
+    <WorkspaceSharingIssues board={board} workspace={workspace} role={role} places={places} />
     {identity.isError && <Feedback query={identity} />}
     {participant && shareFrom && <WorkspaceAgentPicker board={board} workspace={workspace} places={places}
       opener={shareFrom} refresh={agents.refetch} close={() => setShareFrom(null)} />}
@@ -423,7 +424,7 @@ function BoardView({ board, work, item, initial, workspace, role, places, activi
         <div className="min-w-0 space-y-6">
           {work.rows.length === 0 && <p className={secondary}>{translateUi("No work items yet.")}</p>}
           {empty && setup(false)}
-          {noAgents && !workspace.stopped && role === "viewer" && workspace.state === "active" && <p className={secondary}>
+          {noAgents && !workspace.sharing_issues?.length && !workspace.stopped && role === "viewer" && workspace.state === "active" && <p className={secondary}>
             {translateUi("Ask a workspace administrator about adding agents.")}
           </p>}
           {Array.from(new Set(work.rows.map((w) => w.status))).map((status) => {

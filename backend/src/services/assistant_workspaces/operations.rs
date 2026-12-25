@@ -1025,7 +1025,23 @@ pub(crate) async fn read(state: &AppState, person: Person, query: Read) -> Resul
         View::Workspace => {
             let mut place: Workspace = parse(&bytes)?;
             place.nyxid_runtime = state.guild.as_ref().map(|config| config.runtime_id.clone());
-            value(place)
+            if Some(&place.id) != workspace.as_ref() {
+                return Err(Error::Unavailable);
+            }
+            let mut result = value(&place)?;
+            if place.stopped.is_none()
+                && place.state == Lifecycle::Active
+                && let Ok(issues) = Box::pin(crate::services::guild::sharing::board(
+                    state,
+                    &person.user.to_string(),
+                    place.id.as_str(),
+                ))
+                .await
+                && !issues.is_empty()
+            {
+                result["sharing_issues"] = json!(issues);
+            }
+            Ok(result)
         }
         View::Agents => page::<Agent>(&bytes),
         View::Departments => page::<Department>(&bytes),

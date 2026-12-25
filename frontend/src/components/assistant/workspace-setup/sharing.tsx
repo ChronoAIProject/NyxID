@@ -35,6 +35,7 @@ export function SharingDraft({ draft, scope }: { draft: Sharing; scope: Scope })
   const stopped = info.data?.stopped;
   return <section className="space-y-3 rounded-2xl border border-line bg-panel p-4 [overflow-wrap:anywhere]">
     <h3 className="type-section-heading">{t("Workspace sharing")} · {draft.agent_name}</h3>
+    {draft.reconnect && <p className="type-body">{t("This agent is no longer connected to this workspace. Review sharing to reconnect it. NyxBot will then continue your request here.")}</p>}
     {draft.description !== null && <p className="whitespace-pre-wrap type-body">{draft.description || t("The default description is “Personal NyxID agent”.")}</p>}
     {list.isError ? <Button onClick={() => void list.refetch()}>{t("Retry")}</Button>
       : list.isPending ? <p role="status">{t("Loading…")}</p>
@@ -50,7 +51,7 @@ export function SharingDraft({ draft, scope }: { draft: Sharing; scope: Scope })
           </NativeSelect>
         </Label>}
     <WorkspaceStop stopped={stopped} />
-    <Button disabled={!!stopped || !workspace || !list.isSuccess} aria-haspopup="dialog" onClick={event => open(event.currentTarget)}>{t("Review sharing")}</Button>
+    <Button disabled={!!stopped || !workspace || !list.isSuccess} aria-haspopup="dialog" onClick={event => open(event.currentTarget)}>{draft.reconnect ? t("Review reconnection") : t("Review sharing")}</Button>
     {!stopped && opener && workspace && <WorkspaceAgentPicker board={{ ...session, workspace: workspace.id }}
       workspace={workspace} places={places} opener={opener} suggestion={draft}
       close={done => { open(undefined); setSaved(!!done); }} />}

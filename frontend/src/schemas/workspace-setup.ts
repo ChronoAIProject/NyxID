@@ -66,6 +66,7 @@ const reference = z.object({
   status: z.enum(["draft", "approved"]), expires_at: z.iso.datetime({ offset: true }),
 });
 const sharing = z.object({
+  reconnect: z.boolean().optional(),
   id: z.uuid(), agent_id: z.uuid(), agent_name: id, workspace_id: id.nullable(), description: z.string().nullable(),
   show_skills: z.boolean().optional(), show_model: z.boolean().optional(), access: assignment.optional(),
   generation: z.number().int().nonnegative(), expires_at: z.iso.datetime({ offset: true }),

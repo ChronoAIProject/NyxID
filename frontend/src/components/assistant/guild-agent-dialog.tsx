@@ -28,7 +28,7 @@ import { describeChanges, labelValue } from "@/lib/grouped-form-changes";
 import type { AssistantAgent } from "@/schemas/assistant-nyxagent";
 import { useAuthStore } from "@/stores/auth-store";
 
-import { assignment, type Assignment } from "@/schemas/workspace-setup";
+import { assignment, type Sharing } from "@/schemas/workspace-setup";
 import { useNyxBotSettings } from "@/hooks/use-nyxbot-agents";
 import { ACCESS_MODE_LABEL, assignmentLabels } from "@/lib/assistant/nyxbot-labels";
 import { WorkspaceAssignment } from "./workspace-assignment";
@@ -84,7 +84,8 @@ type Target = {
   id: string;
   name: string;
   places: Membership[];
-  suggestion?: { access?: Assignment; description: string | null; generation: number; expires_at: string; show_model?: boolean; show_skills?: boolean };
+  suggestion?: Sharing;
+  reconnectGeneration?: number;
   refresh?: () => Promise<{ isError: boolean }>;
   close: (saved?: boolean) => void;
 };
@@ -138,6 +139,8 @@ export function GuildAgentDialog({ agent, target }: { readonly agent: AssistantA
       }
       if (target?.suggestion && (Date.parse(target.suggestion.expires_at) <= Date.now()
           || current.generation !== target.suggestion.generation)) throw new Error("Expired");
+      if (target?.reconnectGeneration !== undefined &&
+          (!current.enabled || current.generation !== target.reconnectGeneration)) throw new Error("Sharing changed");
       if (picker && values.enabled && !current.enabled && (!target || target.suggestion)) {
         // Enter an open organization workspace as this person before the
         // registration worker verifies their membership independently.
@@ -152,9 +155,10 @@ export function GuildAgentDialog({ agent, target }: { readonly agent: AssistantA
         authorityGuard,
         method: "PUT",
         body: {
+          ...(target?.suggestion?.reconnect && { reconnect_draft: target.suggestion.id }),
           workspace_id: values.workspace_id, ...(agent.kind === "specialist" ? { tools: values.tools } : {}),
           ...(current.can_choose_access && { access: values.access }),
-          ...((query.data.shares || current.can_describe || current.can_choose_access) && { generation: current.generation }),
+          ...((query.data.shares || current.can_describe || current.can_choose_access || target?.reconnectGeneration !== undefined) && { generation: current.generation }),
           ...(current.can_describe && { description: values.description }),
           ...(query.data?.can_show_details && { show_skills: values.show_skills, show_model: values.show_model }),
         },
@@ -180,6 +184,7 @@ export function GuildAgentDialog({ agent, target }: { readonly agent: AssistantA
       const saved = save.variables;
       const confirmed = saved.enabled
         ? current.enabled && current.workspace_id === target.id && current.status === "active"
+          && (target.reconnectGeneration === undefined || current.generation === target.reconnectGeneration + 1)
           && (agent.kind === "nyxbot" || current.tools === saved.tools)
           && current.access === saved.access
           && (!current.can_describe || (current.description ?? "") === saved.description)
@@ -187,17 +192,21 @@ export function GuildAgentDialog({ agent, target }: { readonly agent: AssistantA
         : !current.enabled && !current.workspace_id && current.status === "archived" && saved.workspace_id === target.id;
       if (confirmed) return <RefreshAgents refresh={target.refresh} close={target.close} />;
     }
-    if (target.suggestion && !save.isSuccess && (!current.can_describe || (target.suggestion.access && !current.can_choose_access) ||
+    const expiredReconnect = target.reconnectGeneration !== undefined &&
+      (!current.enabled || target.reconnectGeneration !== current.generation);
+    if (!save.isSuccess && (expiredReconnect || (target.suggestion && (!current.can_describe || (target.suggestion.access && !current.can_choose_access) ||
       (target.suggestion.access === "department" && !current.can_choose_department) ||
-        current.generation !== target.suggestion.generation)) {
+        current.generation !== target.suggestion.generation)))) {
       return <DialogHeader>
         <DialogTitle>{translateUi("Workspace sharing")}</DialogTitle>
-        <DialogDescription role="alert">{translateUi("This draft is out of date. Ask NyxBot for a new one.")}</DialogDescription>
+        <DialogDescription role="alert">{target.suggestion
+          ? translateUi("This draft is out of date. Ask NyxBot for a new one.")
+          : translateUi("Could not confirm workspace sharing. Check the current status and try again.")}</DialogDescription>
       </DialogHeader>;
     }
     return <WorkspaceConsent key={JSON.stringify([current.enabled, current.workspace_id, current.tools, current.generation, current.can_describe, current.can_show_details])}
       target={target} agent={agent} choice={current} pending={save.isPending}
-      blocked={!!query.data?.shares?.length && current.generation === 0 && !query.data.can_share_multiple}
+      saved={save.isSuccess} blocked={!!query.data?.shares?.length && current.generation === 0 && !query.data.can_share_multiple}
       others={others.map((s) => target.places.find((p) => p.id === s.workspace_id)?.name ?? s.workspace_id)}
       submit={save.mutate} error={save.error} resetError={save.reset} />;
   }
@@ -490,9 +499,10 @@ function RefreshAgents({ refresh, close }: Pick<Target, "refresh" | "close">) {
   </DialogHeader>;
 }
 
-function WorkspaceConsent({ target, agent, choice, pending, submit, error, resetError, others, blocked }: Omit<ChoiceProps, "submit"> & {
+function WorkspaceConsent({ target, agent, choice, pending, submit, error, resetError, others, blocked, saved }: Omit<ChoiceProps, "submit"> & {
   others: string[];
   blocked: boolean;
+  saved: boolean;
   submit: (values: Draft) => void;
   target: Target;
   error: Error | null;
@@ -518,7 +528,8 @@ function WorkspaceConsent({ target, agent, choice, pending, submit, error, reset
     : creating ? t("Share {{agent}} with {{workspace}}", { agent: name, workspace })
     : t("{{agent}} in {{workspace}}", { agent: name, workspace });
   const editable = !target.stopped && !blocked && !stopping && !other && !confirming;
-  const canSave = editable && !pending && (creating || form.watch("access") !== choice.access || form.watch("tools") !== choice.tools ||
+  const reconnect = target.reconnectGeneration !== undefined;
+  const canSave = editable && !pending && ((reconnect && !saved) || creating || form.watch("access") !== choice.access || form.watch("tools") !== choice.tools ||
     form.watch("description").trim() !== (choice.description ?? "") ||
     form.watch("show_model") !== choice.show_model || form.watch("show_skills") !== choice.show_skills);
   const save = form.handleSubmit((values) => {
@@ -552,7 +563,11 @@ function WorkspaceConsent({ target, agent, choice, pending, submit, error, reset
       {!!others.length && !confirming && <p className="type-secondary break-words text-text-secondary">
         {t("Also shared with {{workspaces}}.", { workspaces: others.join(", ") })}
       </p>}
-      {!confirming && !creating && !pending && !stopping && <p role="status" className="type-body">{sharingStatus(choice.status)}</p>}
+      {!confirming && !creating && !pending && !stopping && <p role="status" className="type-body">
+        {reconnect && !saved ? target.suggestion?.reconnect
+          ? t("After you reconnect, NyxBot will continue your request in this chat.")
+          : t("This agent is no longer connected to this workspace.") : sharingStatus(choice.status)}
+      </p>}
       {editable && <>
         {specialist && <Label className="block space-y-2">
           <span>{t("Workspace tools")}</span>
@@ -573,9 +588,9 @@ function WorkspaceConsent({ target, agent, choice, pending, submit, error, reset
           : creating && <Button type="button" variant="ghost" disabled={pending} onClick={() => target.close()}>{t("Cancel")}</Button>}
         {choice.enabled && !target.suggestion && <Button type="button" variant={confirming ? "destructive" : "outline"}
           disabled={pending} isLoading={confirming && pending} onClick={stop}>{t("Stop sharing")}</Button>}
-        {editable && (creating || specialist || choice.can_choose_access || choice.can_describe) &&
+        {editable && (creating || reconnect || specialist || choice.can_choose_access || choice.can_describe) &&
           <Button type="submit" variant="primary" isLoading={pending} disabled={!canSave}>
-            {creating ? t("Share") : t("Save")}
+            {target.suggestion?.reconnect ? t("Reconnect and continue") : reconnect ? t("Reconnect") : creating ? t("Share") : t("Save")}
           </Button>}
         {stopping && <Button type="button" variant="ghost" onClick={() => target.close()}>{t("Close")}</Button>}
       </DialogFooter>

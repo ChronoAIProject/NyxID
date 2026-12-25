@@ -1,5 +1,5 @@
 import { useRef, useState, type ReactNode } from "react";
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { OverlayLayer } from "@/components/ui/overlay-layer";
@@ -83,12 +83,54 @@ export function WorkspaceShareActions({ board, places, returnLink, more, ...prop
   </>;
 }
 
+function sharingReason(reason: string) {
+  switch (reason) {
+    case "reconnect": return t("This agent is no longer connected to this workspace.");
+    case "membership": return t("You don’t have an active membership here. Ask a workspace administrator to restore access.");
+    case "permission": return t("You can’t share agents here. Ask a workspace administrator to allow it.");
+    case "disabled": return t("This agent is disabled here. Ask a workspace administrator to enable it.");
+    case "pending": return t("The workspace hasn’t confirmed the change. NyxID will retry.");
+    default: return t("Could not load workspace sharing settings. Try again.");
+  }
+}
+
+export function WorkspaceSharingIssues({ board, workspace, role, places }: {
+  board: Board; workspace: Props["workspace"]; role?: string; places: schema.Membership[];
+}) {
+  const enabled = useFeature(FEATURE_FLAG.ASSISTANT_GUILD);
+  const engine = useFeature(FEATURE_FLAG.NYXAGENT_ENGINE);
+  const client = useQueryClient();
+  const [review, setReview] = useState<{ issue: schema.SharingIssue; opener: HTMLButtonElement }>();
+  if (!enabled || !engine || workspace.stopped || !role) return null;
+  if (workspace.state === "archived") return <p className="type-secondary text-text-secondary">
+    {t("This workspace is archived. No changes are possible.")}
+  </p>;
+  if (workspace.state !== "active") return null;
+  return <>
+    {workspace.sharing_issues?.map(issue => {
+      const reason = role === "viewer" ? "permission" : issue.reason;
+      return <div key={issue.agent_id} className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-line p-3">
+        <p className="type-body"><bdi className="type-secondary-emphasis">{issue.name}</bdi> · {sharingReason(reason)}</p>
+        {reason === "reconnect" && <Button size="sm" aria-haspopup="dialog" onClick={e => setReview({ issue, opener: e.currentTarget })}>
+          {t("Reconnect {{agent}}", { agent: issue.name })}
+        </Button>}
+      </div>;
+    })}
+    {review && role !== "viewer" && <WorkspaceAgentPicker board={board} workspace={workspace} places={places}
+      reconnect={review.issue} opener={review.opener} close={saved => {
+        setReview(undefined);
+        if (saved) void client.invalidateQueries({ queryKey: [...accountKey(board), board.workspace] });
+      }} />}
+  </>;
+}
+
 // A live update can replace the empty board or the assignment picker while
 // registration is pending. Keep the dialog mounted independently of either trigger.
-export function WorkspaceAgentPicker({ board, workspace, places, refresh, opener, close, returnLink, suggestion }: {
+export function WorkspaceAgentPicker({ board, workspace, places, refresh, opener, close, returnLink, suggestion, reconnect }: {
   board: Board;
   workspace: Pick<Props["workspace"], "id" | "name" | "stopped">;
   suggestion?: Sharing;
+  reconnect?: schema.SharingIssue;
   places: schema.Membership[];
   refresh?: () => Promise<{ isError: boolean }>;
   opener?: HTMLButtonElement;
@@ -109,8 +151,9 @@ export function WorkspaceAgentPicker({ board, workspace, places, refresh, opener
   const candidates = own.data?.agents.filter((agent) =>
     agent.status !== "destroyed" && !agent.share_role && agent.owner_kind !== "org" &&
     (!agent.owner_id || agent.owner_id === board.user));
-  const chosen = suggestion ? own.isFetchedAfterMount && own.isSuccess &&
-    candidates?.find(a => a.id === suggestion.agent_id && a.owner_id === board.user) : selected;
+  const fixed = suggestion ?? reconnect;
+  const chosen = fixed ? own.isFetchedAfterMount && own.isSuccess &&
+    candidates?.find(a => a.id === fixed.agent_id && a.owner_id === board.user) : selected;
   return <OverlayLayer layer={layer}>
     <Dialog open={enabled && engine} onOpenChange={(next) => { if (!next) close(); }}>
       <DialogContent className="bg-popover [overflow-wrap:anywhere]" onOpenAutoFocus={(event) => {
@@ -126,7 +169,8 @@ export function WorkspaceAgentPicker({ board, workspace, places, refresh, opener
         restorePanelFocus(opener?.isConnected ? opener : fallback);
       }}>
         {chosen ? <GuildAgentDialog agent={chosen}
-          target={{ id: workspace.id, name: workspace.name, stopped: workspace.stopped, places, refresh, close, suggestion }} /> : suggestion ? <DialogHeader>
+          target={{ id: workspace.id, name: workspace.name, stopped: workspace.stopped, places, refresh, close, suggestion,
+            reconnectGeneration: suggestion?.reconnect ? suggestion.generation : reconnect?.generation }} /> : fixed ? <DialogHeader>
             <DialogTitle ref={title} tabIndex={-1}>{t("Workspace sharing")}</DialogTitle>
             <DialogDescription>{own.isPending ? t("Loading…") : t("This agent is not available to you.")}</DialogDescription>
           </DialogHeader> : <>

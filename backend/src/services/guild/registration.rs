@@ -69,6 +69,7 @@ pub(super) async fn ensure_indexes(db: &Database) -> mongodb::error::Result<()> 
 #[serde(deny_unknown_fields)]
 pub(crate) struct Choice {
     workspace_id: WorkspaceId,
+    reconnect_draft: Option<Uuid>,
     #[serde(default)]
     tools: Option<Tools>,
     access: Option<Assignment>,
@@ -227,7 +228,7 @@ pub(super) async fn ready(db: &Database) -> AppResult<bool> {
     capability_ready(db, READINESS).await
 }
 
-pub(super) async fn capability_ready(db: &Database, capability: &str) -> AppResult<bool> {
+pub(crate) async fn capability_ready(db: &Database, capability: &str) -> AppResult<bool> {
     #[cfg(test)]
     if TEST_READY.try_with(|_| ()).is_ok() {
         return Ok(true);
@@ -359,6 +360,7 @@ pub(crate) async fn get(db: &Database, auth: &AuthUser, id: &str) -> AppResult<S
 use crate::services::assistant_workspaces::setup::apply::Ticket;
 struct Change<'a> {
     setup: Option<&'a Ticket>,
+    reconnect: Option<crate::services::assistant_workspaces::setup::reconnect::Save>,
     db: &'a Database,
     actor: AuditActor,
     agent_id: &'a str,
@@ -371,6 +373,7 @@ struct Change<'a> {
 }
 
 struct Target {
+    versioned: bool,
     runtime_id: String,
     workspace_id: String,
     member_id: String,
@@ -404,6 +407,25 @@ pub(crate) async fn update(
     choice: Option<Choice>,
 ) -> AppResult<()> {
     require_first_party_human(auth)?;
+    let mut reconnect = None;
+    if let Some(choice) = &choice
+        && let Some(draft) = choice.reconnect_draft
+    {
+        use crate::services::assistant_workspaces::{Person, setup::reconnect::review};
+        let person = Person::authenticated(auth)?;
+        let old = current(
+            &state.db,
+            &auth.user_id.to_string(),
+            id,
+            choice.workspace_id.as_str(),
+        )
+        .await?
+        .ok_or_else(changed)?;
+        if choice.generation != Some(old.generation) {
+            return Err(changed());
+        }
+        reconnect = Some(Box::pin(review(state, person, &draft.to_string(), &old)).await?);
+    }
     update_as(
         state,
         AuditActor::from_auth_user(auth),
@@ -411,6 +433,7 @@ pub(crate) async fn update(
         choice,
         None,
         None,
+        reconnect,
     )
     .await
 }
@@ -429,6 +452,7 @@ pub(crate) async fn withdraw(
         id,
         None,
         Some((workspace, generation)),
+        None,
         None,
     )
     .await
@@ -451,6 +475,7 @@ pub(crate) async fn share_for_setup(
         id,
         Some(Choice {
             workspace_id,
+            reconnect_draft: None,
             tools: None,
             access,
             generation: previous,
@@ -460,6 +485,7 @@ pub(crate) async fn share_for_setup(
         }),
         None,
         Some((ticket, previous)),
+        None,
     )
     .await
 }
@@ -471,6 +497,7 @@ async fn update_as(
     choice: Option<Choice>,
     withdrawal: Option<(WorkspaceId, i64)>,
     setup: Option<(&Ticket, Option<i64>)>,
+    reconnect: Option<crate::services::assistant_workspaces::setup::reconnect::Save>,
 ) -> AppResult<()> {
     let db = &state.db;
     let owner = &actor.user_id;
@@ -588,6 +615,7 @@ async fn update_as(
             return Err(changed());
         }
         Some(Target {
+            versioned: choice.generation.is_some(),
             access,
             description,
             show_skills: choice
@@ -608,6 +636,7 @@ async fn update_as(
         allow_additional(db).await?;
     }
     let change = Change {
+        reconnect,
         workspace,
         additional,
         legacy_delete,
@@ -712,10 +741,22 @@ async fn apply(tx: &mut ClientSession, change: &Change<'_>) -> AppResult<()> {
             || row.workspace_id != target.workspace_id
             || row.member_id != target.member_id
         {
-            if row.desired || row.may_be_live || row.lease_id.is_some() {
+            // putAgent addresses this exact (workspace, runtime, external
+            // agent) and authenticates the owner by subject. A fresh choice
+            // for that tuple can replace the inactive member reference. Keep
+            // the remote identity and any cleanup obligation until confirmed.
+            let rebind = row.desired
+                && target.versioned
+                && change.setup.is_none()
+                && row.runtime_id == target.runtime_id
+                && row.workspace_id == target.workspace_id;
+            if row.lease_id.is_some() || (!rebind && (row.desired || row.may_be_live)) {
                 return Err(changed());
             }
-            row.remote_id = None;
+            if !rebind {
+                row.remote_id = None;
+            }
+            row.observed_generation = None;
             row.runtime_id.clone_from(&target.runtime_id);
             row.workspace_id.clone_from(&target.workspace_id);
             row.member_id.clone_from(&target.member_id);
@@ -729,6 +770,9 @@ async fn apply(tx: &mut ClientSession, change: &Change<'_>) -> AppResult<()> {
             .await?;
         }
         row.generation += 1;
+        if let Some(review) = &change.reconnect {
+            review.schedule(db, tx, &row).await?;
+        }
         row.desired = true;
         row.tools = target.tools;
         row.access = target.access;

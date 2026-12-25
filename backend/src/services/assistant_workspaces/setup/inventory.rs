@@ -31,7 +31,7 @@ struct Inventory {
     models: BTreeMap<String, Value>,
     organizations: Vec<Value>,
     shares: Vec<guild_share::Share>,
-    workspace_names: BTreeMap<String, String>,
+    workspace_names: BTreeMap<String, Value>,
     multiple: bool,
     system: Option<system::Context>,
     mode: AccessMode,
@@ -237,7 +237,7 @@ async fn load(state: &AppState, actor: Actor<'_>, with_orgs: bool) -> Result<Inv
             .as_array()
             .into_iter()
             .flatten()
-            .filter_map(|w| Some((w["id"].as_str()?.to_owned(), w["name"].as_str()?.to_owned())))
+            .filter_map(|w| Some((w["id"].as_str()?.to_owned(), w.clone())))
             .collect();
         (rows, names)
     } else {
@@ -328,10 +328,33 @@ impl Inventory {
 
 pub(super) async fn inspect(state: &AppState, actor: Actor<'_>) -> Result<Value> {
     let inv = Box::pin(load(state, actor, true)).await?;
+    let mut problems = BTreeMap::new();
+    if matches!(actor, Actor::Chat(_)) && inv.worker_available {
+        let missing: Vec<_> = inv
+            .shares
+            .iter()
+            .filter(|s| s.desired && s.status != guild_share::Status::Active)
+            .take(25)
+            .collect();
+        if !missing.is_empty() {
+            for issue in reconnect::describe(state, missing, &inv.workspace_names).await {
+                problems.insert(
+                    (
+                        issue["agent_id"].as_str().unwrap_or_default().to_owned(),
+                        issue["workspace_id"]
+                            .as_str()
+                            .unwrap_or_default()
+                            .to_owned(),
+                    ),
+                    issue,
+                );
+            }
+        }
+    }
     let mut agents: Vec<_> = inv.agents.iter().map(|a| {
         let reason = inv.reason(&a.id);
         let workspaces:Vec<_>=inv.shares.iter().filter(|s|s.agent_id==a.id && s.desired)
-            .map(|s|json!({"id":s.workspace_id,"name":inv.workspace_names.get(&s.workspace_id),"status":s.status})).collect();
+            .map(|s|json!({"id":s.workspace_id,"name":inv.workspace_names.get(&s.workspace_id).map(|v|&v["name"]),"status":s.status,"issue":problems.get(&(s.agent_id.clone(),s.workspace_id.clone()))})).collect();
         json!({"id":a.id,"name":a.name,"kind":if a.is_nyxbot(){"nyxbot"}else{"specialist"},
             "mode":a.access_mode_override.unwrap_or(inv.mode),"model":inv.model(a),"ready":reason.is_none(),"reason":reason,
             "workspaces":workspaces,"existing":inv.existing(a)})

@@ -3365,6 +3365,9 @@ async fn begin_owner_turn_with_handoff(
             guest_turn: false,
         }
     };
+    if let Some(super::guild::Start::Reconnect(resume)) = &start.guild {
+        Box::pin(resume.admit(db, session, &row)).await?;
+    }
     if row.collaboration.is_some() {
         super::collaboration_group_service::runtime::check_start(&row, start)?;
     }
@@ -5662,6 +5665,9 @@ pub(crate) async fn claim_turn_with_handoff(
 /// The input NyxAgent receives for a claimed turn: the message text, or the
 /// rendered events an event turn drained.
 pub fn turn_input(row: &AssistantConversation, start: &TurnStart) -> String {
+    if let Some(super::guild::Start::Reconnect(resume)) = &start.guild {
+        return resume.input();
+    }
     match row.active_turn.as_ref() {
         Some(_) if matches!(start.guild, Some(super::guild::Start::Return(_))) => {
             start.text.clone()
