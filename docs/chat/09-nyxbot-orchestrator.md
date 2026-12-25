@@ -985,14 +985,18 @@ target boundary and recovery contract.
   the owner restricted that chat. Each turn names the platform, bot, chat and
   sender, and whether the sender is the owner.
 - **Delivery checks by page.** Before advancing the oldest checks, the sweep
-  selects direct routes with inbound activity, possible loss of authority
-  or Discord intake changes. It checks each route's own time window, both
-  for messages on that route and private chats captured elsewhere on the bot.
-  Bot reservations, organization admin pairs and specialist bindings are
-  checked even without new messages. If candidate selection fails, the sweep
+  selects direct and gateway routes with possible loss of authority or
+  Discord intake changes. For routes using relay history it checks each
+  route's own time window for messages there and private chats captured
+  elsewhere on the bot. Bot reservations, organization admin pairs and
+  specialist bindings are checked even without new messages.
+  Native sources with a gateway channel ID still poll status on every pass.
+  The sweep reads group admission, thread settings and personal flags by
+  page and compares the desired policy with the last acknowledgement.
+  Due discovery and expired retries always reach the individual check.
+  A future retry delays only a policy push. If selection fails, the sweep
   checks each route individually and continues the usual rotation.
-  Candidates pass the live per-channel checks before any change. Gateway
-  status polling and group synchronization continue on their usual schedule.
+  Candidates pass the live per-channel checks before any change.
 - **Delivery health.** A linked chat app must never go quiet silently. The
   15-second sweep judges each active channel's newest inbound message: a failed
   relay callback (NyxID keeps the HTTP status, never the raw body) is lost

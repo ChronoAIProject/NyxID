@@ -299,6 +299,14 @@ per-effect reconciliation disclosure.
 
 ## Durable phases and completion
 
+The personal worker checks for preparations, accepted or pending jobs,
+provider effects, uncertain issuance and retained vendor evidence before
+attempting claims. The completed-job repair schedule runs independently.
+The telemetry worker also checks for historical intents, including completed
+children that need a parent, and compares the current destination inventory
+before claiming work. A failed selection falls back to the live checks.
+Polling intervals, server-time leases and checkpoint fences apply throughout.
+
 ### Upgrade compatibility and repair cadence
 
 An in-flight job whose `local_inventory` checkpoint was completed by an older

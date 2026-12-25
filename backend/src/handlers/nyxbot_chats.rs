@@ -692,23 +692,47 @@ pub(super) async fn waiting_hint(
 // Gateway admission
 // ---------------------------------------------------------------------------
 
-/// Gateway group admission for this channel: every group message when one
-/// of its chats answers everything, otherwise only mentions and replies.
+pub(super) fn all_groups_filter() -> bson::Document {
+    doc! {"$or":[{"reply_mode":"all"},{"listen_only":true}],"kind":{"$in":["group","channel"]}}
+}
+
 async fn wanted_groups(state: &AppState, row: &NyxbotChannel) -> AppResult<&'static str> {
+    let mut filter = all_groups_filter();
+    filter.insert("channel_id", &row.id);
     let all = state
         .db
         .collection::<NyxbotThread>(THREADS)
-        .find_one(
-            doc! {"channel_id": &row.id, "$or":[{"reply_mode":"all"},{"listen_only":true}],
-            "kind": {"$in": ["group", "channel"]}},
-        )
+        .find_one(filter)
         .await?
         .is_some();
-    Ok(if all || row.listen_only == Some(true) {
+    Ok(group_admission(row, all))
+}
+
+/// Every group message when the channel listens or one of its chats
+/// answers everything, otherwise only mentions and replies.
+pub(super) fn group_admission(row: &NyxbotChannel, all: bool) -> &'static str {
+    if all || row.listen_only == Some(true) {
         "all"
     } else {
         GATEWAY_GROUPS_DEFAULT
-    })
+    }
+}
+
+pub(super) fn policy_matches(
+    row: &NyxbotChannel,
+    wanted: &str,
+    threads: &crate::models::nyxbot_channel::GatewayThreadSupport,
+    bots: bool,
+    identity_changed: bool,
+) -> bool {
+    row.gateway_groups
+        .as_deref()
+        .unwrap_or(GATEWAY_GROUPS_DEFAULT)
+        == wanted
+        && threads == &row.gateway_threads
+        && bots == row.gateway_bot_mentions.enabled
+        && !identity_changed
+        && row.gateway_no_progress
 }
 
 /// How long the sweep waits before retrying an update the gateway refused.
@@ -742,16 +766,7 @@ pub(super) async fn sync_gateway_groups(
     let bots = super::gateway_bot_mentions::desired(row, &bot);
     let wanted = wanted_groups(state, row).await?;
     let threads = super::gateway_threads::desired(state, row).await?;
-    if row
-        .gateway_groups
-        .as_deref()
-        .unwrap_or(GATEWAY_GROUPS_DEFAULT)
-        == wanted
-        && threads == row.gateway_threads
-        && bots == row.gateway_bot_mentions.enabled
-        && !identity_changed
-        && row.gateway_no_progress
-    {
+    if policy_matches(row, wanted, &threads, bots, identity_changed) {
         return Ok(None);
     }
     if !force
