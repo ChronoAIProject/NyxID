@@ -266,9 +266,11 @@ The node IFTTT adapter accepts a builder; the CLI supplies the shared TLS builde
 instead of calling the adapter crate's default-client singleton.
 Sigstore 0.13's `SigstoreTrustRoot::new` constructs a private tough HTTP client
 and exposes no injection hook. The CLI instead builds a separate client with shared TLS roots and tough's
-original timeouts/default headers (never GitHub Authorization), retry budget/backoff,
-and range recovery. It supplies the client through
-`tough::Transport` in `commands/update_attestation/trust.rs`, authenticates the TUF
+original timeouts/default headers (never GitHub Authorization) and range recovery.
+Timeouts, dropped or broken transfers, 5xx and 429 answers are repeated at most six
+times, with waits that double from 250 ms to 4 seconds or follow `Retry-After` up to
+10 seconds each; 403, 404 and 410 mean the file does not exist. It supplies the client
+through `tough::Transport` in `commands/update_attestation/trust.rs`, authenticates the TUF
 target, then calls Sigstore's parsing-only constructor. The bootstrap signing
 root in `cli/resources/sigstore-root.json` is copied byte-for-byte from
 sigstore 0.13.0's `trust_root/prod/root.json` (upstream sigstore-rs, Apache-2.0).

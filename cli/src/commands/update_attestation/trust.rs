@@ -334,7 +334,7 @@ impl Transport for CliTransport {
                         }
                         Ok(None) => return Ok(None),
                         Err(error) => {
-                            download.retry(error).await?;
+                            download.retry(error, None).await?;
                             download.open().await?;
                         }
                     }
@@ -344,8 +344,23 @@ impl Transport for CliTransport {
     }
 }
 
-// Preserve tough 0.21's four retries, 100ms backoff multiplied by 1.5 (capped
-// at 1s), and range-based recovery. TUF still bounds and authenticates the stream.
+// A short network or mirror problem must not fail an update: at most six repeats
+// whose waits double from 250ms to 4s (about 12 seconds together), or as long as
+// the server's Retry-After asks for, up to 10 seconds each. A broken transfer
+// continues at the next byte. TUF still bounds and authenticates the stream.
+const MAX_RETRIES: u32 = 6;
+const FIRST_WAIT: std::time::Duration =
+    std::time::Duration::from_millis(if cfg!(test) { 10 } else { 250 });
+const LONGEST_WAIT: std::time::Duration = std::time::Duration::from_secs(4);
+const LONGEST_REQUESTED_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+fn wait_before(retry: u32, requested: Option<std::time::Duration>) -> std::time::Duration {
+    let own = FIRST_WAIT
+        .saturating_mul(1_u32 << retry.min(MAX_RETRIES))
+        .min(LONGEST_WAIT);
+    requested.map_or(own, |asked| own.max(asked.min(LONGEST_REQUESTED_WAIT)))
+}
+
 struct Download {
     client: reqwest::Client,
     url: url::Url,
@@ -363,11 +378,15 @@ impl Download {
                 request =
                     request.header(reqwest::header::RANGE, format!("bytes={}-", self.next_byte));
             }
-            match request
-                .send()
-                .await
-                .and_then(reqwest::Response::error_for_status)
-            {
+            let mut requested = None;
+            match request.send().await.and_then(|response| {
+                requested = response
+                    .headers()
+                    .get(reqwest::header::RETRY_AFTER)
+                    .and_then(|value| value.to_str().ok()?.trim().parse().ok())
+                    .map(std::time::Duration::from_secs);
+                response.error_for_status()
+            }) {
                 Ok(response) => {
                     if self.next_byte > 0
                         && response.status() != reqwest::StatusCode::PARTIAL_CONTENT
@@ -385,21 +404,28 @@ impl Download {
                     self.response = Some(response);
                     return Ok(());
                 }
-                Err(error) => self.retry(error).await?,
+                Err(error) => self.retry(error, requested).await?,
             }
         }
     }
 
-    async fn retry(&mut self, error: reqwest::Error) -> Result<(), TransportError> {
+    async fn retry(
+        &mut self,
+        error: reqwest::Error,
+        requested: Option<std::time::Duration>,
+    ) -> Result<(), TransportError> {
         let missing = matches!(error.status().map(|s| s.as_u16()), Some(403 | 404 | 410));
-        let retryable = error.is_timeout()
-            || error.is_request()
-            || error
-                .status()
-                .is_some_and(|status| status.is_server_error());
+        let retryable = match error.status() {
+            Some(status) => {
+                status.is_server_error() || status == reqwest::StatusCode::TOO_MANY_REQUESTS
+            }
+            None => {
+                error.is_timeout() || error.is_request() || error.is_body() || error.is_decode()
+            }
+        };
         if missing
             || !retryable
-            || self.retries == 4
+            || self.retries == MAX_RETRIES
             || (self.next_byte > 0 && !self.accepts_ranges)
         {
             return Err(TransportError::new_with_cause(
@@ -412,9 +438,7 @@ impl Download {
                 error.without_url(),
             ));
         }
-        let wait = std::time::Duration::from_millis(100)
-            .mul_f32(1.5_f32.powi(self.retries as i32))
-            .min(std::time::Duration::from_secs(1));
+        let wait = wait_before(self.retries, requested);
         self.retries += 1;
         tokio::time::sleep(wait).await;
         Ok(())
@@ -582,7 +606,7 @@ mod tests {
             atomic::{AtomicUsize, Ordering},
         };
         use wiremock::{Mock, MockServer, ResponseTemplate};
-        for permanent in [false, true] {
+        for (status, permanent) in [(503, false), (503, true), (429, false), (429, true)] {
             let server = MockServer::start().await;
             let count = Arc::new(AtomicUsize::new(0));
             Mock::given(wiremock::matchers::method("GET"))
@@ -590,7 +614,7 @@ mod tests {
                     let count = count.clone();
                     move |_: &wiremock::Request| {
                         if count.fetch_add(1, Ordering::SeqCst) == 0 || permanent {
-                            ResponseTemplate::new(503)
+                            ResponseTemplate::new(status)
                         } else {
                             ResponseTemplate::new(200).set_body_string("verified downstream")
                         }
@@ -608,7 +632,7 @@ mod tests {
             let result = transport.fetch(server.uri().parse().unwrap()).await;
             if permanent {
                 assert!(result.is_err());
-                assert_eq!(count.load(Ordering::SeqCst), 5);
+                assert_eq!(count.load(Ordering::SeqCst), 1 + MAX_RETRIES as usize);
             } else {
                 assert_eq!(
                     result.unwrap().into_vec().await.unwrap(),
@@ -617,6 +641,89 @@ mod tests {
                 assert_eq!(count.load(Ordering::SeqCst), 2);
             }
         }
+    }
+
+    #[test]
+    fn tuf_transport_waits_longer_each_time_and_never_past_its_limits() {
+        use std::time::Duration;
+        let waits: Vec<_> = (0..MAX_RETRIES).map(|n| wait_before(n, None)).collect();
+        assert!(waits.windows(2).all(|pair| pair[1] == pair[0] * 2));
+        assert_eq!(wait_before(u32::MAX, None), FIRST_WAIT * 64);
+        // The server may ask for more time, never for less or for minutes.
+        assert_eq!(wait_before(0, Some(Duration::ZERO)), FIRST_WAIT);
+        let asked = Duration::from_secs(3);
+        assert_eq!(wait_before(0, Some(asked)), asked);
+        assert_eq!(
+            wait_before(0, Some(Duration::from_secs(u64::MAX))),
+            LONGEST_REQUESTED_WAIT
+        );
+    }
+
+    #[tokio::test]
+    async fn tuf_transport_waits_as_long_as_the_server_asks() {
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        Mock::given(wiremock::matchers::method("GET"))
+            .respond_with(ResponseTemplate::new(429).insert_header("retry-after", "1"))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(wiremock::matchers::method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("later"))
+            .mount(&server)
+            .await;
+        let client = crate::tls::client_builder()
+            .unwrap()
+            .no_proxy()
+            .build()
+            .unwrap();
+        let started = std::time::Instant::now();
+        let stream = CliTransport(client)
+            .fetch(server.uri().parse().unwrap())
+            .await
+            .unwrap();
+        assert_eq!(stream.into_vec().await.unwrap(), b"later");
+        assert!(started.elapsed() >= std::time::Duration::from_secs(1));
+    }
+
+    #[tokio::test]
+    async fn tuf_transport_continues_a_transfer_the_server_broke_off() {
+        use tokio::{
+            io::{AsyncReadExt, AsyncWriteExt},
+            net::TcpListener,
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let mut requests = Vec::new();
+            for answer in [
+                "HTTP/1.1 200 OK\r\nContent-Length: 6\r\nAccept-Ranges: bytes\r\n\r\nabc",
+                "HTTP/1.1 206 Partial Content\r\nContent-Length: 3\r\nContent-Range: bytes 3-5/6\r\n\r\ndef",
+            ] {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut request = Vec::new();
+                while !request.ends_with(b"\r\n\r\n") {
+                    request.push(socket.read_u8().await.unwrap());
+                }
+                requests.push(String::from_utf8(request).unwrap().to_ascii_lowercase());
+                socket.write_all(answer.as_bytes()).await.unwrap();
+                socket.shutdown().await.unwrap();
+            }
+            requests
+        });
+        let client = crate::tls::client_builder()
+            .unwrap()
+            .no_proxy()
+            .build()
+            .unwrap();
+        let stream = CliTransport(client)
+            .fetch(format!("http://{address}/target").parse().unwrap())
+            .await
+            .unwrap();
+        assert_eq!(stream.into_vec().await.unwrap(), b"abcdef");
+        let requests = server.await.unwrap();
+        assert!(!requests[0].contains("range:"));
+        assert!(requests[1].contains("range: bytes=3-"));
     }
 
     #[tokio::test]
