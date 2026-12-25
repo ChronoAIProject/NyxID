@@ -1693,8 +1693,14 @@ async fn retained_operational_settlement_keeps_independent_model_policy_fact() {
             let seen = seen.clone();
             let failure = inject.clone();
             Box::pin(async move {
+                if operational && at == "before_retained_model_send" {
+                    failure.store(true, std::sync::atomic::Ordering::SeqCst);
+                    return;
+                }
+                // The turn's watcher also reports a saved refusal. Recording it
+                // once the failed read has ended the run leaves one outcome.
                 let boundary = if operational {
-                    "before_retained_model_send"
+                    "after_turn_execution"
                 } else {
                     "before_retained_acceptance"
                 };
@@ -1719,9 +1725,6 @@ async fn retained_operational_settlement_keeps_independent_model_policy_fact() {
                         .await
                         .unwrap()
                 );
-                if operational {
-                    failure.store(true, std::sync::atomic::Ordering::SeqCst);
-                }
             })
         });
         // Keep the accepted model stream open without text so policy cleanup

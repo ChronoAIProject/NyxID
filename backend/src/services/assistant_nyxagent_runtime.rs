@@ -1664,6 +1664,13 @@ async fn drive_owner_turn(
         error: Some(error),
     }),
     };
+    #[cfg(test)]
+    super::execution_permission_dispatch::proposals::resume_boundary(
+        &state.db,
+        &row,
+        "after_turn_execution",
+    )
+    .await;
     if row.active_turn.as_ref().is_some_and(|turn|turn.restart_admission.is_some())
         && result.error.as_ref().is_none_or(|error|error.disposition==engine::TurnFailureDisposition::Ordinary)
         && (result.response_id.is_none() || executor_lost(&result)) {
