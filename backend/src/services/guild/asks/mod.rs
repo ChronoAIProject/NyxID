@@ -88,6 +88,13 @@ impl Access {
         invalid()
     }
 
+    async fn stopped(&self) -> AppResult<bool> {
+        self.directory
+            .stopped(&self.workspace)
+            .await
+            .map_err(|_| invalid())
+    }
+
     async fn open(&self, row: &Job) -> AppResult<Option<Ask>> {
         let ask = match self.client.get_ask(&self.workspace, &self.id).await {
             Ok(ask) => ask,
@@ -204,13 +211,21 @@ async fn process(
     let watch = async {
         let mut renew = tokio::time::interval(Duration::from_secs(limits::LOCAL_RENEW_SECONDS));
         renew.tick().await;
+        let mut checked = row.stop_check.clone();
         loop {
-            let check = tokio::select! {
+            let result = tokio::select! {
                 _=renew.tick()=>store::renew(db,&row).await,
                 _=wake.recv()=>store::check(db,&row).await,
             };
-            if check.is_err() {
-                break;
+            let Ok(latest) = result else { break };
+            if latest.stop_check != checked {
+                let Ok(access) = Access::connect(state, &row).await else {
+                    break;
+                };
+                if !matches!(access.stopped().await, Ok(false)) {
+                    break;
+                }
+                checked = latest.stop_check;
             }
         }
     };
@@ -263,6 +278,9 @@ async fn drive(
         store::end(db, row).await?;
         return Ok(None);
     };
+    if access.stopped().await? {
+        return store::wait_for_resume(db, row).await;
+    }
     let Some(at) = ask.escalates_at else {
         return Err(invalid());
     };
@@ -289,16 +307,22 @@ async fn drive(
                 store::end(db, row).await?;
                 return Ok(None);
             }
+            if access.stopped().await? {
+                return store::wait_for_resume(db, row).await;
+            }
             match store::admit(db, row, input.root.as_deref(), deadline).await? {
                 store::Admission::Admitted(admitted) => {
                     current = *admitted;
                     if access.profile(db, &current).await?.is_none() {
                         Err(Reason::Stopped)
                     } else {
-                        store::check(db, &current).await?;
+                        if access.stopped().await? {
+                            return store::wait_for_resume(db, &current).await;
+                        }
+                        store::unchanged(db, &current).await?;
                         tokio::select! {
                             biased;
-                            () = lost.notified() => return Err(invalid()),
+                            () = lost.notified() => return store::wait_for_resume(db,&current).await,
                             result = Box::pin(turn::decide(state, &current, &input)) => result,
                         }
                     }
@@ -328,11 +352,15 @@ async fn publish(
         if access.open(row).await?.is_none() {
             break;
         }
-        store::check(db, row).await?;
+        if access.stopped().await? {
+            return store::wait_for_resume(db, row).await;
+        }
+        store::unchanged(db, row).await?;
         let usage = reply.usage;
         let reason = if allowed {
             match remote::send(access, row, reply).await? {
                 remote::Outcome::Done => break,
+                remote::Outcome::Stopped => return store::wait_for_resume(db, row).await,
                 remote::Outcome::Refused => Reason::CannotJudge,
                 remote::Outcome::Retry(delay) => {
                     tracing::warn!(stage = "publish", "Workspace answer deferred");

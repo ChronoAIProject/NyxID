@@ -4,7 +4,8 @@ import { useWorkspaceRead } from "@/hooks/use-assistant-workspaces";
 import type { Scope } from "@/hooks/use-workspace-setup";
 import { FEATURE_FLAG } from "@/lib/feature-flags";
 import { translateUi as t } from "@/i18n/use-ui-translation";
-import { directory } from "@/schemas/assistant_workspaces";
+import { WorkspaceStop } from "../workspace-stop";
+import { directory, workspace as workspaceSchema } from "@/schemas/assistant_workspaces";
 import type { Sharing } from "@/schemas/workspace-setup";
 import { Label } from "@/components/ui/label";
 import { NativeSelect } from "@/components/ui/native-select";
@@ -24,10 +25,14 @@ export function SharingDraft({ draft, scope }: { draft: Sharing; scope: Scope })
   }, [expires]);
   const session = { user: scope.owner, revision: scope.revision };
   const list = useWorkspaceRead({ ...session, view: "mine" }, directory, { enabled: enabled && !expired && !saved });
-  if (!enabled || expired || saved) return null;
+
   const places = list.data?.workspaces.filter(p => p.state === "active" && p.role !== "viewer") ?? [];
   const destinations = draft.workspace_id ? places.filter((p) => p.id === draft.workspace_id) : places;
   const workspace = destinations.find(p => p.id === selected);
+  const info = useWorkspaceRead({ ...session, workspace: workspace?.id, view: "workspace" }, workspaceSchema,
+    { enabled: enabled && !expired && !saved && !!workspace?.entered });
+  if (!enabled || expired || saved) return null;
+  const stopped = info.data?.stopped;
   return <section className="space-y-3 rounded-2xl border border-line bg-panel p-4 [overflow-wrap:anywhere]">
     <h3 className="type-section-heading">{t("Workspace sharing")} · {draft.agent_name}</h3>
     {draft.description !== null && <p className="whitespace-pre-wrap type-body">{draft.description || t("The default description is “Personal NyxID agent”.")}</p>}
@@ -44,8 +49,9 @@ export function SharingDraft({ draft, scope }: { draft: Sharing; scope: Scope })
             }</option>)}
           </NativeSelect>
         </Label>}
-    <Button disabled={!workspace || !list.isSuccess} aria-haspopup="dialog" onClick={event => open(event.currentTarget)}>{t("Review sharing")}</Button>
-    {opener && workspace && <WorkspaceAgentPicker board={{ ...session, workspace: workspace.id }}
+    <WorkspaceStop stopped={stopped} />
+    <Button disabled={!!stopped || !workspace || !list.isSuccess} aria-haspopup="dialog" onClick={event => open(event.currentTarget)}>{t("Review sharing")}</Button>
+    {!stopped && opener && workspace && <WorkspaceAgentPicker board={{ ...session, workspace: workspace.id }}
       workspace={workspace} places={places} opener={opener} suggestion={draft}
       close={done => { open(undefined); setSaved(!!done); }} />}
   </section>;

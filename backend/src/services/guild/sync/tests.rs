@@ -128,6 +128,7 @@ struct Stub {
     principal: String,
     runtime: String,
     puts: Mutex<Vec<Value>>,
+    archived: Mutex<Vec<String>>,
     started: Notify,
     resume: Notify,
     hold: AtomicBool,
@@ -178,7 +179,12 @@ async fn respond(State(stub): State<Arc<Stub>>, req: Request) -> Json<Value> {
                 .collect();
             json!({"items":items})
         } else if path == format!("/v1/workspaces/{wsp}") {
-            json!({"id":wsp,"revision":1,"name":"Test","owner":{"type":"person","id":stub.owner},
+            let stopped = stub
+                .worker
+                .stopped
+                .load(Ordering::SeqCst)
+                .then(|| json!({"at":now,"reason":"Maintenance"}));
+            json!({"id":wsp,"revision":1,"name":"Test","owner":{"type":"person","id":stub.owner},"stopped":stopped,
                 "state":"active","key_prefix":"T","escalation_contact":member,"spend_unit":"credit",
                 "limits":{},"created_at":now,"updated_at":now})
         } else if path == format!("/v1/workspaces/{wsp}/members") {
@@ -267,6 +273,13 @@ async fn dispatch(State(stub): State<Arc<Stub>>, req: Request) -> axum::response
     use axum::response::IntoResponse;
     if stub.worker.handles(&req) {
         return stub.worker.respond(req, &stub.runtime).await;
+    }
+    if req.method() == "DELETE" {
+        stub.archived
+            .lock()
+            .unwrap()
+            .push(req.uri().path().to_string());
+        return axum::http::StatusCode::NO_CONTENT.into_response();
     }
     let put = req.method() == "PUT";
     let reply = respond(State(stub.clone()), req).await;
@@ -1224,4 +1237,64 @@ async fn concurrent_first_consents_cannot_bypass_fleet_support_on_a_fresh_store(
     server.abort();
     readiness::stop_test_replica(db).await;
     db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn stopped_workspace_retries_publication_and_allows_withdrawal() {
+    registration::TEST_READY
+        .scope((), async {
+            let (mut state, owner, agent) = setup().await;
+            let (stub, server) = serve(&mut state, &owner).await;
+            let auth = test_auth_user(&owner);
+            let db = &state.db;
+            registration::update(&state, &auth, &agent.id, Some(choice()))
+                .await
+                .unwrap();
+            stub.worker.stopped.store(true, Ordering::SeqCst);
+            assert!(one(&state, &stub.runtime).await.unwrap());
+            assert!(stub.puts.lock().unwrap().is_empty());
+            let pending = registration::current(db, &owner, &agent.id, &workspace())
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(pending.status == Status::Retrying);
+            stub.worker.stopped.store(false, Ordering::SeqCst);
+            guild::worker::tests::notice(&state, 1, false).await;
+            assert!(one(&state, &stub.runtime).await.unwrap());
+            let share = registration::current(db, &owner, &agent.id, &workspace())
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(share.status == Status::Active);
+            stub.worker.stopped.store(true, Ordering::SeqCst);
+            assert!(
+                registration::update(&state, &auth, &agent.id, Some(choice()))
+                    .await
+                    .is_err()
+            );
+            registration::withdraw(
+                &state,
+                &auth,
+                &agent.id,
+                workspace().try_into().unwrap(),
+                share.generation,
+            )
+            .await
+            .unwrap();
+            assert!(one(&state, &stub.runtime).await.unwrap());
+            assert_eq!(stub.puts.lock().unwrap().len(), 1);
+            assert_eq!(
+                *stub.archived.lock().unwrap(),
+                vec![format!(
+                    "/v1/workspaces/{}/runtimes/{}/agents/{}",
+                    workspace(),
+                    stub.runtime,
+                    agent.id
+                )]
+            );
+            assert!(cleanup_clear(db, &owner).await);
+            server.abort();
+            db.drop().await.unwrap();
+        })
+        .await
 }

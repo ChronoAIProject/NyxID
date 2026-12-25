@@ -90,9 +90,10 @@ type Wake = broadcast::Sender<()>;
 
 /// Only watch metadata. Subscriptions are hints; no cursor or in-memory
 /// message is needed to reconstruct the work after a process exits.
-async fn listen(db: &Database, wake: &Wake) -> AppResult<()> {
+pub(super) async fn listen(db: &Database, wake: &Wake) -> AppResult<()> {
     let mut stream=db.watch().pipeline([
         doc!{"$match":{"$or":[
+            {"ns.coll":guild_event::COLLECTION_NAME,"operationType":"insert","fullDocument.event_type":"workspace.updated"},
             {"ns.coll":guild_event::COLLECTION_NAME,"operationType":"insert","fullDocument.route":{"$exists":true}},
             {"ns.coll":crate::models::guild_answer::COLLECTION_NAME,"operationType":"insert"},
             {"ns.coll":crate::models::guild_answer::COLLECTION_NAME,"updateDescription.updatedFields.phase":{"$in":["sending","ended"]}},
@@ -289,7 +290,10 @@ async fn drive(
             return defer(db, &row, limits::SYNC_SWEEP).await;
         }
         let directory = Directory::connect(state).await.map_err(|_| invalid())?;
-        if !remote::eligible(db, &row, &directory).await? {
+        if !matches!(
+            remote::eligible(db, &row, &directory).await?,
+            remote::Eligibility::Ready
+        ) {
             return end(db, &row, "ineligible").await;
         }
         if row.phase == "offered" {
@@ -353,6 +357,40 @@ async fn execute(
         if store::revoked(db, &row).await? {
             return turn::lost(db, &row).await;
         }
+        if row.stop_check.is_some()
+            || row.phase == "held"
+            || (row.phase == "settled" && row.has_children)
+        {
+            let stopped = session.directory.stopped(&session.held.workspace_id).await;
+            if !matches!(stopped, Ok(false)) {
+                // A completed result still counts. Do not try to acknowledge
+                // guidance or start another round while stopped.
+                if row.phase == "settled"
+                    && !row.has_children
+                    && row.reason.is_none()
+                    && row.finish_attempt == 0
+                    && !recovery::lost_reply(db, &row).await?
+                {
+                    return remote::settle(state, db, &row, None).await;
+                }
+                if stopped.is_err() {
+                    return turn::freeze(db, &row).await;
+                }
+                return remote::stop(state, db, &row).await;
+            }
+            if let Some(event) = &row.stop_check {
+                let mut filter = store::local(&row);
+                filter.insert("stop_check", event);
+                if jobs(db)
+                    .update_one(filter, doc! {"$unset":{"stop_check":1}})
+                    .await?
+                    .matched_count
+                    == 0
+                {
+                    continue;
+                }
+            }
+        }
         let elapsed = Utc::now() - row.sent_at.ok_or_else(invalid)?.to_chrono();
         if row.phase == "running"
             && row.reason.as_deref() == Some(authorization::WAIT)
@@ -410,6 +448,9 @@ async fn execute(
                     continue;
                 }
                 Err(AppError::AssistantTurnRequired) => {
+                    if store::owned(db, &row).await?.stop_check.is_some() {
+                        continue;
+                    }
                     turn::latch(db, &row, "child_unavailable").await?;
                     continue;
                 }
@@ -447,6 +488,7 @@ async fn execute(
                 let latest = store::owned(db, &row).await?;
                 if latest.phase != row.phase
                     || latest.reason.is_some()
+                    || latest.stop_check.is_some()
                     || store::revoked(db, &latest).await?
                 {
                     continue;

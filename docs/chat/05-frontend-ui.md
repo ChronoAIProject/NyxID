@@ -836,6 +836,13 @@ health. The optional `item` opens the goal, result, runs, messages, comments,
 child work (plan parts) and questions. Links work at phone widths. This page
 is separate from Sandbox storage.
 
+List, item details, activity and both Map views show a calm status line
+for an [administrator stop](14-guild.md#administrator-stops), with the
+reason as text and reassurance that nothing is lost. Keep history, chat,
+access lists, invitation revocation and **Manage sharing** for withdrawal.
+Hide posting, planning, answering, invitation creation, sharing and editing.
+A live update restores controls according to current role and state.
+
 The directory shows active workspaces first. Within this list, entered
 workspaces precede those open to the organization. Each group sorts by
 descending workspace ID, which carries creation time. `entered` is a boolean.

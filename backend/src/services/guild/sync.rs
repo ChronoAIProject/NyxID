@@ -159,6 +159,11 @@ async fn reconcile(state: &AppState, row: &Share) -> Result<Outcome, Unavailable
         return Err(Unavailable);
     }
 
+    if binding.stopped && publish {
+        // Leave the last accepted registration intact and retry after resume.
+        return Err(Unavailable);
+    }
+
     // Mark even the first attempt before sending. A timeout, crash or
     // revocation between this write and the reply leaves a cleanup duty.
     if publish && local_card(&db, row).await.map_err(|_| Unavailable)? != card {
@@ -173,6 +178,10 @@ async fn reconcile(state: &AppState, row: &Share) -> Result<Outcome, Unavailable
         != 1
     {
         return Err(Unavailable);
+    }
+    if binding.stopped {
+        directory.archive(row, &binding).await?;
+        return Ok(inactive);
     }
     // Never emit a name-only skill or model on the strength of an earlier
     // consent check. A retry may run against a different serving fleet.

@@ -22,6 +22,7 @@ export const directory = z.object({
 export const counter = z.string().regex(/^(0|[1-9]\d{0,19})$/);
 const limits = z.object({ period: counter.nullish(), goal: counter.nullish() }).optional();
 export const workspace = z.object({
+  stopped: z.object({ at: z.string(), reason: z.string() }).nullish(),
   limits,
   nyxid_runtime: id("rtm").nullish(), spend_unit: z.string().nullish(),
   id: workspaceId, name: z.string(), owner: actor, state: z.string(), revision: z.number().int().positive(), organization_access: access.nullish(),

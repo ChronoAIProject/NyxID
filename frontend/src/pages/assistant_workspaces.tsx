@@ -1,3 +1,4 @@
+import { WorkspaceStop } from "@/components/assistant/workspace-stop";
 import { passReason } from "@/components/assistant/workspace-map/model";
 import { PendingSetups } from "@/components/assistant/workspace-setup/progress";
 import { lazy, Suspense, useState, type ReactNode } from "react";
@@ -78,7 +79,7 @@ function label(code: string): string {
     blocked: translateUi("Blocked"), not_before: translateUi("Scheduled"), unrouted: translateUi("Needs an assignee"),
     capacity: translateUi("Waiting for capacity"), limit: translateUi("Limit reached"),
     healthy: translateUi("Connected"), retrying: translateUi("Reconnecting"), suspended: translateUi("Suspended"),
-    active: translateUi("Active"), paused: translateUi("Paused"), archived: translateUi("Archived"),
+    stopped: translateUi("Workspace stopped"), active: translateUi("Active"), paused: translateUi("Paused"), archived: translateUi("Archived"),
     submitted: translateUi("Submitted"), handed_off: translateUi("Handed off"), released: translateUi("Released"),
     expired: translateUi("Expired"), revoked: translateUi("Revoked"), open: translateUi("Open"),
     answered: translateUi("Answered"), approve: translateUi("Accepted"), request_changes: translateUi("Changes requested"),
@@ -95,6 +96,7 @@ function problem(error: unknown, command?: Command) {
     switch (error.errorResponse.error) {
       case "already_answered": return translateUi("Someone already answered this question or the work closed.");
       case "open_children": return translateUi("Finish the open plan parts first.");
+      case "workspace_stopped": return translateUi("This workspace is stopped by a platform administrator.");
       case "invalid_state": return command === "start" ? translateUi("This workspace can’t start this item in its current state.") : translateUi("This action is unavailable at the current stage of work.");
       case "already_exists": return translateUi("This workspace already exists.");
       case "idempotency_in_flight": return translateUi("This request is still in progress.");
@@ -166,10 +168,6 @@ export function WorkspacesPage() {
   }
   return <div className="mx-auto w-full max-w-5xl space-y-6 [overflow-wrap:anywhere]">
     {setup && <PendingSetups key={JSON.stringify([user,session.revision,workspace])} owner={user} revision={session.revision} workspace={workspace} />}
-    {setup && workspace && <details className={secondary}>
-      <summary className="cursor-pointer type-action-link">{translateUi("Connect a personal runner")}</summary>
-      <p className="mt-2">{translateUi("On the device running your agent, sign in with the personal agent key you chose. Select this workspace and start listening for assignments. Keep the key on the device.")}</p>
-    </details>}
     {workspace ? <Workspace key={JSON.stringify([user,session.revision,workspace])} board={{ ...session, workspace }} item={item} /> : <Directory key={JSON.stringify(session)} session={session} />}
   </div>;
 }
@@ -254,6 +252,7 @@ function ShareWorkspace({ board, returnLink }: { board: Board; returnLink: React
   }
   return <>
     <h2 className="type-section-heading">{info.data.name}</h2>
+    <WorkspaceStop stopped={info.data.stopped} />
     <WorkspaceShareActions board={board} workspace={info.data} places={directory.data.workspaces}
       connections={connections.rows} complete={!connections.hasNextPage} manage={manage} connect={connect}
       more={<More query={connections} />} returnLink={returnLink} />
@@ -307,6 +306,7 @@ function WorkspaceList({ places, organizations }: { places: Membership[]; organi
 }
 
 function Workspace({ board, item }: { board: Board; item?: string }) {
+  const setup = useFeature(FEATURE_FLAG.ASSISTANT_WORKSPACE_SETUP);
   const { map, tree, activity } = useSearch({ from: "/assistantLayout/assistant/workspaces" });
   const directory = useWorkspaceRead({ user: board.user, revision: board.revision, view: "mine" }, schema.directory);
   const info = useWorkspaceRead({ ...board, view: "workspace" }, schema.workspace);
@@ -316,6 +316,10 @@ function Workspace({ board, item }: { board: Board; item?: string }) {
   </>;
   const role = directory.isSuccess ? directory.data.workspaces.find((place) => place.id === board.workspace)?.role : undefined;
   return <>
+    {setup && !info.data.stopped && <details className={secondary}>
+      <summary className="cursor-pointer type-action-link">{translateUi("Connect a personal runner")}</summary>
+      <p className="mt-2">{translateUi("On the device running your agent, sign in with the personal agent key you chose. Select this workspace and start listening for assignments. Keep the key on the device.")}</p>
+    </details>}
     <Feedback query={directory} />
     {map ? <Suspense fallback={<p role="status">{translateUi("Loading…")}</p>}>
       <WorkspaceMap board={board} mode={map} tree={!!tree} selected={map === "work" ? item : undefined}
@@ -336,7 +340,8 @@ function BoardView({ board, work, item, initial, workspace, role, places, activi
 }) {
   const { name, owner } = workspace;
   const manage = role === "admin" || role === "owner";
-  const writable = (manage || role === "member") && workspace.state === "active";
+  const participant = (manage || role === "member") && workspace.state === "active";
+  const writable = participant && !workspace.stopped;
   const live = useWorkspaceStream(board, initial);
   const identity = useWorkspaceRead({ ...board, view: "identity" }, schema.memberId.nullable());
   const agents = useWorkspacePages({ ...board, view: "agents" }, schema.agent);
@@ -347,7 +352,7 @@ function BoardView({ board, work, item, initial, workspace, role, places, activi
   const noAgents = agents.isSuccess && !agents.hasNextPage && !agents.rows.length;
   const empty = noAgents && !work.rows.length && !work.hasNextPage;
   const [shareFrom, setShareFrom] = useState<HTMLButtonElement | null>(null);
-  const setup = (emptyPicker: boolean) => writable && <PersonalWorkspaceAgents onShare={setShareFrom} workspace={workspace}
+  const setup = (emptyPicker: boolean) => participant && <PersonalWorkspaceAgents onShare={setShareFrom} workspace={workspace}
     manage={manage} connections={connections.rows} complete={connections.isSuccess && !connections.hasNextPage}
     connect={connect} empty={noAgents || emptyPicker} />;
   const names = new Map([
@@ -377,8 +382,9 @@ function BoardView({ board, work, item, initial, workspace, role, places, activi
         {live === "live" ? translateUi("Live") : live === "connecting" ? translateUi("Connecting…") : translateUi("Reconnecting")}
       </span>
     </div>
+    <WorkspaceStop stopped={workspace.stopped} />
     {identity.isError && <Feedback query={identity} />}
-    {writable && shareFrom && <WorkspaceAgentPicker board={board} workspace={workspace} places={places}
+    {participant && shareFrom && <WorkspaceAgentPicker board={board} workspace={workspace} places={places}
       opener={shareFrom} refresh={agents.refetch} close={() => setShareFrom(null)} />}
     {item ? <Detail key={item} board={board} id={item} picker={picker} writable={writable} /> : <>
       <header className="flex flex-wrap items-center justify-between gap-3">
@@ -390,7 +396,7 @@ function BoardView({ board, work, item, initial, workspace, role, places, activi
             <section className="border-t border-hairline pb-4 pt-4 [overflow-wrap:anywhere] md:pb-0">
               <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
                 <h3 className="type-section-heading">{translateUi("People with access")}</h3>
-                {writable && <InvitationManager board={board} owner={role === "owner"} />}
+                {participant && <InvitationManager board={board} owner={role === "owner"} stopped={!!workspace.stopped} />}
               </div>
               <Feedback query={members} />
               {members.rows.some((m) => m.active === undefined) && <p className={secondary}>{translateUi("Some entries couldn’t be loaded.")}</p>}
@@ -411,7 +417,7 @@ function BoardView({ board, work, item, initial, workspace, role, places, activi
         <div className="min-w-0 space-y-6">
           {work.rows.length === 0 && <p className={secondary}>{translateUi("No work items yet.")}</p>}
           {empty && setup(false)}
-          {noAgents && role === "viewer" && workspace.state === "active" && <p className={secondary}>
+          {noAgents && !workspace.stopped && role === "viewer" && workspace.state === "active" && <p className={secondary}>
             {translateUi("Ask a workspace administrator about adding agents.")}
           </p>}
           {Array.from(new Set(work.rows.map((w) => w.status))).map((status) => {
@@ -867,9 +873,9 @@ function WorkspaceForm({ session, organizations = [], workspace, children }: {
       <DialogContent>
         <DialogHeader>
           <DialogTitle>{title}</DialogTitle>
-          <DialogDescription>{workspace && workspace.state !== "active" ? label(workspace.state) : translateUi("Review the details before sending.")}</DialogDescription>
+          <DialogDescription>{workspace?.stopped ? translateUi("This workspace is stopped by a platform administrator.") : workspace && workspace.state !== "active" ? label(workspace.state) : translateUi("Review the details before sending.")}</DialogDescription>
         </DialogHeader>
-        {(!workspace || workspace.state === "active") && <form onSubmit={(event) => void confirm(event)}
+        {(!workspace || (workspace.state === "active" && !workspace.stopped)) && <form onSubmit={(event) => void confirm(event)}
           className={workspace ? "flex-none! space-y-4" : "space-y-4"}>
           {!workspace && <Label className="block space-y-2"><span>{translateUi("Owner")}</span>
             <NativeSelect {...form.register("organization")}>

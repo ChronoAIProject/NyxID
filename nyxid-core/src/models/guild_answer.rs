@@ -20,6 +20,9 @@ pub struct Job {
     pub created_at: DateTime,
     pub phase: String,
     pub epoch: i64,
+    /// The last signed stop or resume notice that requires a live check.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_check: Option<String>,
     #[serde(default)]
     pub slot_wait: bool,
     #[serde(default)]

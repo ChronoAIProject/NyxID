@@ -23,6 +23,7 @@ use mongodb::{
 #[derive(Default)]
 pub(super) struct Effect {
     pub refresh: bool,
+    check_stop: bool,
     pub route: Option<Route>,
     offer: Option<(i64, String, Vec<String>)>,
     pub ask: Option<guild_client::contract::event::AskChanged>,
@@ -57,6 +58,14 @@ impl Effect {
             ..Default::default()
         };
         effect.route = match body {
+            WorkspaceUpdated(e) => {
+                effect.check_stop = e.change.fields.iter().any(|field| field == "stopped");
+                // A stop changes neither consent nor membership.
+                if effect.check_stop && e.change.fields.len() == 1 {
+                    effect.refresh = false;
+                }
+                None
+            }
             WorkItemOffered(e) => {
                 let candidates = e
                     .candidates
@@ -123,6 +132,38 @@ impl Effect {
         tx: &mut ClientSession,
         row: &Receipt,
     ) -> AppResult<()> {
+        if self.check_stop {
+            // Fence admission in the same transaction as the signed receipt.
+            // Even an out-of-order notice asks for a fresh read, never a
+            // change of authority based on the event body.
+            let id = &row.identity;
+            let scope = doc! {"runtime_id":&id.runtime_id,"workspace_id":&id.workspace_id};
+            let mut active = scope.clone();
+            active.insert("active", true);
+            db.collection::<bson::Document>(guild_run::COLLECTION_NAME)
+                .update_many(active, doc! {"$set":{"stop_check":&id.event_id}})
+                .session(&mut *tx)
+                .await?;
+            let mut waiting = scope.clone();
+            waiting.extend(doc!{"phase":"waiting","answered":true,"resume_sent":{"$ne":true},"lease_until":null});
+            db.collection::<bson::Document>(guild_run::COLLECTION_NAME)
+                .update_many(waiting, doc! {"$currentDate":{"due_at":true}})
+                .session(&mut *tx)
+                .await?;
+            let mut answers = scope.clone();
+            answers.insert("phase", doc! {"$ne":"ended"});
+            db.collection::<bson::Document>(crate::models::guild_answer::COLLECTION_NAME)
+                .update_many(answers, vec![doc! {"$set":{
+                    "stop_check":&id.event_id,
+                    "due_at":{"$cond":[{"$eq":[{"$ifNull":["$lease_until",null]},null]},"$$NOW","$due_at"]}
+                }}]).session(&mut *tx).await?;
+            let mut retry = scope;
+            retry.extend(doc! {"status":"retrying","lease_id":null});
+            db.collection::<Share>(guild_share::COLLECTION_NAME)
+                .update_many(retry, doc! {"$currentDate":{"due_at":true}})
+                .session(&mut *tx)
+                .await?;
+        }
         if let Some(ask) = &self.ask {
             super::asks::project(db, tx, row, ask).await?;
             if matches!(ask.to, Party::Agent(_)) {

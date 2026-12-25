@@ -102,6 +102,9 @@ async fn workspace(w: &Work<'_>, ws: &WorkspaceId) -> Result<(Value, MemberId)> 
     let v = send(w, call(w.state, "getWorkspace", Some(ws), None)?).await?;
     require(v["id"] == ws.as_str())?;
     verify_workspace(w, &v)?;
+    if !v["stopped"].is_null() {
+        return Err(Error::Reason(StatusCode::CONFLICT, "workspace_stopped"));
+    }
     let member = me(w)
         .await?
         .memberships
