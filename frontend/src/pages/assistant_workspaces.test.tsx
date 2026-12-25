@@ -421,6 +421,34 @@ it.each(["viewer", "member", "admin", "owner"])("uses the effective %s role for 
   }
 });
 
+it.each([
+  ["unknown", "Unknown"],
+  [undefined, "Invitation only"],
+])("preserves organization access %s when saving a new name", async (access, label) => {
+  const user = userEvent.setup();
+  role = "admin";
+  const request = globalThis.__nyxidAssistantHttpMock!;
+  globalThis.__nyxidAssistantHttpMock = args => args.endpoint.includes("view=workspace&")
+    ? Response.json({ ...place, organization_access: access }) : request(args);
+  show();
+  await user.click(await screen.findByRole("button", { name: "Workspace settings" }));
+  const dialog = within(screen.getByRole("dialog"));
+  expect(dialog.getByLabelText("Who can enter")).toHaveDisplayValue(label);
+  await user.type(dialog.getByLabelText("Workspace name"), " East");
+  await user.click(dialog.getByRole("button", { name: "Save" }));
+  await waitFor(() => expect(actions).toEqual([{ kind: "settings", name: place.name + " East", revision: 5 }]));
+});
+
+it("keeps an unfamiliar work status open without enabling start or reassignment", async () => {
+  status = "unknown";
+  role = "admin";
+  location.item = item;
+  show();
+  expect(await screen.findByRole("button", { name: "Accept result" })).toBeVisible();
+  expect(screen.getByRole("button", { name: "Cancel work" })).toBeVisible();
+  expect(screen.queryByRole("button", { name: /Start work|Assign work/ })).toBeNull();
+});
+
 it("keeps the original settings revision", async () => {
   const user = userEvent.setup();
   role = "admin";
@@ -1887,6 +1915,19 @@ it("paginates cost groups independently and shows only verified agent chats", as
   expect(screen.queryByRole("link", { name: "Chat with Pixel" })).toBeNull();
   expect(calls("usage")).toHaveLength(5);
   expect(calls("usage").at(-1)!.get("cursor")).toBe("a+b");
+});
+
+it("shows unknown limits alongside known ones without assuming runs or spend", async () => {
+  activityPage(v => v === "period_use" ? Response.json({ used_up: true, limits: [
+    { metric: "runs", daily: true, seconds: 86400, limit: "12", used: "6", left: "6", used_up: false },
+    ...Array.from({ length: 6 }, () => ({
+      metric: "unknown", daily: false, seconds: 3600, limit: "7", used: "7", left: "0", used_up: true,
+    })),
+  ] }) : undefined);
+  expect(await screen.findAllByText(/Limit · Unknown · 7/)).toHaveLength(6);
+  await userEvent.setup().click(screen.getByText("Run limits and daily caps"));
+  expect(screen.getByText(/12 runs/)).toBeVisible();
+  expect(screen.queryByText(/7 runs/)).toBeNull();
 });
 
 it("describes reset times, hard stops and missing cost reports without inventing a balance", async () => {

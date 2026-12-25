@@ -22,9 +22,9 @@ export function report(by: Group) {
 }
 
 const meter = z.object({
-  department: id("dep").nullish(), daily: z.boolean(), metric: z.enum(["runs", "spend"]),
+  department: id("dep").nullish(), daily: z.boolean(), metric: z.enum(["runs", "spend", "unknown"]),
   seconds: z.number().int().positive(), limit: counter, used: counter.nullish(), left: counter.nullish(),
   used_up: z.boolean(), resets_at: time.nullish(), next_room_at: time.nullish(),
 });
-export const period = z.object({ limits: meter.array().max(6), used_up: z.boolean(), resets_at: time.nullish() });
+export const period = z.object({ limits: meter.array().max(30), used_up: z.boolean(), resets_at: time.nullish() });
 export type Meter = z.infer<typeof meter>;

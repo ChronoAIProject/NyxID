@@ -30,7 +30,7 @@ export const workspace = z.object({
   stopped: z.object({ at: z.string(), reason: z.string() }).nullish(),
   limits,
   nyxid_runtime: id("rtm").nullish(), spend_unit: z.string().nullish(),
-  id: workspaceId, name: z.string(), owner: actor, state: z.string(), revision: z.number().int().positive(), organization_access: access.nullish(),
+  id: workspaceId, name: z.string(), owner: actor, state: z.string(), revision: z.number().int().positive(), organization_access: access.or(z.literal("unknown")).nullish(),
   created_at: z.iso.datetime({ offset: true }).nullish(),
 });
 export const localWait = z.object({

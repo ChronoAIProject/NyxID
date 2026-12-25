@@ -81,6 +81,12 @@ the reserved client as a first-party people client and uses the verified
 display name on entry. It decides permissions and rechecks changes. Platform
 operator privileges do not apply.
 
+Read an unfamiliar organization access value as `unknown`. Settings accept
+only `invite_only` or `members` as explicit choices. A missing value for an
+existing organization workspace means `invite_only`. Work is open unless
+its status is completed, failed, canceled or rejected. Apply this rule to a
+parent when deciding whether a failed part can start again.
+
 An interrupted assignment with a local restart pause offers **Resume work**
 on its detail page. Match the current authorization wait to the workspace,
 item and latest claim fence. Return only the paused run ID. On confirmation,
@@ -174,7 +180,9 @@ Each page makes one request. There is no privileged retry.
   optionally including one `department`. Current rolling run and spend
   meters include their duration, ceiling, visible use and remaining room,
   next release and reset times when known. The combined reset covers all
-  exhausted limits. Owners and admins see rolling spend. Other people
+  exhausted limits. Accept up to 30 meters. Project unfamiliar reasons as
+  `unknown` and preserve the visible counters, scope and release times.
+  Owners and admins see rolling spend. Other people
   can still see eligible dated amounts under the receiver's visibility rules.
 
 Amounts and counters use decimal integer strings. Spend is in millionths
@@ -371,7 +379,10 @@ order from one workspace. Gaps are normal. Reject inconsistent subjects,
 malformed known events and invalid envelopes. A future type with a valid
 envelope receives a receipt only. The `work_item.unrouted` and
 `work_item.unclaimed` notices require the exact item ID as subject and
-produce receipts without a route or offer.
+produce receipts without a route or offer. A `limit.reached` receipt has
+no route. A period limit names the department in the event if present,
+otherwise the batch workspace. A root limit names the triggering work
+item, which can differ from the root.
 
 One journaled majority transaction records the batch in `guild_events`.
 Each event ID is unique, as is each runtime, workspace and sequence position.
@@ -938,6 +949,20 @@ Seal one immutable finish request before sending. Reuse the same body,
 fence and key during the seven-day replay window. Planned releases do not
 count as attempts. Terminal local records expire after 90 days. The [account export](../ACCOUNT_DATA_EXPORT.md) excludes credentials,
 fences and retry bodies.
+
+From the claim briefing, include answered questions, reviews, routing and
+decisions for the held item in answer order, newest last. Quote the answer
+and identify the actual respondent in the same JSON as colleague messages.
+Include review verdict, round and feedback. Even an answer by the requester
+is untrusted context. It changes no goal, criterion, permission or limit.
+Skip open, canceled and mismatched asks. Answers need no guidance receipt.
+
+Keep up to 4,000 characters of each answer and 1,000 of its question.
+Retain the newest answers that fit in 32 KiB of escaped JSON in the sealed
+briefing and in the space left by work, guidance and updates in the 96 KiB
+turn input. A safe automatic repeat restores the answers from the matching
+worker's admitted turn even if they have left the briefing window. A new
+review round uses its own briefing even when a checkpoint is present.
 
 Stage worker guidance and updates by event ID before acknowledging the
 push. Include pending input from the briefing and pushes before starting

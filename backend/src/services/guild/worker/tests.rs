@@ -76,6 +76,7 @@ pub(in crate::services::guild) struct Remote {
     earlier: Mutex<Vec<Value>>,
     reporter: std::sync::atomic::AtomicBool,
     briefing: Mutex<Vec<Value>>,
+    briefing_asks: Mutex<Vec<Value>>,
     live: Mutex<Vec<Value>>,
     creator: Mutex<Option<Value>>,
     parent: Mutex<Option<String>>,
@@ -537,7 +538,7 @@ impl Remote {
                 item["created_by"] = actor;
             }
             return (status,Json(json!({"run":active,"work_item":item,"inherited_resources":[],
-                "skills":[],"peers":self.peers.lock().unwrap().clone(),"agent_resources":[],"related":[],"asks":[],"comments":[],
+                "skills":[],"peers":self.peers.lock().unwrap().clone(),"agent_resources":[],"related":[],"asks":self.briefing_asks.lock().unwrap().clone(),"comments":[],
                 "continuation":self.checkpoint.lock().unwrap().clone(),"guidance":self.briefing.lock().unwrap().clone(),"earlier_runs":self.earlier.lock().unwrap().clone()}))).into_response();
         }
         let mut message = json!({"id":id("gdn"),"from":{"type":"member","id":id("mem")},"work_item_id":id("wrk"),

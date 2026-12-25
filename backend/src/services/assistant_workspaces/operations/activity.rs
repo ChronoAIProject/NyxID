@@ -164,8 +164,7 @@ fn usage(ws: &WorkspaceId, query: &UsageQuery, bytes: &[u8]) -> Result<Value> {
 
 fn period(department: Option<&DepartmentId>, bytes: &[u8]) -> Result<Value> {
     let page: PeriodUse = parse(bytes)?;
-    // At most one run and one spend meter per scope.
-    if page.limits.len() > 6 {
+    if page.limits.len() > PAGE_SIZE {
         return Err(Error::Unavailable);
     }
     let mut rows = Vec::new();
@@ -182,7 +181,7 @@ fn period(department: Option<&DepartmentId>, bytes: &[u8]) -> Result<Value> {
         let metric = match meter.reason {
             StopReason::SpendPerPeriod | StopReason::SpendPerDay => "spend",
             StopReason::RunsPerPeriod | StopReason::RunsPerDay => "runs",
-            _ => return Err(Error::Unavailable),
+            _ => "unknown",
         };
         rows.push(json!({
             "department":meter.department_id, "daily":daily, "metric":metric, "seconds":meter.period_seconds,

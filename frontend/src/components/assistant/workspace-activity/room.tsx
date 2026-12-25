@@ -8,7 +8,8 @@ import { localTime, number, spend, windowLength } from "./format";
 
 function Limit({ meter, label, unit }: { meter: Meter; label: string; unit?: string | null }) {
   const money = meter.metric === "spend";
-  const format = (v: string) => money ? spend(v, unit) : t("{{value}} runs", { value: number(v) });
+  const format = (v: string) => money ? spend(v, unit)
+    : meter.metric === "runs" ? t("{{value}} runs", { value: number(v) }) : number(v);
   const visible = meter.used != null && meter.left != null;
   const percent = visible && meter.limit !== "0" ? Math.min(100, 100 * Number(meter.used) / Number(meter.limit)) : undefined;
   const when = meter.used_up
@@ -17,7 +18,7 @@ function Limit({ meter, label, unit }: { meter: Meter; label: string; unit?: str
   return <div className="space-y-1.5 tabular-nums">
     <div className="flex flex-wrap items-baseline justify-between gap-x-4 gap-y-1">
       <span>{label} · {windowLength(meter.seconds)}</span>
-      <span>{t("Limit")} · {format(meter.limit)}</span>
+      <span>{t("Limit")} · {meter.metric === "unknown" && t("Unknown") + " · "}{format(meter.limit)}</span>
     </div>
     {visible && percent != null && <div aria-hidden className="h-1.5 overflow-hidden rounded-full bg-quiet">
       <div className={`h-full rounded-full ${meter.used_up ? "bg-warning" : "bg-violet-deep"}`} style={{ width: percent + "%" }} />
@@ -42,9 +43,10 @@ export function Room({ ctx, groups }: { ctx: Context; groups: Map<string, string
   const current = query.isSuccess ? query.data : undefined;
   const meters = current?.limits ?? [];
   const main = meters.find(m => !m.daily && !m.department && m.metric === "spend");
-  const rest = meters.filter(m => m !== main && !m.department);
+  const unknown = meters.filter(m => m.metric === "unknown" && !m.department);
+  const rest = meters.filter(m => m !== main && !m.department && m.metric !== "unknown");
   const own = meters.filter(m => !!department && m.department === department);
-  const show = (m: Meter) => <Limit key={[m.metric, m.daily, m.department].join("-")} meter={m}
+  const show = (m: Meter, index = 0) => <Limit key={[m.metric, m.daily, m.department, index].join("-")} meter={m}
     unit={ctx.workspace.spend_unit} label={m.department ? groups.get(department)! : m.daily ? t("Daily cap") : t("Workspace")} />;
   return <section className="space-y-3 type-secondary" aria-labelledby="room-heading">
     <div className="flex flex-wrap items-center justify-between gap-2">
@@ -61,6 +63,7 @@ export function Room({ ctx, groups }: { ctx: Context; groups: Map<string, string
         ? t("All current limits have room again {{time}}.", { time: localTime(current.resets_at) })
         : t("A limit has been reached. Waiting alone won’t free up room.")}</p>}
       {main && show(main)}
+      {unknown.map(show)}
       {own.map(show)}
       {department && !own.length && !!meters.length && <p>{groups.get(department)} · {t("No separate limit")}</p>}
       {!meters.length && <p>{t("No limit")}</p>}

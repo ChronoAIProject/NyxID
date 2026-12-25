@@ -466,6 +466,46 @@ async fn only_new_signed_directory_events_invalidate_the_runtime_binding() {
 }
 
 #[tokio::test]
+async fn period_limits_in_a_signed_batch_use_the_workspace_or_department_subject() {
+    let (db, app) = setup().await;
+    let mut workspace = event(1);
+    workspace["type"] = json!("limit.reached");
+    workspace["dataschema"] = json!(format!("{SCHEMA_BASE}/limit.reached.json"));
+    workspace["data"] = json!({"reason":"runs_per_day"});
+    workspace["subject"] = workspace["workspaceid"].clone();
+    let mut department = event(2);
+    department["type"] = workspace["type"].clone();
+    department["dataschema"] = workspace["dataschema"].clone();
+    department["subject"] = json!(format!("dep_{:026}", 1));
+    department["data"] = json!({"reason":"spend_per_period","department_id":department["subject"]});
+    for (mut wrong, prefix) in [(workspace.clone(), "wsp"), (department.clone(), "dep")] {
+        wrong["subject"] = json!(format!("{prefix}_{:026}", 2));
+        check(&app, batch(&[wrong, event(3)]), StatusCode::BAD_REQUEST).await;
+    }
+    let receipts = db.collection::<Document>(COLLECTION_NAME);
+    assert_eq!(receipts.count_documents(doc! {}).await.unwrap(), 0);
+    let mut line = event(3);
+    line["type"] = workspace["type"].clone();
+    line["dataschema"] = workspace["dataschema"].clone();
+    line["data"] = json!({"reason":"asks","root_id":format!("wrk_{:026}",1)});
+    check(
+        &app,
+        batch(&[workspace, department, line, event(4)]),
+        StatusCode::ACCEPTED,
+    )
+    .await;
+    assert_eq!(receipts.count_documents(doc! {}).await.unwrap(), 4);
+    assert_eq!(
+        receipts
+            .count_documents(doc! {"event_type":"limit.reached","route":{"$exists":false}})
+            .await
+            .unwrap(),
+        3
+    );
+    db.drop().await.unwrap();
+}
+
+#[tokio::test]
 async fn unclaimed_and_unrouted_notices_require_the_exact_item_and_never_offer_work() {
     let (db, app) = setup().await;
     for (n, kind) in [(1, "work_item.unclaimed"), (2, "work_item.unrouted")] {

@@ -89,7 +89,7 @@ function label(code: string): string {
     review: translateUi("Review the result"), routing: translateUi("Assignment needed"),
     runtime: translateUi("Runtime"), trigger: translateUi("Trigger"),
     accept: translateUi("Accepted"), cancel: translateUi("Canceled"), continue: translateUi("Continue"), reassign: translateUi("Reassign"),
-    agent: translateUi("Agent"), department: translateUi("Department"), system: translateUi("System"),
+    agent: translateUi("Agent"), department: translateUi("Department"), system: translateUi("System"), unknown: translateUi("Unknown"),
   };
   return Object.hasOwn(labels, code) ? labels[code]! : code.replaceAll("_", " ");
 }
@@ -567,7 +567,7 @@ function Detail({ board, id, picker, writable }: { board: Board; id: string; pic
   const canPlan = writable && (picker.manage || (!!member && (member === item.originator ||
     (item.leader?.type === "member" && item.leader.id === member))));
   const canStart = item.status === "backlog" || (item.status === "failed" && (!item.parent_id || item.parent_open));
-  const open = ["backlog", "queued", "working", "waiting", "in_review"].includes(item.status);
+  const open = !["completed", "failed", "canceled", "rejected"].includes(item.status);
   return <>
     <header>
       <p className={secondary}>{item.key} · {label(item.status)} · {who(item.assignee)}</p>
@@ -856,16 +856,18 @@ function WorkspaceForm({ session, organizations = [], workspace, children }: {
   const [open, setOpen] = useState(false);
   const submit = useWorkspaceChange({ ...session, workspace: workspace?.id });
   const title = workspace ? translateUi("Workspace settings") : translateUi("Create workspace");
+  const initialAccess: Access | "unknown" = workspace ? workspace.organization_access ?? "invite_only" : "members";
   const defaults = {
     name: workspace?.name ?? "", prefix: "", organization: workspace?.owner.type === "organization" ? workspace.owner.id : "",
-    access: (workspace?.organization_access ?? "members") as Access, revision: workspace?.revision ?? 0,
+    access: initialAccess, revision: workspace?.revision ?? 0,
   };
   const form = useAppForm({ defaultValues: defaults });
   const organization = form.watch("organization");
   const changed = workspace && workspace.revision !== form.watch("revision");
   const confirm = form.handleSubmit((values) => {
     if (changed) return;
-    const access = values.organization ? values.access : undefined;
+    const access = values.organization && values.access !== "unknown" && (!workspace || values.access !== initialAccess)
+      ? values.access : undefined;
     const name = values.name.trim();
     const action: Action = workspace
       ? { kind: "settings", name, access, revision: values.revision }
@@ -906,6 +908,7 @@ function WorkspaceForm({ session, organizations = [], workspace, children }: {
           {!workspace && <p id="prefix-help" className={secondary}>{translateUi("Use 2–10 letters or numbers, starting with a letter. For example, OPS gives you OPS-1.")}</p>}
           {organization && <Label className="block space-y-2"><span>{translateUi("Who can enter")}</span>
             <NativeSelect {...form.register("access")}>
+              {initialAccess === "unknown" && <option value="unknown" disabled>{translateUi("Unknown")}</option>}
               <option value="members">{translateUi("All organization members")}</option>
               <option value="invite_only">{translateUi("Invitation only")}</option>
             </NativeSelect>

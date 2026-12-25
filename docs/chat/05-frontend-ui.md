@@ -863,7 +863,14 @@ Archived workspaces have a separate, initially collapsed list with its own
 page size. The directory offers personal creation and organization creation
 for the organizations returned by the receiver. Effective role and state guide the
 controls. Viewers have read-only access. Only admins and owners see workspace
-settings, which include **People with access** and invitations. An open question or review offers a response to its recipient.
+settings, which include **People with access** and invitations. Show unfamiliar
+organization access as **Unknown**. Missing access on an existing organization
+workspace means **Invitation only**. A rename leaves access unchanged unless the
+administrator explicitly selects another setting.
+
+An open question or review offers a response to its recipient. Treat an
+unfamiliar work status as open. Start and assignment still require their
+specific statuses.
 A [restart pause](14-guild.md#assistant-workspaces) offers **Resume work**
 with a warning that earlier actions can repeat. A new pause requires a new
 confirmation. The receiver enforces each action. A refusal explains the reason and refreshes
@@ -936,7 +943,8 @@ a page with no matching entries. Work links open the ordinary detail page.
 
 Costs separate dated spending from live rolling limits. Changing the date
 range leaves current room and event history alone. Department meters load
-on request. A hidden amount says **Not visible to you**. A missing report
+on request. Show an unfamiliar meter as **Unknown** alongside the known
+limits, without guessing its unit. A hidden amount says **Not visible to you**. A missing report
 is unknown and a partial report identifies incomplete costs. The page
 identifies who pays by agent ownership. Group rows describe the rule
 without inferring a payer split. Goal ceilings and shared limits do not

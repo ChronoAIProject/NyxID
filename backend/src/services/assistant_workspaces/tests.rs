@@ -751,6 +751,61 @@ async fn directory_uses_only_active_session_memberships_and_its_own_principal() 
 }
 
 #[tokio::test]
+async fn unknown_organization_access_is_readable_but_cannot_be_sent() {
+    let server = MockServer::start().await;
+    let (state, auth) = fixture(&server.uri()).await;
+    let person = Person::authenticated(&auth).unwrap();
+    Mock::given(path(format!("/v1/workspaces/{WS}")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id":WS,"name":"Studio","state":"active","revision":3,
+            "owner":{"type":"organization","id":"example"},"organization_access":"future_access"
+        })))
+        .mount(&server)
+        .await;
+    let read = serde_json::from_value(json!({"workspace":WS,"view":"workspace"})).unwrap();
+    let info = operations::read(&state, person, read).await.unwrap();
+    assert_eq!(info["organization_access"], "unknown");
+    assert_eq!(info["name"], "Studio");
+    assert!(
+        serde_json::from_value::<operations::Change>(
+            json!({"workspace":WS,"key":Uuid::new_v4(),"action":{"kind":"settings",
+        "name":"Studio","revision":3,"access":"unknown"}})
+        )
+        .is_err()
+    );
+    state.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn unknown_period_limits_do_not_hide_other_meters() {
+    let server = MockServer::start().await;
+    let (state, auth) = fixture(&server.uri()).await;
+    let person = Person::authenticated(&auth).unwrap();
+    let mut limits = vec![
+        json!({"reason":"runs_per_day","period_seconds":86400,"limit":12,"used":8,"used_up":false}),
+    ];
+    for size in [2, 7] {
+        server.reset().await;
+        limits.resize(
+            size,
+            json!({"reason":"future_metric","period_seconds":60,"limit":5,"used":5,"used_up":true}),
+        );
+        Mock::given(path(format!("/v1/workspaces/{WS}/period-use")))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(json!({"limits":limits,"used_up":true})),
+            )
+            .mount(&server)
+            .await;
+        let read = serde_json::from_value(json!({"workspace":WS,"view":"period_use"})).unwrap();
+        let info = operations::read(&state, person, read).await.unwrap();
+        assert_eq!(info["limits"][0]["left"], "4");
+        assert_eq!(info["limits"][1]["metric"], "unknown");
+        assert_eq!(info["used_up"], true);
+    }
+    state.db.drop().await.unwrap();
+}
+
+#[tokio::test]
 async fn workspace_creation_and_settings_use_the_person_and_revision() {
     let server = MockServer::start().await;
     let (state, auth) = fixture(&server.uri()).await;
@@ -1152,7 +1207,14 @@ async fn planning_facts_are_loaded_from_the_item_not_from_user_input_or_extra_fi
     let read =
         || serde_json::from_value(json!({"workspace":WS,"view":"item","item":ITEM})).unwrap();
     let leader = json!({"type":"member","id":MEMBER});
-    for (status, open) in [("completed", false), ("working", true)] {
+    for (status, open) in [
+        ("completed", false),
+        ("working", true),
+        ("future_status", true),
+        ("failed", false),
+        ("rejected", false),
+        ("canceled", false),
+    ] {
         server.reset().await;
         for (suffix, body) in [
             (
