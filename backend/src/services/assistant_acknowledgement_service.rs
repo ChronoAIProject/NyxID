@@ -88,6 +88,8 @@ pub async fn enforce_turn_gate(
                     | "assistant.service_execution"
                     | "assistant.service_egress"
                     | "assistant.service_failure"
+                    | "execution_permission.drain"
+                    | "execution_permission.egress"
             ) && !(route == "mcp.tools.call" && super::guild::requester::live(db).await?)
             {
                 return Err(AppError::AssistantTurnRequired);
