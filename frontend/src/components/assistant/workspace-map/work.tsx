@@ -8,6 +8,7 @@ import { AssistantButton as Button } from "../ui/button";
 import { Canvas, card, focus } from "./canvas";
 import type { Vertex } from "./layout";
 import { finishedParts, waiting } from "./model";
+import { Capacity } from "../workspace-capacity";
 import { Avatar } from "./team";
 
 export function WorkDiagram({ pages, workspace, outline, incomplete, toolbar, actions, label, me, who, chat }: {
@@ -38,7 +39,7 @@ export function WorkDiagram({ pages, workspace, outline, incomplete, toolbar, ac
   for (const i of items.values()) {
     if (!visible(i.id)) continue;
     if (i.id !== root && !i.parent_id) missing = true;
-    nodes.push({ id: i.id, parent: i.parent_id, width: i.id === root ? 306 : 292, height: 146,
+    nodes.push({ id: i.id, parent: i.parent_id, width: i.id === root ? 306 : 292, height: i.local_wait ? 226 : 146,
       waits: i.blocked_by.filter(visible) });
     for (const id of i.blocked_by) {
       if (items.has(id) || added.has(id) || !outside.has(id)) continue;
@@ -86,7 +87,7 @@ export function WorkDiagram({ pages, workspace, outline, incomplete, toolbar, ac
     ].filter(Boolean).join(" · ");
     const Mark = review ? FileCheck2 : ask ? MessageCircleQuestion : blocker ? Link2 : handoffs ? ArrowRightLeft : GitFork;
     const active = status === "working";
-    const stuck = asks.length || status === "waiting" || item.holds.length || status === "failed";
+    const stuck = item.local_wait || asks.length || status === "waiting" || item.holds.length || status === "failed";
     const Icon = status === "failed" ? CircleAlert : stuck ? Clock3 : active ? CircleDot : status === "completed" ? CheckCircle2 : Circle;
     return <article className={`${card} flex h-full flex-col justify-center gap-2 px-4 py-3`}>
       <div className="flex items-center gap-2 type-secondary">
@@ -104,6 +105,7 @@ export function WorkDiagram({ pages, workspace, outline, incomplete, toolbar, ac
       {markers && <div className="flex min-w-0 items-center gap-1.5 border-t border-line pt-1.5 type-secondary text-text-tertiary">
         <Mark className="size-3.5 shrink-0" /><span className={outline ? "" : "truncate"} title={markers}>{markers}</span>
       </div>}
+      <Capacity wait={item.local_wait} />
       {outline && item.parent_id && <p className="type-secondary text-text-tertiary">
         {t("Part of {{key}}", { key: items.get(item.parent_id)?.key ?? t("Details unavailable") })}</p>}
     </article>;

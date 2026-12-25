@@ -197,6 +197,15 @@ async fn after_failure(code: &str, with_tool: bool, wrong_item: bool, expect_pau
             assert_eq!(next.reason.as_deref(), Some("submitted"));
             assert_eq!(next.repeats, 0);
             assert_eq!(
+                jobs(db)
+                    .count_documents(
+                        doc! {"admitted_at":{"$type":"date"},"continuation":{"$ne":true}}
+                    )
+                    .await
+                    .unwrap(),
+                2
+            );
+            assert_eq!(
                 stub.finishes.lock().unwrap()[1].1["result"]["summary"],
                 "Finished"
             );
@@ -370,6 +379,15 @@ async fn expired_leases_allow_two_fresh_admissions_then_wait_for_a_person() {
             reoffer(&state, &stub, 4, 4).await;
             drive_once(&state, acquire(&state).await, &driver).await;
             assert_eq!(driver.starts.load(SeqCst), 3);
+            assert_eq!(
+                jobs(db)
+                    .count_documents(
+                        doc! {"admitted_at":{"$type":"date"},"continuation":{"$ne":true}}
+                    )
+                    .await
+                    .unwrap(),
+                1
+            );
             assert_eq!(
                 jobs(db)
                     .count_documents(doc! {"admitted_at":{"$type":"date"}})

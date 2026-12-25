@@ -86,7 +86,17 @@ pub(super) async fn read(state: &AppState, person: Person, q: Read) -> Result<Va
             };
             let mut request = call(state, "listEvents", Some(&ws), None)?;
             request.request = request.request.query(&query);
-            events(&ws, before, q.kind, &request.send(state, person).await?)
+            let mut page = events(&ws, before, q.kind, &request.send(state, person).await?)?;
+            use crate::services::guild::capacity::{Surface, annotate};
+            Box::pin(annotate(
+                state,
+                ws.as_str(),
+                Some(&person.user.to_string()),
+                Surface::Activity,
+                &mut page,
+            ))
+            .await?;
+            Ok(page)
         }
         View::Usage if !history && q.department.is_none() => {
             let (Some(by), Some(from), Some(to)) = dates else {

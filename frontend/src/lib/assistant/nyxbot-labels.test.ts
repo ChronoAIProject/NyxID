@@ -333,3 +333,22 @@ it("renders a retained-operation batch as one notice after history reload", () =
   expect(notices[0]?.summary).toBe("Retained operation updates for 6 distinct permission requests");
   expect(notices[0]?.detail).not.toContain("Do not reconstruct");
 });
+
+it("localizes the complete workspace limit notice", async () => {
+  const text = "Your agents reached the daily question limit in Workspaces. Questions may pass to someone else.";
+  expect(describeEventNotice(text)).toEqual({ kind: "notice", tone: "warning", summary: text });
+  await appI18n.changeLanguage("zh-TW");
+  expect(describeEventNotice(text).summary).toContain("工作區");
+});
+
+it.each([
+  ["Your agents reached the daily start limit for one workspace goal. Queued work continues when room opens.", "每日工作启动上限", "每日工作啟動上限"],
+  ["Your agents reached the daily question limit for one workspace goal. Questions may pass to someone else.", "每日问题数量上限", "每日問題數量上限"],
+])("localizes the daily goal notice %s", async (text, simplified, traditional) => {
+  await appI18n.changeLanguage("en");
+  expect(describeEventNotice(text)).toEqual({ kind: "notice", tone: "warning", summary: text });
+  await appI18n.changeLanguage("zh-CN");
+  expect(describeEventNotice(text).summary).toContain(simplified);
+  await appI18n.changeLanguage("zh-TW");
+  expect(describeEventNotice(text).summary).toContain(traditional);
+});

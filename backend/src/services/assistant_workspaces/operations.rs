@@ -970,7 +970,16 @@ pub(crate) async fn read(state: &AppState, person: Person, query: Read) -> Resul
         }
     }
     let bytes = request.send(state, person).await?;
-    match view {
+    use crate::services::guild::capacity::{Surface, annotate};
+    let surface = match view {
+        View::Work | View::Parts | View::WorkTree => Some(Surface::Items),
+        View::Agents => Some(Surface::Agents),
+        View::Team => Some(Surface::Team),
+        View::Item => Some(Surface::Item),
+        View::Questions => Some(Surface::Questions),
+        _ => None,
+    };
+    let mut page = match view {
         View::Activity | View::Usage | View::PeriodUse | View::Mine | View::Invitations => {
             Err(Error::Invalid)
         }
@@ -979,8 +988,8 @@ pub(crate) async fn read(state: &AppState, person: Person, query: Read) -> Resul
             if me.subject != person.user.to_string() {
                 return Err(Error::Refused);
             }
-            let id = workspace.ok_or(Error::Invalid)?;
-            let member = me.memberships.into_iter().find(|m| m.workspace_id == id);
+            let id = workspace.as_ref().ok_or(Error::Invalid)?;
+            let member = me.memberships.into_iter().find(|m| &m.workspace_id == id);
             value(member.map(|m| m.member_id))
         }
         View::Workspace => {
@@ -1031,7 +1040,18 @@ pub(crate) async fn read(state: &AppState, person: Person, query: Read) -> Resul
             let ws = workspace.as_ref().ok_or(Error::Invalid)?;
             map::snapshot(state, person, ws, item.is_some(), cursor.as_deref(), &bytes).await
         }
+    }?;
+    if let (Some(surface), Some(ws)) = (surface, workspace) {
+        Box::pin(annotate(
+            state,
+            ws.as_str(),
+            Some(&person.user.to_string()),
+            surface,
+            &mut page,
+        ))
+        .await?;
     }
+    Ok(page)
 }
 
 // Optional planning facts. An unavailable lookup hides the corresponding

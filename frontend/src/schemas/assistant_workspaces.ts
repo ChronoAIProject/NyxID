@@ -28,7 +28,15 @@ export const workspace = z.object({
   id: workspaceId, name: z.string(), owner: actor, state: z.string(), revision: z.number().int().positive(), organization_access: access.nullish(),
   created_at: z.iso.datetime({ offset: true }).nullish(),
 });
+export const localWait = z.object({
+  work: z.enum(["start", "question"]),
+  reason: z.enum(["busy", "owner_limit", "hour", "day", "root"]),
+  resumes_at: z.iso.datetime({ offset: true }).optional(),
+  limit: z.number().int().positive().optional(),
+}).optional();
+export type LocalWait = NonNullable<z.infer<typeof localWait>>;
 export const agent = z.object({
+  local_wait: localWait,
   id: id("agt"), name: z.string(), description: z.string().optional(), runtime_id: id("rtm"), owner: actor,
   model: z.string().optional(), skills: z.array(z.object({ name: z.string() })).optional(),
   state: z.string(), enabled: z.boolean(), access: z.string().optional(),
@@ -58,6 +66,7 @@ export const connection = z.object({ runtime_id: id("rtm"), delivery_state: z.st
 const result = z.object({ summary: z.string() }).nullish();
 const failure = z.object({ message: z.string() }).nullish();
 export const workItem = z.object({
+  local_wait: localWait,
   limits,
   id: itemId, key: z.string(), title: z.string(), goal: z.string(), status: z.string(),
   assignee: actor.nullish(), result, failure,
@@ -75,6 +84,7 @@ export const run = z.object({
 export const message = z.object({ id: id("gdn"), from: actor, text: z.string(), created_at: z.string() });
 export const comment = z.object({ id: id("cmt"), author: actor, text: z.string(), created_at: z.string() });
 export const question = z.object({
+  local_wait: localWait,
   id: id("ask"), from: actor, to: actor, state: z.string(), pass_reason: z.string().nullish(), escalated_from: actor.nullish(),
   body: z.object({
     kind: z.string(), text: z.string().optional(), choices: z.array(z.string()).optional(),

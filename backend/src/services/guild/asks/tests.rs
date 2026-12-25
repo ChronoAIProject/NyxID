@@ -250,6 +250,7 @@ async fn lease_loss_allows_one_retry_and_replays_only_the_sealed_answer() {
         assert_eq!(sent(&c)[0], sent(&c)[1]);
         let done = store::jobs(db).find_one(doc! {}).await.unwrap().unwrap();
         assert_eq!(done.turns.len(), 2);
+        assert_eq!(done.starts.len(), 1);
         assert_eq!(done.phase, "ended");
         assert!(done.sealed.is_none());
         c.close().await;
@@ -436,7 +437,7 @@ async fn answers_ignore_full_work_slots_and_wait_only_for_their_own_hourly_reset
         let mut rows = vec![];
         for i in 0..limits::STARTS_PER_HOUR {
             rows.push(
-                doc! {"user_id":&c.owner,"active":i<limits::ACTIVE_PER_OWNER,
+                doc! {"user_id":&c.owner,"active":i<crate::models::assistant_settings::DEFAULT_MAX_CONCURRENT_SUBAGENT_TURNS as u32,
                 "agent_id": if i==0{agent.clone()}else{format!("other-{i}")},
                 "workspace_id":id("wsp"),"root":format!("root-{i}"),"item":format!("item-{i}"),
                 "offer":1,"remote_id":id("agt"),"admitted_at":DateTime::now()},
@@ -577,7 +578,8 @@ async fn hourly_daily_and_root_limits_include_private_turns_but_not_direct_answe
         let job = c.take().await.unwrap();
         let day = DateTime::from_chrono(Utc::now() + chrono::TimeDelta::days(2));
         let rows = db.collection::<Document>(crate::models::guild_answer::COLLECTION_NAME);
-        let stamps = vec![DateTime::now(); limits::ANSWERS_PER_DAY as usize];
+        let at = Utc::now() - chrono::TimeDelta::hours(7);
+        let stamps = vec![DateTime::from_chrono(at); limits::ANSWERS_PER_DAY as usize];
         rows.insert_one(doc! {
             "runtime_id":c.runtime(), "workspace_id":id("wsp"),"ask":"past",
             "user_id":&c.owner,"root":"full","revision":1,"phase":"ended","starts":stamps,
@@ -585,14 +587,20 @@ async fn hourly_daily_and_root_limits_include_private_turns_but_not_direct_answe
         .await
         .unwrap();
         assert!(matches!(
-            store::admit(db, &job, Some("full"), day).await.unwrap(),
+            store::admit(
+                db,
+                &job,
+                Some("full"),
+                DateTime::from_chrono(Utc::now() + chrono::TimeDelta::hours(1))
+            )
+            .await
+            .unwrap(),
             store::Admission::Pass(Reason::Limit)
         ));
         let store::Admission::Wait(next) = store::admit(db, &job, None, day).await.unwrap() else {
             panic!("Expected to wait for the daily reset");
         };
-        use chrono::Timelike;
-        assert_eq!(next.to_chrono().hour(), 0);
+        assert_eq!(next, DateTime::from_chrono(at + chrono::TimeDelta::days(1)));
         c.expire(&job).await;
         c.run().await;
         assert!(generated().is_empty());
@@ -600,6 +608,45 @@ async fn hourly_daily_and_root_limits_include_private_turns_but_not_direct_answe
         c.close().await;
     })
     .await;
+}
+
+#[tokio::test]
+async fn question_goal_waits_for_the_64th_newest_start_only_before_its_deadline() {
+    scenario(async |c| {
+        let db = &c.state.db;
+        c.push(1).await;
+        let job = c.take().await.unwrap();
+        let rows = db.collection::<Document>(crate::models::guild_answer::COLLECTION_NAME);
+        let now = Utc::now();
+        let day = chrono::TimeDelta::days(1);
+        let release = DateTime::from_chrono(now + chrono::TimeDelta::minutes(15));
+        let mut stamps = vec![DateTime::now(); 63];
+        stamps.push(DateTime::from_chrono(release.to_chrono()-day));
+        stamps.push(DateTime::from_chrono(now-day+chrono::TimeDelta::minutes(8)));
+        rows.insert_one(doc! {
+            "runtime_id":c.runtime(), "workspace_id":id("wsp"),"ask":"past",
+            "user_id":&c.owner,"root":"full","revision":1,"phase":"ended","starts":stamps,
+        }).await.unwrap();
+        assert!(matches!(
+            store::admit(db, &job, Some("full"), release).await.unwrap(),
+            store::Admission::Pass(Reason::Limit)
+        ));
+        let deadline = DateTime::from_chrono(now+chrono::TimeDelta::hours(1));
+        let store::Admission::Wait(next) = store::admit(db, &job, Some("full"), deadline).await.unwrap() else {
+            panic!("Expected a wait for the goal");
+        };
+        assert_eq!(next, release);
+        assert_eq!(rows.count_documents(doc! {"_id":&job.id,"local_wait.reason":"root","local_wait.until":release,"due_at":release}).await.unwrap(),1);
+        rows.update_one(doc! {"ask":"past"},doc! {"$set":{
+            "starts.63":DateTime::from_chrono(now-day), "starts.64":DateTime::from_chrono(now-day)
+        }}).await.unwrap();
+        c.expire(&job).await;
+        let row = c.take().await.unwrap();
+        assert!(matches!(store::admit(db,&row,Some("full"),deadline).await.unwrap(),store::Admission::Admitted(_)));
+        let notices=db.collection::<Document>(crate::services::assistant_service_execution::COLLECTION);
+        assert_eq!(notices.count_documents(doc!{"user_id":&c.owner,"reason":"root","questions":true}).await.unwrap(),1);
+        c.close().await;
+    }).await;
 }
 
 #[tokio::test]
@@ -926,7 +973,7 @@ async fn stop_on_another_replica_cancels_the_answer_until_resume() {
         };
         tokio::time::timeout(Duration::from_secs(10), async {
             tokio::select! {
-                _=worker::listen(db,&signal)=>panic!(),
+                _=worker::listen(db,&signal,&c.state.guild.as_ref().unwrap().capacity)=>panic!(),
                 _=async {tokio::join!(generate,stop);}=>{}
             }
         })

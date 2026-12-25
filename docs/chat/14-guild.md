@@ -99,6 +99,38 @@ Reads start with the board snapshot position. The browser reconnects after
 503 or disconnection and resumes after the last sequence. A jump,
 undecodable frame or expired cursor triggers a fresh read.
 The page receives no upstream event bodies and does no periodic list reads.
+A local capacity change sends a workspace-scoped `capacity` hint without
+a position. Refresh the board without moving the cursor or rereading the
+directory. Refresh again on reconnection to recover missed local hints.
+
+### Waiting for an agent
+
+After authorization, join visible items, agents, open questions, Map rows
+and activity entries to pending local work by runtime and workspace. The
+optional `local_wait` describes the current wait, independent of the service’s
+holds and the time of a history entry. It grants no access or right to start.
+The private owner's `guild_get_work` and `guild_list_open_work` reads use the
+same projection. A workspace worker always receives the shared view.
+
+* `work` is `start` or `question`. A busy agent or unavailable concurrent slot
+  has `reason: busy`.
+* Only the agent's owner sees `hour`, `day` or `root` with the applicable
+  `limit` and estimated `resumes_at` instant. For each full window, the
+  release is when enough starts age out to leave one free slot. Show the
+  latest release across the hourly, daily and per-goal limits. Everyone
+  else sees `owner_limit` without a count, window or time.
+* Read waits in batches using additive partial indexes on the two queues.
+  A change stream reports transitions into and out of a wait without
+  reading full documents. Expired waits and completed jobs supply no hint.
+
+On reaching an hourly or daily allowance, queue one private notice per
+owner, allowance and rolling interval. Each workspace root has separate
+notices for work and questions, each at most once in 24 hours. The
+assistant notice sweep appends fixed text to the owner's private NyxBot
+thread and records an
+[agent update](12-notifications.md) when enabled. Commit delivery and
+the pending marker together. No model turn, workspace event, work content
+or other owner's identity is involved.
 
 ### Administrator stops
 
@@ -385,10 +417,14 @@ wakes. Pass on a still-blocked question when only the 60-second answer
 budget and five-second safety margin remain. Each answer turn has at
 most 60 seconds within the service deadline.
 
-Count model starts per owner separately from work starts, under the same
-owner fence. Allow 60 per UTC hour, 600 per UTC day and 64 per workspace
-root. Wait for an hourly or daily reset only if it precedes the deadline.
-A direct answer consumes no model start. The answering agent's owner pays.
+Count the first model admission for each question revision under the same
+owner fence, separately from work starts. Allow 240 in the preceding hour
+and 2,000 in the preceding 24 hours. Of those, at most 64 may be for the
+same workspace root in 24 hours. One replacement after interruption
+keeps the same start and has its own turn receipt.
+Wait for a rolling slot only if it opens before the deadline. Otherwise
+pass the question on with the limit reason. A direct answer consumes no
+model start. The answering agent's owner pays.
 Report cumulative spend rounded up once, leaving spend to a designated
 external reporter when present.
 
@@ -702,20 +738,46 @@ Registration status alone is insufficient. A period limit hold or a refused
 claim waits for a new offer.
 
 Serialize reservations by owner and recheck all limits at reservation.
-Across all workspaces allow one active run per agent, three per owner,
-30 admissions per UTC hour, 300 per UTC day and 16 per root. Available
-starts are the smallest remaining owner allowance across active runs,
-hourly starts and daily starts. If every eligible offer fits, each can
-start immediately. Otherwise take the oldest eligible offer from the
-workspace waiting longest. Its wait starts at arrival or at the workspace’s
-latest reservation, whichever is later. Skip busy agents and items, blocked
-roots and registrations waiting on a separate retry.
+Across all workspaces allow one active run per agent. Use the owner's
+assistant concurrency setting (`max_concurrent_subagent_turns`, default
+three, range one to eight) for active workspace runs and same-owner child
+capacity. Lowering it lets active runs finish. Allow 120 new starts in
+the preceding hour and 1,000 in the preceding 24 hours. Of those, at most
+48 may be for the same workspace root in 24 hours. A start leaves a window
+exactly one or 24 hours after admission. Receipt retention does not extend
+these windows. An exhausted root leaves other roots eligible under the
+owner’s limits.
+A pending claim reserves room until admission or release. A refused claim
+consumes no start. Available new starts are the smallest remaining owner
+allowance across active runs, hourly starts and daily starts.
+
+An approval or answer, a synthesis round after children finish and a safe
+return from interruption continue the same work. Require the same owner,
+agent, runtime, share generation, workspace, item and root for a reoffer.
+A continuation still needs an active slot and all normal authority checks.
+Keep the actual admission timestamp for recovery and exclude continuations
+from all three start counts. The service counts pauses and returns against
+its follow-up limits. Local repeat, synthesis and run time bounds still
+apply. A deliberate new start after a completed or permanently failed
+attempt counts again.
+
+Old replicas can read the additive scheduling fields and enforce their
+previous limits until replaced. Treat admissions without a continuation
+marker as starts. Keep the existing owner and date indexes and active
+uniqueness constraints. No reset or data conversion is needed.
+
+If every eligible offer fits, each can start immediately. Otherwise take
+the oldest eligible offer from the workspace waiting longest. Its wait
+starts at arrival or at the workspace’s latest reservation, whichever is
+later. Skip busy agents and items, blocked roots and registrations waiting
+on a separate retry.
 
 Capacity waits keep their place during backoff. When a run ends, parks for
 approval or reserves with another slot free, make one eligible waiter due
 immediately in that same order. The change stream wakes workers and the
-60-second retry covers a missed wake. A wake grants no authority. Reserve
-a stable claim key and first send time before I/O. Require the exact 201
+next check is due at the earlier of the estimated release and the 60-second
+safety retry. A wake grants no authority. Reserve a stable claim key
+and first send time before I/O. Require the exact 201
 and matching active holder, item, workspace, runtime and fence. Store only
 a bounded selection of the briefing in a contextual encrypted envelope.
 The local lease lasts 30 seconds, renews every 10 and changes epoch on
@@ -744,10 +806,9 @@ only a settled reply for that exact owner, conversation and turn with a known
 zero activity count, zero total and no activities proves that no tool could
 have run. Partial model text is safe to repeat. A fresh offer, claim, heartbeat,
 live eligibility and normal admission are required each time. Allow at most
-two automatic repeats per interruption sequence, each subject to the owner
-and root start limits. Restore already taken messages on a repeat only for
-the same worker and the exact earlier run and message IDs. Do not take them
-twice. Each attempt retains its own billing records. Compare
+two automatic repeats per interruption sequence under the original start.
+Restore already taken messages on a repeat only for the same worker and
+the exact earlier run and message IDs. Do not take them twice. Each attempt retains its own billing records. Compare
 finalized local usage with the earlier runs in the claim and report only
 any missing balance alongside usage for the new run. A missing spend amount
 is unknown. If a matched earlier run hides that amount or uses an external

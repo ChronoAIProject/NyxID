@@ -249,7 +249,8 @@ async fn reservations_rotate_waiting_workspaces_and_keep_owner_budgets() {
             tokio::time::sleep(Duration::from_millis(2)).await;
         }
         for i in 0..limits::STARTS_PER_HOUR {
-            if i == limits::ACTIVE_PER_OWNER {
+            if i == crate::models::assistant_settings::DEFAULT_MAX_CONCURRENT_SUBAGENT_TURNS as u32
+            {
                 assert!(take("2").await.is_none());
                 queue
                     .update_many(doc! {"active":true}, doc! {"$set":{"active":false}})
@@ -259,7 +260,7 @@ async fn reservations_rotate_waiting_workspaces_and_keep_owner_budgets() {
             let n = i.to_string();
             queue.insert_one(doc!{"_id":format!("prior-{n}"),"user_id":&owner,"workspace_id":&b,
                 "item":format!("prior-{n}"),"agent_id":format!("agent-{n}"),"offer":1,"remote_id":id("agt"),
-                "admitted_at":DateTime::now(),"active":i<limits::ACTIVE_PER_OWNER}).await.unwrap();
+                "admitted_at":DateTime::now(),"active":i<crate::models::assistant_settings::DEFAULT_MAX_CONCURRENT_SUBAGENT_TURNS as u32}).await.unwrap();
         }
         assert!(take("2").await.is_none());
         queue.delete_one(doc! {"_id":"prior-0"}).await.unwrap();
@@ -434,5 +435,312 @@ async fn a_single_hourly_start_goes_to_the_waiting_workspace_before_a_new_offer(
     assert_eq!(older.workspace_id, "a");
     assert!(store::reserve(&db, &older).await.unwrap().is_some());
     assert!(store::acquire(&db, "runtime").await.unwrap().is_none());
+    db.drop().await.unwrap();
+}
+
+async fn history(db: &Database, n: u32, time: DateTime) {
+    let entries = (0..n).map(|i| {
+        doc! {"_id":format!("old-{i}"),"workspace_id":"a","user_id":"owner",
+        "item":format!("old-{i}"),"root":format!("old-{i}"),"admitted_at":time,"active":false}
+    });
+    db.collection::<Document>(COLLECTION_NAME)
+        .insert_many(entries)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn the_121st_start_waits_for_the_oldest_admission_and_two_servers_cannot_spend_the_last_slot()
+{
+    let db = offered(&["a", "b", "c"]).await;
+    let at = Utc::now() - chrono::TimeDelta::minutes(38);
+    history(&db, 119, DateTime::from_chrono(at)).await;
+    let one = next_offer(&db).await;
+    let two = next_offer(&db).await;
+    let (a, b) = tokio::join!(store::reserve(&db, &one), store::reserve(&db, &two));
+    let reserved = a.unwrap().unwrap();
+    assert!(b.unwrap().is_none());
+    let earlier = DateTime::from_chrono(Utc::now() - chrono::TimeDelta::hours(1));
+    let queue = db.collection::<Document>(COLLECTION_NAME);
+    queue
+        .update_one(
+            doc! {"_id":&reserved.id},
+            doc! {"$set":{"admitted_at":DateTime::now()}},
+        )
+        .await
+        .unwrap();
+    store::end(&db, &reserved, "submitted").await.unwrap();
+    for _ in 0..2 {
+        let row = next_offer(&db).await;
+        assert!(store::reserve(&db, &row).await.unwrap().is_none());
+        let doc = queue.find_one(doc! {"_id":&row.id}).await.unwrap().unwrap();
+        let wait = doc.get_document("local_wait").unwrap();
+        assert_eq!(wait.get_str("reason").unwrap(), "hour");
+        assert_eq!(
+            *wait.get_datetime("until").unwrap(),
+            DateTime::from_chrono(at + chrono::TimeDelta::hours(1))
+        );
+    }
+    assert_eq!(
+        db.collection::<Document>(crate::services::assistant_service_execution::COLLECTION)
+            .count_documents(doc! {"user_id":"owner","pending":true})
+            .await
+            .unwrap(),
+        1
+    );
+    queue
+        .update_one(doc! {"_id":"old-0"}, doc! {"$set":{"admitted_at":earlier}})
+        .await
+        .unwrap();
+    queue
+        .update_one(doc! {"_id":"1"}, doc! {"$currentDate":{"due_at":true}})
+        .await
+        .unwrap();
+    let row = next_offer(&db).await;
+    assert!(store::reserve(&db, &row).await.unwrap().is_some());
+    db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_continuation_needs_an_agent_slot_but_can_pass_full_root_and_daily_windows() {
+    for (reason, generation, allowed) in [
+        ("authorization", 1_i64, true),
+        ("lost", 1, true),
+        ("turn_failed", 1, false),
+        ("lost", 2, false),
+    ] {
+        let db = offered(&["a", "b"]).await;
+        history(
+            &db,
+            999,
+            DateTime::from_chrono(Utc::now() - chrono::TimeDelta::hours(8)),
+        )
+        .await;
+        let queue = db.collection::<Document>(COLLECTION_NAME);
+        queue
+            .update_many(
+                doc! {"_id":{"$in":(0..limits::STARTS_PER_ROOT-1).map(|n|format!("old-{n}")).collect::<Vec<_>>()}},
+                doc! {"$set":{"root":"0"}},
+            )
+            .await
+            .unwrap();
+        queue.insert_one(doc!{"_id":"prior","user_id":"owner","workspace_id":"a","root":"0","item":"0","runtime_id":"runtime",
+            "agent_id":"agent-0","remote_id":"remote-0","generation":generation,"phase":"ended","sequence":-1_i64,"reason":reason,
+            "fence":1,"offer":0,"answered":true,"admitted_at":DateTime::now()}).await.unwrap();
+        let a = next_offer(&db).await;
+        let b = next_offer(&db).await;
+        assert!(store::reserve(&db, &b).await.unwrap().is_none());
+        assert_eq!(store::reserve(&db, &a).await.unwrap().is_some(), allowed);
+        assert_eq!(
+            queue
+                .count_documents(doc! {"local_wait.reason":"day"})
+                .await
+                .unwrap(),
+            if allowed { 1 } else { 2 }
+        );
+        db.drop().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn live_assistant_concurrency_sets_the_owner_slots_across_workspaces() {
+    let db = offered(&["a", "b", "a", "b"]).await;
+    let settings = db.collection::<Document>(crate::models::assistant_settings::COLLECTION_NAME);
+    settings
+        .insert_one(doc! {"_id":"owner","max_concurrent_subagent_turns":1})
+        .await
+        .unwrap();
+    let first = next_offer(&db).await;
+    assert!(store::reserve(&db, &first).await.unwrap().is_some());
+    let second = next_offer(&db).await;
+    assert!(store::reserve(&db, &second).await.unwrap().is_none());
+    assert_eq!(
+        jobs(&db)
+            .count_documents(doc! {"local_wait.reason":"busy"})
+            .await
+            .unwrap(),
+        1
+    );
+    settings
+        .update_one(
+            doc! {"_id":"owner"},
+            doc! {"$set":{"max_concurrent_subagent_turns":4}},
+        )
+        .await
+        .unwrap();
+    for _ in 0..3 {
+        let row = next_offer(&db).await;
+        assert!(store::reserve(&db, &row).await.unwrap().is_some());
+    }
+    db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn capacity_hints_cross_replicas_on_wait_and_clear() {
+    let db = offered(&["a", "a"]).await;
+    let queue = db.collection::<Document>(COLLECTION_NAME);
+    let (wake, mut worker) = tokio::sync::broadcast::channel(8);
+    let (signal, mut hints) = tokio::sync::broadcast::channel(8);
+    let probe = async {
+        // Wait for the subscription without depending on a sleep for startup.
+        loop {
+            queue
+                .update_one(
+                    doc! {"_id":"1"},
+                    doc! {"$set":{"reason":uuid::Uuid::new_v4().to_string()}},
+                )
+                .await
+                .unwrap();
+            if tokio::time::timeout(Duration::from_millis(100), worker.recv())
+                .await
+                .is_ok()
+            {
+                break;
+            }
+        }
+        queue
+            .update_one(
+                doc! {"_id":"1"},
+                doc! {"$set":{"active":true,"agent_id":"agent-0"}},
+            )
+            .await
+            .unwrap();
+        let a = next_offer(&db).await;
+        assert!(store::reserve(&db, &a).await.unwrap().is_none());
+        assert_eq!(hints.recv().await.unwrap(), "a");
+        queue
+            .update_one(
+                doc! {"_id":"1"},
+                doc! {"$set":{"active":false,"due_at":null}},
+            )
+            .await
+            .unwrap();
+        queue
+            .update_one(doc! {"_id":"0"}, doc! {"$currentDate":{"due_at":true}})
+            .await
+            .unwrap();
+        let a = next_offer(&db).await;
+        assert!(store::reserve(&db, &a).await.unwrap().is_some());
+        assert_eq!(hints.recv().await.unwrap(), "a");
+    };
+    tokio::select! {
+        _=listen(&db,&wake,&signal)=>panic!("listener stopped"),
+        done=tokio::time::timeout(Duration::from_secs(10),probe)=>done.unwrap(),
+    }
+    db.drop().await.unwrap();
+}
+
+async fn full_goal(db: &Database, oldest: DateTime) {
+    history(db, 48, DateTime::now()).await;
+    let queue = db.collection::<Document>(COLLECTION_NAME);
+    queue
+        .update_many(
+            doc! {"user_id":"owner","admitted_at":{"$type":"date"}},
+            doc! {"$set":{"root":"0"}},
+        )
+        .await
+        .unwrap();
+    queue
+        .update_one(doc! {"_id":"old-0"}, doc! {"$set":{"admitted_at":oldest}})
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_goal_starts_again_as_soon_as_its_oldest_start_leaves_the_day() {
+    let db = offered(&["a"]).await;
+    let queue = db.collection::<Document>(COLLECTION_NAME);
+    let day = chrono::TimeDelta::days(1);
+    let release = Utc::now() + chrono::TimeDelta::seconds(35);
+    full_goal(&db, DateTime::from_chrono(release - day)).await;
+    queue
+        .insert_one(
+            doc! {"_id":"continued","workspace_id":"a","user_id":"owner","item":"continued",
+            "root":"0","continuation":true,"admitted_at":DateTime::now()},
+        )
+        .await
+        .unwrap();
+    let row = next_offer(&db).await;
+    assert!(store::reserve(&db, &row).await.unwrap().is_none());
+    let waiting = queue.find_one(doc! {"_id":"0"}).await.unwrap().unwrap();
+    let wait = waiting.get_document("local_wait").unwrap();
+    assert_eq!(wait.get_str("reason").unwrap(), "root");
+    let at = DateTime::from_chrono(release);
+    assert_eq!(*wait.get_datetime("until").unwrap(), at);
+    assert_eq!(*waiting.get_datetime("due_at").unwrap(), at);
+    let notice = db
+        .collection::<Document>(crate::services::assistant_service_execution::COLLECTION)
+        .find_one(doc! {"user_id":"owner","reason":"root","questions":false})
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        notice.get_datetime("expires_at").unwrap().to_chrono()
+            - notice.get_datetime("created_at").unwrap().to_chrono(),
+        day
+    );
+    queue
+        .update_one(
+            doc! {"_id":"old-0"},
+            doc! {"$set":{"admitted_at":DateTime::from_chrono(Utc::now()-day)}},
+        )
+        .await
+        .unwrap();
+    queue
+        .update_one(doc! {"_id":"0"}, doc! {"$currentDate":{"due_at":true}})
+        .await
+        .unwrap();
+    let ready = next_offer(&db).await;
+    assert!(store::reserve(&db, &ready).await.unwrap().is_some());
+    db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_full_goal_leaves_the_same_owners_other_goal_eligible_for_the_last_slot() {
+    let db = offered(&["a", "a"]).await;
+    db.collection::<Document>(crate::models::assistant_settings::COLLECTION_NAME)
+        .insert_one(doc! {"_id":"owner","max_concurrent_subagent_turns":1})
+        .await
+        .unwrap();
+    full_goal(&db, DateTime::now()).await;
+    let first = next_offer(&db).await;
+    let other = next_offer(&db).await;
+    // The older offer has not yet learned that its goal is full.
+    let reserved = store::reserve(&db, &other).await.unwrap().unwrap();
+    assert_eq!(reserved.root, "1");
+    store::end(&db, &reserved, "finished").await.unwrap();
+    assert!(store::reserve(&db, &first).await.unwrap().is_none());
+    let queue = db.collection::<Document>(COLLECTION_NAME);
+    assert_eq!(queue.count_documents(doc!{"local_wait.reason":"root","$expr":{"$lte":["$due_at",{"$add":["$$NOW",60_000]}]}}).await.unwrap(),1);
+    db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn the_latest_release_wins_between_the_owner_and_goal_windows() {
+    let db = offered(&["a"]).await;
+    let now = Utc::now();
+    let day = chrono::TimeDelta::days(1);
+    let hour = chrono::TimeDelta::hours(1);
+    let goal_start = now - chrono::TimeDelta::hours(9);
+    full_goal(&db, DateTime::from_chrono(goal_start)).await;
+    let queue = db.collection::<Document>(COLLECTION_NAME);
+    let hour_start = now - chrono::TimeDelta::minutes(12);
+    queue
+        .insert_many((0..73).map(|n| {
+            doc! {"workspace_id":"a","user_id":"owner","item":format!("other-{n}"),
+            "root":format!("other-{n}"),"admitted_at":DateTime::from_chrono(hour_start)}
+        }))
+        .await
+        .unwrap();
+    for (reason, release) in [("root", goal_start + day), ("hour", hour_start + hour)] {
+        let row = next_offer(&db).await;
+        assert!(store::reserve(&db, &row).await.unwrap().is_none());
+        assert_eq!(queue.count_documents(doc! {"_id":"0","local_wait.reason":reason,"local_wait.until":DateTime::from_chrono(release)}).await.unwrap(),1);
+        queue.update_one(doc! {"_id":"old-0"},doc! {"$set":{"admitted_at":DateTime::from_chrono(now-day+chrono::TimeDelta::minutes(10))}}).await.unwrap();
+        queue
+            .update_one(doc! {"_id":"0"}, doc! {"$currentDate":{"due_at":true}})
+            .await
+            .unwrap();
+    }
     db.drop().await.unwrap();
 }

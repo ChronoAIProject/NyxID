@@ -58,12 +58,29 @@ pub(crate) async fn admit(
     } else {
         return Err(invalid());
     }
+    if claim.checkpoint.is_some() {
+        // An older replica can have reserved the offer before takeover.
+        update
+            .get_document_mut("$set")
+            .map_err(|_| invalid())?
+            .insert("continuation", true);
+    }
     erasure_admission::fence_in_session(db, owner, tx).await?;
     let row = jobs(db)
         .find_one_and_update(filter, update)
         .session(&mut *tx)
         .await?
         .ok_or_else(invalid)?;
+    if m.round == 0 && claim.checkpoint.is_none() && row.repeats == 0 {
+        // Check the committed count, not an earlier estimate that included
+        // parallel reservations which could still be refused.
+        use super::super::capacity::Budget;
+        Budget::Work
+            .windows(db, tx, owner, Some((&row.workspace_id, &row.root)))
+            .await?
+            .notify(db, tx)
+            .await?;
+    }
     let share = store::share(db, &row).await?.ok_or_else(invalid)?;
     // Serialize against withdrawal and a connection change, including
     // one which races the external directory check.

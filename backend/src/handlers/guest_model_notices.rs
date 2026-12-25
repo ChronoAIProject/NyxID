@@ -1,11 +1,12 @@
-//! Delivery is fixed text, independent of the model whose setup failed.
+//! Deliver fixed assistant notices without a model turn.
 use super::*;
 use crate::services::assistant_service_execution::{COLLECTION, readiness_notice};
+use crate::services::guild::capacity;
 pub(crate) async fn sweep(state: &AppState) -> AppResult<()> {
     let rows: Vec<bson::Document> = state
         .db
         .collection::<bson::Document>(COLLECTION)
-        .find(doc! {"kind":readiness_notice::KIND,"pending":true,"expires_at":{"$gt":bson::DateTime::now()}})
+        .find(doc! {"kind":{"$in":[readiness_notice::KIND,capacity::KIND]},"pending":true,"expires_at":{"$gt":bson::DateTime::now()}})
         .sort(doc! {"created_at":1})
         .limit(25)
         .await?
@@ -15,6 +16,12 @@ pub(crate) async fn sweep(state: &AppState) -> AppResult<()> {
         let Some(_claim) = state.shutdown.background() else {
             break;
         };
+        if notice.get_str("kind").ok() == Some(capacity::KIND) {
+            if Box::pin(capacity::deliver(state, &notice)).await.is_err() {
+                tracing::warn!("Workspace limit notice deferred");
+            }
+            continue;
+        }
         let owner = notice
             .get_str("user_id")
             .map_err(|_| AppError::Internal("Invalid setup notice".into()))?;

@@ -1,3 +1,4 @@
+use super::super::capacity::{self, Budget, Wait};
 use super::*;
 use crate::services::{erasure_admission, transaction_service};
 use mongodb::{
@@ -20,6 +21,7 @@ pub(crate) async fn ensure_indexes(db: &Database) -> mongodb::error::Result<()> 
     };
     jobs(db)
         .create_indexes([
+            capacity::wait_index(),
             index(doc! {"user_id":1,"_id":1}),
             index(doc! {"runtime_id":1,"due_at":1}),
             index(doc! {"user_id":1,"admitted_at":1}),
@@ -107,8 +109,10 @@ pub(super) async fn defer(db: &Database, row: &Run, delay: Duration) -> AppResul
     jobs(db)
         .update_one(
             local(row),
-            vec![doc! {"$set":{"lease_until":null,"capacity_wait":false,
-            "due_at":{"$add":["$$NOW",delay.as_millis().min(i64::MAX as u128) as i64]}}}],
+            vec![
+                doc! {"$set":{"lease_until":null,"capacity_wait":false,"local_wait":null,"wait_signal":Wait::clear_signal(),
+                "due_at":{"$add":["$$NOW",delay.as_millis().min(i64::MAX as u128) as i64]}}},
+            ],
         )
         .await?;
     Ok(())
@@ -124,8 +128,23 @@ async fn finish(db: &Database, row: &Run, reason: &str) -> AppResult<()> {
     if row.reason.as_deref() == Some(authorization::WAIT) {
         authorization::retire(db, row).await?;
     }
-    let set = doc! {"active":false,"phase":"ended","reason":reason,"sealed":null,
+    let set = doc! {"active":false,"phase":"ended","local_wait":null,"reason":reason,"sealed":null,
     "expires_at":DateTime::from_chrono(Utc::now()+limits::RECEIPT_TTL),"lease_until":null,"due_at":null};
+    if row.phase == "offered" {
+        let mut filter = local(row);
+        filter.insert("phase", "offered");
+        let mut fields = set;
+        fields.insert("wait_signal", Wait::clear_signal());
+        if jobs(db)
+            .update_one(filter, vec![doc! {"$set":fields}])
+            .await?
+            .matched_count
+            != 1
+        {
+            return Err(invalid());
+        }
+        return Ok(());
+    }
     if !row.has_children && row.round == 0 {
         change(db, row, set).await?;
         return Ok(());
@@ -214,13 +233,23 @@ pub(super) async fn revoked(db: &Database, row: &Run) -> AppResult<bool> {
 // The same eligibility rules apply when checking contention and waking a
 // waiter. Each lookup stops at the corresponding limit. A temporary remote
 // failure has its own retry time and does not hold a place in this line.
-fn eligible(row: &Run, waking: bool) -> Vec<Document> {
+fn eligible(row: &Run, waking: bool, continuing: bool, only_continuations: bool) -> Vec<Document> {
+    let since = DateTime::from_chrono(Utc::now() - chrono::TimeDelta::days(1));
     let mut filter = doc! {"user_id":&row.user_id,"runtime_id":&row.runtime_id,
     "phase":"offered","revoked":{"$ne":true}};
     if waking {
         filter.extend(doc! {"capacity_wait":true,"lease_until":null});
     } else {
         filter.extend(doc! {"$or":[{"_id":&row.id},{"capacity_wait":true},{"capacity_wait":{"$exists":false}}]});
+    }
+    // Waiting hints affect ordering only. Reservation classifies the
+    // attempt again under the owner fence before granting any capacity.
+    let resumed = doc! {"$or":[
+        {"wait_continuation":true,"_id":{"$ne":&row.id}},
+        {"_id":&row.id,"$expr":{"$eq":[continuing,true]}}
+    ]};
+    if only_continuations {
+        filter.insert("$and", vec![resumed.clone()]);
     }
     vec![
         doc! {"$match":filter},
@@ -233,10 +262,10 @@ fn eligible(row: &Run, waking: bool) -> Vec<Document> {
         {"$limit":1},{"$project":{"_id":1}}],"as":"busy"}},
         doc! {"$match":{"busy":[]}},
         doc! {"$lookup":{"from":COLLECTION_NAME,"localField":"workspace_id","foreignField":"workspace_id",
-        "let":{"root":"$root"},"pipeline":[{"$match":{"user_id":&row.user_id,"$expr":{"$eq":["$root","$$root"]},
-        "$or":[{"admitted_at":{"$type":"date"}},{"active":true}]}},
+        "let":{"root":"$root"},"pipeline":[{"$match":{"user_id":&row.user_id,"continuation":{"$ne":true},"$expr":{"$eq":["$root","$$root"]},
+        "$or":[{"admitted_at":{"$gt":since}},{"active":true,"admitted_at":null}]}},
         {"$skip":i64::from(limits::STARTS_PER_ROOT)-1},{"$limit":1},{"$project":{"_id":1}}],"as":"busy"}},
-        doc! {"$match":{"busy":[]}},
+        doc! {"$match":{"$or":[{"busy":[]},resumed]}},
     ]
 }
 
@@ -260,9 +289,11 @@ async fn has_turn(
     tx: &mut mongodb::ClientSession,
     row: &Run,
     free: i64,
+    continuing: bool,
+    only_continuations: bool,
 ) -> AppResult<bool> {
     let jobs = jobs(db);
-    let offers = eligible(row, false);
+    let offers = eligible(row, false, continuing, only_continuations);
     // Stop counting at the first offer that would not fit.
     let mut excess = offers.clone();
     excess.extend([
@@ -308,7 +339,9 @@ pub(super) async fn wake_next(db: &Database, row: &Run) {
 
 async fn wake_waiter(db: &Database, row: &Run) -> AppResult<()> {
     let jobs = jobs(db);
-    let mut waiting = jobs.aggregate(ordered(row, eligible(row, true))).await?;
+    let mut waiting = jobs
+        .aggregate(ordered(row, eligible(row, true, false, false)))
+        .await?;
     if let Some(next) = waiting.next().await.transpose()? {
         let id = next.get_str("candidate").map_err(|_| invalid())?;
         wake(db, id, None).await?;
@@ -334,112 +367,149 @@ async fn wait_for_capacity(
     db: &Database,
     tx: &mut mongodb::ClientSession,
     row: &Run,
-    queued: bool,
+    wait: Wait,
+    continuing: bool,
 ) -> AppResult<(Option<Run>, bool)> {
+    let mut fields = wait.fields(&row.workspace_id);
+    let retry = doc! {"$add":["$$NOW",limits::CAPACITY_WAIT_SECONDS*1000]};
+    let due = match wait.until {
+        Some(at) => doc! {"$min":[retry,at]},
+        None => retry,
+    };
+    fields.extend(
+        doc! {"capacity_wait":wait.reason != capacity::Reason::Root, "lease_until":null,
+        "wait_continuation":continuing,"due_at":due},
+    );
     jobs(db)
-        .update_one(
-            local(row),
-            vec![doc! {"$set":{"capacity_wait":queued,"lease_until":null,
-            "due_at":{"$add":["$$NOW",limits::CAPACITY_WAIT_SECONDS*1000]}}}],
-        )
+        .update_one(local(row), vec![doc! {"$set":fields}])
         .session(tx)
         .await?;
     Ok((None, false))
 }
 
+// Mirror recovery's latest actual admission, ignoring unsuccessful claims.
+// This is only an accounting decision. The new claim must still prove the
+// checkpoint, share and fence before it can run.
+async fn continuing(db: &Database, tx: &mut mongodb::ClientSession, row: &Run) -> AppResult<bool> {
+    let prior = db
+        .collection::<Document>(COLLECTION_NAME)
+        .find_one(doc! {"workspace_id":&row.workspace_id,"item":&row.item,
+        "phase":{"$in":["waiting","ended"]},"admitted_at":{"$type":"date"}})
+        .sort(doc! {"fence":-1})
+        .projection(
+            doc! {"user_id":1,"runtime_id":1,"remote_id":1,"generation":1,"agent_id":1,
+            "root":1,"sequence":1,"reason":1,"answered":1,"revoked":1},
+        )
+        .session(tx)
+        .await?;
+    Ok(prior.is_some_and(|p| {
+        p.get_str("user_id").ok() == Some(row.user_id.as_str())
+            && p.get_str("runtime_id").ok() == Some(row.runtime_id.as_str())
+            && p.get_str("agent_id").ok() == Some(row.agent_id.as_str())
+            && p.get_str("remote_id").ok() == Some(row.remote_id.as_str())
+            && p.get_str("root").ok() == Some(row.root.as_str())
+            && p.get_i64("generation").ok() == Some(row.generation)
+            && p.get_i64("sequence").is_ok_and(|s| s < row.sequence)
+            && match p.get_str("reason").ok() {
+                Some(authorization::WAIT) => {
+                    p.get_bool("answered").ok() == Some(true)
+                        && p.get_bool("revoked").ok() != Some(true)
+                }
+                Some(
+                    "released" | "lost" | "restart_required" | "finish_unknown" | "finish_refused"
+                    | "authority_lost",
+                ) => true,
+                _ => false,
+            }
+    }))
+}
+
 /// Serialize reservations per owner with the same write used to exclude
 /// erasure. Unadmitted reservations hold capacity without billing a start.
 pub(super) async fn reserve(db: &Database, row: &Run) -> AppResult<Option<Run>> {
-    let (reserved, more) = transaction_service::run_db_only(db, &(db, row), |tx, (db, row)| {
-        Box::pin(async move {
-            erasure_admission::fence_in_session(db, &row.user_id, tx).await?;
-            let now = Utc::now();
-            let hour = now
-                .with_minute(0)
-                .unwrap()
-                .with_second(0)
-                .unwrap()
-                .with_nanosecond(0)
-                .unwrap();
-            let day = hour.with_hour(0).unwrap();
-            let jobs = jobs(db);
-            let in_window = |since| {
-                doc! {
-                    "user_id": &row.user_id,
-                    "$or": [
-                        {"admitted_at":{"$gte":DateTime::from_chrono(since)}},
-                        {"active":true,"admitted_at":null}
-                    ]
-                }
-            };
-            let root = doc! {
-                "user_id":&row.user_id,"workspace_id":&row.workspace_id,"root":&row.root,
-                "$or":[{"admitted_at":{"$type":"date"}},{"active":true}]
-            };
-            let mut free = i64::from(limits::ACTIVE_PER_OWNER);
-            for (filter, max) in [
-                (
-                    doc! {"active":true,"user_id":&row.user_id},
-                    limits::ACTIVE_PER_OWNER,
-                ),
-                (in_window(hour), limits::STARTS_PER_HOUR),
-                (in_window(day), limits::STARTS_PER_DAY),
-            ] {
-                let used = jobs
-                    .count_documents(filter)
-                    .limit(u64::from(max))
-                    .session(&mut *tx)
-                    .await?;
-                free = free.min(i64::from(max) - used as i64);
-                if free == 0 {
-                    return wait_for_capacity(db, tx, row, true).await;
-                }
-            }
-            for (filter, max, queued) in [
-                (
-                    doc! {"active":true,"agent_id":&row.agent_id},
-                    limits::ACTIVE_PER_AGENT,
-                    true,
-                ),
-                (
-                    doc! {"active":true,"workspace_id":&row.workspace_id,"item":&row.item},
-                    1,
-                    true,
-                ),
-                (root, limits::STARTS_PER_ROOT, false),
-            ] {
-                if jobs
-                    .count_documents(filter)
-                    .limit(u64::from(max))
-                    .session(&mut *tx)
-                    .await?
-                    >= u64::from(max)
-                {
-                    return wait_for_capacity(db, tx, row, queued).await;
-                }
-            }
-            if !has_turn(db, tx, row, free).await? {
-                return wait_for_capacity(db, tx, row, true).await;
-            }
-            let mut filter = local(row);
-            filter.insert("phase", "offered");
-            let set = doc! {
-                "phase":"claiming","active":true,"capacity_wait":false,"sent_at":"$$NOW",
-                "deadline":{"$add":["$$NOW",i64::from(limits::RUN_MINUTES)*60_000]}
-            };
-            let reserved = jobs
-                .find_one_and_update(filter, vec![doc! {"$set":set}])
-                .session(tx)
-                .return_document(ReturnDocument::After)
-                .await?;
-            Ok((reserved, free > 1))
-        })
+    let (reserved, more) = transaction_service::run_db_only(db, &(db, row), |tx, &(db, row)| {
+        Box::pin(reserve_in_session(db, tx, row))
     })
     .await?;
     if more && reserved.is_some() {
         wake_next(db, row).await;
     }
     Ok(reserved)
+}
+
+async fn reserve_in_session(
+    db: &Database,
+    tx: &mut mongodb::ClientSession,
+    row: &Run,
+) -> AppResult<(Option<Run>, bool)> {
+    erasure_admission::fence_in_session(db, &row.user_id, tx).await?;
+    let jobs = jobs(db);
+    let slots = capacity::slots(db, &row.user_id, Some(&mut *tx)).await?;
+    let mut active = db
+        .collection::<Document>(COLLECTION_NAME)
+        .find(doc! {"user_id":&row.user_id,"active":true})
+        .projection(doc! {"admitted_at":1,"continuation":1,"agent_id":1,"workspace_id":1,"root":1})
+        .limit(i64::from(slots))
+        .session(&mut *tx)
+        .await?;
+    let mut free = slots;
+    let mut pending = 0;
+    let mut pending_root = 0;
+    let mut busy = false;
+    while let Some(r) = active.next(&mut *tx).await.transpose()? {
+        free -= 1;
+        busy |= r.get_str("agent_id").ok() == Some(row.agent_id.as_str());
+        if r.get_datetime("admitted_at").is_err() && r.get_bool("continuation").ok() != Some(true) {
+            pending += 1;
+            if r.get_str("workspace_id").ok() == Some(row.workspace_id.as_str())
+                && r.get_str("root").ok() == Some(row.root.as_str())
+            {
+                pending_root += 1;
+            }
+        }
+    }
+    let continuing = continuing(db, tx, row).await?;
+    if free == 0
+        || busy
+        || jobs
+            .count_documents(doc! {"active":true,"workspace_id":&row.workspace_id,"item":&row.item})
+            .limit(1)
+            .session(&mut *tx)
+            .await?
+            > 0
+    {
+        return wait_for_capacity(db, tx, row, Wait::BUSY, continuing).await;
+    }
+    let windows = Budget::Work
+        .windows(db, tx, &row.user_id, Some((&row.workspace_id, &row.root)))
+        .await?;
+    let starts = windows.owner_available().saturating_sub(pending);
+    if !continuing {
+        if let Some(wait) = windows.blocked() {
+            windows.notify(db, tx).await?;
+            return wait_for_capacity(db, tx, row, wait, false).await;
+        }
+        if starts == 0 || windows.root_available() <= pending_root {
+            return wait_for_capacity(db, tx, row, Wait::BUSY, false).await;
+        }
+        free = free.min(starts);
+    }
+    if !has_turn(db, tx, row, i64::from(free), continuing, starts == 0).await? {
+        return wait_for_capacity(db, tx, row, Wait::BUSY, continuing).await;
+    }
+    let mut filter = local(row);
+    filter.insert("phase", "offered");
+    let set = doc! {
+        "phase":"claiming","active":true,"continuation":continuing,"local_wait":null,
+        "wait_signal":Wait::clear_signal(),"capacity_wait":false,"sent_at":"$$NOW",
+        "deadline":{"$add":["$$NOW",i64::from(limits::RUN_MINUTES)*60_000]}
+    };
+    let reserved = jobs
+        .find_one_and_update(filter, vec![doc! {"$set":set}])
+        .session(tx)
+        .return_document(ReturnDocument::After)
+        .await?;
+    Ok((reserved, free > 1))
 }
 
 pub(super) async fn seal(

@@ -269,6 +269,7 @@ fn frame(
     use crate::services::assistant_workspaces::stream::Notice;
     let (name, position) = match notice {
         Notice::Live => ("live", None),
+        Notice::Capacity => ("capacity", None),
         Notice::Changed(seq) => ("changed", Some(seq)),
         Notice::Gap(seq) => ("gap", seq),
         Notice::Refused => ("refused", None),
@@ -357,6 +358,7 @@ mod tests {
     async fn every_notice_has_data_so_browsers_deliver_it() {
         let notices = [
             Notice::Live,
+            Notice::Capacity,
             Notice::Changed(Sequence::new(5).unwrap()),
             Notice::Gap(Sequence::new(8)),
             Notice::Gap(None),
@@ -370,6 +372,7 @@ mod tests {
         assert_eq!(
             std::str::from_utf8(&bytes).unwrap(),
             "event: live\ndata: none\n\n\
+             event: capacity\ndata: none\n\n\
              event: changed\ndata: 0000000000000000005\n\n\
              event: gap\ndata: 0000000000000000008\n\n\
              event: gap\ndata: none\n\n\

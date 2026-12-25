@@ -210,7 +210,19 @@ pub(super) async fn read(
             more = pos.state < OPEN.len();
             items
         };
-        Box::pin(describe(a, share, &items, detail)).await?
+        let mut page = Box::pin(describe(a, share, &items, detail)).await?;
+        use crate::services::guild::capacity::{Surface, annotate};
+        // A worker can submit its answer to everyone in the workspace.
+        let viewer = c.guild.is_none().then_some(c.user_id.as_str());
+        Box::pin(annotate(
+            state,
+            a.workspace.as_str(),
+            viewer,
+            Surface::Items,
+            &mut page,
+        ))
+        .await?;
+        page
     };
     if more {
         let bytes = serde_json::to_vec(&pos).map_err(|_| invalid())?;
