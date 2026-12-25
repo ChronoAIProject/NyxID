@@ -521,11 +521,25 @@ fn report_allows_stateless_generation_but_removes_tools_and_forbids_effects() {
 
 #[tokio::test]
 async fn a_report_reaches_the_model_and_the_workspace_tools_and_nothing_else() {
+    Box::pin(report_reach(false)).await;
+}
+
+/// Execution permissions check the turn once more right before the request is sent.
+#[tokio::test]
+async fn a_report_reaches_the_model_with_execution_permissions_on() {
+    Box::pin(report_reach(true)).await;
+}
+
+async fn report_reach(permissions: bool) {
     use crate::handlers::proxy::nyxbot_readiness_tests::{model_call, model_service};
     registration::TEST_READY
         .scope((), async {
             let c = Box::pin(Case::open()).await;
             let (sent, server) = model_service(&c.state, &c.initial.user_id).await;
+            if permissions {
+                use crate::services::execution_permission_dispatch::phase_b_tests::enroll;
+                enroll(&c.state.db, &c.initial.user_id).await;
+            }
             c.step().await;
             c.settle().await;
             c.moved(3, "completed").await;
@@ -549,6 +563,7 @@ async fn a_report_reaches_the_model_and_the_workspace_tools_and_nothing_else() {
             .await
             .unwrap();
             assert!(auth.assistant_chat.as_ref().unwrap().workspace_report());
+            assert_eq!(auth.execution_enrolled, permissions);
             // NyxAgent sends its ordinary request for a chat that has a picture
             // and a profile that can search.
             let mut request = json!({
