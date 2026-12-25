@@ -790,11 +790,21 @@ async fn people_keep_their_order() {
     assert_eq!(stand_in.asked(PATH).len(), before);
 }
 
-/// NyxID answers a question about a token with the same "no" if the server's own secret is wrong.
+/// An older NyxID answers a question about a token with the same "no" if the server's own secret is wrong.
 #[tokio::test]
-async fn a_wrong_secret_shows_at_the_start() {
+async fn a_wrong_secret_is_never_the_callers_fault() {
     let stand_in = StandIn::start().await;
     let nyxid = stand_in.nyxid();
+    stand_in.answer("/oauth/introspect", 401, r#"{"error":"invalid_client"}"#);
+    let access = Key::first().sign(&example("/access/person"));
+    let access = nyxid
+        .access_token(&Accepted::clients(["app"]), &access)
+        .await
+        .unwrap();
+    assert_eq!(
+        nyxid.confirm(&client(), &access).await.unwrap_err(),
+        Error::Misconfigured
+    );
     for (status, expected) in [
         (200, Ok(())),
         (403, Ok(())),
