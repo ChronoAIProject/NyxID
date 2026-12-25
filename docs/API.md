@@ -5390,7 +5390,7 @@ deny access until an authoritative check succeeds.
 
 Token introspection endpoint per [RFC 7662](https://tools.ietf.org/html/rfc7662). Validates a token and returns its active status with associated claims. The request body is `application/x-www-form-urlencoded`.
 
-**Auth:** None (client authenticates via `client_id` and `client_secret` in the request body)
+**Auth:** The client's own ID and secret, with HTTP Basic or as `client_id` and `client_secret` in the request body. If both name a client, it has to be the same one, and the secret in the header counts.
 
 **Request Body (form-encoded):**
 
@@ -5398,8 +5398,8 @@ Token introspection endpoint per [RFC 7662](https://tools.ietf.org/html/rfc7662)
 |-------------------|--------|----------|------------------------------------------|
 | `token`           | string | Yes      | The token to introspect                  |
 | `token_type_hint` | string | No       | `access_token` or `refresh_token`        |
-| `client_id`       | string | Yes      | OAuth client ID                          |
-| `client_secret`   | string | No       | OAuth client secret (required for confidential clients) |
+| `client_id`       | string | Without HTTP Basic | OAuth client ID                |
+| `client_secret`   | string | No       | OAuth client secret (required for confidential clients without HTTP Basic) |
 
 **Response (200) -- Active token:**
 

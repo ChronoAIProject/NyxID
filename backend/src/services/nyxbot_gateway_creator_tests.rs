@@ -87,7 +87,7 @@ async fn introspect(
         "token": token, "client_id": client.id, "client_secret": secret,
     }))
     .unwrap();
-    let response = oauth::introspect(State(state.clone()), Form(request)).await;
+    let response = oauth::introspect(State(state.clone()), Default::default(), Form(request)).await;
     let status = response.status();
     let body = axum::body::to_bytes(response.into_body(), 64 * 1024)
         .await

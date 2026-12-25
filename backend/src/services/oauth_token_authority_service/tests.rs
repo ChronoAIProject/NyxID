@@ -1164,8 +1164,12 @@ async fn introspection_does_not_call_a_token_inactive_when_a_read_failed() {
         }))
         .unwrap();
         let state = axum::extract::State(f.state.clone());
-        let response =
-            crate::handlers::oauth::introspect(state, axum_extra::extract::Form(request)).await;
+        let response = crate::handlers::oauth::introspect(
+            state,
+            Default::default(),
+            axum_extra::extract::Form(request),
+        )
+        .await;
         let status = response.status();
         let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024)
             .await
@@ -1222,47 +1226,78 @@ async fn introspection_does_not_call_a_token_inactive_when_a_read_failed() {
 /// An inactive token signs a person out. A product whose own client is refused must see that instead.
 #[tokio::test]
 async fn introspection_refuses_an_unknown_client_without_judging_the_token() {
+    use axum::http::{HeaderMap, HeaderValue, header};
+    use base64::Engine as _;
     let f = Fixture::new().await;
     let token = f.oauth_token(&f.client, &f.grant().await);
-    for (client, secret, expected) in [
-        (
-            f.client.as_str(),
-            Some("fixture-client-secret"),
-            StatusCode::OK,
-        ),
-        (
-            f.client.as_str(),
-            Some("old-secret"),
-            StatusCode::UNAUTHORIZED,
-        ),
-        (f.client.as_str(), None, StatusCode::UNAUTHORIZED),
-        (
-            "unknown",
-            Some("fixture-client-secret"),
-            StatusCode::UNAUTHORIZED,
-        ),
-        ("", None, StatusCode::UNAUTHORIZED),
-    ] {
-        let mut request = serde_json::json!({"client_id": client, "token": token});
-        if let Some(secret) = secret {
-            request["client_secret"] = secret.into();
+    let (known, right, refused) = (
+        f.client.as_str(),
+        "fixture-client-secret",
+        StatusCode::UNAUTHORIZED,
+    );
+    let ask = async |form: (Option<&str>, Option<&str>), authorization: Option<String>| {
+        let mut headers = HeaderMap::new();
+        if let Some(value) = authorization {
+            headers.insert(
+                header::AUTHORIZATION,
+                HeaderValue::from_str(&value).unwrap(),
+            );
         }
+        let request = serde_json::from_value(serde_json::json!({
+            "client_id": form.0, "client_secret": form.1, "token": token,
+        }))
+        .unwrap();
         let response = crate::handlers::oauth::introspect(
             axum::extract::State(f.state.clone()),
-            axum_extra::extract::Form(serde_json::from_value(request).unwrap()),
+            headers,
+            axum_extra::extract::Form(request),
         )
         .await;
-        assert_eq!(response.status(), expected, "{client} {secret:?}");
+        let status = response.status();
+        let challenge = response.headers().get(header::WWW_AUTHENTICATE).cloned();
         let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024)
             .await
             .unwrap();
         let answer: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-        if expected == StatusCode::OK {
-            assert_eq!(answer["active"], true);
+        if status == StatusCode::OK {
+            assert_eq!((&answer["active"], challenge), (&true.into(), None));
         } else {
             assert_eq!(answer, serde_json::json!({"error": "invalid_client"}));
+            assert_eq!(challenge.unwrap(), "Basic realm=\"NyxID\"");
         }
+        status
+    };
+    for (id, secret, expected) in [
+        (known, Some(right), StatusCode::OK),
+        (known, Some("old-secret"), refused),
+        (known, None, refused),
+        ("unknown", Some(right), refused),
+        ("", None, refused),
+    ] {
+        assert_eq!(
+            ask((Some(id), secret), None).await,
+            expected,
+            "form {id} {secret:?}"
+        );
+        let pair = format!("{id}:{}", secret.unwrap_or_default());
+        let basic = base64::engine::general_purpose::STANDARD.encode(pair);
+        let basic = Some(format!("Basic {basic}"));
+        assert_eq!(
+            ask((None, None), basic.clone()).await,
+            expected,
+            "Basic {id} {secret:?}"
+        );
+        // The header decides when both name the same client.
+        assert_eq!(ask((Some(id), None), basic.clone()).await, expected);
+        assert_eq!(ask((Some("other"), Some(right)), basic).await, refused);
     }
+    for broken in ["Basic %", "Basic bm9jb2xvbg=="] {
+        let form = (Some(known), Some(right));
+        assert_eq!(ask(form, Some(broken.into())).await, refused, "{broken}");
+    }
+    // Another scheme does not name a client.
+    let form = (Some(known), Some(right));
+    assert_eq!(ask(form, Some("Bearer x".into())).await, StatusCode::OK);
     f.state.db.drop().await.unwrap();
 }
 
@@ -1292,8 +1327,12 @@ async fn introspection_names_a_person_who_allowed_their_profile() {
         }))
         .unwrap();
         let state = axum::extract::State(f.state.clone());
-        let response =
-            crate::handlers::oauth::introspect(state, axum_extra::extract::Form(request)).await;
+        let response = crate::handlers::oauth::introspect(
+            state,
+            Default::default(),
+            axum_extra::extract::Form(request),
+        )
+        .await;
         let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024)
             .await
             .unwrap();
