@@ -482,8 +482,10 @@ origin, wake and message enums retain their values.
 
 Ordinary admission rejects dedicated execution threads. An owner sending
 to a chat during delivery gets `turn_active`. Other accounts still see no
-such chat. A report uses only a stateless model callback with tools removed,
-including when ordinary live-turn checks are off.
+such chat. A report uses only stateless model generation, including when
+ordinary live-turn checks are off. Without live collaboration, remove all
+tools. With it, retain only the workspace functions and their call wrapper.
+Check the actual operation again at dispatch.
 Pending references do not give a turn authority. Ordinary events can proceed
 alongside queued workspace input. Queue selection preserves those references and
 ordinary overflow cannot evict them. A return uses a dedicated `Event`
@@ -1011,6 +1013,20 @@ questions, authorization or needed decision. Child and timer waits do not
 spend that allowance. Routine progress stays on the Map without adding
 idle chat notices. Signed outcomes and directed messages return to the
 creating chat. The agent never answers for the person.
+
+Use the same plain sentences for the visible event on a steered return,
+the opening event of a separate report and a notice without a model turn.
+Queue only references. Render the transcript text at authorized delivery.
+Identify the workspace agent or member and the work title. Include the
+workspace name for completed or failed work and coordinator questions.
+Quote messages, results, reasons and choices as literal text. Preserve
+links, punctuation and line breaks.
+Indent each continuation line of an external value by two spaces. Replace
+inner curly double quotes with straight ones, and remove control characters
+and direction overrides. Use a role when a name is unavailable. The reason
+automatic replies paused comes last on its own unindented line.
+Keep the secret check and the 24,096-character bound on the final notice.
+Only model input uses the quoted JSON projection.
 
 W20 covers turns started by an event and turns receiving one while running.
 Record the source before delivery. A follow-up root requires live

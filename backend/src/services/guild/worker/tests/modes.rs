@@ -735,7 +735,10 @@ async fn ask_every_time_held_messages_bind_neighbours_and_parent_without_a_card_
         }
         assert_eq!(driver.steers.load(SeqCst),1);
         assert_eq!(db.collection::<Document>(crate::models::assistant_message::COLLECTION_NAME)
-            .count_documents(doc!{"conversation_id":&thread.id,"turn_id":&row.turn_id,"text":{"$regex":"workspace limit refused"}}).await.unwrap(),1);
+            .count_documents(doc!{"conversation_id":&thread.id,"turn_id":&row.turn_id,"role":"event",
+                "text":"Your message about “Example” could not be sent because the workspace reached its limit."}).await.unwrap(),1);
+        assert_eq!(driver.guidance.lock().unwrap().as_slice(),
+            ["The workspace limit refused this message or question. Continue the work without retrying it."]);
         assert_eq!(db.collection::<Document>(ACKS).count_documents(doc!{"conversation_id":&thread.id}).await.unwrap(),0);
         assert!(jobs(db).find_one(store::live(&row.id,row.epoch,row.generation)).await.unwrap().is_some());
         server.abort();

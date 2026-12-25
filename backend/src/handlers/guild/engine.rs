@@ -35,7 +35,7 @@ impl worker::Engine for Engine {
         state: &AppState,
         link: &crate::models::guild_link::Link,
         turn: &str,
-        input: crate::models::guild_turn::Input,
+        admission: crate::services::guild::requester::Admission,
         text: String,
     ) -> AppResult<bool> {
         let row = crate::services::assistant_nyxagent::get(
@@ -49,8 +49,7 @@ impl worker::Engine for Engine {
                 state,
                 row,
                 turn,
-                input,
-                Some(link.epoch),
+                crate::services::assistant_steering::WorkspaceInput::Return(admission),
                 text,
             ),
         )
