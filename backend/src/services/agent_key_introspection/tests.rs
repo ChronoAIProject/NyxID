@@ -168,6 +168,7 @@ async fn oauth_endpoint_authenticates_client_and_returns_service_bound_evidence(
         let wrong_client = credential != secret;
         let response = oauth::introspect(
             State(state.clone()),
+            Default::default(),
             Form(IntrospectRequest {
                 token: f.key.full_key.clone().into(),
                 token_type_hint: Some("api_key".into()),

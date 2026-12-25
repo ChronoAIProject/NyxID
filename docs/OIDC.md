@@ -536,7 +536,8 @@ Response (inactive/invalid token):
 }
 ```
 
-A wrong client ID or secret gets 401 `invalid_client`, which says nothing about the token.
+The client can send its ID and secret with HTTP Basic instead of the two form fields. A wrong client ID
+or secret gets 401 `invalid_client`, which says nothing about the token.
 
 ---
 

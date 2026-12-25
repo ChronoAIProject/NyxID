@@ -3607,7 +3607,7 @@ pub async fn organization_memberships(
 fn invalid_client() -> Response {
     (
         StatusCode::UNAUTHORIZED,
-        [(header::WWW_AUTHENTICATE, "Basic")],
+        [(header::WWW_AUTHENTICATE, "Basic realm=\"NyxID\"")],
         Json(serde_json::json!({"error":"invalid_client"})),
     )
         .into_response()
@@ -3714,10 +3714,11 @@ fn is_unanswered(error: &AppError) -> bool {
 /// POST /oauth/introspect
 ///
 /// RFC 7662 Token Introspection. Authenticates the calling client before
-/// returning token metadata. A caller without valid client credentials gets
-/// 401 `invalid_client`, which says nothing about the token.
+/// returning token metadata, with HTTP Basic or the form. A caller without valid
+/// client credentials gets 401 `invalid_client`, which says nothing about the token.
 pub async fn introspect(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Form(body): Form<IntrospectRequest>,
 ) -> Response {
     let inactive = IntrospectResponse {
@@ -3741,15 +3742,20 @@ pub async fn introspect(
     };
 
     // Authenticate the calling client (RFC 7662 requirement)
-    let caller_client_id = match body.client_id.as_deref() {
-        Some(id) if !id.is_empty() => id,
-        _ => return invalid_client(),
+    let Ok(basic) = parse_basic_client_credentials(&headers) else {
+        return invalid_client();
     };
+    let (caller_client_id, client_secret) =
+        match client_credentials_from_basic_or_params(basic, body.client_id, body.client_secret) {
+            Some((id, secret)) if !id.is_empty() => (id, secret),
+            _ => return invalid_client(),
+        };
+    let caller_client_id = caller_client_id.as_str();
 
     let client = match oauth_service::authenticate_client(
         &state.db,
         caller_client_id,
-        body.client_secret.as_ref().map(|s| s.as_str()),
+        client_secret.as_ref().map(|s| s.as_str()),
     )
     .await
     {
