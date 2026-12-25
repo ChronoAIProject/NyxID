@@ -136,7 +136,33 @@ fn admission_key<'a>(
     })
 }
 
+/// How long a repeated delivery waits for the one that is being stored. This
+/// leaves the webhook handler enough of its own answer budget.
+const COMPETING_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
+
 impl AdmissionKey<'_> {
+    /// Take the claim, or return `None` once another delivery has stored the
+    /// message. A provider can send one message in several events at the same
+    /// time. The later one is confirmed only after the first is durable, and
+    /// takes over if the first gives its claim back.
+    async fn claim_or_stored(&self, db: &mongodb::Database) -> AppResult<Option<EventDedupClaim>> {
+        let start = tokio::time::Instant::now();
+        let mut pause = std::time::Duration::from_millis(20);
+        loop {
+            if let EventDedupClaimResult::Claimed(claim) = self.claim(db).await? {
+                return Ok(Some(claim));
+            }
+            if self.committed(db).await? {
+                return Ok(None);
+            }
+            if start.elapsed() + pause > COMPETING_WAIT {
+                return Err(unconfirmed());
+            }
+            tokio::time::sleep(pause).await;
+            pause = (pause * 2).min(std::time::Duration::from_millis(200));
+        }
+    }
+
     async fn claim(&self, db: &mongodb::Database) -> AppResult<EventDedupClaimResult> {
         EventDedupStore::claim(
             db,
@@ -321,8 +347,8 @@ pub(super) async fn store_webhook(
             .map_err(|_| AppError::ValidationError("Invalid webhook scope".into()))?,
         event,
     };
-    let EventDedupClaimResult::Claimed(claim) = key.claim(db).await? else {
-        return confirmed_duplicate(&key, db).await;
+    let Some(claim) = key.claim_or_stored(db).await? else {
+        return Ok(None);
     };
     #[cfg(test)]
     super::channel_inbound_service::pause_after_claim().await;
@@ -340,17 +366,8 @@ pub(super) async fn store_webhook(
     result
 }
 
-async fn confirmed_duplicate(
-    key: &AdmissionKey<'_>,
-    db: &mongodb::Database,
-) -> AppResult<Option<ChannelMessage>> {
-    if key.committed(db).await? {
-        Ok(None)
-    } else {
-        Err(AppError::ChannelPlatformError(
-            "Channel admission pending".into(),
-        ))
-    }
+fn unconfirmed() -> AppError {
+    AppError::ChannelPlatformError("Channel admission pending".into())
 }
 
 /// A webhook or poll can skip a routed item only after durable admission. A competing
@@ -363,30 +380,33 @@ pub(super) async fn store_confirmed(
     earlier: &mut Predecessors,
 ) -> AppResult<Option<ChannelMessage>> {
     let key = admission_key(adapter, &message)?;
-    if let EventDedupClaimResult::Claimed(claim) = key.claim(db).await? {
-        #[cfg(test)]
-        super::channel_inbound_service::pause_after_claim().await;
-        match admit_fenced(db, &claim, &message, None).await? {
-            Admission::Inserted(previous) => {
-                *earlier = previous;
-                return Ok(Some(message));
-            }
-            // The transaction committed the marker against legacy metadata.
-            Admission::Duplicate => return Ok(None),
-            Admission::Excluded
-                if source == super::channel_inbound_service::InboundSource::Webhook =>
-            {
-                // A closed owner or revoked Meta control is a terminal refusal.
-                // Polling still requires a commit before moving its cursor.
-                let _ = EventDedupStore::release(db, &claim).await;
-                return Ok(None);
-            }
-            Admission::Excluded | Admission::Unconfirmed => {
-                let _ = EventDedupStore::release(db, &claim).await;
-            }
+    let Some(claim) = key.claim_or_stored(db).await? else {
+        return Ok(None);
+    };
+    #[cfg(test)]
+    super::channel_inbound_service::pause_after_claim().await;
+    match admit_fenced(db, &claim, &message, None).await? {
+        Admission::Inserted(previous) => {
+            *earlier = previous;
+            return Ok(Some(message));
+        }
+        // The transaction committed the marker against legacy metadata.
+        Admission::Duplicate => return Ok(None),
+        Admission::Excluded if source == super::channel_inbound_service::InboundSource::Webhook => {
+            // A closed owner or revoked Meta control is a terminal refusal.
+            // Polling still requires a commit before moving its cursor.
+            let _ = EventDedupStore::release(db, &claim).await;
+            return Ok(None);
+        }
+        Admission::Excluded | Admission::Unconfirmed => {
+            let _ = EventDedupStore::release(db, &claim).await;
         }
     }
-    confirmed_duplicate(&key, db).await
+    if key.committed(db).await? {
+        Ok(None)
+    } else {
+        Err(unconfirmed())
+    }
 }
 
 pub(crate) async fn store_gateway(

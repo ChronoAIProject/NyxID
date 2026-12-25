@@ -61,10 +61,14 @@ pub(crate) async fn unconfirmed_handoffs(
         "$and":[{"$or":[{"agent_api_key_id":{"$type":"string"}},{"callback_failure_reason":{"$in":[HANDOFF_PENDING,HANDOFF_INTERRUPTED]}}]}],
         "platform":{"$in":["telegram","telegram-new","lark","feishu","slack","whatsapp","discord","x","messenger","instagram"]},
     };
-    for collection in [
-        crate::models::channel_message::COLLECTION_NAME,
-        crate::models::channel_activity::NOTIFICATIONS_COLLECTION,
-    ] {
+    // Only X stores notifications apart from its messages.
+    let notifications = bots
+        .iter()
+        .any(|bot| bot.platform == "x")
+        .then_some(crate::models::channel_activity::NOTIFICATIONS_COLLECTION);
+    for collection in
+        std::iter::once(crate::models::channel_message::COLLECTION_NAME).chain(notifications)
+    {
         let mut rows = db
             .collection::<bson::Document>(collection)
             .aggregate([

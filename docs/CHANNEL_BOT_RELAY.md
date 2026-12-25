@@ -340,7 +340,8 @@ For each eligible item the owner and guest fences, `channel_messages` insert
 (or `channel_activity_notifications` for notifications) and committed
 `event_dedup_records` marker share a majority transaction. A claim lasts
 30 seconds. Only a confirmed commit can suppress a repeat while a different
-worker holds the claim. Committed markers last 30 days. Existing metadata
+worker holds the claim. The repeat waits up to one second for that commit,
+because a provider can send one message in several events at once. Committed markers last 30 days. Existing metadata
 also suppresses repeats from older writers.
 
 | Platform | Relay identity scoped to bot and owner |

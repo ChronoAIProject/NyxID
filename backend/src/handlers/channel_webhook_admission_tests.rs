@@ -370,16 +370,16 @@ async fn check(f: &Fixture, p: &str) {
         tokio::time::timeout(Duration::from_secs(5), entered.notified())
             .await
             .unwrap();
-        assert_eq!(
-            f.post(&second).await,
-            StatusCode::SERVICE_UNAVAILABLE,
-            "{p}"
-        );
-        assert_eq!(f.rows(doc! {}).await, 1);
-        release.notify_one();
+        let stored = async {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert_eq!(f.rows(doc! {}).await, 1);
+            release.notify_one();
+        };
+        tokio::join!(f.post(&second), stored).0
     };
-    let (status, ()) = tokio::join!(held, concurrent);
-    assert_eq!(status, StatusCode::OK);
+    // The repeated delivery is confirmed only after the first one is stored.
+    let answers = tokio::join!(held, concurrent);
+    assert_eq!(answers, (StatusCode::OK, StatusCode::OK), "{p}");
     assert_eq!(
         f.rows(doc! {"callback_status":"pending"}).await,
         2,
@@ -400,6 +400,9 @@ async fn check(f: &Fixture, p: &str) {
     );
     assert!(started.elapsed() < Duration::from_secs(3));
     assert!(crate::services::shutdown::process().counts().detached > 0);
+    // Without a stored message, a repeated delivery is refused as well.
+    assert_eq!(f.post(&third).await, StatusCode::SERVICE_UNAVAILABLE, "{p}");
+    assert_eq!(f.rows(doc! {}).await, 2);
     release.notify_one();
     f.delivered(2).await;
     assert_eq!(f.post(&third).await, StatusCode::OK);
