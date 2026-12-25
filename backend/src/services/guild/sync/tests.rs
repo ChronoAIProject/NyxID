@@ -350,14 +350,26 @@ pub(in crate::services::guild) async fn fixture() -> (
     tokio::task::JoinHandle<()>,
 ) {
     let (mut state, owner, agent) = setup().await;
-    let (stub, server) = serve(&mut state, &owner).await;
-    registration::update(&state, &test_auth_user(&owner), &agent.id, Some(choice()))
+    let (remote, server) = publish_fixture(&mut state, &owner, &agent.id).await;
+    (state, owner, remote, server)
+}
+
+pub(in crate::services::guild) async fn publish_fixture(
+    state: &mut AppState,
+    owner: &str,
+    agent: &str,
+) -> (
+    Arc<guild::worker::tests::Remote>,
+    tokio::task::JoinHandle<()>,
+) {
+    let (stub, server) = serve(state, owner).await;
+    registration::update(state, &test_auth_user(owner), agent, Some(choice()))
         .await
         .unwrap();
-    assert!(one(&state, &stub.runtime).await.unwrap());
+    assert!(one(state, &stub.runtime).await.unwrap());
     let remote = stub.worker.clone();
-    *remote.agent.lock().unwrap() = agent.id;
-    (state, owner, remote, server)
+    *remote.agent.lock().unwrap() = agent.into();
+    (remote, server)
 }
 
 #[tokio::test]

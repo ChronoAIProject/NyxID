@@ -3,7 +3,7 @@ use crate::services::{
     assistant_platform_model::own, assistant_team_service as team, unified_key_service as keys,
 };
 
-async fn enable(state: &AppState) {
+pub(super) async fn enable(state: &AppState) {
     for flag in [
         own::FLAG,
         crate::services::feature_flag_service::HOSTED_CONNECT_INTENT_FLAG_KEY,
@@ -15,7 +15,7 @@ async fn enable(state: &AppState) {
     }
 }
 
-async fn custom(state: &AppState, server: &MockServer, token: &str) -> (String, String) {
+pub(super) async fn custom(state: &AppState, server: &MockServer, token: &str) -> (String, String) {
     let created = keys::create_key(
         &state.db,
         &state.encryption_keys,

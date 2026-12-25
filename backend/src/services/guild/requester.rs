@@ -11,7 +11,7 @@ mod outgoing;
 mod render;
 mod store;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 use super::{directory::Directory, limits, registration, routing::digest, worker};
 use crate::{

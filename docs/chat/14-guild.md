@@ -1168,7 +1168,13 @@ A full queue leaves the source due. A runtime restart resumes from the link
 and the steering ledger. Never repeat an uncertain dispatch. Take directed
 guidance as its addressed agent without a run after confirmed consumption.
 Commit the receipt with the answer, including interruption or Stop.
-A reporting turn permits stateless generation. A model call may list hosted
+A reporting turn permits stateless generation. For a selected platform model
+or a model on the person's connection the gateway admits only the active
+turn's model context and Chat completion. The bridge verifies the original
+key, turn handle, selected model, offering or connection and occurrence.
+Generic gateway routes, raw proxy selection and pools stay closed to this key. The bridge
+applies the same tool restriction as the proxy before sending.
+A model call may list hosted
 search and carry the chat's own inline pictures; hosted tools are removed
 before it leaves NyxID. Remote asset URLs, stored or background calls and
 provider handles are refused. Without live collaboration every tool is
