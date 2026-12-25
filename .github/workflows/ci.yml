@@ -1092,6 +1092,8 @@ jobs:
       !(inputs.force-all && contains(fromJSON(inputs.reuse-jobs || '[]'), 'mobile')) &&
       (inputs.force-all || needs.changes.outputs.ci == 'true' || needs.changes.outputs.mobile == 'true')
     runs-on: ubuntu-latest
+    # A normal run takes a few minutes. Without a limit, a hanging test holds a merge for hours.
+    timeout-minutes: 20
     defaults:
       run:
         working-directory: mobile
