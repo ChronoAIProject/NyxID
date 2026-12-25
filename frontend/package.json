@@ -66,7 +66,7 @@
     "gsap": "3.15.1",
     "i18next": "^26.7.2",
     "lenis": "1.3.32",
-    "lucide-react": "^0.563.0",
+    "lucide-react": "^1.94.0",
     "motion": "^14.0.0",
     "posthog-js": "^1.467.3",
     "qrcode": "^1.5.4",
