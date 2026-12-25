@@ -675,6 +675,7 @@ async fn acquire(state: &AppState) -> Run {
 #[derive(Default)]
 pub(in crate::services::guild) struct Driver {
     pub(in crate::services::guild) reports: Mutex<Vec<String>>,
+    pub(in crate::services::guild) guidance: Mutex<Vec<String>>,
     pub(in crate::services::guild) starts: AtomicUsize,
     pub(in crate::services::guild) steers: AtomicUsize,
     started: tokio::sync::Notify,
@@ -691,16 +692,19 @@ impl Engine for Driver {
     ) -> AppResult<bool> {
         let mut start = crate::handlers::assistant_team::event_turn(&link.conversation_id);
         start.agent_id = Some(link.agent_id.clone());
-        self.reports.lock().unwrap().push(text.clone());
         start.text = text;
         start.guild = Some(crate::services::guild::Start::Return(Box::new(admission)));
-        Box::pin(engine::begin_turn(
+        let thread = Box::pin(engine::begin_turn(
             &state.db,
             &link.user_id,
-            start,
+            &start,
             &state.encryption_keys,
         ))
         .await?;
+        self.reports
+            .lock()
+            .unwrap()
+            .push(engine::turn_input(&thread, &start));
         self.starts.fetch_add(1, SeqCst);
         Ok(true)
     }
@@ -709,10 +713,10 @@ impl Engine for Driver {
         state: &AppState,
         link: &crate::models::guild_link::Link,
         turn: &str,
-        input: crate::models::guild_turn::Input,
+        admission: crate::services::guild::requester::Admission,
         text: String,
     ) -> AppResult<bool> {
-        let key = format!("guild-{}", input.receipt_id);
+        let key = format!("guild-{}", admission.input.receipt_id);
         let receipt = steering::reserve_input(
             &state.db,
             &link.user_id,
@@ -721,10 +725,11 @@ impl Engine for Driver {
             &key,
             &text,
             None,
-            Some((input, 20, Some(link.epoch))),
+            Some((steering::WorkspaceInput::Return(admission), 20)),
         )
         .await?;
         if let steering::Admission::Dispatch(m) = receipt {
+            self.guidance.lock().unwrap().push(text);
             assert_eq!(m.role, "event");
             assert!(m.author.is_none());
             steering::settle(&state.db, &m, "applied", None, 200).await?;
@@ -786,7 +791,7 @@ impl Engine for Driver {
             &key,
             &text,
             None,
-            Some((input, 20, None)),
+            Some((steering::WorkspaceInput::Worker(input), 20)),
         )
         .await?;
         match receipt {

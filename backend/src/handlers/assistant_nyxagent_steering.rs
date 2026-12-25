@@ -217,8 +217,7 @@ pub(in crate::handlers) async fn guild_input(
         run.turn_id
             .as_deref()
             .ok_or(AppError::AssistantTurnRequired)?,
-        input,
-        None,
+        steering::WorkspaceInput::Worker(input),
         text,
     )
     .await
@@ -228,15 +227,14 @@ pub(in crate::handlers) async fn workspace_input(
     state: &AppState,
     row: AssistantConversation,
     turn: &str,
-    input: crate::models::guild_turn::Input,
-    epoch: Option<i64>,
+    source: steering::WorkspaceInput,
     text: String,
 ) -> AppResult<bool> {
     let auth = super::super::assistant_team::owner_auth(&row.user_id)?;
     let body = SteerRequest {
         text,
         turn_id: turn.into(),
-        client_request_id: format!("guild-{}", input.receipt_id),
+        client_request_id: format!("guild-{}", source.input().receipt_id),
     };
     let response = dispatch(
         state,
@@ -245,7 +243,7 @@ pub(in crate::handlers) async fn workspace_input(
         body,
         Some(super::SERVER_TURN_POLICY),
         None,
-        Some((input, epoch)),
+        Some(source),
     )
     .await?;
     Ok(response.status() == StatusCode::OK)
@@ -258,7 +256,7 @@ async fn dispatch(
     body: SteerRequest,
     policy: Option<BillingRoutePolicy>,
     desktop: Option<crate::services::machine_desktop_service::handoff::Continuation>,
-    guild: Option<(crate::models::guild_turn::Input, Option<i64>)>,
+    guild: Option<steering::WorkspaceInput>,
 ) -> AppResult<Response> {
     let owner = auth.user_id.to_string();
     let id = row.id.as_str();
@@ -292,7 +290,7 @@ async fn dispatch(
     // Reserve rechecks Stop/liveness in the same transaction that appends the row.
     let requester = guild
         .as_ref()
-        .is_some_and(|(input, epoch)| input.creator.is_some() && epoch.is_some());
+        .is_some_and(steering::WorkspaceInput::requester);
     let message = match Box::pin(steering::reserve_input(
         &state.db,
         &owner,
@@ -301,7 +299,7 @@ async fn dispatch(
         &body.client_request_id,
         &body.text,
         desktop,
-        guild.map(|(input, epoch)| (input, cap.max_per_turn, epoch)),
+        guild.map(|source| (source, cap.max_per_turn)),
     ))
     .await?
     {

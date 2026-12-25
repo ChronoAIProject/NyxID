@@ -63,7 +63,7 @@ pub(crate) trait Engine: Send + Sync {
         state: &AppState,
         link: &crate::models::guild_link::Link,
         turn: &str,
-        input: crate::models::guild_turn::Input,
+        admission: crate::services::guild::requester::Admission,
         text: String,
     ) -> AppResult<bool>;
     async fn start(

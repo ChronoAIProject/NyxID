@@ -5,8 +5,10 @@ use access::Access;
 
 #[derive(Clone)]
 pub(crate) struct Admission {
-    input: Input,
-    epoch: i64,
+    pub(crate) input: Input,
+    pub(crate) epoch: i64,
+    // Display only. The queued event remains a reference and the model gets separate input.
+    pub(crate) notice: String,
 }
 
 fn input(row: &Link, d: &Delivery) -> Input {
@@ -525,14 +527,7 @@ pub(super) async fn process(
         finish(db, row, d, false).await?;
         return Ok(None);
     }
-    let rendered = if d.kind == "limit" && row.communication.is_some() {
-        Some(outgoing::LIMIT_NOTICE.to_owned())
-    } else if d.kind == "answer" {
-        Some(render::quote(&Box::pin(answers::result(&a, row)).await?))
-    } else {
-        render::text(&a, row, d).await?
-    };
-    let Some(text) = rendered else {
+    let Some(update) = Box::pin(render::update(&a, row, d)).await? else {
         if d.kind == "terminal" {
             // A contradictory snapshot cannot spend the single terminal slot.
             // Reconcile the saved reference on the next authorized read.
@@ -542,16 +537,14 @@ pub(super) async fn process(
         return Ok(None);
     };
     let follow_up = row.communication.is_none() && !child && live(db).await?;
-    let for_turn = || {
-        if d.kind == "limit" {
-            text.clone()
-        } else {
-            render::for_turn(&text, follow_up)
-        }
-    };
-    let i = input(row, d);
     if let Some(turn) = target {
-        let result = Box::pin(engine.guide(state, row, turn, i, for_turn())).await;
+        let admission = Admission {
+            input: input(row, d),
+            epoch: row.epoch,
+            notice: Box::pin(update.notice(&a, row, false)).await,
+        };
+        let result =
+            Box::pin(engine.guide(state, row, turn, admission, update.for_turn(follow_up))).await;
         let updated = links(db).find_one(owned(row)).await?.ok_or_else(deferred)?;
         if let Some(first) = updated
             .pending
@@ -574,37 +567,30 @@ pub(super) async fn process(
             .await?;
         return Ok(Some(limits::RETURN_RETRY));
     }
-    if matches!(d.kind.as_str(), "answer" | "limit") {
-        notice(db, row, d, &text).await?;
-        return Ok(None);
-    }
-    if child {
+    if child && !matches!(d.kind.as_str(), "answer" | "limit") {
         finish(db, row, d, false).await?;
         return Ok(None);
     }
-    let paused = || {
-        format!(
-            "This chat reached its limit for automatic workspace replies. Send a message here to continue.\n{text}"
-        )
-    };
     if !wakes || at_limit(db, &thread).await? {
-        let message = if wakes { paused() } else { text };
-        notice(db, row, d, &message).await?;
+        let text = Box::pin(update.notice(&a, row, wakes)).await;
+        notice(db, row, d, &text).await?;
         return Ok(None);
     }
     if !d.queued {
         queue(db, row, d).await?;
     }
     let admission = Admission {
-        input: i,
+        input: input(row, d),
         epoch: row.epoch,
+        notice: Box::pin(update.notice(&a, row, false)).await,
     };
-    match Box::pin(engine.deliver(state, row, admission, for_turn())).await {
+    match Box::pin(engine.deliver(state, row, admission, update.for_turn(follow_up))).await {
         Ok(true) => Ok(None),
         Err(AppError::RateLimited) => {
             let mut d = d.clone();
             d.queued = true;
-            notice(db, row, &d, &paused()).await?;
+            let text = Box::pin(update.notice(&a, row, true)).await;
+            notice(db, row, &d, &text).await?;
             Ok(None)
         }
         _ => Ok(Some(limits::RETURN_RETRY)),

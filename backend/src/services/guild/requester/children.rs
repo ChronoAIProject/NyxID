@@ -102,7 +102,7 @@ pub(in crate::services::guild) async fn resume(
             let result = if refused {
                 json!({"question":"refused","reason":child.reason})
             } else {
-                Box::pin(answers::result(&a, &child)).await?
+                Box::pin(answers::result(&a, &child)).await?.data
             };
             results.push(result);
             batches.push(Batch {

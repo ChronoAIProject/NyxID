@@ -448,6 +448,13 @@ a stronger neutral gray fill. An assistant row composes, in order:
 - `MEDIA_CONTENT` output as `ArtifactBlock`; and
 - an error notice when the message settles in error.
 
+[Workspace notices](14-guild.md#work-and-return-routing) use a localized
+summary and icon. Questions, approvals and decisions that need the person
+use a warning tone and name the action first. Classify the server sentence
+outside quoted names and titles. Expand the row to show the complete
+original notice as plain text, including its line breaks and indentation.
+Unknown sentences keep the usual plain text fallback.
+
 NyxAgent decisions and their transcript receipts follow the
 [acknowledgement contract](08-nyxagent-engine.md#acknowledgements).
 

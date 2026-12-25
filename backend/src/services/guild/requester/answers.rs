@@ -41,19 +41,25 @@ async fn read(a: &Access, row: &Link) -> AppResult<Ask> {
     Ok(ask)
 }
 
-pub(super) async fn result(a: &Access, row: &Link) -> AppResult<Value> {
+pub(super) struct Reply {
+    pub data: Value,
+    // Keep the authenticated party distinct from its untrusted display name.
+    pub by: Option<Party>,
+    // The model projection strips newlines. Keep the original for the transcript only.
+    pub notice_text: Option<String>,
+}
+
+pub(super) async fn result(a: &Access, row: &Link) -> AppResult<Reply> {
     let ask = read(a, row).await?;
     if i64::try_from(ask.revision.0).ok() != Some(row.revision) {
         return Err(deferred());
     }
     let answer = match ask.answer {
-        Some(Answer::Question { text }) if ask.state == AskState::Answered => {
-            Some(goals::facts::text(&text, limits::MAX_SUMMARY_CHARS))
-        }
+        Some(Answer::Question { text }) if ask.state == AskState::Answered => Some(text),
         None if matches!(ask.state, AskState::Canceled | AskState::Open) => None,
         _ => return Err(invalid()),
     };
-    let name = match ask.answered_by {
+    let name = match &ask.answered_by {
         Some(Party::Agent(id)) => Some(
             contacts::agent_label(a, id.as_str())
                 .await
@@ -62,9 +68,20 @@ pub(super) async fn result(a: &Access, row: &Link) -> AppResult<Value> {
         Some(Party::Member(_)) => Some("Workspace member".into()),
         _ => None,
     };
-    Ok(
-        json!({"state":ask.state,"from":name,"answer":answer,"passed_on":ask.escalated_from.is_some(),"reason":ask.pass_reason}),
-    )
+    let projected = answer
+        .as_deref()
+        .map(|text| goals::facts::text(text, limits::MAX_SUMMARY_CHARS));
+    Ok(Reply {
+        data: json!({"state":ask.state,"from":name,"answer":projected,"passed_on":ask.escalated_from.is_some(),"reason":ask.pass_reason}),
+        notice_text: answer.filter(|text| {
+            text.chars().count() <= limits::MAX_SUMMARY_CHARS && !team::looks_secret(text)
+        }),
+        by: if ask.state == AskState::Answered {
+            ask.answered_by
+        } else {
+            ask.escalated_from.or(ask.pass_reason.map(|_| ask.to))
+        },
+    })
 }
 
 pub(super) async fn refresh(

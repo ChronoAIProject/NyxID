@@ -2602,9 +2602,12 @@ distinguishes requester corrections from colleague information and handles
 interruption recovery on a fresh claim. Public steering still requires a
 first-party person.
 A [return to the creator](14-guild.md#work-and-return-routing) uses the
-original chat and a separate event admission. Its callback allows only
-stateless model generation with tools disabled. An owner message during
-that delivery receives `turn_active`.
+original chat and a separate event admission when there is no eligible
+running reply. Both the steering receipt and the report event show the
+plain update. Only the model receives the untrusted-data wrapper. The
+report callback allows stateless generation with the [workspace tool
+restrictions](14-guild.md#stored-markers). An owner message during that
+delivery receives `turn_active`.
 
 Scheduled and assistant-webhook work enters the same engine with
 `TurnOrigin::Trigger`, `guest = false` and an internal fenced `TurnClaim`.

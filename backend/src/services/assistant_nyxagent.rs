@@ -4079,10 +4079,16 @@ async fn begin_owner_turn_with_handoff(
             if returning.is_none() || !super::guild::requester::live(db).await? {
                 row.event_streak = row.event_streak.saturating_add(1);
             }
-            let text = event_turn_text(
-                &events,
-                row.group_request_id.as_ref().map(|_| start.text.as_str()),
-            );
+            // A workspace event is queued by reference. Its visible message is
+            // rendered at delivery. turn_input still sends the wrapped data.
+            let text = if let Some(admission) = returning {
+                admission.notice.clone()
+            } else {
+                event_turn_text(
+                    &events,
+                    row.group_request_id.as_ref().map(|_| start.text.as_str()),
+                )
+            };
             ("event", text)
         }
         TurnOrigin::Orchestrator => {

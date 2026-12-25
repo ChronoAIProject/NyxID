@@ -190,6 +190,24 @@ pub enum Admission {
     Refused(&'static str),
 }
 
+pub(crate) enum WorkspaceInput {
+    Worker(crate::models::guild_turn::Input),
+    Return(super::guild::requester::Admission),
+}
+
+impl WorkspaceInput {
+    pub(crate) fn input(&self) -> &crate::models::guild_turn::Input {
+        match self {
+            Self::Worker(input) => input,
+            Self::Return(admission) => &admission.input,
+        }
+    }
+
+    pub(crate) fn requester(&self) -> bool {
+        matches!(self, Self::Return(a) if a.input.creator.is_some())
+    }
+}
+
 /// The write before dispatch is also an at-most-once barrier. If this process
 /// dies after reserving, retries report uncertainty instead of sending again.
 /// This is stricter than upstream's turn-local idempotency and survives restarts.
@@ -227,8 +245,14 @@ pub(crate) async fn reserve_input(
     client_id: &str,
     text: &str,
     desktop: Option<super::machine_desktop_service::handoff::Continuation>,
-    guild: Option<(crate::models::guild_turn::Input, usize, Option<i64>)>,
+    guild: Option<(WorkspaceInput, usize)>,
 ) -> AppResult<Admission> {
+    // The handler sends the original input upstream. Persist only the plain
+    // notice for a workspace return, including on an uncertain dispatch.
+    let text = match &guild {
+        Some((WorkspaceInput::Return(a), _)) => a.notice.as_str(),
+        _ => text,
+    };
     let db = db.clone();
     let (owner, id, turn_id, client_id, text) = (
         owner.to_owned(),
@@ -250,18 +274,19 @@ pub(crate) async fn reserve_input(
             let Some(mut row) = conversations.find_one(doc! {"_id": &id, "user_id": &owner}).session(&mut *session).await? else {
                 return Ok(Admission::Refused("not_found"));
             };
-            let requester=guild.as_ref().is_some_and(|(input,_,epoch)|input.creator.is_some() && epoch.is_some());
+            let requester=guild.as_ref().is_some_and(|(source,_)|source.requester());
             if let Some(reason) = unavailable_for(&row, &turn_id,requester) { return Ok(Admission::Refused(reason)); }
-            if let Some((input,limit,epoch))=&guild {
+            if let Some((source,limit))=&guild {
+                let input = source.input();
                 if desktop.is_some(){return Err(AppError::AssistantTurnRequired)}
                 let turn=row.active_turn.as_ref().ok_or(AppError::AssistantTurnRequired)?;
                 if turn.events.iter().filter(|e|e.guild_input.is_some()).count()>=(*limit).min(super::guild::MAX_LIVE_INPUTS) {
                     return Ok(Admission::Refused("steer_limit"))
                 }
-                if input.creator.is_some(){
-                    Box::pin(super::guild::requester::steering(&db,session,&mut row,input,epoch.ok_or(AppError::AssistantTurnRequired)?)).await?;
+                if let WorkspaceInput::Return(a) = source {
+                    Box::pin(super::guild::requester::steering(&db,session,&mut row,input,a.epoch)).await?;
                 }else{
-                    if row.guild_run_id.as_deref()!=Some(&input.source_id){return Err(AppError::AssistantTurnRequired)}
+                    if input.creator.is_some() || row.guild_run_id.as_deref()!=Some(&input.source_id){return Err(AppError::AssistantTurnRequired)}
                     super::guild::worker::check_turn(&db,&row).await?;
                 }
                 let turn=row.active_turn.as_mut().ok_or(AppError::AssistantTurnRequired)?;

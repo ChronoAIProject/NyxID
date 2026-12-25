@@ -197,6 +197,73 @@ export function workspaceLimitNotice(notice: string, t = translateUi) {
   }
 }
 
+// The server quotes each external value with “…” and replaces inner curly
+// quotes. Match the surrounding sentence, never words inside a name or title.
+// Keep the full text on expansion, including other questions and pause reasons.
+function describeWorkspaceNotice(detail: string, t: typeof translateUi): EventNotice | undefined {
+  const work = /^“([^“”]*)” (is done|failed|was canceled|was rejected|is waiting for a decision)(?: in “[^“”]*”)?\.(?= |$|\n)/.exec(detail);
+  if (work) {
+    const [, title, status] = work;
+    switch (status) {
+      case "is done":
+        return { kind: "task", tone: "success", summary: t("“{{title}}” is done", { title }), detail };
+      case "failed":
+        return { kind: "task", tone: "destructive", summary: t("“{{title}}” failed", { title }), detail };
+      case "was canceled":
+        return { kind: "task", tone: "neutral", summary: t("“{{title}}” was canceled", { title }), detail };
+      case "was rejected":
+        return { kind: "task", tone: "destructive", summary: t("“{{title}}” was rejected", { title }), detail };
+      case "is waiting for a decision":
+        return { kind: "request", tone: "warning", summary: t("Decision needed for “{{title}}”", { title }), detail };
+    }
+  }
+
+  const sender = /^(?:Workspace agent “([^“”]*)”|A workspace agent|A workspace member|The assigned department|The workspace|Someone in the workspace) /.exec(detail);
+  if (sender) {
+    const rest = detail.slice(sender[0].length);
+    const message = /^(wrote about|asks about|needs approval to continue) “([^“”]*)”\. “/.exec(rest);
+    if (message) {
+      const [, action, title] = message;
+      switch (action) {
+        case "wrote about":
+          return {
+            kind: "message", tone: "neutral", detail,
+            summary: sender[1] ? t("{{agent}} wrote about “{{title}}”", { agent: sender[1], title })
+              : t("Workspace message about “{{title}}”", { title }),
+          };
+        case "asks about":
+          return { kind: "request", tone: "warning", summary: t("Answer needed for “{{title}}”", { title }), detail };
+        case "needs approval to continue":
+          return { kind: "request", tone: "warning", summary: t("Approval needed for “{{title}}”", { title }), detail };
+      }
+    }
+    if (/^answered your question(?: about (?:the workspace )?“[^“”]*”)?\. “/.test(rest)) {
+      return {
+        kind: "reply", tone: "neutral", detail,
+        summary: sender[1] ? t("{{agent}} answered your question", { agent: sender[1] })
+          : t("Your workspace question was answered"),
+      };
+    }
+  }
+
+  const outgoing = /^Your (question|message)(?: about (?:the workspace )?“[^“”]*”)? (was passed on|was canceled|could not be sent because the workspace reached its limit)\.(?= |$|\n)/.exec(detail);
+  if (!outgoing) return;
+  if (outgoing[2] === "could not be sent because the workspace reached its limit") {
+    return {
+      kind: "message", tone: "destructive", detail,
+      summary: outgoing[1] === "question" ? t("Your workspace question could not be sent")
+        : t("Your workspace message could not be sent"),
+    };
+  }
+  if (outgoing[1] === "question") {
+    return {
+      kind: "reply", tone: "neutral", detail,
+      summary: outgoing[2] === "was passed on" ? t("Your workspace question was passed on")
+        : t("Your workspace question was canceled"),
+    };
+  }
+}
+
 /**
  * Classify a server-authored notice (see the backend `assistant_team` and
  * `nyxbot` notifiers) into a compact card. Unknown shapes fall back to their
@@ -204,6 +271,8 @@ export function workspaceLimitNotice(notice: string, t = translateUi) {
  */
 export function describeEventNotice(text: string, t = translateUi): EventNotice {
   const notice = text.trim();
+  const workspace = describeWorkspaceNotice(notice, t);
+  if (workspace) return workspace;
   const limit = workspaceLimitNotice(notice, t);
   if (limit) return { kind: "notice", tone: "warning", summary: limit };
   if (notice === GALLERY_SKILL_NOTICE) {

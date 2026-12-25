@@ -1958,7 +1958,9 @@ fn workspace_return_limits_all_generation_formats_to_workspace_functions() {
         let tool = |name: &str| match path {
             "messages" => json!({"name":name, "input_schema":{"type":"object"}}),
             "chat/completions" => json!({"type":"function","function":{"name":name}}),
-            _ => json!({"type":"function","name":name}),
+            _ => {
+                json!({"type":"function","name":name,"parameters":{"type":"object","properties":{}}})
+            }
         };
         let allowed = tool("nyxid__guild_list_contacts");
         let wrapper = tool("nyx__call_tool");
@@ -1968,13 +1970,25 @@ fn workspace_return_limits_all_generation_formats_to_workspace_functions() {
             tool("nyxid__machine_command"),
         ];
         if path != "messages" {
-            tools.push(json!({"type":"web_search"}));
+            tools.push(json!({"type":"web_search","external_web_access":true}));
         }
-        let body = json!({"model":"example","store":false,"tools":tools});
+        let mut body = json!({"model":"example","store":false,"tools":tools});
+        if path == "responses" {
+            body["stream"] = json!(true);
+            body["input"] = json!([{"role":"user","content":[{"type":"input_text","text":"Report the result."}]}]);
+            body["client_metadata"] = json!({"session_id":"session","thread_id":"thread","turn_id":"turn","root_turn_id":"root"});
+            body["include"] = json!(["reasoning.encrypted_content"]);
+            body["reasoning"] = json!({"effort":"medium","summary":"auto"});
+        }
         let bytes =
             scoped_generation(true, true, true, "POST", path, body.to_string().into()).unwrap();
         let projected: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(projected["tools"], json!([allowed, wrapper]));
+        if path == "responses" {
+            for field in ["input", "client_metadata", "include", "reasoning", "stream"] {
+                assert_eq!(projected[field], body[field]);
+            }
+        }
         assert_eq!(
             projected["tool_choice"],
             if path == "messages" {
