@@ -5468,11 +5468,19 @@ async fn relay_does_not_speak_pre_tool_commentary_or_failed_turn_text() {
     })
     .await
     .unwrap();
-    // Wait briefly while response.completed is still held: no unphased text may reach WS yet.
+    // The five-second keepalive can land in this window. Keep one deadline
+    // across control frames and fail on any other frame or a closed socket.
     assert!(
-        tokio::time::timeout(std::time::Duration::from_millis(300), ws.next())
-            .await
-            .is_err(),
+        tokio::time::timeout(std::time::Duration::from_millis(300), async {
+            loop {
+                let frame = ws.next().await.unwrap().unwrap();
+                if !frame.is_ping() && !frame.is_pong() {
+                    break;
+                }
+            }
+        })
+        .await
+        .is_err(),
         "unphased delta must be buffered until turn settles"
     );
     hold2.add_permits(1);
