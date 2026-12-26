@@ -14814,6 +14814,52 @@ mod broad_enrollment_tests {
     use std::sync::{Arc, Mutex};
 
     #[tokio::test]
+    async fn two_issuers_mcp_authentication() {
+        let db = crate::test_utils::connect_transaction_test_database("mcp_issuers").await;
+        let mut state = crate::test_utils::test_app_state(db.clone());
+        state.config.base_url = "https://new.example".into();
+        state.config.jwt_issuer = "https://old.example".into();
+        state.config.domain_aliases.base_urls = vec![state.config.jwt_issuer.clone()];
+        state.config.domain_aliases.jwt_audience = Some(state.config.jwt_issuer.clone());
+        let owner = uuid::Uuid::new_v4().to_string();
+        db.collection(USERS)
+            .insert_one(crate::test_utils::test_user(
+                &owner,
+                crate::models::user::UserType::Person,
+            ))
+            .await
+            .unwrap();
+        for name in [
+            "https://old.example",
+            "https://new.example",
+            "https://unknown.example",
+        ] {
+            let mut config = state.config.clone();
+            config.jwt_issuer = name.into();
+            config.domain_aliases.jwt_audience = Some(name.into());
+            let session = crate::services::token_service::create_session_and_issue_tokens(
+                &db,
+                &config,
+                &state.jwt_keys,
+                &owner,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                "authorization",
+                format!("Bearer {}", session.access_token).parse().unwrap(),
+            );
+            assert_eq!(
+                authenticate_mcp(&state, &headers, false).await.is_ok(),
+                name != "https://unknown.example"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn global_mcp_auth_uses_loaded_person_and_adds_no_reads() {
         let reads = Arc::new(Mutex::new(Vec::new()));
         let observed = reads.clone();

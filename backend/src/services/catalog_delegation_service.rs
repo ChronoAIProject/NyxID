@@ -389,6 +389,7 @@ mod tests {
         for client_id in [actor_client_id, receiving_client_id] {
             db.collection::<OauthClient>(OAUTH_CLIENTS)
                 .insert_one(OauthClient {
+                    token_issuer: None,
                     id: client_id.to_string(),
                     client_name: client_id.to_string(),
                     client_secret_hash: String::new(),

@@ -733,7 +733,7 @@ async fn commit_once(
             filter.insert("_id", service_id);
             filter.insert("$or", vec![doc! {"skills_revision": base_revision}, if base_revision == 0 { doc! {"skills_revision": {"$exists": false}} } else {doc! {"skills_revision": base_revision}}]);
             let service = db.collection::<DownstreamService>(SERVICES).find_one_and_update(filter,
-                doc! {"$set": set, "$unset": {"api_spec_url": ""}}).return_document(mongodb::options::ReturnDocument::After).session(&mut *session).await?
+                super::catalog_mutation_service::catalog_update(set)).return_document(mongodb::options::ReturnDocument::After).session(&mut *session).await?
                 .ok_or_else(|| AppError::Conflict("Service changed or has unresolved identity reconciliation; reload before retrying".into()))?;
             if current.caller_token_approved_destinations != service.caller_token_approved_destinations {
                 let (actor,key) = audit.as_ref().ok_or_else(||AppError::Internal("Catalog destination approval needs an audit actor".into()))?;

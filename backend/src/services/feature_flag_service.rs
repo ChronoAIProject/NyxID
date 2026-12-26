@@ -537,6 +537,42 @@ const MOBILE_NEW_DOMAINS_FLAG: FeatureFlagDef = FeatureFlagDef {
     default_enabled: false,
 };
 
+const ISSUER_BY_HOST_KEY: &str = "oauth:issuer-by-host";
+const ISSUER_BY_HOST: FeatureFlagDef = FeatureFlagDef {
+    key: ISSUER_BY_HOST_KEY,
+    description: "Match discovery to the requested API origin and use the canonical issuer for new apps and services. Dynamic registrations follow discovery (global only).",
+    default_enabled: false,
+};
+
+/// Share a bounded, single-flight snapshot across discovery and registration.
+/// A read timeout or failure also gets a short cache entry to protect discovery.
+#[derive(Default)]
+pub(crate) struct IssuerByHost(tokio::sync::Mutex<Option<(std::time::Instant, bool)>>);
+
+impl IssuerByHost {
+    pub(crate) async fn enabled(&self, db: &mongodb::Database) -> bool {
+        use std::time::{Duration, Instant};
+        let mut snapshot = self.0.lock().await;
+        if let Some((until, enabled)) = *snapshot
+            && Instant::now() < until
+        {
+            return enabled;
+        }
+        let enabled = match tokio::time::timeout(
+            Duration::from_millis(500),
+            global_flag_enabled(db, &ISSUER_BY_HOST),
+        )
+        .await
+        {
+            Ok(Ok(enabled)) => enabled,
+            // An unavailable store must not change an established issuer.
+            _ => snapshot.is_some_and(|(_, enabled)| enabled),
+        };
+        *snapshot = Some((Instant::now() + Duration::from_secs(10), enabled));
+        enabled
+    }
+}
+
 const CHANNEL_GUEST_ACCESS_FLAG: FeatureFlagDef = FeatureFlagDef {
     key: super::channel_guest_access::FLAG,
     description: "Enable the channel guest audience add-on for selected bots. Global only and requires serving-fleet readiness.",
@@ -551,6 +587,7 @@ const GLOBAL_ONLY_FLAG_KEYS: &[&str] = &[
     APP_TOKEN_MANAGEMENT_FLAG_KEY,
     super::channel_guest_access::FLAG,
     MOBILE_NEW_DOMAINS_FLAG_KEY,
+    ISSUER_BY_HOST_KEY,
     CMA_SANDBOX_RATE_SYNC_FLAG_KEY,
 ];
 
@@ -563,6 +600,7 @@ pub(crate) fn requires_oauth_policy_admin(key: &str) -> bool {
             key,
             APP_TOKEN_MANAGEMENT_FLAG_KEY
                 | OAUTH_EXACT_REDIRECTS_FLAG_KEY
+                | ISSUER_BY_HOST_KEY
                 | OAUTH_REFRESH_CLIENT_AUTH_FLAG_KEY
         )
 }
@@ -652,6 +690,7 @@ pub const FEATURE_FLAGS: &[FeatureFlagDef] = &[
     OAUTH_EXACT_REDIRECTS_FLAG,
     APP_TOKEN_MANAGEMENT_FLAG,
     MOBILE_NEW_DOMAINS_FLAG,
+    ISSUER_BY_HOST,
     CHANNEL_GUEST_ACCESS_FLAG,
     MOBILE_MFA_FLAG,
     STAGING_QR_LOGIN,
@@ -750,6 +789,7 @@ pub const FEATURE_FLAGS: &[FeatureFlagDef] = &[
     OAUTH_EXACT_REDIRECTS_FLAG,
     APP_TOKEN_MANAGEMENT_FLAG,
     MOBILE_NEW_DOMAINS_FLAG,
+    ISSUER_BY_HOST,
     CHANNEL_GUEST_ACCESS_FLAG,
     MOBILE_MFA_FLAG,
     STAGING_QR_LOGIN,
@@ -4330,6 +4370,34 @@ mod tests {
         assert!(find_flag("example_ui").is_some());
     }
 
+    #[tokio::test]
+    async fn two_issuers_flag_keeps_last_success_on_read_failure() {
+        let db = crate::test_utils::connect_transaction_test_database("issuer_by_host").await;
+        let flag = IssuerByHost::default();
+        set_platform_override(
+            &db,
+            ISSUER_BY_HOST_KEY,
+            &FlagTarget::Global,
+            true,
+            &uuid::Uuid::new_v4().to_string(),
+        )
+        .await
+        .unwrap();
+        assert!(flag.enabled(&db).await);
+        // An unreadable override must not switch discovery or registration off.
+        db.collection::<mongodb::bson::Document>(COLLECTION_NAME)
+            .update_one(
+                doc! {"flag_key": ISSUER_BY_HOST_KEY},
+                doc! {"$set": {"enabled": "invalid"}},
+            )
+            .await
+            .unwrap();
+        assert!(global_flag_enabled(&db, &ISSUER_BY_HOST).await.is_err());
+        flag.0.lock().await.as_mut().unwrap().0 = std::time::Instant::now();
+        assert!(flag.enabled(&db).await);
+        assert!(!IssuerByHost::default().enabled(&db).await);
+    }
+
     /// Registry keys are a wire contract with `frontend/src/lib/feature-flags.ts`
     /// (`FEATURE_FLAG`). A key that drifts on one side silently disables the
     /// surface it gates instead of failing, so the literals are pinned on both
@@ -4352,6 +4420,7 @@ mod tests {
                 "auth:oauth-exact-redirects-v1",
                 "auth:app-token-management-v1",
                 "mobile:new-domains",
+                "oauth:issuer-by-host",
                 "nyxbot:guest-audience-v1",
                 "auth:mobile-mfa",
                 "auth:staging-qr-login",

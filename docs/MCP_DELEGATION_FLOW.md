@@ -575,6 +575,7 @@ Delegation tokens can only access a subset of NyxID endpoints:
 | `identity_include_email` | bool | `true` | Include `X-NyxID-User-Email` header |
 | `identity_include_name` | bool | `true` | Include `X-NyxID-User-Name` header |
 | `identity_jwt_audience` | string | (base_url) | `aud` claim in identity assertion JWT |
+| `identity_token_issuer` | string or null | `JWT_ISSUER` | Live catalog choice for the identity assertion's `iss`, assigned on creation under [the migration switch](DOMAIN_MIGRATION.md#4-verify-and-release-clients-gradually) |
 
 A connection owner can set the signed identity mode and audience with
 `nyxid service update <connection-id> --identity-propagation-mode jwt --identity-jwt-audience <audience>`.
@@ -594,8 +595,8 @@ Omitting either flag preserves that setting.
 |----------|---------|-------------|
 | `SA_TOKEN_TTL_SECS` | `3600` | Service account token TTL |
 | `JWT_ACCESS_TTL_SECS` | `900` | User access token TTL (15 min) |
-| `BASE_URL` | `http://localhost:3001` | Used as `aud` in tokens |
-| `JWT_ISSUER` | `nyxid` | Used as `iss` in tokens |
+| `BASE_URL` | `http://localhost:3001` | Default audience unless `JWT_AUDIENCE` is configured |
+| `JWT_ISSUER` | `BASE_URL` | Default issuer. See [OIDC](OIDC.md) for client selection. |
 
 Delegation token TTLs are hardcoded:
 - MCP injection: 300 seconds (5 minutes)

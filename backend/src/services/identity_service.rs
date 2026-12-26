@@ -522,7 +522,13 @@ async fn sign_identity_assertion(
 
     let claims = IdentityAssertionClaims {
         sub: principal.id.clone(),
-        iss: config.jwt_issuer.clone(),
+        iss: config
+            .token_issuer(
+                "service",
+                &service.id,
+                service.identity_token_issuer.as_deref(),
+            )
+            .to_owned(),
         aud: audience.to_string(),
         exp: now + 60, // 60-second lifetime
         iat: now,
@@ -607,7 +613,7 @@ pub(crate) fn verified_assertion(
     assert!(values.next().is_none());
     let mut validation = jsonwebtoken::Validation::new(Algorithm::RS256);
     validation.set_audience(&[audience]);
-    validation.set_issuer(&[&state.config.jwt_issuer]);
+    validation.set_issuer(&state.config.accepted_jwt_issuers());
     let claims =
         jsonwebtoken::decode::<serde_json::Value>(token, &state.jwt_keys.decoding, &validation)
             .unwrap()
@@ -988,6 +994,44 @@ mod tests {
             )
             .await
             .unwrap()
+        }
+    }
+
+    #[tokio::test]
+    async fn two_issuers_catalog_identity_preserves_audience_and_falls_back() {
+        let mut f = Destination::new("identity_issuers").await;
+        let keys = crate::test_utils::cached_test_jwt_keys();
+        let principal = Principal::from(&make_user());
+        for selected in [
+            None,
+            Some(f.config.base_url.clone()),
+            Some("retired".into()),
+            None,
+        ] {
+            let expected = if selected.as_ref() == Some(&f.config.base_url) {
+                &f.config.base_url
+            } else {
+                &f.config.jwt_issuer
+            };
+            f.catalog.identity_token_issuer = selected;
+            let raw = generate_identity_assertion(
+                &keys,
+                &f.config,
+                &principal,
+                &PrincipalClaims::delegated(),
+                &f.catalog,
+                &f.db,
+            )
+            .await
+            .unwrap();
+            let mut policy = jsonwebtoken::Validation::new(Algorithm::RS256);
+            policy.set_issuer(&[expected]);
+            policy.set_audience(&["urn:example:service"]);
+            let claims =
+                jsonwebtoken::decode::<IdentityAssertionClaims>(&raw, &keys.decoding, &policy)
+                    .unwrap()
+                    .claims;
+            assert_eq!(claims.nyx_service_id, f.catalog.id);
         }
     }
 

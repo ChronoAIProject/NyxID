@@ -6998,6 +6998,7 @@ pub async fn seed_default_services(
             identity_include_name: false,
             identity_include_principal: false,
             identity_jwt_audience: None,
+            identity_token_issuer: None,
             forward_access_token: false,
             inject_delegation_token: false,
             delegation_token_scope: delegation_scope.to_string(),

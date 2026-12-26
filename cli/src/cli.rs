@@ -1841,6 +1841,16 @@ pub enum ServiceCommands {
         /// Set the audience of signed identity assertions for the connection.
         #[arg(long, value_name = "AUDIENCE")]
         identity_jwt_audience: Option<String>,
+        /// Set the signed identity issuer on a catalog service.
+        #[arg(
+            long,
+            value_name = "ISSUER",
+            conflicts_with = "clear_identity_token_issuer"
+        )]
+        identity_token_issuer: Option<String>,
+        /// Restore the default issuer for a catalog service.
+        #[arg(long)]
+        clear_identity_token_issuer: bool,
         /// Forward the caller's bearer token to the downstream service.
         #[arg(long, value_name = "BOOL")]
         forward_access_token: Option<bool>,
@@ -6139,6 +6149,12 @@ pub enum DeveloperAppCommands {
             conflicts_with = "clear_default_services"
         )]
         default_services: Vec<String>,
+        /// Exact token issuer from developer-app show.
+        #[arg(long, conflicts_with = "clear_token_issuer")]
+        token_issuer: Option<String>,
+        /// Follow the server's default issuer again.
+        #[arg(long)]
+        clear_token_issuer: bool,
         /// Clear the declared default-service list.
         #[arg(long = "clear-default-services", conflicts_with = "default_services")]
         clear_default_services: bool,

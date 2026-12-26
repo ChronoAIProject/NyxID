@@ -268,6 +268,9 @@ export interface AdminAuditLogSearchState {
 export interface AdminOAuthClient {
   readonly organization_directory_enabled?: boolean;
   readonly identity_event_url?: string | null;
+  readonly token_issuer?: string | null;
+  readonly available_issuers?: readonly string[];
+  readonly recommended_issuer?: string;
   readonly id: string;
   readonly client_name: string;
   readonly client_type: "public" | "confidential" | string;
@@ -398,6 +401,7 @@ export interface AdminOAuthClientSearchState {
 export interface UpdateAdminOAuthClientRequest {
   readonly organization_directory_enabled?: boolean;
   readonly identity_event_url?: string;
+  readonly token_issuer?: string | null;
   readonly broker_capability_enabled?: boolean;
   readonly is_active?: boolean;
   readonly redirect_uris?: readonly string[];
