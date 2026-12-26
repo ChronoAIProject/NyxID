@@ -276,6 +276,19 @@ impl Test {
         self.stub.lock().unwrap().share = present.then_some(share);
     }
 
+    pub(crate) fn unfamiliar_access(&self, present: bool) {
+        let mut stub = self.stub.lock().unwrap();
+        let mut grant = sample("guild-launch-grant-give");
+        grant["guild_workspace_id"] = json!(WS);
+        grant["access"] = json!("future");
+        stub.share = present.then(|| mapping("guild-share-create"));
+        stub.grant = present.then_some(grant);
+    }
+
+    pub(crate) fn grant_field(&self, field: &str, value: &str) {
+        self.stub.lock().unwrap().grant.as_mut().unwrap()[field] = json!(value);
+    }
+
     pub(crate) fn stopped(&self) {
         self.stub.lock().unwrap().grant.as_mut().unwrap()["end"]["phase"] = json!("done");
     }
@@ -503,15 +516,26 @@ async fn future_cma_values_keep_the_inventory_readable_without_granting_or_renew
     t.send(t.request("link").await).await.unwrap();
     let share = t.stub.lock().unwrap().share.clone().unwrap();
     let active = t.stub.lock().unwrap().grant.clone().unwrap();
-    for field in ["share", "state", "access", "reason", "phase", "no_grant"] {
+    for field in [
+        "share",
+        "state",
+        "access",
+        "ended_access",
+        "phase",
+        "no_grant",
+    ] {
         let mut mapping = share.clone();
         let mut grant = active.clone();
         match field {
             "share" | "no_grant" => mapping["state"] = json!("future"),
-            "phase" | "reason" => {
+            "phase" | "ended_access" => {
                 grant["state"] = json!("ended");
                 grant["end"] = json!({"reason":"expired","phase":"done"});
-                grant["end"][field] = json!("future");
+                if field == "phase" {
+                    grant["end"]["phase"] = json!("future");
+                } else {
+                    grant["access"] = json!("future");
+                }
             }
             _ => grant[field] = json!("future"),
         }
@@ -521,10 +545,9 @@ async fn future_cma_values_keep_the_inventory_readable_without_granting_or_renew
             stub.grant = (field != "no_grant").then_some(grant);
         }
         let item = t.read().await.unwrap();
-        assert_ne!(item["grant"]["state"], "active", "{field}");
         assert_eq!(item["renewable"], false, "{field}");
-        if field == "reason" {
-            assert_eq!(item["grant"]["end"]["reason"], "unknown");
+        if matches!(field, "share" | "access") {
+            assert_eq!(item["grant"]["state"], "active");
         }
         for action in ["link", "renew"] {
             assert_eq!(
@@ -533,8 +556,38 @@ async fn future_cma_values_keep_the_inventory_readable_without_granting_or_renew
                 "{field}"
             );
         }
+        if field == "access" || field == "share" {
+            let stopped = t.send(t.request("stop").await).await.unwrap();
+            assert_eq!(stopped["grant"]["state"], "ended");
+        } else if field == "state" {
+            assert_eq!(t.send(t.request("stop").await).await, Err(Error::Changed));
+        }
+        let unlinked = t.send(t.request("unlink").await).await;
+        if matches!(field, "share" | "no_grant") {
+            assert_eq!(unlinked, Err(Error::Changed));
+        } else {
+            assert_eq!(unlinked.unwrap()["share"]["state"], "cancelled", "{field}");
+        }
     }
     assert_eq!(t.grants(), 1);
+}
+
+#[tokio::test]
+async fn an_unknown_reason_allows_renewal_only_after_stopping_finishes() {
+    let t = Test::new(true, true).await;
+    t.send(t.request("link").await).await.unwrap();
+    t.send(t.request("stop").await).await.unwrap();
+    t.stub.lock().unwrap().grant.as_mut().unwrap()["end"]["reason"] = json!("future");
+    assert_eq!(t.send(t.request("renew").await).await, Err(Error::Changed));
+    t.stopped();
+    let item = t.read().await.unwrap();
+    assert_eq!(item["grant"]["end"]["reason"], "unknown");
+    assert_eq!(item["renewable"], true);
+    assert_eq!(
+        t.send(t.request("renew").await).await.unwrap()["grant"]["state"],
+        "active"
+    );
+    assert_eq!(t.grants(), 2);
 }
 
 #[tokio::test]

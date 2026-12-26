@@ -210,6 +210,13 @@ async fn ending_needs_one_owner_click_or_the_normal_ask_decision() {
             .await
             .unwrap();
         for action in ["stop", "unlink"] {
+            // The owner can still withdraw an active grant with unfamiliar access,
+            // and unlink an active mapping even when the grant status is unfamiliar.
+            if action == "stop" {
+                t.grant_field("access", "future");
+            } else if mode != AccessMode::Autopilot {
+                t.grant_field("state", "future");
+            }
             let args = json!({"agent_id":"agt_one","workspace_id":WS,"action":action});
             let intent = Box::pin(propose(&f.state, &f.chat, "workspace_cma_end", &args))
                 .await
@@ -224,14 +231,12 @@ async fn ending_needs_one_owner_click_or_the_normal_ask_decision() {
                 intent["button_id"].as_str().unwrap()
             };
             let view = Box::pin(review(&f.state, &auth, id, None)).await.unwrap();
-            let view = if action == "unlink" {
+            assert_eq!(view["unavailable"], true);
+            assert_eq!(view["can_confirm"], true);
+            assert!(view["active_until"].is_null());
+            if action == "unlink" {
                 assert_eq!(view["stopping"], true);
-                assert_eq!(view["can_confirm"], false);
-                t.stopped();
-                Box::pin(review(&f.state, &auth, id, None)).await.unwrap()
-            } else {
-                view
-            };
+            }
             assert_eq!(view["action"], action);
             assert_eq!(view["button"], mode != AccessMode::AskEveryTime);
             let result = Box::pin(review(&f.state, &auth, id, accept(&view)))
@@ -244,6 +249,9 @@ async fn ending_needs_one_owner_click_or_the_normal_ask_decision() {
             }
             assert!(button(db, &f.owner, &f.row.id).await.unwrap().is_none());
         }
+        t.grant_field("access", "owner");
+        t.grant_field("state", "ended");
+        t.stopped();
         let mut renew = link();
         renew["action"] = json!("renew");
         let next = Box::pin(propose(&f.state, &f.chat, "workspace_cma_link", &renew))
@@ -386,6 +394,25 @@ async fn reviewed_team_waits_for_the_signed_owner_to_link_the_exact_cma_agent() 
     let view = Box::pin(planning::decision(&f.state, &auth, id, 1, None))
         .await
         .unwrap();
+    t.unfamiliar_access(true);
+    let untrusted = Box::pin(planning::decision(&f.state, &auth, id, 1, None))
+        .await
+        .unwrap();
+    assert_eq!(untrusted["can_confirm"], false);
+    assert!(untrusted["active_until"].is_null());
+    let acknowledge = serde_json::from_value(json!({"review":untrusted["review"]})).unwrap();
+    assert_eq!(
+        Box::pin(planning::decision(
+            &f.state,
+            &auth,
+            id,
+            1,
+            Some(acknowledge)
+        ))
+        .await,
+        Err(Error::Changed)
+    );
+    t.unfamiliar_access(false);
     t.future_mapping(true);
     let unknown = Box::pin(planning::decision(&f.state, &auth, id, 1, None))
         .await

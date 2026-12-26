@@ -135,10 +135,13 @@ mappings. A prior agent in a mapping's `agent_lineage` is replaced. Display that
  `cma_replaced`. Read the newest launch grant per matching share. A partial share
 inventory cannot establish absence. Check registration separately using the
 workspace's `may_start_for=new` answer for the member and external share ID.
-Require owner-only access to report readiness. An unfamiliar share state,
-grant status, access, phase or end reason leaves that entry visible without
-authorizing a start, a renewal or a card claim. A completed
-`removed_from_workspace` ending permits sharing again.
+Require owner-only access to report readiness. Unknown share state, grant
+status, access or phase prevents granting, renewing and using permission.
+An active share can always be unlinked. A reported active grant can always
+be revoked, including when its access is unfamiliar. These withdrawal rules
+also apply before claiming an ending card. An unfamiliar end reason alone
+never blocks renewal of an ended owner-only grant with phase `done`.
+A completed `removed_from_workspace` ending permits sharing again.
 Display the registered name next to the current CMA name when they differ.
 Zero or multiple matches mean waiting for CMA. A paused registration, missing
 limits or a waiting obstacle cannot establish that a start is possible.

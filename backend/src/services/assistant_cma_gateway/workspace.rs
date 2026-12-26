@@ -141,8 +141,25 @@ impl Share {
 }
 
 impl Grant {
-    pub fn active(&self) -> bool {
+    // A reported active grant can be revoked even if we cannot use it.
+    pub fn reported_active(&self) -> bool {
         self.state == Status::Active
+    }
+    pub fn permits_start(&self, share: &Share) -> bool {
+        share.state == State::Active
+            && self.reported_active()
+            && self.access == Access::Owner
+            && self.end.is_none()
+    }
+    pub fn renewable(&self) -> bool {
+        self.ended()
+            && self.access == Access::Owner
+            && self.end.as_ref().is_some_and(|e| e.phase == Phase::Done)
+    }
+    pub fn unavailable(&self) -> bool {
+        self.state == Status::Unknown
+            || self.access == Access::Unknown
+            || self.end.as_ref().is_some_and(|e| e.phase == Phase::Unknown)
     }
     pub fn ended(&self) -> bool {
         self.state == Status::Ended
@@ -152,28 +169,16 @@ impl Grant {
             .as_ref()
             .is_some_and(|e| e.phase == Phase::Stopping)
     }
-    fn checked(mut self, share: &Share) -> Result<Self> {
-        // Keep an unfamiliar entry visible without interpreting it as either
-        // permission to start or proof that the previous grant has finished.
-        if share.state == State::Unknown
-            || self.access != Access::Owner
-            || self
-                .end
-                .as_ref()
-                .is_some_and(|e| e.phase == Phase::Unknown || e.reason == Reason::Unknown)
-        {
-            self.state = Status::Unknown;
-        }
+    fn checked(self, share: &Share) -> Result<Self> {
         if !valid(&self.grant_id)
             || self.share_id != share.share_id
             || self.guild_workspace_id != share.guild_workspace_id
             || !valid(&self.agent_id)
             || self.mapping_version == 0
             || self.mapping_version > share.mapping_version
-            || (self.state != Status::Unknown && self.active() != self.end.is_none())
-            || (self.active()
-                && (share.state != State::Active
-                    || self.agent_id != share.current_agent_id
+            || (self.state != Status::Unknown && self.reported_active() != self.end.is_none())
+            || (self.reported_active()
+                && (self.agent_id != share.current_agent_id
                     || self.mapping_version != share.mapping_version))
         {
             return Err(Error::Unavailable);
@@ -431,7 +436,7 @@ impl<'a> Links<'a> {
             .send(Method::POST, &path, None, &[], Some(key), Some(payload))
             .await?;
         let grant = decode::<Grant>(body)?.checked(share)?;
-        if grant.expires_at != expires || !grant.active() {
+        if grant.expires_at != expires || !grant.permits_start(share) {
             return Err(Error::Unavailable);
         }
         Ok(grant)
