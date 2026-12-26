@@ -11,7 +11,7 @@ import { FEATURE_FLAG, userHasFeature } from "@/lib/feature-flags";
 import { agent, id, memberId, page, position, itemId, workspaceId, type Action, type Agent } from "@/schemas/assistant_workspaces";
 
 const path = "/assistant/nyxagent/workspaces";
-type View = "computer" | "leave" | "activity" | "usage" | "period_use" | "team" | "work_tree" | "waits" | "departments" | "invitations" | "identity" | "mine" | "workspace" | "item" | "work" | "parts" | "runs" | "messages" | "comments" | "questions" | "members" | "agents" | "connections";
+type View = "recurring" | "computer" | "leave" | "activity" | "usage" | "period_use" | "team" | "work_tree" | "waits" | "departments" | "invitations" | "identity" | "mine" | "workspace" | "item" | "work" | "parts" | "runs" | "messages" | "comments" | "questions" | "members" | "agents" | "connections";
 export type Session = { user: string; revision: number };
 export type Board = Session & { workspace: string };
 type Request = Session & { workspace?: string; item?: string; view: View; filters?: Partial<
@@ -174,6 +174,9 @@ export function useWorkspaceChange(board: Session & { workspace?: string }, leav
           if (board.workspace && board.workspace !== added.workspace) throw new Error("Invalid workspace");
           return added.id;
         }
+        if (action.kind === "recurring") {
+          z.union([z.object({ deleted: z.literal(true) }), z.object({ enabled: z.boolean(), revision: z.number().positive() })]).parse(response);
+        }
         if (action.kind === "leave") z.object({ ok: z.literal(true) }).parse(response);
       } catch (error) {
         // A lost browser reply needs a read, never a second submission.
@@ -206,6 +209,10 @@ export function useWorkspaceChange(board: Session & { workspace?: string }, leav
         : action.kind === "new_workspace" ? z.object({ id: workspaceId }).parse(response).id : undefined;
     }),
     onSuccess: (_, action) => {
+      if (action.kind === "recurring" && "proposal" in action) {
+        // A consumed review is no longer readable. Refresh the board, excluding the link itself.
+        return client.invalidateQueries({ queryKey: accountKey(board), predicate: q => q.queryKey.at(-1) === undefined });
+      }
       if (action.kind === "leave") {
         // Refresh membership only. A workspace read could enter an open workspace.
         void client.invalidateQueries({ queryKey: [...accountKey(board), undefined, "mine"] });

@@ -376,6 +376,9 @@ pub(crate) fn tool_schema(name: &str) -> Value {
     let string = |max: usize| json!({"type":"string","minLength":1,"maxLength":max});
     let strings = json!({"type":"array","items":string(256),"uniqueItems":true});
     let access = json!({"type":"string","enum":["owner","department","workspace"],"description":"Who can assign work. Defaults to workspace for organization agents and owner for personal agents. Department includes people with an agent in the same department. The agent owner pays."});
+    if name == "workspace_recurring" {
+        return super::super::operations::recurring::schema();
+    }
     if super::cma::owns(name) {
         return super::cma::schema(name);
     }

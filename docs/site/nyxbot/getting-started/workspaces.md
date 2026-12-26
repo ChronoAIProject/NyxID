@@ -95,6 +95,26 @@ the agent elsewhere.
 You can also give the goal to NyxBot, or to an agent you chose as
 coordinator, and ask it for the status later.
 
+## Start work on a schedule
+
+Open **Recurring work** in your workspace and choose **Add recurring work**.
+Describe the work, choose who gets it and set a time and time zone. The
+coordinator is the default. You can also choose a department with a lead
+or a specific agent. The coordinator or lead can check the work and give
+parts to the right agents. For a one-off task, give a goal directly.
+If the previous item is still open, the workspace
+skips that start unless you allow overlapping work.
+
+You can also ask NyxBot in private, including through your linked channel.
+Try “Every weekday at 9 am in London, have the workspace coordinator check
+our open issues.” Follow the review link and confirm once. Your workspace
+keeps the schedule even when you close the chat.
+
+Each agent's owner pays for its runs. The workspace owner pays for workspace
+agents. Agents on your computer need it to be on. Use the list to see the
+next local start and open the last result. You can change, pause or delete
+your schedules. Deleting a schedule leaves the work it already started.
+
 ## Answer questions and review results
 
 An item that waits says what it waits for, for example **Waiting for

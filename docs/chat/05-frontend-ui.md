@@ -1116,6 +1116,16 @@ role and explicitly joins or dismisses the invitation. Secret-bearing
 actions bypass query and mutation caches and wire capture. Sharing a link
 requires a deliberate copy action.
 
+### Recurring work
+
+The workspace board opens the [recurring work](14-guild.md#recurring-work)
+list on demand. Show the schedule in its configured zone and the next start
+in the viewer's local time. Presets cover exact intervals, hourly, daily,
+weekdays and weekly. Advanced accepts five cron fields. Default to the
+browser zone, the coordinator and skipping overlaps. Show who pays and
+when a computer must be on before saving. A private review link opens a
+read-only preview with one signed-in action. Never apply on navigation.
+
 ## Sidebar and history
 
 The assistant **Approvals** page combines service requests with the person's

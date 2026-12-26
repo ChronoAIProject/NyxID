@@ -192,6 +192,45 @@ fn private_turn(thread: &AssistantConversation, c: &ChatAuthority) -> bool {
         || thread.role != c.role)
 }
 
+/// Scheduling is a private owner request, independent of sharing an agent.
+/// Reuse the live workspace source check, including channel binding and retries.
+pub(crate) async fn recurring_owner(db: &Database, c: &ChatAuthority) -> AppResult<Option<String>> {
+    if !eligible(c) || !c.is_orchestrator() || c.guild.is_some() || c.org_agent_access.is_some() {
+        return Ok(None);
+    }
+    let Some(thread) = db
+        .collection::<AssistantConversation>(assistant_conversation::COLLECTION_NAME)
+        .find_one(
+            doc! {"_id":&c.conversation_id,"user_id":&c.user_id,"agent_id":&c.agent_id,
+            "active_turn.turn_id":&c.turn_id,"credential_api_key_id":&c.api_key_id},
+        )
+        .await?
+    else {
+        return Ok(None);
+    };
+    if !private_turn(&thread, c)
+        || thread.guild_continuation.is_some()
+        || !thread.active_turn.as_ref().is_some_and(|t| {
+            matches!(t.origin, TurnOrigin::User | TurnOrigin::Channel) && t.events.is_empty()
+        })
+        || !registration::agent(db, &c.user_id, &c.agent_id)
+            .await?
+            .is_some_and(|agent| agent.kind == crate::models::assistant_agent::AgentKind::Nyxbot)
+    {
+        return Ok(None);
+    }
+    let source = Box::pin(decision::resolve(db, c, &thread, None)).await?;
+    if source.prior.is_some() {
+        return Ok(None);
+    }
+    use crate::models::guild_turn::CardOrigin;
+    Ok(match *source.origin {
+        CardOrigin::Owner => Some("owner".into()),
+        CardOrigin::Channel { destination } => Some(destination.binding_hash),
+        CardOrigin::Return { .. } => None,
+    })
+}
+
 async fn scope(
     db: &Database,
     c: &ChatAuthority,

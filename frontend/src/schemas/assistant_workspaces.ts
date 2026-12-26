@@ -28,6 +28,7 @@ export const sharingIssue = z.object({
 });
 export type SharingIssue = z.infer<typeof sharingIssue>;
 export const workspace = z.object({
+  coordinator: id("agt").nullish(),
   sharing_issues: sharingIssue.array().optional(),
   stopped: z.object({ at: z.string(), reason: z.string() }).nullish(),
   limits,
@@ -135,7 +136,34 @@ export type Membership = z.infer<typeof membership>;
 export type Agent = z.infer<typeof agent>;
 export type Item = z.infer<typeof workItem>;
 export type Question = z.infer<typeof question>;
+const scheduleFields = {
+  name: z.string(), title: z.string(), goal: z.string(), cron: z.string(), time_zone: z.string(),
+  assignee: actor.nullish(), department_id: id("dep").nullish(), missed: z.string(), overlap: z.string(),
+};
+export const recurring = z.object({
+  ...scheduleFields, id: id("trg"), revision: z.number().int().positive(), enabled: z.boolean(), originator: memberId,
+  switched_off: z.object({ reason: z.string(), by: actor.nullish(), at: z.string() }).nullish(),
+  last_fired_at: z.string().nullish(), next_fire_at: z.string().nullish(),
+  last: z.object({ id: itemId, key: z.string(), status: z.string(), summary: z.string().nullish() }).optional(),
+});
+export type Recurring = z.infer<typeof recurring>;
+const recurringOp = z.enum(["create", "edit", "pause", "resume", "delete"]);
+export type RecurringOp = z.infer<typeof recurringOp>;
+export const recurringReview = z.object({
+  review: z.string().min(1), expires_at: z.string(),
+  change: z.object({
+    ...scheduleFields, workspace: workspaceId, workspace_name: z.string(), member: memberId,
+    action: recurringOp, target_name: z.string().optional(), department_name: z.string().optional(),
+    agent_owner: actor.optional(), owner_type: z.string(),
+  }),
+});
+type RecurringCommand = {
+  action: RecurringOp; id?: string; revision?: number; title?: string; name?: string; goal?: string;
+  assignee?: string; expected_lead?: string; cron?: string; time_zone?: string; missed?: string; overlap?: string;
+};
 export type Action =
+  | { kind: "recurring"; command: RecurringCommand }
+  | { kind: "recurring"; proposal: string; review: string }
   | { kind: "switch_agent"; agent: string; revision: number; enabled: boolean }
   | { kind: "add_computer"; name: string }
   | { kind: "add_computer"; proposal: string }

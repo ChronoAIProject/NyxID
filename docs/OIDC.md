@@ -576,6 +576,15 @@ or groups, including for platform administrators. A refusal returns only
 `{"active":false}`. A valid profile presented to a draining replica returns
 503, as does an unavailable authority. Neither response grants access.
 
+For [recurring work](chat/14-guild.md#recurring-work) private owner turns
+also use a short-lived delegated variant. It has `purpose=workspace_recurring`,
+`delegated=true`, no session or display name and a lifetime of at most 20
+seconds. It uses the same reserved client, signature, token type, subject
+and introspection restrictions. The signed marker excludes person authority
+at the receiver. Only the bounded recurring-work GET reader can use it.
+Check the private source at mint and before release and the live person
+and Workspaces flag at introspection. Replicas without this profile refuse it.
+
 ## Token Revocation
 
 RFC 7009 token revocation. Always returns `200 OK` regardless of outcome.

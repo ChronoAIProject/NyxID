@@ -13,6 +13,7 @@ import { PersonalWorkspaceAgents, WorkspaceShareActions, WorkspaceAgentPicker, W
 import { toast } from "sonner";
 import { Link, useNavigate, useSearch } from "@tanstack/react-router";
 import { History, List, Network, ArrowLeft, Bot, Building2, CheckCircle2, ChevronRight, Circle, CircleDashed, CircleDot, Clock3, Layers3, Plus, UserRound } from "lucide-react";
+import { RecurringWork, RecurringReview } from "@/components/assistant/workspace-recurring";
 import { AgentSwitch } from "@/components/assistant/workspace-switch";
 import { LeaveWorkspace } from "@/components/assistant/workspace-leave";
 import { Button } from "@/components/ui/button";
@@ -172,12 +173,19 @@ export function WorkspacesPage() {
   const user = useAuthStore((s) => s.user?.id);
   const enabled = useFeature(FEATURE_FLAG.ASSISTANT_WORKSPACES);
   const setup = useFeature(FEATURE_FLAG.ASSISTANT_WORKSPACE_SETUP);
-  const { workspace, item } = useSearch({ from: "/assistantLayout/assistant/workspaces" });
+  const { workspace, item, recurring } = useSearch({ from: "/assistantLayout/assistant/workspaces" });
   if (!user || !enabled) return <p role="status" className={secondary}>{translateUi("Workspaces are not enabled for this account.")}</p>;
   const session = { user, revision: getAssistantIdentityRevision() };
   if ((workspace !== undefined && !schema.workspaceId.safeParse(workspace).success) ||
       (item !== undefined && (!workspace || !schema.itemId.safeParse(item).success))) {
     return <><Back>{translateUi("Workspaces")}</Back><p role="alert">{translateUi("This workspace or work item could not be found.")}</p></>;
+  }
+  if (recurring !== undefined) {
+    if (!workspace || item || !/^recurring-[a-f0-9-]{36}$/.test(recurring)) {
+      return <p role="alert">{translateUi("This workspace or work item could not be found.")}</p>;
+    }
+    return <RecurringReview key={JSON.stringify([session, workspace, recurring])}
+      board={{ ...session, workspace }} proposal={recurring} />;
   }
   return <div className="mx-auto w-full max-w-5xl space-y-6 [overflow-wrap:anywhere]">
     {setup && <PendingSetups key={JSON.stringify([user,session.revision,workspace])} owner={user} revision={session.revision} workspace={workspace} />}
@@ -433,6 +441,8 @@ function BoardView({ board, work, item, initial, workspace, role, places, activi
           members={members} departments={departments} me={picker.member} problem={problem} />
       </Suspense> : <div className="grid items-start gap-8 lg:grid-cols-[minmax(0,1fr)_16rem]">
         <div className="min-w-0 space-y-6">
+          <RecurringWork board={board} agents={agents} departments={departments} who={who} label={label}
+            coordinator={workspace.coordinator} member={picker.member} manage={manage} participant={participant} writable={writable} />
           {work.rows.length === 0 && <p className={secondary}>{translateUi("No work items yet.")}</p>}
           {empty && setup(false)}
           {noAgents && !workspace.sharing_issues?.length && !workspace.stopped && role === "viewer" && workspace.state === "active" && <p className={secondary}>

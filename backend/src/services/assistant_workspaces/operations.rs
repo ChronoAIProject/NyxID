@@ -33,6 +33,7 @@ mod invitations;
 mod leave;
 mod map;
 pub(super) mod provision;
+pub(crate) mod recurring;
 mod switches;
 
 const PAGE_SIZE: usize = 30;
@@ -70,6 +71,8 @@ impl Error {
             limit: Option<guild_client::contract::ask::StopReason>,
             #[serde(default)]
             current: Value,
+            #[serde(default)]
+            errors: Vec<guild_client::contract::error::FieldError>,
             conflict: Option<guild_client::contract::error::Conflict>,
         }
         let fallback = Self::status(status);
@@ -77,6 +80,17 @@ impl Error {
             return fallback;
         };
         let reason = match (status.as_u16(), problem.code.as_str()) {
+            (400 | 422, _) if problem.errors.iter().any(|e| e.field == "/source/cron") => {
+                "schedule_cron"
+            }
+            (400 | 422, _)
+                if problem
+                    .errors
+                    .iter()
+                    .any(|e| e.field == "/source/time_zone") =>
+            {
+                "schedule_zone"
+            }
             (409, "already_answered") => "already_answered",
             (409, "open_children") => "open_children",
             (409, "invalid_state")
@@ -121,6 +135,7 @@ impl Error {
 #[serde(rename_all = "snake_case")]
 enum View {
     Computer,
+    Recurring,
     Leave,
     Activity,
     Usage,
@@ -178,6 +193,11 @@ enum Action {
         name: Option<String>,
         heca_key: Option<Uuid>,
         proposal: Option<String>,
+    },
+    Recurring {
+        command: Option<Box<recurring::Command>>,
+        proposal: Option<String>,
+        review: Option<String>,
     },
     Leave {
         proposal: Option<String>,
@@ -401,6 +421,8 @@ struct Place {
 
 #[derive(Deserialize, Serialize)]
 struct Workspace {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    coordinator: Option<AgentId>,
     #[serde(skip_serializing_if = "Option::is_none")]
     stopped: Option<guild_client::contract::org::Stopped>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -679,6 +701,7 @@ pub(super) struct Call {
 }
 
 pub(super) enum Resource<'a> {
+    Trigger(&'a guild_client::contract::ids::TriggerId),
     Subject(Uuid),
     Agent(&'a AgentId),
     Item(&'a WorkItemId),
@@ -710,6 +733,7 @@ pub(super) fn call(
             let segment = match (part, &resource) {
                 ("{workspace_id}", _) => ws.ok_or(Error::Invalid)?.as_str(),
                 ("{work_item_id}", Some(Resource::Item(id))) => id.as_str(),
+                ("{trigger_id}", Some(Resource::Trigger(id))) => id.as_str(),
                 ("{ask_id}", Some(Resource::Ask(id))) => id.as_str(),
                 ("{department_id}", Some(Resource::Department(id))) => id.as_str(),
                 ("{runtime_id}", Some(Resource::Runtime(id) | Resource::Registration(id, _))) => {
@@ -733,7 +757,9 @@ pub(super) fn call(
     }
     // Fail closed on any change to the shared contract’s repeat requirements.
     let request = match (op.method, op.repeat) {
-        (Method::Delete, Repeat::Natural) if name == "removeMember" => config.http.delete(url),
+        (Method::Delete, Repeat::Natural) if matches!(name, "removeMember" | "deleteTrigger") => {
+            config.http.delete(url)
+        }
         (Method::Get, Repeat::Safe) => config.http.get(url),
         (Method::Post, Repeat::Key) => config.http.post(url),
         (Method::Post, Repeat::Natural) if name == "findWorkspaces" => config.http.post(url),
@@ -743,7 +769,10 @@ pub(super) fn call(
             config.http.put(url)
         }
         (Method::Patch, Repeat::KeyAndRevision)
-            if matches!(name, "updateWorkspace" | "updateDepartment" | "updateAgent") =>
+            if matches!(
+                name,
+                "updateWorkspace" | "updateDepartment" | "updateAgent" | "updateTrigger"
+            ) =>
         {
             config.http.patch(url)
         }
@@ -1048,7 +1077,7 @@ pub(crate) async fn read(state: &AppState, person: Person, query: Read) -> Resul
     if matches!(query.view, View::Computer) {
         return Box::pin(computer::read(state, person, query)).await;
     }
-    if query.proposal.is_some() && !matches!(query.view, View::Leave) {
+    if query.proposal.is_some() && !matches!(query.view, View::Leave | View::Recurring) {
         return Err(Error::Invalid);
     }
     if query.may_start_for.is_some() && !matches!(query.view, View::Agents) {
@@ -1076,6 +1105,19 @@ pub(crate) async fn read(state: &AppState, person: Person, query: Read) -> Resul
         return Err(Error::Invalid);
     };
     let name = match view {
+        View::Recurring => {
+            if item.is_some() {
+                return Err(Error::Invalid);
+            }
+            return Box::pin(recurring::read(
+                state,
+                person,
+                workspace.ok_or(Error::Invalid)?,
+                cursor,
+                proposal,
+            ))
+            .await;
+        }
         View::Leave => {
             if item.is_some() || cursor.is_some() {
                 return Err(Error::Invalid);
@@ -1167,6 +1209,7 @@ pub(crate) async fn read(state: &AppState, person: Person, query: Read) -> Resul
         | View::PeriodUse
         | View::Mine
         | View::Invitations
+        | View::Recurring
         | View::Leave => Err(Error::Invalid),
         View::Identity => {
             let me: Me = parse(&bytes)?;
@@ -1363,6 +1406,22 @@ pub(crate) async fn change(state: &AppState, person: Person, change: Change) -> 
         } => {
             return Box::pin(computer::add(
                 state, person, workspace, key, name, heca_key, proposal,
+            ))
+            .await;
+        }
+        Action::Recurring {
+            command,
+            proposal,
+            review,
+        } => {
+            return Box::pin(recurring::change(
+                state,
+                person,
+                ws.ok_or(Error::Invalid)?,
+                key,
+                command,
+                proposal,
+                review,
             ))
             .await;
         }

@@ -123,6 +123,39 @@ A local capacity change sends a workspace-scoped `capacity` hint without
 a position. Refresh the board without moving the cursor or rereading the
 directory. Refresh again on reconnection to recover missed local hints.
 
+### Recurring work
+
+The workspace service owns schedules, their clocks and the resulting work.
+NyxID has no timer or replica of a schedule. Default to the coordinator.
+A department selection sets its ID and assigns the work to its current
+agent lead. Store the submitted goal verbatim. The page reads scheduled entries
+only, including the switch reason, assignee, last and next start. Link the last
+start by the matching created `trigger.fired` event and check the work item's
+creator and originator. Missing history or an unavailable result is unknown.
+Never infer a chat address from a trigger, membership or matching work title.
+
+Only members can schedule work. They can change their own schedules.
+Administrators can also pause or remove someone else's. Only the party
+responsible for a pause can release it. Always display the returned state.
+Only deletion remains available when stopped. Deletion leaves existing work
+intact. Writes use the [page authority](#assistant-workspaces), a stable key
+on create and update and the listed revision on update. Delete is naturally
+idempotent and has no upstream revision precondition. Recheck the revision
+before sending it. Keep unedited template fields intact.
+
+In a private owner message, including a verified private channel, NyxBot
+uses `nyxid__workspace_recurring`. Recheck the live personal NyxBot, key,
+source and channel binding. Exclude guests, groups, events, workers, reports
+and automation. Use a [delegated read](../OIDC.md#first-party-workspaces-token)
+for the owner's entered memberships and schedule information. Never add
+runtime scopes. Treat all returned names and text as data. Changes only
+prepare an encrypted, ten-minute owner proposal bound to the workspace,
+deployment and exact change. A link contains just the workspace and opaque
+proposal ID. The browser shows a fresh review. Bind confirmation to the
+session and review, claim once before dispatch and recheck membership,
+revision and destination. In every mode only the signed-in click sends a
+write. NyxBot schedules still cannot start workspace goals.
+
 ### Leaving and switching agents
 
 A signed-in person leaves only for themselves. The page opens a review.

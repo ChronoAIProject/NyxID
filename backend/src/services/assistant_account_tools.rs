@@ -410,6 +410,18 @@ pub async fn virtual_service_with_computer(
             .endpoints
             .extend(super::assistant_team_tools::endpoints_for(&names));
     }
+    if Box::pin(super::assistant_workspaces::operations::recurring::visible(
+        db, chat,
+    ))
+    .await
+    .unwrap_or(false)
+    {
+        service
+            .endpoints
+            .extend(super::assistant_team_tools::endpoints_for(&[
+                "workspace_recurring",
+            ]));
+    }
     if Box::pin(super::assistant_workspaces::setup::visible(db, chat))
         .await
         .unwrap_or(false)
@@ -423,6 +435,7 @@ pub async fn virtual_service_with_computer(
         let visible: Vec<_> = super::assistant_workspaces::setup::TOOLS
             .iter()
             .copied()
+            .filter(|name| *name != "workspace_recurring")
             .filter(|name| !super::assistant_workspaces::setup::cma::owns(name) || cma)
             .filter(|name| {
                 computer || !matches!(*name, "workspace_computer" | "workspace_add_computer")

@@ -9,6 +9,9 @@ mod intent;
 pub(super) mod inventory;
 pub(super) mod leave;
 pub(crate) mod reconnect;
+pub(super) mod recurring;
+#[cfg(test)]
+mod recurring_tests;
 mod review;
 pub(super) mod schema;
 mod store;
@@ -58,6 +61,7 @@ pub(crate) fn signed_card_tool(name: Option<&str>) -> bool {
     matches!(name, Some(cma::LINK | cma::END | LEAVE | ADD_COMPUTER))
 }
 pub(crate) const TOOLS: &[&str] = &[
+    "workspace_recurring",
     "workspace_leave",
     "workspace_computer",
     "workspace_add_computer",
@@ -618,6 +622,9 @@ async fn propose(
         return Err(Error::Invalid);
     }
     crate::services::assistant_team_tools::validate(name, args).map_err(|_| Error::Invalid)?;
+    if name == "workspace_recurring" {
+        return Box::pin(super::operations::recurring::tool(state, chat, args)).await;
+    }
     let actor = Actor::Chat(chat);
     actor.check(state, true).await?;
     if matches!(name, "workspace_computer" | "workspace_add_computer") {
