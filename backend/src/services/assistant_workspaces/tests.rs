@@ -1578,15 +1578,15 @@ async fn department_changes_keep_the_original_revision_and_the_person_on_retries
         .respond_with(ResponseTemplate::new(201).set_body_json(json!({"id":ITEM})))
         .mount(&server)
         .await;
-    let action = json!({"kind":"create","title":"Copy","goal":"Publish","assignee":DEP});
+    let action = json!({"kind":"create","title":" Copy\r\n\n the page\u{2028}","goal":"Publish\nit","assignee":DEP});
     operations::change(&state, person, request_change(action, Uuid::new_v4()))
         .await
         .unwrap();
     let sent = server.received_requests().await.unwrap();
-    assert_eq!(
-        sent[0].body_json::<Value>().unwrap()["assignee"],
-        json!({"type":"department","id":DEP})
-    );
+    let sent = sent[0].body_json::<Value>().unwrap();
+    assert_eq!(sent["assignee"], json!({"type":"department","id":DEP}));
+    assert_eq!(sent["title"], "Copy the page");
+    assert_eq!(sent["goal"], "Publish\nit");
 }
 
 #[tokio::test]

@@ -37,6 +37,16 @@ pub(crate) async fn ensure_indexes(db: &mongodb::Database) -> mongodb::error::Re
 
 use crate::models::assistant_conversation::AssistantConversation;
 
+/// A workspace refuses line breaks and other control characters in a title.
+pub(crate) fn one_line(title: &str) -> String {
+    title
+        .split(|c: char| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 pub const ASSIGNMENT_READINESS: &str = "assistant:workspace-assignment-v1";
 pub const LIVE_READINESS: &str = "assistant:workspace-live-v1";
 pub const GOALS_READINESS: &str = "assistant:guild-goals-v1";

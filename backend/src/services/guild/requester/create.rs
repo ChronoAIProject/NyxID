@@ -20,8 +20,9 @@ pub(crate) struct Request {
 }
 
 pub(super) fn body(request: &Request) -> AppResult<CreateWorkItem> {
-    if request.title.trim().is_empty()
-        || request.title.chars().count() > 200
+    let title = super::super::one_line(&request.title);
+    if title.is_empty()
+        || title.chars().count() > 200
         || request.goal.trim().is_empty()
         || request.goal.chars().count() > limits::MAX_SUMMARY_CHARS
         || request.criteria.len() > 50
@@ -29,7 +30,7 @@ pub(super) fn body(request: &Request) -> AppResult<CreateWorkItem> {
             .criteria
             .iter()
             .any(|s| s.trim().is_empty() || s.chars().count() > 1000)
-        || std::iter::once(&request.title)
+        || std::iter::once(&title)
             .chain([&request.goal])
             .chain(&request.criteria)
             .any(|s| team::looks_secret(s))
@@ -37,7 +38,7 @@ pub(super) fn body(request: &Request) -> AppResult<CreateWorkItem> {
         return Err(invalid());
     }
     Ok(CreateWorkItem {
-        title: request.title.clone(),
+        title,
         goal: request.goal.clone(),
         acceptance_criteria: request.criteria.clone(),
         assignee: Some(Assignee::Agent(request.target.clone())),
