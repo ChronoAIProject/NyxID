@@ -269,7 +269,7 @@ fn reply(result: Result<Value, Error>) -> Response {
         Err(error) => error,
     };
     let (status, key) = match error {
-        Error::Reason(status, reason) => (status, reason),
+        Error::Reason(status, reason) | Error::RetryAfter(status, reason, _) => (status, reason),
         Error::Plan { path, reason } => {
             return private(
                 (

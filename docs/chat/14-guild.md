@@ -114,7 +114,11 @@ A new connection or an interrupted handshake during drain returns 503.
 Reads start with the board snapshot position. The browser reconnects after
 503 or disconnection and resumes after the last sequence. A jump,
 undecodable frame or expired cursor triggers a fresh read.
-The page receives no upstream event bodies and does no periodic list reads.
+Each chunk advances to its last position in one notice, preserving any gap.
+The page receives no upstream event bodies. At the per-person or replica
+limit the stream returns 429 `stream_limit`. The page explains the limit
+and refreshes the board and directory every 30 seconds while retrying the
+stream. A live page does no periodic list reads.
 A local capacity change sends a workspace-scoped `capacity` hint without
 a position. Refresh the board without moving the cursor or rereading the
 directory. Refresh again on reconnection to recover missed local hints.
@@ -188,7 +192,8 @@ also apply before claiming an ending card. An unfamiliar end reason alone
 never blocks renewal of an ended owner-only grant with phase `done`.
 A completed `removed_from_workspace` ending permits sharing again.
 Display the registered name next to the current CMA name when they differ.
-Zero or multiple matches mean waiting for CMA. A paused registration, missing
+Only a successful lookup with zero or multiple matches means waiting for CMA.
+A failed registration lookup returns an error. A paused registration, missing
 limits or a waiting obstacle cannot establish that a start is possible.
 For each owner and share, `workspace_cma_links` keeps the latest grant ID and
 grant time observed on a grant made through NyxID and the originating card or
@@ -228,6 +233,7 @@ permission step with the resulting share ID.
 The worker checks just the workspace directory for a unique registration for
 that member and external share ID. It never provisions a local runtime for
 these agents. Missing, ambiguous and paused registrations hold dependent steps.
+Pending registration gets the [setup retry window](#workspace-setup-in-chat).
 Try again checks the workspace without repeating the grant. Check the exact
 active, enabled, owner-only registration again before dependent writes.
 
@@ -369,8 +375,9 @@ it on. It supplies the waiting person or reviewer without a lookup per agent.
 The `work_tree` view takes an item in the workspace and calls `getWorkTree`
 once per page. It returns the goal ID, parent and blocker links, assignment,
 last holder, open ask recipients, handoff counts, named agents and visible
-outside blockers. Show the reason for passing on a question only when
-the tree page includes `pass_reason`. Never infer it from earlier receipts.
+outside blockers. Project the newest 20 open questions per item in descending
+ask ID order and count older questions in `asks_left_out`. Show the reason
+for passing on a question only when the tree page includes `pass_reason`. Never infer it from earlier receipts.
 An outside ID alone conveys no right to open its details.
 Pages carry the initial position, continuation cursor, partial flag and
 any omitted item count. A short or empty page can have a continuation.
@@ -470,7 +477,7 @@ Each proposal has a current pointer and immutable encrypted versions in
 `workspace_proposals`. Bind owner, source conversation and turn, expiry,
 version, destination, plan, server-resolved access and source revisions to
 the digest. Both editors compare the same current version and digest.
-Revisions clear every confirmation. A chat admits at most eight open
+Draft edits clear every confirmation. A chat admits at most eight open
 unexpired drafts and a proposal has at most 32 versions. Recheck authority
 on review and decision. Return the stored review with live machine status
 and mark the affected agent refs when identity, requested access, effective
@@ -492,17 +499,33 @@ The setup records the existing agent ID and uses the same publication check
 as sharing from the workspace. Revalidate the exact organization at each step.
 
 Creation keeps the approved version and progress through interruptions.
+If workspace creation returns `already_exists`, pause with `prefix_taken`.
+An archived workspace still reserves its prefix. NyxBot and the creation form
+say “You already have a workspace with this prefix. Choose another one.”
+The private notice and the card propose a different prefix. The sealed
+version keeps the rejected prefixes so suggestions skip them. Only the owner
+can accept it or type another on the paused card. With no workspace created,
+the server seals a new version changing just the prefix, retains the reviewed
+team, confirmations and start choice, and resumes under a fresh request key.
+At the version limit the owner stops setup and requests a new proposal.
 An expiring single-writer lease fences each receipt. Recheck the owner's
 live session, flags, approved version and relevant grants before each action.
 Only identifiers are stored for authority. Use a freshly minted credential
 per request. The owner can resume with another live session. Connect NyxID,
 configure the approved personal agents, use ordinary Share and wait for
 publication, bind connected agents, create departments, appoint the coordinator,
-verify limits and optionally start one goal last. Independent steps continue
-past a blocked agent. Never undo by deletion. Use the same request identity
-and payload for up to seven days. After that require positive readback for
-an uncertain write and stop if the outcome cannot be proved. Queue a single
-result in the originating private chat. An administrator stop leaves the approved job
+verify limits and optionally start one goal last. Match an existing workspace
+by setup marker, owner and prefix. Renaming it or changing organization access
+or limits leaves that identity intact. Keep the current settings and check
+the approved daily limit before starting a goal. Independent steps continue
+past a blocked agent. Never undo by deletion. Keep the resource marker
+stable. After a definitive refusal of a keyed write, the next attempt uses a
+new key. Read failures never rotate a write key. For uncertain outcomes and
+the [repeat exceptions](#planning-and-invitations), keep the same request
+identity and payload for up to seven days. After that require positive readback for
+an uncertain write and stop if the outcome cannot be proved. Queue a result
+in the originating private chat when setup needs attention. A resumed job
+reports its result separately, even with the earlier notice still pending. An administrator stop leaves the approved job
 for lease recovery with the same receipts, session checks and retry window.
 The owner can stop a running or paused
 job. Stop advances the epoch, clears the session, preserves receipts, removes
@@ -514,6 +537,12 @@ after seven days.
 
 Create and Resume start a worker immediately. It keeps the lease while
 checking publication about every three seconds and releases it on drain.
+A temporary service failure, timeout, throttle or pending CMA registration
+gets five minutes per affected step before asking for attention. Retry after
+three seconds, doubling up to a minute, and respect a longer `Retry-After`.
+Store the deadline, next check and delay with the step. Independent steps
+can proceed. A manual retry opens a fresh window and honors any outstanding
+service delay. A paused CMA agent still requires attention.
 Every 15 seconds the recovery sweep looks for a due job using the creation
 index. Only a hit requires a serving-readiness check and a claim attempt.
 The owner export includes version and decision metadata. Erasure removes
@@ -541,7 +570,10 @@ An unfamiliar open question stays visible without answer controls.
 A named `limit_reached` response identifies the affected resource or budget.
 The page and tools translate only known reasons. With 50 open invitations,
 revoke one or wait for a link to expire. A full log stops further log entries
-and leaves the run active. Preserve the same key for transient failures.
+and leaves the run active. For each unchanged page action, including creating
+or accepting an invitation, retain its key on a lost or unreadable answer,
+5xx, 401, 408, 429, `person_required`, `idempotency_in_flight` or
+`workspace_stopped`. Clear the key on success or any other refusal.
 
 Administrators list, create and revoke invitations. Only an owner can
 offer admin access and nobody can offer owner access. Preview and acceptance
@@ -978,7 +1010,9 @@ runtime before anyone shares an agent. The page requests only
 `agents_manage`, `work_perform` and `work_create`. It explains these
 permissions separately from personal sharing consent. The server checks
 the worker flag, engine and readiness, scans connections with the person's
-token and declines to edit an existing connection. A disabled worker or
+token and declines to edit an existing connection. A healthy or retrying
+connection with exactly the requested scopes counts as success, including
+after a lost reply. Other existing settings return a conflict. A disabled worker or
 engine flag for the person gives 403 `agents_disabled` before any receiver
 call. Other access refusals retain their usual error. The receiver enforces
 administrative rights. Its PUT is an upsert without a conditional-create
@@ -1564,12 +1598,13 @@ overrides. Do not publish different agent names to the workspace.
 | `nyxid__guild_list_contacts` | Read opaque contacts for current delegated work, the requester and neighbouring parts from the briefing. |
 | `nyxid__guild_send_message` | Send text to one listed contact. During held work this needs no card in any mode. In private chat and a W19 return this is a Change. Auto and Full access send directly. Ask every time shows the recipient, workspace and exact message on one owner card. A message cannot restart work or change access. |
 | `nyxid__guild_ask_agent` | Change. On a held item ask an eligible agent. Set wait only if blocked. |
-| `nyxid__guild_ask_coordinator` | Change. One outstanding question per workspace and conversation. Ask as the agent with workspace-wide read access. Otherwise suggest asking the agent that gave the work. |
+| `nyxid__guild_ask_coordinator` | Change. One outstanding question per workspace and conversation. NyxID connections omit `workspace_read`, so discovery and workspace lists omit this tool. A direct call denied for missing scope points to the assigning agent through workspace contacts. |
 
 Read work as the agent. The appointed coordinator has a workspace view.
 Other agents see their involved items and can inspect a direct child of
 their held item. Identify the narrower view even when a page is empty.
-Never request `workspace_read`. List pages default to ten with a maximum
+Never request `workspace_read`. Tool listing and search make no calls to
+the workspace service. List pages default to ten with a maximum
 of 25. Bind opaque cursors to the operation, actor, selection and chat.
 The briefing marks incomplete related results with `result_left_out`,
 including those outside the local 24 KiB inline result budget. Recheck

@@ -453,4 +453,5 @@ pub(crate) struct Create {
 pub(crate) struct JobRequest {
     pub version: i64,
     pub digest: String,
+    pub key_prefix: Option<String>,
 }

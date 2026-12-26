@@ -84,8 +84,7 @@ pub(super) async fn connect_inner(
             return Err(Error::Unavailable);
         }
         if let Some(c) = page.items.iter().find(|item| item.runtime_id == runtime) {
-            if ticket.is_some()
-                && c.scopes.len() == scopes.len()
+            if c.scopes.len() == scopes.len()
                 && scopes.iter().all(|s| c.scopes.contains(s))
                 && matches!(
                     c.delivery_state,

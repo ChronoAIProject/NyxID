@@ -1,4 +1,7 @@
 import { workspaceLimit } from "@/lib/assistant/workspace-limit";
+import { useAppForm } from "@/components/ui/form";
+import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
 import { useState } from "react";
 import { CheckCircle2, Circle, AlertCircle, LoaderCircle } from "lucide-react";
 import { translateUi as t } from "@/i18n/use-ui-translation";
@@ -18,6 +21,7 @@ function StepList({ card, show = "all" }: { card: Proposal; show?: "all" | "done
   };
   const reasons: Record<string, string> = {
     cma_waiting: t("Linked, waiting for CMA"), cma_paused: t("Linked but can’t take work yet"),
+    prefix_taken: t("You already have a workspace with this prefix. Choose another one."),
     unknown: t("Check the workspace before repeating this step. Its result is unknown."),
     changed: t("The reviewed settings or access changed. Check them before finishing this step."), access: t("Check your sign-in and permissions."),
     limit: t("A workspace limit was reached."), conflict: t("This step conflicts with an existing setting."),
@@ -39,6 +43,21 @@ function StepList({ card, show = "all" }: { card: Proposal; show?: "all" | "done
   </ol>;
 }
 
+function PrefixChoice({ card, pending, resume }: { card: Proposal; pending: boolean; resume: (prefix: string) => void }) {
+  const form = useAppForm({ defaultValues: { prefix: card.progress?.suggested_prefix ?? "" } });
+  const prefix = form.watch("prefix").toUpperCase();
+  return <form className="space-y-2" onSubmit={form.handleSubmit(() => resume(prefix))}>
+    <Label className="block">{t("Key prefix")}
+      <Input className="mt-1 rounded-xl border-line-strong bg-field uppercase" maxLength={10} required
+        pattern="[a-zA-Z][a-zA-Z0-9]{1,9}" disabled={pending} {...form.register("prefix")} />
+    </Label>
+    <p>{t("Use 2–10 uppercase letters or digits, starting with a letter.")}</p>
+    <Button type="submit" disabled={pending || prefix === card.plan.key_prefix || !/^[A-Z][A-Z0-9]{1,9}$/.test(prefix)}>
+      {t("Change prefix and continue")}
+    </Button>
+  </form>;
+}
+
 type OnStopped = (card: Proposal) => void;
 
 export function Progress({ card, scope, onStopped }: { card: Proposal; scope: Scope; onStopped?: OnStopped }) {
@@ -50,7 +69,8 @@ export function Progress({ card, scope, onStopped }: { card: Proposal; scope: Sc
   const permanent = (step: typeof steps[number]) => step.reason === "changed" || step.reason === "unknown";
   const needsReview = steps.some(permanent);
   const permissions = steps.filter(step => step.kind === "cma_permission" && step.status === "blocked");
-  const canRetry = status === "paused" && !permissions.length && (!needsReview || steps.some(step => step.status === "blocked" && !permanent(step)));
+  const replacePrefix = status === "paused" && steps.some(step => step.reason === "prefix_taken");
+  const canRetry = status === "paused" && !replacePrefix && !permissions.length && (!needsReview || steps.some(step => step.status === "blocked" && !permanent(step)));
   const title = {
     running: t("Creating workspace…"), paused: t("Setup needs your attention"),
     complete: t("Workspace created"), stopped: t("Setup stopped"),
@@ -74,6 +94,9 @@ export function Progress({ card, scope, onStopped }: { card: Proposal; scope: Sc
     {!stopped && card.agents.some(a => a.kind === "connected") && <p>{t("Connect your runner with the personal agent key selected for this workspace. Keep the key on your device.")}</p>}
     {!card.progress.start_goal && <p>{t("The goal will not start automatically.")}</p>}
     {status === "paused" && needsReview && <p>{t("Stop setup to finish the remaining steps yourself or with NyxBot.")}</p>}
+    {replacePrefix && !card.progress.suggested_prefix && <p>{t("This draft has 32 versions. Ask NyxBot for a new proposal.")}</p>}
+    {replacePrefix && card.progress.suggested_prefix && <PrefixChoice key={card.version} card={card} pending={change.isPending}
+      resume={key_prefix => change.mutate({ resume: true, key_prefix })} />}
     {change.error && <Problem error={change.error} />}
     <div className="flex flex-wrap items-center gap-3">
       {canRetry && <Button variant={needsReview ? "quiet" : undefined} disabled={change.isPending}
