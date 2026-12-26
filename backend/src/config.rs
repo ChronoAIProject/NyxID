@@ -1452,10 +1452,10 @@ impl AppConfig {
                 .unwrap_or_default().split(',').map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned).collect(),
             jwt_issuer: env::var("JWT_ISSUER").unwrap_or_else(|_| base_url.clone()),
 
+            domain_aliases: domain_aliases::DomainAliases::from_env(&base_url),
             base_url,
             chrono_probe_url: env::var("CHRONO_PROBE_URL").ok().map(|value| value.trim().to_owned()).filter(|value| !value.is_empty()),
             invocation_diagnostics_enabled: parse_bool_env("INVOCATION_DIAGNOSTICS_ENABLED", false),
-            domain_aliases: domain_aliases::DomainAliases::from_env(),
             jwt_access_ttl_secs: token_lifetime("JWT_ACCESS_TTL_SECS", env::var("JWT_ACCESS_TTL_SECS").ok().as_deref(), 900, true),
             jwt_relay_reply_ttl_secs: token_lifetime("JWT_RELAY_REPLY_TTL_SECS", env::var("JWT_RELAY_REPLY_TTL_SECS").ok().as_deref(), 1800, true),
             jwt_relay_callback_ttl_secs: token_lifetime("JWT_RELAY_CALLBACK_TTL_SECS", env::var("JWT_RELAY_CALLBACK_TTL_SECS").ok().as_deref(), 300, true),

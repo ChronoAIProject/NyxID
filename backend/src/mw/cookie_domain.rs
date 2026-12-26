@@ -93,9 +93,10 @@ fn configured_api_origin<'a>(
     })
 }
 
-/// Configured host for registration, or for discovery when enabled.
+/// The request reached `ISSUER_URL`. Inserted from configuration only, never
+/// from the header text, and never for another configured address.
 #[derive(Clone)]
-pub(crate) struct DiscoveryOrigin(pub(crate) String);
+pub(crate) struct IssuerAddress(pub(crate) String);
 
 /// The configured API alias an MCP client connected through. RFC 9728 requires
 /// protected-resource metadata to name the exact resource the client used, and
@@ -169,9 +170,11 @@ pub async fn middleware(
         "/.well-known/oauth-protected-resource" => Some("oauth-protected-resource"),
         _ => None,
     };
-    let registration = path == "/oauth/register";
+    // Responses that carry an issuer: tokens, and introspected Agent Keys.
+    let issuing =
+        state.config.issuer_url().is_some() && matches!(path, "/oauth/token" | "/oauth/introspect");
     if document.is_none()
-        && !registration
+        && !issuing
         && ((state.config.domain_aliases.cookie_domains.is_empty()
             && state.config.domain_aliases.base_urls.is_empty())
             || !(mcp_route || path.starts_with("/api/v1/auth/")))
@@ -184,15 +187,13 @@ pub async fn middleware(
         .is_some_and(|ConnectInfo(peer)| {
             super::rate_limit::is_trusted_proxy(peer.ip(), &state.config.trusted_proxy_ips)
         });
-    if document.is_some() || registration {
+    if document.is_some() || issuing {
         let origin = configured_api_origin(&state.config, request.headers(), trusted);
-        let by_host =
-            document.is_some() && origin.is_some() && state.issuer_by_host.enabled(&state.db).await;
         if let Some(origin) = origin {
-            if registration || by_host {
+            if Some(origin) == state.config.issuer_url() {
                 request
                     .extensions_mut()
-                    .insert(DiscoveryOrigin(origin.to_owned()));
+                    .insert(IssuerAddress(origin.to_owned()));
             }
             if mcp_route {
                 request
@@ -211,14 +212,7 @@ pub async fn middleware(
                 .discovery
                 .record(document, origin.unwrap_or("other"), agent);
         }
-        let mut response = next.run(request).await;
-        if by_host {
-            response.headers_mut().insert(
-                header::CACHE_CONTROL,
-                axum::http::HeaderValue::from_static("no-store"),
-            );
-        }
-        return response;
+        return next.run(request).await;
     }
     if mcp_route {
         return with_mcp_resource_origin(&state.config, request, trusted, next).await;

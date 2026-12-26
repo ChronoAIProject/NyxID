@@ -1899,8 +1899,8 @@ curl http://localhost:3001/api/v1/services/d1e2f3a4-b5c6-7890-1234-567890abcdef 
 #### PUT /api/v1/services/{service_id}
 
 Service reads include the optional `identity_token_issuer`, `available_issuers`
-(default first) and `recommended_issuer` (canonical API). Service creation
-assigns the issuer automatically under the same switch as client creation.
+(default first) and `recommended_issuer` (`ISSUER_URL` if set). Service creation
+starts with the recommended issuer.
 Use `nyxid service update <catalog-id> --identity-token-issuer <issuer>` or
 `--clear-identity-token-issuer` to edit the catalog setting.
 
@@ -6101,13 +6101,12 @@ These endpoints are public and do not require authentication. They allow relying
 
 #### GET /.well-known/openid-configuration
 
-With global `oauth:issuer-by-host` enabled, this document and
-`/.well-known/oauth-authorization-server` name the configured request
-origin for the issuer and API endpoints. The browser authorization URL stays
-fixed. Only the latter document publishes `registration_endpoint`.
-`/.well-known/oauth-protected-resource` names the matching authorization
-server. The default is off. See [Domain migration](DOMAIN_MIGRATION.md#4-verify-and-release-clients-gradually)
-for request authority, unknown hosts, caching and rollout.
+At `ISSUER_URL`, this document and `/.well-known/oauth-authorization-server`
+name that address for the issuer and API endpoints, and
+`/.well-known/oauth-protected-resource` names the matching authorization server.
+Every other address names `JWT_ISSUER` and the `BASE_URL` endpoints. The browser
+authorization URL is the same everywhere. Only the OAuth document publishes
+`registration_endpoint`. See [Domain migration](DOMAIN_MIGRATION.md#4-verify-and-release-clients-gradually).
 
 Returns the OpenID Connect Provider metadata document. Relying parties use this to auto-configure authorization, token, and userinfo endpoint URLs.
 
@@ -7185,22 +7184,20 @@ curl "http://localhost:3001/api/v1/admin/audit-log?user_id=550e8400-e29b-41d4-a7
 #### OAuth client issuers
 
 Admin and developer OAuth client reads and creation results include
-`token_issuer` (string or null), `available_issuers` (distinct trusted
-names, default first) and `recommended_issuer` (`BASE_URL`).
-Creation chooses automatically and ignores a supplied `token_issuer`.
-With `oauth:issuer-by-host` off, new clients use the default. When enabled,
-developer, admin and service-created OIDC clients use the canonical API.
-`POST /oauth/register` uses the matched configured API origin or, for an
-unknown host, the canonical API. A default assignment needs no stored value.
+`token_issuer` (string or null), `available_issuers` (`JWT_ISSUER` first, then
+`ISSUER_URL` if set) and `recommended_issuer` (the address a new app should use).
+Creation ignores a supplied `token_issuer` and stores none: tokens name the
+issuer announced at the address the app uses.
 
 `PATCH /api/v1/developer/oauth-clients/{client_id}` accepts `token_issuer`
 under the same owner or organization edit authority as other client fields.
 The admin PATCH below uses the same semantics. Send an exact trusted string,
-null to clear, or omit to preserve. An unknown string is a validation error.
-A retired alias falls back to the default without revoking grants. Changes
+null to follow the address again, or omit to preserve. An unavailable string is a
+validation error. A saved name that is no longer available also follows the
+address, without revoking grants. Changes
 apply on the next issuance, including refresh, token exchange and broker
-issuance. First-party sessions, refresh tokens themselves and service
-accounts keep the default. See [OIDC](OIDC.md) for validation rules.
+issuance. First-party sessions and refresh tokens themselves keep the default.
+Service accounts have no choice and follow the address. See [OIDC](OIDC.md) for validation rules.
 
 #### POST /api/v1/admin/oauth-clients
 
@@ -7529,7 +7526,7 @@ Update an OAuth client by `_id` as a platform admin, including ownerless Dynamic
 
 | Field                       | Type     | Description                                                  |
 |-----------------------------|----------|--------------------------------------------------------------|
-| `token_issuer` | string or null | Exact trusted issuer for client access and ID tokens. Null clears the choice. |
+| `token_issuer` | string or null | Fixed issuer from `available_issuers` for client access and ID tokens. Null follows the address the app uses. |
 | `first_party_management`    | boolean  | A first-party platform-admin session can designate the client for management access. Defaults to false. |
 | `broker_capability_enabled` | boolean  | Grants or removes admin-provisioned OAuth broker capability  |
 | `is_active`                 | boolean  | Activates or deactivates the client                          |

@@ -641,6 +641,7 @@ async fn revoked_incremental_code_returns_invalid_grant_at_token_endpoint() {
     let response = token(
         AuditIp(None),
         State(fixture.state),
+        None,
         TelemetryContext::default(),
         HeaderMap::new(),
         Form(request),

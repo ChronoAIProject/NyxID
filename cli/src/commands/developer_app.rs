@@ -399,14 +399,22 @@ pub async fn run(command: DeveloperAppCommands) -> Result<()> {
     }
 }
 
-fn displayed_issuer(c: &Value) -> Option<&str> {
+/// The issuer line. Without a fixed choice, tokens follow the address the app
+/// uses, so name the address a new setup should enter.
+fn displayed_issuer(c: &Value) -> Option<String> {
     let issuers = c["available_issuers"]
         .as_array()
         .filter(|names| names.len() > 1)?;
-    c["token_issuer"]
+    if let Some(chosen) = c["token_issuer"]
         .as_str()
         .filter(|name| issuers.iter().any(|v| v.as_str() == Some(*name)))
-        .or_else(|| issuers.first()?.as_str())
+    {
+        return Some(chosen.to_owned());
+    }
+    let address = c["recommended_issuer"].as_str()?;
+    Some(format!(
+        "follows the app's sign-in address (use {address} for a new setup)"
+    ))
 }
 
 fn print_issuer(c: &Value) {
@@ -725,13 +733,15 @@ mod tests {
     // --- Update ---
 
     #[test]
-    fn issuer_display_uses_effective_name_for_create_and_show() {
-        let mut app = serde_json::json!({"available_issuers":["old","new"]});
-        assert_eq!(displayed_issuer(&app), Some("old"));
-        app["token_issuer"] = "new".into();
-        assert_eq!(displayed_issuer(&app), Some("new"));
+    fn issuer_display_names_the_choice_or_the_address_to_use() {
+        let mut app =
+            serde_json::json!({"available_issuers":["old","new"],"recommended_issuer":"new"});
+        let follows = "follows the app's sign-in address (use new for a new setup)";
+        assert_eq!(displayed_issuer(&app).as_deref(), Some(follows));
+        app["token_issuer"] = "old".into();
+        assert_eq!(displayed_issuer(&app).as_deref(), Some("old"));
         app["token_issuer"] = "retired".into();
-        assert_eq!(displayed_issuer(&app), Some("old"));
+        assert_eq!(displayed_issuer(&app).as_deref(), Some(follows));
         app["available_issuers"] = serde_json::json!(["old"]);
         assert_eq!(displayed_issuer(&app), None);
     }

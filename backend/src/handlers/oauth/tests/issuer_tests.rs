@@ -3,13 +3,16 @@ use serde_json::json;
 
 const OLD: &str = "https://old.example";
 const NEW: &str = "https://new.example";
+/// The only address that announces itself as issuer.
+const ISSUER: &str = "https://auth.example";
 
 async fn fixture(broker: bool) -> (AppState, String, String, String) {
     let db = crate::test_utils::connect_transaction_test_database("two_issuers").await;
     let mut state = test_app_state(db.clone());
     state.config.base_url = NEW.into();
     state.config.jwt_issuer = OLD.into();
-    state.config.domain_aliases.base_urls = vec![OLD.into()];
+    state.config.domain_aliases.base_urls = vec![OLD.into(), ISSUER.into()];
+    state.config.domain_aliases.issuer_url = Some(ISSUER.into());
     state.config.domain_aliases.jwt_audience = Some(OLD.into());
     let user = Uuid::new_v4().to_string();
     let client = Uuid::new_v4().to_string();
@@ -38,6 +41,7 @@ async fn issue(state: &AppState, request: serde_json::Value) -> AppResult<TokenR
 async fn active(state: &AppState, client: &str, raw: &str) -> serde_json::Value {
     let response = Box::pin(introspect(
         State(state.clone()),
+        None,
         Form(serde_json::from_value(json!({"client_id":client,"token":raw})).unwrap()),
     ))
     .await;
@@ -71,26 +75,21 @@ fn check(state: &AppState, raw: &str, expected: &str) {
 #[tokio::test]
 async fn two_issuers_code_id_refresh_broker_and_rollback() {
     for broker in [false, true] {
-        let (state, client, user, scope) = fixture(broker).await;
-        use crate::services::feature_flag_service::{self as flags, FlagTarget};
-        flags::set_platform_override(
-            &state.db,
-            "oauth:issuer-by-host",
-            &FlagTarget::Global,
-            true,
-            &user,
-        )
-        .await
-        .unwrap();
-        assert!(state.issuer_by_host.enabled(&state.db).await);
+        let (mut state, client, user, scope) = fixture(broker).await;
         let mut chain = None;
         let mut binding = None;
-        for (selection, expected) in [
-            (None, OLD),
-            (Some(NEW), NEW),
-            (None, OLD),
-            (Some("https://retired.example"), OLD),
+        for (selection, address, expected) in [
+            (None, None, OLD),
+            (None, Some(ISSUER), ISSUER),
+            (None, None, OLD),
+            (Some(ISSUER), None, ISSUER),
+            (Some(OLD), Some(ISSUER), OLD),
+            (Some("https://retired.example"), None, OLD),
+            (Some("https://retired.example"), Some(ISSUER), ISSUER),
+            // No address announces this name, so no app may receive it.
+            (Some(NEW), None, OLD),
         ] {
+            state.config.domain_aliases.request_issuer = address.map(str::to_owned);
             if chain.is_some() {
                 choose(&state, &client, selection).await;
             }
@@ -173,11 +172,11 @@ async fn two_issuers_rest_introspect_refresh_revoke_and_exchange() {
     insert_public_client(&state.db, &verifier, "openid").await;
     for (name, valid) in [
         (OLD, true),
-        (NEW, true),
+        (ISSUER, true),
         ("https://unknown.example", false),
         (OLD, true),
     ] {
-        choose(&state, &client, (name == NEW).then_some(NEW)).await;
+        choose(&state, &client, (name == ISSUER).then_some(ISSUER)).await;
         let code = Uuid::new_v4().to_string();
         insert_authorization_code(&state.db, &code, &client, &user, &scope).await;
         let tokens = issue(
@@ -229,153 +228,192 @@ async fn two_issuers_rest_introspect_refresh_revoke_and_exchange() {
     }
 }
 
-#[tokio::test]
-async fn two_issuers_discovery_registration_forwarding_and_metrics() {
-    use crate::services::feature_flag_service::{self as flags, FlagTarget};
+async fn call(
+    app: &axum::Router,
+    host: (&str, Option<&str>, bool),
+    path: &str,
+    body: Option<(&str, String)>,
+) -> serde_json::Value {
     use axum::{
         body::Body,
-        extract::ConnectInfo,
         http::{Request, header},
     };
     use tower::ServiceExt;
-    let (mut state, _, _, _) = fixture(false).await;
-    state.config.trusted_proxy_ips = vec!["127.0.0.1".parse().unwrap()];
-    assert!(
-        flags::set_platform_override(
-            &state.db,
-            "oauth:issuer-by-host",
-            &FlagTarget::User(Uuid::new_v4().to_string()),
-            true,
-            "actor"
-        )
+    let (host, forwarded, trusted) = host;
+    let peer = if trusted {
+        "127.0.0.1:5555"
+    } else {
+        "127.0.0.2:5555"
+    };
+    let mut request = Request::builder()
+        .uri(path)
+        .header(header::HOST, host)
+        .header(header::USER_AGENT, "issuer test")
+        .extension(axum::extract::ConnectInfo::<std::net::SocketAddr>(
+            peer.parse().unwrap(),
+        ));
+    if let Some(value) = forwarded {
+        request = request.header("x-forwarded-host", value);
+    }
+    let request = match body {
+        Some((kind, body)) => request
+            .method("POST")
+            .header(header::CONTENT_TYPE, kind)
+            .body(Body::from(body)),
+        None => request.body(Body::empty()),
+    }
+    .unwrap();
+    let response = app.clone().oneshot(request).await.unwrap();
+    let status = response.status();
+    let bytes = axum::body::to_bytes(response.into_body(), 65536)
         .await
-        .is_err()
+        .unwrap();
+    assert!(
+        status.is_success(),
+        "{path} {status} {}",
+        String::from_utf8_lossy(&bytes)
     );
-    let mut baseline = std::collections::HashMap::new();
-    for enabled in [false, true] {
-        if enabled {
-            flags::set_platform_override(
-                &state.db,
-                "oauth:issuer-by-host",
-                &FlagTarget::Global,
-                true,
-                &Uuid::new_v4().to_string(),
-            )
-            .await
-            .unwrap();
-            assert!(
-                !state.issuer_by_host.enabled(&state.db).await,
-                "snapshot shared until expiry"
-            );
-            state.issuer_by_host = Default::default();
+    serde_json::from_slice(&bytes).unwrap()
+}
+
+/// An app that reads discovery at an address and compares the issuer of its
+/// tokens with it has to keep working, whatever is configured. Adding the
+/// issuer address must not change what any other address answers.
+#[tokio::test]
+async fn two_issuers_every_address_issues_the_name_it_announces() {
+    let (mut state, _, user, _) = fixture(false).await;
+    state.config.trusted_proxy_ips = vec!["127.0.0.1".parse().unwrap()];
+    let mut before = std::collections::HashMap::new();
+    for configured in [false, true] {
+        let aliases = &mut state.config.domain_aliases;
+        aliases.base_urls = vec![OLD.into()];
+        aliases.issuer_url = None;
+        if configured {
+            aliases.base_urls.push(ISSUER.into());
+            aliases.issuer_url = Some(ISSUER.into());
         }
         let (public, _) = crate::routes::build_router_with_state(state.clone());
         let app = public.with_state(state.clone());
-        for (host, forwarded, trusted, matched) in [
-            ("old.example", None, false, Some(OLD)),
-            ("new.example", None, false, Some(NEW)),
-            ("unknown.example", None, false, None),
-            ("new.example", Some("old.example"), false, Some(NEW)),
-            ("unknown.example", Some("new.example"), true, Some(NEW)),
-            ("new.example", Some("old.example, new.example"), true, None),
-        ] {
-            let selected = matched.filter(|_| enabled);
+        for (row, (host, forwarded, trusted, resource, expected)) in [
+            ("old.example", None, false, OLD, OLD),
+            ("new.example", None, false, NEW, OLD),
+            ("auth.example", None, false, ISSUER, ISSUER),
+            ("unknown.example", None, false, NEW, OLD),
+            // Only a trusted proxy may name another host.
+            ("new.example", Some("auth.example"), false, NEW, OLD),
+            (
+                "unknown.example",
+                Some("auth.example"),
+                true,
+                ISSUER,
+                ISSUER,
+            ),
+            ("auth.example", Some("old.example"), true, OLD, OLD),
+            (
+                "auth.example",
+                Some("old.example, auth.example"),
+                true,
+                NEW,
+                OLD,
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let (resource, expected) = if !configured && resource == ISSUER {
+                (NEW, OLD)
+            } else {
+                (resource, expected)
+            };
+            let at = (host, forwarded, trusted);
+            let base = if expected == ISSUER { ISSUER } else { NEW };
             for path in [
                 "/.well-known/openid-configuration",
                 "/.well-known/oauth-authorization-server",
-                "/.well-known/oauth-protected-resource",
-                "/oauth/register",
             ] {
-                let mut req = Request::builder()
-                    .uri(path)
-                    .header(header::HOST, host)
-                    .header(header::USER_AGENT, "issuer test")
-                    .extension(ConnectInfo::<std::net::SocketAddr>(
-                        if trusted {
-                            "127.0.0.1:5555"
-                        } else {
-                            "127.0.0.2:5555"
-                        }
-                        .parse()
-                        .unwrap(),
-                    ));
-                if let Some(value) = forwarded {
-                    req = req.header("x-forwarded-host", value);
-                }
-                let registration = path == "/oauth/register";
-                let req = if registration {
-                    req.method("POST").header(header::CONTENT_TYPE,"application/json")
-                        .body(Body::from(r#"{"client_name":"Example","redirect_uris":["http://localhost:5123/callback"]}"#)).unwrap()
-                } else {
-                    req.body(Body::empty()).unwrap()
-                };
-                let response = app.clone().oneshot(req).await.unwrap();
-                assert!(
-                    response.status().is_success(),
-                    "{path} {}",
-                    response.status()
+                let mut doc = call(&app, at, path, None).await;
+                assert_eq!(doc["issuer"], expected);
+                assert_eq!(
+                    doc["authorization_endpoint"],
+                    crate::mw::browser_cookies::authorize_url(&state.config)
                 );
-                if !registration && selected.is_some() {
-                    assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+                for (key, suffix) in [
+                    ("token_endpoint", "oauth/token"),
+                    ("userinfo_endpoint", "oauth/userinfo"),
+                    ("introspection_endpoint", "oauth/introspect"),
+                    ("revocation_endpoint", "oauth/revoke"),
+                    ("jwks_uri", ".well-known/jwks.json"),
+                    ("pushed_authorization_request_endpoint", "oauth/par"),
+                ] {
+                    assert_eq!(doc[key], format!("{base}/{suffix}"));
                 }
-                let bytes = axum::body::to_bytes(response.into_body(), 65536)
+                let fields = doc.as_object_mut().unwrap();
+                fields.remove("nyxid_api_origins");
+                if expected == OLD {
+                    let first = before.entry((row, path)).or_insert_with(|| doc.clone());
+                    assert_eq!(&doc, first);
+                }
+            }
+            let doc = call(&app, at, "/.well-known/oauth-protected-resource", None).await;
+            assert_eq!(doc["authorization_servers"], json!([expected]));
+            assert_eq!(doc["resource"], format!("{resource}/mcp"));
+
+            let registered = call(
+                &app,
+                at,
+                "/oauth/register",
+                Some((
+                    "application/json",
+                    json!({"client_name":"Example",
+                        "redirect_uris":["http://localhost/callback"]})
+                    .to_string(),
+                )),
+            )
+            .await;
+            let client = registered["client_id"].as_str().unwrap();
+            assert!(
+                oauth_client_service::get_client(&state.db, client)
                     .await
-                    .unwrap();
-                let doc: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-                if registration {
-                    let client = oauth_client_service::get_client(
-                        &state.db,
-                        doc["client_id"].as_str().unwrap(),
+                    .unwrap()
+                    .token_issuer
+                    .is_none()
+            );
+            let code = Uuid::new_v4().to_string();
+            let scope = "openid offline_access";
+            insert_authorization_code(&state.db, &code, client, &user, scope).await;
+            let form = "application/x-www-form-urlencoded";
+            let mut request = format!(
+                "grant_type=authorization_code&code={code}&client_id={client}\
+                 &redirect_uri=http%3A%2F%2Flocalhost%2Fcallback"
+            );
+            for _ in 0..2 {
+                let tokens = call(&app, at, "/oauth/token", Some((form, request))).await;
+                let access = tokens["access_token"].as_str().unwrap();
+                check(&state, access, expected);
+                if let Some(id) = tokens["id_token"].as_str() {
+                    let mut policy = jsonwebtoken::Validation::new(Algorithm::RS256);
+                    policy.set_issuer(&[expected]);
+                    policy.set_audience(&[client]);
+                    jsonwebtoken::decode::<jwt::IdTokenClaims>(
+                        id,
+                        &state.jwt_keys.decoding,
+                        &policy,
                     )
-                    .await
                     .unwrap();
-                    assert_eq!(
-                        client.token_issuer.as_deref(),
-                        enabled
-                            .then_some(matched.unwrap_or(NEW))
-                            .filter(|v| *v != OLD)
-                    );
-                } else if path.ends_with("protected-resource") {
-                    assert_eq!(
-                        doc["authorization_servers"],
-                        json!([selected.unwrap_or(OLD)])
-                    );
-                    assert_eq!(doc["resource"], format!("{}/mcp", matched.unwrap_or(NEW)));
-                } else {
-                    if selected.is_none() {
-                        assert_eq!(
-                            &bytes,
-                            baseline.entry(path).or_insert_with(|| bytes.clone())
-                        );
-                    }
-                    assert_eq!(doc["issuer"], selected.unwrap_or(OLD));
-                    assert_eq!(
-                        doc["authorization_endpoint"],
-                        crate::mw::browser_cookies::authorize_url(&state.config)
-                    );
-                    for (key, suffix) in [
-                        ("token_endpoint", "oauth/token"),
-                        ("userinfo_endpoint", "oauth/userinfo"),
-                        ("introspection_endpoint", "oauth/introspect"),
-                        ("revocation_endpoint", "oauth/revoke"),
-                        ("jwks_uri", ".well-known/jwks.json"),
-                        ("pushed_authorization_request_endpoint", "oauth/par"),
-                        ("registration_endpoint", "oauth/register"),
-                    ] {
-                        if key == "registration_endpoint" && path.ends_with("openid-configuration")
-                        {
-                            assert!(doc.get(key).is_none());
-                        } else {
-                            assert_eq!(doc[key], format!("{}/{suffix}", selected.unwrap_or(NEW)));
-                        }
-                    }
                 }
+                let token = format!("client_id={client}&token={access}");
+                let read = call(&app, at, "/oauth/introspect", Some((form, token))).await;
+                assert_eq!(read["active"], true);
+                assert_eq!(read["iss"], expected);
+                let refresh = tokens["refresh_token"].as_str().unwrap();
+                request =
+                    format!("grant_type=refresh_token&refresh_token={refresh}&client_id={client}");
             }
         }
     }
     let metrics = crate::services::job_health::metrics::render(&state.jobs, false);
     assert!(metrics.contains(
-        r#"nyxid_oidc_discovery_requests_total{document="openid-configuration",origin="other"} 4"#
+        r#"nyxid_oidc_discovery_requests_total{document="openid-configuration",origin="https://auth.example"} 2"#
     ));
     assert!(!metrics.contains("unknown.example"));
 }
@@ -398,7 +436,7 @@ async fn two_issuers_distinct_audience_and_legacy_row() {
             .is_none()
     );
     state.config.domain_aliases.jwt_audience = Some("urn:api".into());
-    choose(&state, &client, Some(NEW)).await;
+    choose(&state, &client, Some(ISSUER)).await;
     insert_authorization_code(&state.db, "aud-code", &client, &user, &scope).await;
     let result = issue(
         &state,
@@ -409,6 +447,9 @@ async fn two_issuers_distinct_audience_and_legacy_row() {
     .unwrap();
     let claims = jwt::verify_token(&state.jwt_keys, &state.config, &result.access_token).unwrap();
     assert_eq!(claims.aud, "urn:api");
-    assert_eq!(claims.iss, NEW);
-    assert_eq!(state.config.accepted_jwt_audiences(), ["urn:api", NEW, OLD]);
+    assert_eq!(claims.iss, ISSUER);
+    assert_eq!(
+        state.config.accepted_jwt_audiences(),
+        ["urn:api", NEW, OLD, ISSUER]
+    );
 }

@@ -282,7 +282,7 @@ describe("AdminOAuthClientsPage", () => {
     });
     render(<AdminOAuthClientsPage />);
     await user.click(screen.getByRole("combobox", { name: "Issuer in tokens" }));
-    await user.click(await screen.findByRole("option", { name: "https://new.example (recommended)" }));
+    await user.click(await screen.findByRole("option", { name: "https://new.example" }));
     expect(mockUpdateClient).not.toHaveBeenCalled();
     expect(screen.getByText(/https:\/\/new\.example .*every service that checks its tokens/)).toBeVisible();
     await user.click(screen.getByRole("button", { name: "Save" }));

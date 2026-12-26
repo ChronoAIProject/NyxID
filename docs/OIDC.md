@@ -58,28 +58,23 @@ The issuer appears in:
 By default, `JWT_ISSUER` is set to `BASE_URL`. You can override it via the
 `JWT_ISSUER` environment variable, but this is usually unnecessary.
 
-Set the relying party's **issuer** to the issuer selected for its client.
-NyxID accepts `JWT_ISSUER`, `BASE_URL` and API aliases. A client can select
-one of them with `token_issuer`. Clearing it restores the default. On each
-issuance the access and ID tokens use the selection. An access audience
-equal to the default issuer follows the selection. A distinct audience,
-the ID token's client ID audience and internal refresh tokens stay unchanged.
-Before switching, configure the app and every service that checks its tokens
-to accept both issuers (`iss`) and both applicable access audiences (`aud`).
-Keep the old values until outstanding tokens expire. People stay signed in.
-See [Domain migration](DOMAIN_MIGRATION.md#4-verify-and-release-clients-gradually)
-for rollout and rollback order.
+Set the relying party's **issuer** to the address it uses for sign-in. Without
+`ISSUER_URL`, every address announces `JWT_ISSUER`. With it, that one address
+announces itself, and every other address keeps announcing `JWT_ISSUER`. Access
+and ID tokens name the issuer announced at the address that received the token
+request, so a relying party that reads discovery and tokens at one address
+always sees matching names. NyxID accepts `JWT_ISSUER`, `BASE_URL` and all API
+aliases on incoming tokens.
 
-By default both discovery documents publish the default issuer. With the
-global `oauth:issuer-by-host` flag enabled, discovery and dynamic registration
-follow the matching configured API origin. Unknown hosts receive default
-discovery. New apps, including admin and service OIDC clients, and dynamic
-registrations at an unknown host receive `BASE_URL`. With the flag off all
-new clients use the default. Existing registrations keep their own setting.
-Copy **Issuer** after creation or from the app's details. Only **Edit** offers
-a choice, with `BASE_URL` marked recommended. Selecting the default clears
-the override. JWT introspection reports the signed issuer. Agent-key
-introspection reports the calling client's issuer.
+An access audience equal to the default issuer follows the issuer. A distinct
+audience, the ID token's client ID audience and internal refresh tokens stay
+unchanged. A client can fix its issuer with `token_issuer`, which then applies at
+every address. New apps and dynamic registrations store no choice. See
+[Domain migration](DOMAIN_MIGRATION.md#4-verify-and-release-clients-gradually)
+for setup, moving an app and going back.
+
+JWT introspection reports the signed issuer. Agent-key introspection reports the
+calling client's fixed issuer, or the one of the address it called.
 
 ---
 

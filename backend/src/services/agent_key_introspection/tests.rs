@@ -117,7 +117,8 @@ async fn oauth_endpoint_authenticates_client_and_returns_service_bound_evidence(
     let mut state = crate::test_utils::test_app_state(f.db.clone());
     state.config.base_url = "https://new.example".into();
     state.config.jwt_issuer = "https://old.example".into();
-    f.client.token_issuer = Some(state.config.base_url.clone());
+    state.config.domain_aliases.issuer_url = Some("https://auth.example".into());
+    f.client.token_issuer = state.config.domain_aliases.issuer_url.clone();
     f.client.client_secret_hash = hash_token(&secret);
     f.db.collection::<OauthClient>(crate::models::oauth_client::COLLECTION_NAME)
         .insert_one(&f.client)
@@ -131,6 +132,7 @@ async fn oauth_endpoint_authenticates_client_and_returns_service_bound_evidence(
     ] {
         let response = oauth::introspect(
             State(state.clone()),
+            None,
             Form(IntrospectRequest {
                 token: f.key.full_key.clone().into(),
                 token_type_hint: Some("api_key".into()),
@@ -146,7 +148,7 @@ async fn oauth_endpoint_authenticates_client_and_returns_service_bound_evidence(
             serde_json::from_slice(&to_bytes(response.into_body(), 16384).await.unwrap()).unwrap();
         assert_eq!(body["active"], expected);
         if expected {
-            assert_eq!(body["iss"], state.config.base_url);
+            assert_eq!(body["iss"], "https://auth.example");
             assert_eq!(body["aud"], f.service);
             assert_eq!(body["sub"], f.owner);
             assert_eq!(body["token_type"], "api_key");

@@ -8,10 +8,15 @@ pub struct DomainAliases {
     pub frontend_urls: Vec<String>,
     pub cookie_domains: Vec<String>,
     pub jwt_audience: Option<String>,
+    /// The one API alias that names itself as issuer. Apps opt in by using it;
+    /// `BASE_URL` and every other alias keep announcing `JWT_ISSUER`.
+    pub issuer_url: Option<String>,
+    /// Set by the token endpoint for one request received at `issuer_url`.
+    pub(crate) request_issuer: Option<String>,
 }
 
 impl DomainAliases {
-    pub(super) fn from_env() -> Self {
+    pub(super) fn from_env(base_url: &str) -> Self {
         Self {
             base_urls: parse_origins(&std::env::var("BASE_URL_ALIASES").unwrap_or_default())
                 .expect("BASE_URL_ALIASES must contain HTTPS origins only"),
@@ -26,7 +31,30 @@ impl DomainAliases {
             jwt_audience: std::env::var("JWT_AUDIENCE")
                 .ok()
                 .filter(|s| !s.trim().is_empty()),
+            ..Default::default()
         }
+        .with_issuer_url(&std::env::var("ISSUER_URL").unwrap_or_default(), base_url)
+        .expect("ISSUER_URL must be one HTTPS origin other than BASE_URL")
+    }
+
+    /// Existing apps read `BASE_URL`, so it must never change the name it
+    /// announces. The issuer address is always an API alias too.
+    fn with_issuer_url(mut self, raw: &str, base_url: &str) -> Result<Self, &'static str> {
+        let mut origins = parse_origins(raw)?;
+        let Some(origin) = origins.pop() else {
+            return Ok(self);
+        };
+        let same = |url: &str| {
+            url::Url::parse(url).is_ok_and(|u| u.origin().ascii_serialization() == origin)
+        };
+        if !origins.is_empty() || same(base_url) {
+            return Err("invalid issuer address");
+        }
+        if !self.base_urls.contains(&origin) {
+            self.base_urls.push(origin.clone());
+        }
+        self.issuer_url = Some(origin);
+        Ok(self)
     }
 }
 
@@ -154,14 +182,35 @@ impl AppConfig {
     pub fn accepted_jwt_audiences(&self) -> Vec<&str> {
         self.trusted_names(self.jwt_audience())
     }
+    /// Where apps get the new issuer, once an address is configured for it.
+    pub fn issuer_url(&self) -> Option<&str> {
+        self.domain_aliases
+            .issuer_url
+            .as_deref()
+            .filter(|url| *url != self.jwt_issuer)
+    }
+    /// Only names that some address announces can be chosen.
     pub fn available_issuers(&self) -> Vec<String> {
-        self.accepted_jwt_issuers()
-            .into_iter()
+        std::iter::once(self.jwt_issuer.as_str())
+            .chain(self.issuer_url())
             .map(str::to_owned)
             .collect()
     }
+    pub fn recommended_issuer(&self) -> String {
+        self.issuer_url().unwrap_or(&self.jwt_issuer).to_owned()
+    }
+    /// The issuer without an explicit choice: it follows the address the app
+    /// used for this request.
+    pub(crate) fn default_token_issuer(&self) -> &str {
+        self.domain_aliases
+            .request_issuer
+            .as_deref()
+            .unwrap_or(&self.jwt_issuer)
+    }
     pub fn validate_token_issuer(&self, value: Option<&str>) -> crate::errors::AppResult<()> {
-        if value.is_some_and(|issuer| !self.accepts_jwt_issuer(issuer)) {
+        if value
+            .is_some_and(|issuer| issuer != self.jwt_issuer && Some(issuer) != self.issuer_url())
+        {
             return Err(crate::errors::AppError::ValidationError(
                 "Token issuer must be one of the available issuers".into(),
             ));
@@ -172,11 +221,10 @@ impl AppConfig {
     /// A retired alias must never interrupt sign-in. Return only configured strings.
     pub fn token_issuer(&self, kind: &'static str, id: &str, value: Option<&str>) -> &str {
         if let Some(value) = value {
-            if let Some(issuer) = self
-                .accepted_jwt_issuers()
-                .into_iter()
-                .find(|s| *s == value)
-            {
+            if value == self.jwt_issuer {
+                return &self.jwt_issuer;
+            }
+            if let Some(issuer) = self.issuer_url().filter(|issuer| *issuer == value) {
                 return issuer;
             }
             use std::sync::LazyLock;
@@ -185,7 +233,7 @@ impl AppConfig {
                 tracing::warn!(kind, id, "Configured token issuer retired, using default");
             }
         }
-        &self.jwt_issuer
+        self.default_token_issuer()
     }
 
     pub fn accepts_jwt_issuer(&self, issuer: &str) -> bool {
@@ -375,6 +423,42 @@ mod tests {
         let expected = ["https://old.example", "https://new.example"];
         assert_eq!(config.accepted_jwt_issuers(), expected);
         assert_eq!(config.accepted_jwt_audiences(), expected);
+    }
+
+    #[test]
+    fn issuer_address_is_one_new_origin_and_changes_no_default() {
+        let base = "https://api.example/";
+        let aliases = |raw: &str| DomainAliases::default().with_issuer_url(raw, base);
+        assert!(aliases("").unwrap().issuer_url.is_none());
+        for bad in [
+            "https://api.example",
+            "http://auth.example",
+            "https://auth.example/path",
+            "https://auth.example,https://other.example",
+        ] {
+            assert!(aliases(bad).is_err(), "{bad}");
+        }
+        let mut config = crate::test_utils::test_app_config();
+        config.base_url = "https://api.example".into();
+        config.jwt_issuer = "https://old.example".into();
+        config.domain_aliases = aliases("https://AUTH.example/").unwrap();
+        assert_eq!(config.issuer_url(), Some("https://auth.example"));
+        assert!(config.accepts_jwt_issuer("https://auth.example"));
+        assert_eq!(
+            config.available_issuers(),
+            ["https://old.example", "https://auth.example"]
+        );
+        assert_eq!(config.recommended_issuer(), "https://auth.example");
+        assert_eq!(config.default_token_issuer(), "https://old.example");
+        // Announced by no address, so it cannot be chosen.
+        assert!(
+            config
+                .validate_token_issuer(Some("https://api.example"))
+                .is_err()
+        );
+        config.jwt_issuer = "https://auth.example".into();
+        assert!(config.issuer_url().is_none());
+        assert_eq!(config.available_issuers(), ["https://auth.example"]);
     }
 
     #[test]
