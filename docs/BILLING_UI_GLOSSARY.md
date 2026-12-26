@@ -105,6 +105,15 @@ metric/category combinations are gaps, not inferred zeroes. Changing the period
 retains the chosen chart metrics, comparison dimension and explorer grouping.
 The chart plots selected metrics with measurements in the current period.
 
+The standalone page (`services`) and assistant Billing panel (`panelServices`)
+reconcile service selections after a successful, settled, nonempty unfiltered read
+for the current billing owner and period. They replace the current URL entry with
+the matching service keys in the user's selection order. If none match, they remove
+the filter and show all active services for that period. Empty reports, pending or
+failed reads, and cached data awaiting revalidation preserve the selection. Changing
+the billing owner clears the selection. Legacy `service` and `panelService` parameters
+migrate to the multi-select form, which takes precedence when both are present.
+
 The Usage explorer stores **Group by** as `usageGroup` on `/billing` and
 `panelUsageGroup` in the assistant Billing panel. The supported values are
 `service`, `operation`, `model`, `agent`, `layer`, and `metric`. Missing or
@@ -136,7 +145,7 @@ separate agent-activity endpoint described above.
 | UI element                                                         | Meaning                                                                                                                                                                                                                     | Source                                         |
 | ------------------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------- |
 | **Billing / Usage**                                                | Defaults to Billing. Tab, usage period and service selection persist in the URL and browser history.                                                                                                                        | `schemas/billing.ts`, `pages/billing.tsx`      |
-| **Service filter**                                                 | Defaults to All active services: services with recorded usage in the selected period. Options use catalog display names. Unused catalog services are excluded. Selected services stay in the URL across periods. A selection with no matching rows yields empty usage. | `lib/billing-usage.ts`, `pages/billing.tsx`    |
+| **Service filter**                                                 | Defaults to All active services: services with recorded usage in the selected period. Options use catalog display names. Unused catalog services are excluded. URL selections follow the reconciliation rule above. | `lib/billing-usage.ts`, `pages/billing.tsx`    |
 | **Time filter** (24 hours / 7 days / 30 days / 90 days / All time) | Rolling windows measured back from the server's current UTC time. Filters usage summaries and all usage details. Defaults to 30 days.                                                                                       | `pages/billing.tsx`, `handlers/billing.rs`     |
 | **Top-up history period**                                          | Independent from Usage, defaults to 30 days. Changing it resets history to page 1 and returns focus to the period selector.                                                                                                                                          | `components/billing/billing-topup-history.tsx` |
 | **All time**                                                       | Usage means the last 3,650 days; Top-up history drops the date filter.                                                                                                                                                      | `handlers/billing.rs`                          |
