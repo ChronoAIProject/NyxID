@@ -222,6 +222,9 @@ pub struct ServiceResponse {
     pub identity_include_name: bool,
     pub identity_include_principal: bool,
     pub identity_jwt_audience: Option<String>,
+    pub identity_token_issuer: Option<String>,
+    pub available_issuers: Vec<String>,
+    pub recommended_issuer: String,
     pub forward_access_token: bool,
     pub inject_delegation_token: bool,
     pub delegation_token_scope: String,
@@ -557,6 +560,12 @@ pub struct UpdateServiceRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub identity_include_principal: Option<bool>,
     pub identity_jwt_audience: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "crate::models::nullable_field::deserialize",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub identity_token_issuer: Option<Option<String>>,
     pub forward_access_token: Option<bool>,
     pub inject_delegation_token: Option<bool>,
     pub delegation_token_scope: Option<String>,
@@ -664,6 +673,7 @@ impl UpdateServiceRequest {
             identity_include_name: None,
             identity_include_principal: None,
             identity_jwt_audience: None,
+            identity_token_issuer: None,
             forward_access_token: None,
             inject_delegation_token: None,
             delegation_token_scope: None,
@@ -723,6 +733,9 @@ fn identity_update_fields(body: &UpdateServiceRequest) -> Vec<&'static str> {
         body.identity_jwt_audience
             .as_ref()
             .map(|_| "identity_jwt_audience"),
+        body.identity_token_issuer
+            .as_ref()
+            .map(|_| "identity_token_issuer"),
         body.forward_access_token.map(|_| "forward_access_token"),
         body.inject_delegation_token
             .map(|_| "inject_delegation_token"),
@@ -1175,6 +1188,7 @@ pub async fn list_services(
         let can_manage = eligible.contains(&svc.id);
         items.push(
             super::services_helpers::service_to_response_with_known_eligibility(
+                &state.config,
                 inspection_keys,
                 svc,
                 routing.as_ref(),
@@ -1363,6 +1377,7 @@ async fn create_service_inner(
         }
         return Ok(Json(
             service_to_response_with_eligibility(
+                &state.config,
                 &state.db,
                 Some(&state.encryption_keys),
                 created,
@@ -1463,6 +1478,7 @@ async fn create_service_inner(
             }
             return Ok(Json(
                 service_to_response_with_eligibility(
+                    &state.config,
                     &state.db,
                     Some(&state.encryption_keys),
                     created,
@@ -1480,6 +1496,7 @@ async fn create_service_inner(
     let now = Utc::now();
     let user_id_str = auth_user.user_id.to_string();
 
+    let new_issuer = state.issuer_for_new_client(None).await;
     let (
         base_url,
         auth_method,
@@ -1652,8 +1669,9 @@ async fn create_service_inner(
         let (encrypted_cred, oauth_client_id) = if auth_method == "oidc" {
             let callback_url = format!("{}/callback", base_url.trim_end_matches('/'));
             let client_name = format!("{} OIDC Client", body.name);
-            let (client, raw_secret) = Box::pin(oauth_client_service::create_client(
+            let (client, raw_secret) = Box::pin(oauth_client_service::create_client_with_id(
                 &state.db,
+                &Uuid::new_v4().to_string(),
                 &client_name,
                 &[callback_url],
                 "confidential",
@@ -1665,6 +1683,7 @@ async fn create_service_inner(
                 None,
                 None,
                 &[],
+                new_issuer.clone(),
             ))
             .await?;
 
@@ -1977,6 +1996,7 @@ async fn create_service_inner(
         identity_include_name: false,
         identity_include_principal: false,
         identity_jwt_audience: None,
+        identity_token_issuer: new_issuer,
         forward_access_token: body.forward_access_token,
         inject_delegation_token: false,
         delegation_token_scope: "llm:proxy".to_string(),
@@ -2149,6 +2169,7 @@ async fn create_service_inner(
     let created = fetch_service(&state, &id).await?;
     Ok(Json(
         service_to_response_with_eligibility(
+            &state.config,
             &state.db,
             Some(&state.encryption_keys),
             created,
@@ -2293,6 +2314,7 @@ pub async fn get_service(
     let can_inspect = super::services_helpers::is_admin(&state, &auth_user).await?;
     let can_resync_identity = can_resync_identity(&state, &auth_user, &service).await?;
     let mut response = service_to_response_with_eligibility(
+        &state.config,
         &state.db,
         can_inspect.then_some(state.encryption_keys.as_ref()),
         service,
@@ -2956,6 +2978,13 @@ pub(crate) async fn update_service_at_revision(
                 // A new recipient needs an explicit disclosure decision.
                 set_doc.insert("identity_include_principal", false);
             }
+            if let Some(issuer) = &body.identity_token_issuer {
+                state.config.validate_token_issuer(issuer.as_deref())?;
+                set_doc.insert(
+                    "identity_token_issuer",
+                    issuer.as_deref().map_or(bson::Bson::Null, bson::Bson::from),
+                );
+            }
             if let Some(ref audience) = body.identity_jwt_audience {
                 if audience.len() > 2048 {
                     return Err(AppError::ValidationError(
@@ -3049,6 +3078,7 @@ pub(crate) async fn update_service_at_revision(
                 || body.identity_include_name.is_some()
                 || body.identity_include_principal.is_some()
                 || body.identity_jwt_audience.is_some()
+                || body.identity_token_issuer.is_some()
                 || body.forward_access_token.is_some()
                 || body.inject_delegation_token.is_some()
                 || body.delegation_token_scope.is_some();
@@ -3707,6 +3737,7 @@ pub(crate) async fn update_service_at_revision(
             let can_inspect = super::services_helpers::is_admin(&state, &auth_user).await?;
             return Ok(Json(
                 service_to_response_with_eligibility(
+                    &state.config,
                     &state.db,
                     can_inspect.then_some(state.encryption_keys.as_ref()),
                     result.service,
@@ -3807,6 +3838,7 @@ pub(crate) async fn update_service_at_revision(
     let can_inspect = super::services_helpers::is_admin(&state, &auth_user).await?;
     Ok(Json(
         service_to_response_with_eligibility(
+            &state.config,
             &state.db,
             can_inspect.then_some(state.encryption_keys.as_ref()),
             updated,
@@ -3860,6 +3892,7 @@ async fn complete_replayed_skill_update(
     let can_inspect = super::services_helpers::is_admin(state, auth).await?;
     Ok(Json(
         service_to_response_with_eligibility(
+            &state.config,
             &state.db,
             can_inspect.then_some(state.encryption_keys.as_ref()),
             latest,
@@ -3976,6 +4009,7 @@ fn identity_resync_probe() -> UpdateServiceRequest {
         "identity_include_email": false,
         "identity_include_name": false,
         "identity_jwt_audience": "",
+        "identity_token_issuer": null,
         "forward_access_token": false,
         "inject_delegation_token": false,
         "delegation_token_scope": "",
@@ -4056,7 +4090,14 @@ pub async fn get_oidc_credentials(
         allowed_scopes: oauth_client.allowed_scopes,
         delegation_scopes: oauth_client.delegation_scopes,
         broker_capability_enabled: oauth_client.broker_capability_enabled,
-        issuer: state.config.jwt_issuer.clone(),
+        issuer: state
+            .config
+            .token_issuer(
+                "oauth_client",
+                &oauth_client.id,
+                oauth_client.token_issuer.as_deref(),
+            )
+            .to_owned(),
         authorization_endpoint: crate::mw::browser_cookies::authorize_url(&state.config),
         token_endpoint: format!("{base}/oauth/token"),
         userinfo_endpoint: format!("{base}/oauth/userinfo"),
@@ -4990,6 +5031,65 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn two_issuers_admin_and_service_registrations_follow_global_switch() {
+        use crate::services::feature_flag_service::{self as flags, FlagTarget};
+        let db = crate::test_utils::connect_transaction_test_database("issuer_create").await;
+        let admin = seed_user(&db, true).await;
+        let (url, server) = spawn_empty_docs_server().await;
+        for (index, enabled, single) in [(0, false, false), (1, true, false), (2, true, true)] {
+            let mut state = test_app_state(db.clone());
+            if single {
+                state.config.jwt_issuer = state.config.base_url.clone();
+            }
+            if index == 1 {
+                flags::set_platform_override(
+                    &db,
+                    "oauth:issuer-by-host",
+                    &FlagTarget::Global,
+                    true,
+                    &admin,
+                )
+                .await
+                .unwrap();
+            }
+            let expected = (enabled && !single).then(|| state.config.base_url.clone());
+            let body = serde_json::json!({"name":"Example","client_type":"public",
+                "redirect_uris":["https://app.example/callback"],"token_issuer":"ignored"});
+            let Json(app) = crate::handlers::admin::create_oauth_client(
+                State(state.clone()),
+                test_auth_user(&admin),
+                Default::default(),
+                Json(serde_json::from_value(body).unwrap()),
+            )
+            .await
+            .unwrap();
+            assert_eq!(app.token_issuer, expected);
+            let mut request =
+                create_http_service_request("Service", &format!("oidc-{index}"), url.clone());
+            request.auth_method = Some("oidc".into());
+            let Json(created) = Box::pin(create_service(
+                State(state),
+                test_auth_user(&admin),
+                Default::default(),
+                Json(request),
+            ))
+            .await
+            .unwrap();
+            let client = crate::services::oauth_client_service::get_client(
+                &db,
+                created.oauth_client_id.as_deref().unwrap(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(client.token_issuer, expected);
+            assert_eq!(created.identity_token_issuer, expected);
+            assert_eq!(created.available_issuers, app.available_issuers);
+            assert_eq!(created.recommended_issuer, app.recommended_issuer);
+        }
+        server.abort();
+    }
+
+    #[tokio::test]
     async fn create_service_allows_admin() {
         let Some(db) = connect_test_database("h_services_create_admin").await else {
             eprintln!("skipping create_service admin test: no local MongoDB available");
@@ -5416,6 +5516,7 @@ mod tests {
                 "identity_include_email",
                 "identity_include_name",
                 "identity_jwt_audience",
+                "identity_token_issuer",
                 "forward_access_token",
                 "inject_delegation_token",
                 "delegation_token_scope",
@@ -5484,6 +5585,80 @@ mod tests {
     /// Resync follows the identity-field rule of `PUT /services/{id}`: Admins
     /// and the row's plain creator; never Catalog Managers, Tools Managers,
     /// other people, or non-human credentials.
+    #[tokio::test]
+    async fn two_issuers_service_authority_validation_audit_and_resync() {
+        let db = crate::test_utils::connect_transaction_test_database("service_issuer").await;
+        let state = test_app_state(db.clone());
+        let admin = seed_user(&db, true).await;
+        let creator = seed_user(&db, false).await;
+        let manager = seed_operator(&db, true).await;
+        let (base, server) = spawn_empty_docs_server().await;
+        insert_resync_catalog(&db, "managed", &manager, |s| {
+            s.base_url = base.clone();
+            s.catalog_manager_created = true;
+        })
+        .await;
+        insert_resync_catalog(&db, "legacy", &creator, |s| s.base_url = base).await;
+        let change = |id: &str, actor: &str, issuer: Option<&str>| {
+            let body = serde_json::from_value(serde_json::json!({"identity_token_issuer":issuer}))
+                .unwrap();
+            update_service(
+                State(state.clone()),
+                test_auth_user(actor),
+                Default::default(),
+                Path(id.into()),
+                Json(body),
+            )
+        };
+        let new = state.config.base_url.as_str();
+        for (id, actor) in [
+            ("managed", &manager),
+            ("legacy", &manager),
+            ("managed", &creator),
+        ] {
+            assert!(
+                change(id, actor, Some(new))
+                    .await
+                    .unwrap_err()
+                    .is_forbidden()
+            );
+            assert!(change(id, actor, None).await.unwrap_err().is_forbidden());
+        }
+        assert!(matches!(
+            change("legacy", &admin, Some("https://unknown.example")).await,
+            Err(AppError::ValidationError(_))
+        ));
+        for (id, actor) in [("legacy", &creator), ("managed", &admin)] {
+            let Json(updated) = change(id, actor, Some(new)).await.unwrap();
+            assert_eq!(updated.identity_token_issuer.as_deref(), Some(new));
+            let _ = resync_service_identity(
+                State(state.clone()),
+                test_auth_user(actor),
+                Path(id.into()),
+            )
+            .await
+            .unwrap();
+            let audit = resync_audit(&db, actor).await;
+            assert!(
+                audit["fields"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|f| f == "identity_token_issuer")
+            );
+            let Json(reset) = change(id, actor, None).await.unwrap();
+            assert!(reset.identity_token_issuer.is_none());
+            let row = db
+                .collection::<bson::Document>(DOWNSTREAM_SERVICES)
+                .find_one(doc! {"_id":id})
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(!row.contains_key("identity_token_issuer"));
+        }
+        server.abort();
+    }
+
     #[tokio::test]
     async fn resync_identity_authority_matches_service_update_identity_rule() {
         let db = connect_test_database("h_services_resync_authority")

@@ -39,11 +39,6 @@ vi.mock("@/hooks/use-keys", () => ({
   useCatalog: mocks.useCatalog,
 }));
 
-vi.mock("@/components/shared/client-secret-dialog", () => ({
-  ClientSecretDialog: ({ open }: { readonly open: boolean }) =>
-    open ? <div data-testid="client-secret-dialog" /> : null,
-}));
-
 vi.mock("./connection-webhook-section", () => ({
   ConnectionWebhookSection: ({
     clientId,
@@ -112,6 +107,25 @@ describe("DeveloperAppDetail", () => {
     const options = mocks.navigate.mock.calls.at(-1)![0];
     expect(options.to).toBe("/orgs/org-1");
     expect(options.search({ action: "create-key" })).toEqual({ tab: "developer-apps" });
+  });
+
+  it("returns to the default issuer without resetting consent", async () => {
+    const user = userEvent.setup();
+    mocks.useDeveloperApp.mockReturnValue({ data: {
+      ...oauthClient, token_issuer: "https://new.example",
+      recommended_issuer: "https://new.example",
+      available_issuers: ["https://old.example", "https://new.example"],
+    } });
+    render(<DeveloperAppDetail clientId="client-1" backTo={{ to: "/developer-apps", label: "Developer Apps" }} />);
+    await user.click(screen.getByRole("button", { name: "Edit" }));
+    await user.click(screen.getByRole("combobox", { name: "Issuer in tokens" }));
+    expect(screen.getAllByRole("option")[0]).toHaveTextContent("https://new.example (recommended)");
+    await user.click(await screen.findByRole("option", { name: "https://old.example" }));
+    await user.click(screen.getByRole("button", { name: "Save" }));
+    const data = mocks.updateMutateAsync.mock.calls[0]![0].data;
+    expect(data.token_issuer).toBeNull();
+    expect(data.redirect_uris).toBeUndefined();
+    expect(data.allowed_scopes).toBeUndefined();
   });
 
   it("uses the include-all catalog for default service declarations", async () => {

@@ -143,7 +143,19 @@ NyxID publishes a standard OIDC discovery document. Most OIDC libraries only nee
 $NYXID_ISSUER
 ```
 
-Set `NYXID_ISSUER` to the issuer configured for your deployment. The library fetches `/.well-known/openid-configuration` and discovers all endpoints automatically.
+Set `NYXID_ISSUER` to the exact **Issuer** shown after creation or in the
+app's credentials. NyxID assigns it automatically. If only one issuer is
+configured, use your deployment's issuer. The library fetches
+`/.well-known/openid-configuration` from that address.
+
+During a domain migration, prepare the app and every service that checks
+its tokens to accept both issuers (`iss`) and both applicable access-token
+audiences (`aud`). Keep checking the app's client ID as the ID-token audience.
+Confirm that discovery returns the expected issuer at each address. Then use
+**Edit → Issuer in tokens** and update your app's settings together. The
+recommended address appears first. People stay signed in. The next refresh
+uses the new issuer. Keep accepting old tokens until they expire. To go back,
+select the previous issuer and restore the app settings.
 
 ## Redirect URI types
 

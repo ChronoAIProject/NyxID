@@ -131,6 +131,7 @@ pub async fn run(command: DeveloperAppCommands) -> Result<()> {
                     eprintln!("ID:                {id}");
                     eprintln!("Name:              {name}");
                     eprintln!("Type:              {ctype}");
+                    print_issuer(&result);
                     eprintln!("Allowed scopes:    {scopes}");
                     eprintln!("Delegation scopes: {dscopes}");
                     eprintln!("Broker capability: {broker_capability}");
@@ -250,6 +251,8 @@ pub async fn run(command: DeveloperAppCommands) -> Result<()> {
             broker_capability,
             default_services,
             clear_default_services,
+            token_issuer,
+            clear_token_issuer,
             auth,
         } => {
             let mut api = ApiClient::from_auth_checked(&auth).await?;
@@ -279,6 +282,11 @@ pub async fn run(command: DeveloperAppCommands) -> Result<()> {
                     "broker_capability_enabled".to_string(),
                     Value::Bool(enabled),
                 );
+            }
+            if clear_token_issuer {
+                body.insert("token_issuer".into(), Value::Null);
+            } else if let Some(issuer) = token_issuer {
+                body.insert("token_issuer".into(), Value::String(issuer));
             }
             if clear_default_services {
                 body.insert(
@@ -391,6 +399,22 @@ pub async fn run(command: DeveloperAppCommands) -> Result<()> {
     }
 }
 
+fn displayed_issuer(c: &Value) -> Option<&str> {
+    let issuers = c["available_issuers"]
+        .as_array()
+        .filter(|names| names.len() > 1)?;
+    c["token_issuer"]
+        .as_str()
+        .filter(|name| issuers.iter().any(|v| v.as_str() == Some(*name)))
+        .or_else(|| issuers.first()?.as_str())
+}
+
+fn print_issuer(c: &Value) {
+    if let Some(issuer) = displayed_issuer(c) {
+        eprintln!("Issuer:            {issuer}");
+    }
+}
+
 fn print_app_detail(c: &Value) {
     let id = c["id"].as_str().unwrap_or("-");
     let name = c["client_name"].as_str().unwrap_or("-");
@@ -423,6 +447,7 @@ fn print_app_detail(c: &Value) {
     eprintln!("Name:              {name}");
     eprintln!("Type:              {ctype}");
     eprintln!("Active:            {active}");
+    print_issuer(c);
     eprintln!("Allowed scopes:    {scopes}");
     eprintln!("Delegation scopes: {dscopes}");
     eprintln!("Broker capability: {broker_capability}");
@@ -699,6 +724,47 @@ mod tests {
 
     // --- Update ---
 
+    #[test]
+    fn issuer_display_uses_effective_name_for_create_and_show() {
+        let mut app = serde_json::json!({"available_issuers":["old","new"]});
+        assert_eq!(displayed_issuer(&app), Some("old"));
+        app["token_issuer"] = "new".into();
+        assert_eq!(displayed_issuer(&app), Some("new"));
+        app["token_issuer"] = "retired".into();
+        assert_eq!(displayed_issuer(&app), Some("old"));
+        app["available_issuers"] = serde_json::json!(["old"]);
+        assert_eq!(displayed_issuer(&app), None);
+    }
+
+    #[tokio::test]
+    async fn update_token_issuer_and_clear() {
+        for issuer in [Some("https://new.example"), None] {
+            let server = MockServer::start().await;
+            Mock::given(method("PATCH"))
+                .and(path("/api/v1/developer/oauth-clients/client-1"))
+                .and(body_json(serde_json::json!({"token_issuer": issuer})))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({})))
+                .expect(1)
+                .mount(&server)
+                .await;
+            run(DeveloperAppCommands::Update {
+                id: "client-1".to_string(),
+                name: None,
+                redirect_uris: vec![],
+                allowed_scopes: None,
+                delegation_scopes: None,
+                broker_capability: None,
+                default_services: vec![],
+                clear_default_services: false,
+                token_issuer: issuer.map(str::to_owned),
+                clear_token_issuer: issuer.is_none(),
+                auth: mock_auth(server.uri()),
+            })
+            .await
+            .unwrap();
+        }
+    }
+
     #[tokio::test]
     async fn update_sends_only_provided_fields() {
         let server = MockServer::start().await;
@@ -725,6 +791,8 @@ mod tests {
             delegation_scopes: Some("".to_string()),
             broker_capability: None,
             default_services: vec![],
+            token_issuer: None,
+            clear_token_issuer: false,
             clear_default_services: false,
             auth: mock_auth(server.uri()),
         })
@@ -755,6 +823,8 @@ mod tests {
             delegation_scopes: None,
             broker_capability: Some(false),
             default_services: vec![],
+            token_issuer: None,
+            clear_token_issuer: false,
             clear_default_services: false,
             auth: mock_auth(server.uri()),
         })
@@ -783,6 +853,8 @@ mod tests {
             delegation_scopes: None,
             broker_capability: None,
             default_services: vec!["llm-openai".to_string(), "api-github".to_string()],
+            token_issuer: None,
+            clear_token_issuer: false,
             clear_default_services: false,
             auth: mock_auth(server.uri()),
         })
@@ -811,6 +883,8 @@ mod tests {
             delegation_scopes: None,
             broker_capability: None,
             default_services: vec![],
+            token_issuer: None,
+            clear_token_issuer: false,
             clear_default_services: true,
             auth: mock_auth(server.uri()),
         })
@@ -1037,6 +1111,8 @@ mod tests {
             delegation_scopes: None,
             broker_capability: None,
             default_services: vec![],
+            token_issuer: None,
+            clear_token_issuer: false,
             clear_default_services: false,
             auth: mock_auth(server.uri()),
         })

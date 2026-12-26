@@ -455,6 +455,9 @@ pub struct DownstreamService {
     /// Custom JWT audience for identity assertions (defaults to service base_url)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub identity_jwt_audience: Option<String>,
+    /// Signed assertion issuer, inherited live by all catalog connections.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity_token_issuer: Option<String>,
 
     /// Whether to forward the caller's NyxID access token as Authorization: Bearer
     /// when proxying requests. Used by platform apps that trust NyxID JWTs directly.
@@ -704,6 +707,7 @@ pub mod test_helpers {
             identity_include_name: false,
             identity_include_principal: false,
             identity_jwt_audience: None,
+            identity_token_issuer: None,
             forward_access_token: false,
             inject_delegation_token: false,
             delegation_token_scope: String::new(),
@@ -834,6 +838,7 @@ mod tests {
             identity_include_name: false,
             identity_include_principal: false,
             identity_jwt_audience: None,
+            identity_token_issuer: None,
             forward_access_token: false,
             inject_delegation_token: false,
             delegation_token_scope: "llm:proxy".to_string(),
@@ -942,6 +947,7 @@ mod tests {
             identity_include_name: false,
             identity_include_principal: false,
             identity_jwt_audience: None,
+            identity_token_issuer: None,
             forward_access_token: false,
             inject_delegation_token: false,
             delegation_token_scope: "llm:proxy".to_string(),

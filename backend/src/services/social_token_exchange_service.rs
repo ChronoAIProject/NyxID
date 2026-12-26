@@ -679,6 +679,7 @@ mod tests {
         let now = Utc::now();
         db.collection::<OauthClient>(OAUTH_CLIENTS)
             .insert_one(OauthClient {
+                token_issuer: None,
                 id: client_id.to_string(),
                 client_name: "Public test client".to_string(),
                 client_secret_hash: hash_token(""),

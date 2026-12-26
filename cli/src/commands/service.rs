@@ -1413,6 +1413,8 @@ pub async fn run(command: ServiceCommands) -> Result<()> {
             member_access,
             identity_propagation_mode,
             identity_jwt_audience,
+            identity_token_issuer,
+            clear_identity_token_issuer,
             forward_access_token,
             inject_delegation_token,
             delegation_token_scope,
@@ -1424,7 +1426,10 @@ pub async fn run(command: ServiceCommands) -> Result<()> {
         } => {
             let mut api = ApiClient::from_auth_checked(&auth).await?;
 
-            if catalog.is_requested() {
+            if catalog.is_requested()
+                || identity_token_issuer.is_some()
+                || clear_identity_token_issuer
+            {
                 if use_platform_key
                     || use_own_key
                     || node_id.is_some()
@@ -1433,12 +1438,20 @@ pub async fn run(command: ServiceCommands) -> Result<()> {
                     || member_access
                     || identity_propagation_mode.is_some()
                     || identity_jwt_audience.is_some()
+                    || forward_access_token.is_some()
+                    || inject_delegation_token.is_some()
+                    || delegation_token_scope.is_some()
                 {
                     bail!("Catalog administration cannot be combined with connection options");
                 }
                 let current = catalog_admin::fetch_catalog_service(&mut api, &id).await?;
                 let id = current["id"].as_str().unwrap_or(&id);
                 let mut body = serde_json::json!({});
+                if clear_identity_token_issuer {
+                    body["identity_token_issuer"] = Value::Null;
+                } else if let Some(issuer) = identity_token_issuer {
+                    body["identity_token_issuer"] = Value::String(issuer);
+                }
                 if let Some(value) = label {
                     body["name"] = value.into();
                 }
@@ -3690,6 +3703,42 @@ mod command_tests {
     }
 
     #[tokio::test]
+    async fn two_issuers_catalog_update_and_clear() {
+        use crate::cli::{Cli, Commands};
+        use clap::Parser;
+        for issuer in [Some("https://new.example"), None] {
+            let server = MockServer::start().await;
+            for verb in ["GET", "PUT"] {
+                let mut request = Mock::given(method(verb)).and(path("/api/v1/services/svc-1"));
+                if verb == "PUT" {
+                    request = request.and(body_json(
+                        serde_json::json!({"identity_token_issuer": issuer}),
+                    ));
+                }
+                request
+                    .respond_with(
+                        ResponseTemplate::new(200).set_body_json(serde_json::json!({"id":"svc-1"})),
+                    )
+                    .expect(1)
+                    .mount(&server)
+                    .await;
+            }
+            let flag = issuer
+                .map(|s| format!("--identity-token-issuer={s}"))
+                .unwrap_or_else(|| "--clear-identity-token-issuer".into());
+            let cli = Cli::try_parse_from(["nyxid", "service", "update", "svc-1", &flag]).unwrap();
+            let Commands::Service { mut command } = cli.command else {
+                panic!("service expected")
+            };
+            let ServiceCommands::Update { auth, .. } = &mut command else {
+                panic!("update expected")
+            };
+            *auth = mock_auth(server.uri());
+            run(command).await.unwrap();
+        }
+    }
+
+    #[tokio::test]
     async fn update_sends_changed_label() {
         let server = MockServer::start().await;
         Mock::given(method("PUT"))
@@ -3721,6 +3770,8 @@ mod command_tests {
             member_access: false,
             identity_propagation_mode: None,
             identity_jwt_audience: None,
+            identity_token_issuer: None,
+            clear_identity_token_issuer: false,
             forward_access_token: None,
             inject_delegation_token: None,
             delegation_token_scope: None,
@@ -3780,6 +3831,8 @@ mod command_tests {
             member_access: false,
             identity_propagation_mode: Some("jwt".into()),
             identity_jwt_audience: Some("https://example.com".into()),
+            identity_token_issuer: None,
+            clear_identity_token_issuer: false,
             forward_access_token: Some(true),
             inject_delegation_token: Some(true),
             delegation_token_scope: Some("proxy:* sandbox:execute".to_string()),
@@ -4017,6 +4070,8 @@ mod command_tests {
             member_access: false,
             identity_propagation_mode: None,
             identity_jwt_audience: None,
+            identity_token_issuer: None,
+            clear_identity_token_issuer: false,
             forward_access_token: None,
             inject_delegation_token: None,
             delegation_token_scope: None,
@@ -4366,6 +4421,8 @@ mod branch_tests {
             member_access: false,
             identity_propagation_mode: None,
             identity_jwt_audience: None,
+            identity_token_issuer: None,
+            clear_identity_token_issuer: false,
             forward_access_token: None,
             inject_delegation_token: None,
             delegation_token_scope: None,
@@ -4551,6 +4608,8 @@ mod branch_tests {
             member_access: false,
             identity_propagation_mode: None,
             identity_jwt_audience: None,
+            identity_token_issuer: None,
+            clear_identity_token_issuer: false,
             forward_access_token: None,
             inject_delegation_token: None,
             delegation_token_scope: None,
@@ -4595,6 +4654,8 @@ mod branch_tests {
             member_access: false,
             identity_propagation_mode: None,
             identity_jwt_audience: None,
+            identity_token_issuer: None,
+            clear_identity_token_issuer: false,
             forward_access_token: None,
             inject_delegation_token: None,
             delegation_token_scope: None,
@@ -4639,6 +4700,8 @@ mod branch_tests {
             member_access: false,
             identity_propagation_mode: None,
             identity_jwt_audience: None,
+            identity_token_issuer: None,
+            clear_identity_token_issuer: false,
             forward_access_token: None,
             inject_delegation_token: None,
             delegation_token_scope: None,
@@ -4683,6 +4746,8 @@ mod branch_tests {
             member_access: false,
             identity_propagation_mode: None,
             identity_jwt_audience: None,
+            identity_token_issuer: None,
+            clear_identity_token_issuer: false,
             forward_access_token: None,
             inject_delegation_token: None,
             delegation_token_scope: None,

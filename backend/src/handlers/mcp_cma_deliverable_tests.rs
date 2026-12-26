@@ -95,6 +95,7 @@ async fn cma_connection(f: &Fixture, cma: &MockServer) -> (String, String) {
         slug: "cma".into(),
         identity_propagation_mode: "jwt".into(),
         identity_jwt_audience: Some("cma-deliverable-test".into()),
+        identity_token_issuer: None,
         base_url: cma.uri(),
         openapi_spec_url: Some(spec_url.into()),
         ..downstream_service::test_helpers::dummy_service()

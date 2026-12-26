@@ -60,6 +60,8 @@ describe("OrgDeveloperAppsTab", () => {
     mocks.createMutateAsync.mockResolvedValue({
       ...oauthClient,
       id: "client-2",
+      available_issuers: ["https://old.example", "https://new.example"],
+      token_issuer: "https://new.example",
       client_name: "Portal App",
       client_type: "public",
     });
@@ -107,6 +109,10 @@ describe("OrgDeveloperAppsTab", () => {
     );
     await user.click(screen.getByRole("button", { name: /create app/i }));
 
+    expect(await screen.findByText("https://new.example")).toBeVisible();
+    expect(screen.getByRole("button", { name: "Copy issuer" })).toBeVisible();
+    expect(screen.queryByText("Client Secret")).toBeNull();
+    expect(screen.getByRole("button", { name: "Done" })).toBeVisible();
     await waitFor(() => {
       expect(mocks.createMutateAsync).toHaveBeenCalledWith({
         name: "Portal App",

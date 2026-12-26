@@ -706,10 +706,11 @@ pub async fn exchange_authorization_code(
         crate::services::rbac_helpers::build_rbac_claim_data(db, &stored.user_id, &stored.scope)
             .await?;
 
+    let issuer = crate::crypto::jwt::TokenIssuer::for_client(config, &client);
     // Generate tokens with RBAC claims
     let access_token = crate::crypto::jwt::generate_oauth_access_token_with_consent(
         jwt_keys,
-        config,
+        issuer,
         &user_uuid,
         &stored.scope,
         Some(&rbac_data),
@@ -763,7 +764,7 @@ pub async fn exchange_authorization_code(
 
         Some(crate::crypto::jwt::generate_id_token(
             jwt_keys,
-            config,
+            issuer,
             &user_uuid,
             Some(&user.email),
             Some(user.email_verified),
@@ -871,6 +872,7 @@ mod tests {
     fn test_client(client_id: &str, client_type: &str, secret: &str) -> OauthClient {
         let now = Utc::now();
         OauthClient {
+            token_issuer: None,
             id: client_id.to_string(),
             client_name: format!("client {client_id}"),
             client_secret_hash: hash_token(secret),

@@ -162,7 +162,7 @@ pub(crate) async fn lookup(state: &AppState, token: &str) -> AppResult<Membershi
     }
     let mut validation = Validation::new(Algorithm::RS256);
     validation.set_audience(&[AUDIENCE]);
-    validation.set_issuer(&[&state.config.jwt_issuer]);
+    validation.set_issuer(&state.config.accepted_jwt_issuers());
     validation.leeway = 0;
     let claims = decode::<Claims>(token, state.jwt_keys.decoding_key(token)?, &validation)
         .map_err(|_| denied())?

@@ -310,6 +310,9 @@ export interface ApiKeyUsageListResponse {
 }
 
 export interface OAuthClient {
+  readonly token_issuer?: string | null;
+  readonly available_issuers?: readonly string[];
+  readonly recommended_issuer?: string;
   readonly id: string;
   readonly client_name: string;
   readonly client_type: "public" | "confidential";
@@ -379,6 +382,9 @@ export interface DownstreamService {
   readonly identity_include_email?: boolean;
   readonly identity_include_name?: boolean;
   readonly identity_jwt_audience?: string | null;
+  readonly identity_token_issuer?: string | null;
+  readonly available_issuers?: readonly string[];
+  readonly recommended_issuer?: string;
   readonly forward_access_token?: boolean;
   readonly inject_delegation_token?: boolean;
   readonly delegation_token_scope?: string;
@@ -607,6 +613,7 @@ export type UpdateServicePayload =
       readonly identity_include_email?: boolean;
       readonly identity_include_name?: boolean;
       readonly identity_jwt_audience?: string;
+      readonly identity_token_issuer?: string | null;
       readonly forward_access_token?: boolean;
       readonly inject_delegation_token?: boolean;
       readonly delegation_token_scope?: string;

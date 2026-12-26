@@ -2362,6 +2362,23 @@ pub(crate) fn cached_test_jwt_keys() -> JwtKeys {
     cached_test_jwt_material().0.clone()
 }
 
+/// Verify the actual signed header received by a local downstream.
+pub(crate) fn check_identity_issuer(raw: &str, issuer: &str) {
+    let mut validation = jsonwebtoken::Validation::new(jsonwebtoken::Algorithm::RS256);
+    validation.set_issuer(&[issuer]);
+    // Each route tests audience and destination binding separately.
+    validation.validate_aud = false;
+    let claims = jsonwebtoken::decode::<serde_json::Value>(
+        raw,
+        &cached_test_jwt_keys().decoding,
+        &validation,
+    )
+    .expect("valid identity signature and issuer")
+    .claims;
+    assert_eq!(claims["iss"], issuer);
+    assert!(claims["nyx_service_id"].is_string());
+}
+
 /// Public JWKS fixtures use the same generated pair as signed test assertions.
 pub(crate) fn cached_test_jwk() -> serde_json::Value {
     cached_test_jwt_material().1.clone()
@@ -2472,6 +2489,7 @@ pub(crate) fn test_app_state_with_config(db: mongodb::Database, config: AppConfi
     let execution_enrollment =
         crate::services::execution_permission_enrollment::snapshot::Cache::for_database(&db);
     AppState(Arc::new(crate::AppStateInner {
+        issuer_by_host: Default::default(),
         pools: Default::default(),
         jobs: Arc::new(crate::services::job_health::Jobs::new(&config)),
         app_management_observations: Arc::default(),
@@ -3203,6 +3221,7 @@ pub(crate) fn test_auto_connected_catalog_service()
         identity_include_name: false,
         identity_include_principal: false,
         identity_jwt_audience: Some("https://aud.example.com".to_string()),
+        identity_token_issuer: None,
         forward_access_token: false,
         inject_delegation_token: false,
         delegation_token_scope: "proxy:* llm:status".to_string(),

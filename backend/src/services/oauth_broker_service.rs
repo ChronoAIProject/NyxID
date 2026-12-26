@@ -207,6 +207,7 @@ pub fn sender_constraint_kind(cnf: Option<&Cnf>) -> &'static str {
 }
 
 struct BrokerExchangeContext<'a> {
+    issuer: jwt::TokenIssuer<'a>,
     db: &'a mongodb::Database,
     encryption_keys: Arc<EncryptionKeys>,
     jwt_keys: &'a JwtKeys,
@@ -616,12 +617,12 @@ pub async fn find_active_bindings_by_external_subject(
 // Public service entry point keeps the broker exchange dependencies explicit;
 // grouping them would add an extra one-off request struct without reducing risk.
 #[allow(clippy::too_many_arguments)]
-pub async fn exchange_via_binding(
+pub async fn exchange_via_binding<'a>(
     db: &mongodb::Database,
     encryption_keys: Arc<EncryptionKeys>,
     _http_client: &reqwest::Client,
     jwt_keys: &JwtKeys,
-    config: &AppConfig,
+    issuer: impl Into<jwt::TokenIssuer<'a>>,
     require_sender_constraint: bool,
     client_id: &str,
     raw_binding_id: &str,
@@ -630,11 +631,13 @@ pub async fn exchange_via_binding(
     mtls_x5t_s256: Option<&str>,
 ) -> AppResult<BindingExchangeResult> {
     let binding_hash = hash_binding_id(raw_binding_id);
+    let issuer = issuer.into();
     let ctx = BrokerExchangeContext {
         db,
         encryption_keys,
         jwt_keys,
-        config,
+        config: issuer.config,
+        issuer,
         require_sender_constraint,
         client_id,
         binding_hash: &binding_hash,
@@ -1029,7 +1032,7 @@ async fn mint_broker_access_token(
     // that identity would let it cross first-party human approval boundaries.
     jwt::generate_oauth_access_token_with_consent(
         ctx.jwt_keys,
-        ctx.config,
+        ctx.issuer,
         &user_uuid,
         granted_scope,
         Some(&rbac_data),
@@ -1196,6 +1199,7 @@ mod tests {
         allowed_scopes: &str,
     ) -> OauthClient {
         OauthClient {
+            token_issuer: None,
             id: "client-test".to_string(),
             client_name: "Test".to_string(),
             client_secret_hash: "hash".to_string(),
@@ -1506,6 +1510,7 @@ mod tests {
         .await
         .unwrap();
         let client = OauthClient {
+            token_issuer: None,
             id: client_id.to_string(),
             client_name: "CAE Test Client".to_string(),
             client_secret_hash: "hash".to_string(),
@@ -3585,6 +3590,7 @@ mod tests {
             .expect("update binding to replacement");
 
         let ctx = BrokerExchangeContext {
+            issuer: (&config).into(),
             db: &db,
             encryption_keys: encryption_keys.clone(),
             jwt_keys: &jwt_keys,
@@ -3711,6 +3717,7 @@ mod tests {
         let jwt_keys = unused_jwt_keys();
         let config = test_app_config();
         let ctx = BrokerExchangeContext {
+            issuer: (&config).into(),
             db: &db,
             encryption_keys: encryption_keys.clone(),
             jwt_keys: &jwt_keys,

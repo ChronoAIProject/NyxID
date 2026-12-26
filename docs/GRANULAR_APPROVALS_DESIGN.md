@@ -445,11 +445,15 @@ the resolved execution inputs:
 - credential identity: `api_key_id`, `credential_epoch`, whether it is the
   catalog master credential, and any per-agent override id and epoch
 - identity injection: propagation mode, which claims are included, JWT
-  audience, access-token forwarding, delegation-token injection and scope,
+  audience, optional catalog identity issuer, access-token forwarding, delegation-token injection and scope,
   custom User-Agent
 - both default-header layers (catalog and user-service), values included
 - the effective proxy operation policy
 - the *configured* node binding set (primary plus fallbacks)
+
+Both digest versions omit `identity_token_issuer` when absent, preserving
+outstanding approvals for unchanged services. A stored issuer participates
+in the execution binding, including on catalog-backed connections.
 
 The projection serializes under `nyxid-exact-execution-authority.v2` and is
 hashed with `canonical_sha256`, so key order cannot change the digest. The

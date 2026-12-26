@@ -7,7 +7,7 @@ NyxID is a full OpenID Connect 1.0 identity provider. Applications can use NyxID
 
 ## Discovery
 
-NyxID follows standard OIDC and OAuth 2.0 discovery. A relying party only needs the issuer URL (`BASE_URL`); all endpoint URLs are discovered from the well-known documents:
+NyxID follows standard OIDC and OAuth 2.0 discovery. A relying party only needs the issuer URL assigned to its app. The library discovers the endpoint URLs from the well-known documents.
 
 | Endpoint | Purpose |
 |----------|---------|
@@ -60,13 +60,13 @@ Tokens use RS256 signatures. Generated RSA keys are 4096 bits; imported active p
 
 | Token | Default TTL | Audience | Key claims |
 |-------|-------------|----------|------------|
-| Access token | 15 min | `BASE_URL` | `scope`, `token_type: "access"`, optional RBAC |
-| Refresh token | 7 days | `BASE_URL` | `token_type: "refresh"` |
+| Access token | 15 min | Client access audience | `scope`, `token_type: "access"`, optional RBAC |
+| Refresh token | 7 days | Default audience | `token_type: "refresh"` |
 | ID token | 1 hour | `client_id` | `email`, `name`, `picture`, `nonce`, `at_hash` |
-| Service account token | 1 hour | `BASE_URL` | `sa: true` |
-| Delegation token | 5 min | `BASE_URL` | `act.sub`, `delegated: true` |
+| Service account token | 1 hour | Default audience | `sa: true` |
+| Delegation token | 5 min | Client access audience | `act.sub`, `delegated: true` |
 
-Access tokens and refresh tokens use `BASE_URL` as audience. ID tokens use the `client_id` of the requesting application. When validating a token, make sure the `aud` claim matches what your resource server expects.
+The default audience is `JWT_AUDIENCE` or `BASE_URL`. When it equals the default issuer, the client access audience follows the chosen issuer. Refresh tokens keep the default. ID tokens use the `client_id` of the requesting application. When validating a token, make sure the `aud` claim matches what your resource server expects.
 
 ### RBAC in access tokens
 

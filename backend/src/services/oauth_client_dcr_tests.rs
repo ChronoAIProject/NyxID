@@ -94,6 +94,7 @@ async fn dcr_scope_edits_are_explicit_but_metadata_edits_keep_provenance() {
                     None,
                     None,
                     None,
+                    None,
                 )
                 .await
                 .unwrap()

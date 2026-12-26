@@ -346,6 +346,7 @@ pub async fn resolve_service_or_user_service(
 /// ago). See [`compute_viewer_routing`] for batched resolution and
 /// [`ViewerRouting`] for the multi-binding semantics.
 pub async fn service_to_response_with_eligibility(
+    config: &crate::config::AppConfig,
     db: &mongodb::Database,
     keys: Option<&crate::crypto::aes::EncryptionKeys>,
     service: DownstreamService,
@@ -354,10 +355,11 @@ pub async fn service_to_response_with_eligibility(
     let eligible =
         crate::services::tools_manager_service::eligible_manager_tool_in_db(db, &service, None)
             .await?;
-    Ok(service_to_response_with_known_eligibility(keys, service, viewer, eligible).await)
+    Ok(service_to_response_with_known_eligibility(config, keys, service, viewer, eligible).await)
 }
 
 pub async fn service_to_response_with_known_eligibility(
+    config: &crate::config::AppConfig,
     keys: Option<&crate::crypto::aes::EncryptionKeys>,
     service: DownstreamService,
     viewer: Option<&ViewerRouting>,
@@ -365,6 +367,8 @@ pub async fn service_to_response_with_known_eligibility(
 ) -> ServiceResponse {
     let mut response = service_to_response_with_viewer(keys, service, viewer).await;
     response.tools_manager_eligible = eligible;
+    response.available_issuers = config.available_issuers();
+    response.recommended_issuer = config.base_url.clone();
     response
 }
 
@@ -477,6 +481,9 @@ pub async fn service_to_response_with_viewer(
         identity_include_name: s.identity_include_name,
         identity_include_principal: s.identity_include_principal,
         identity_jwt_audience: s.identity_jwt_audience,
+        identity_token_issuer: s.identity_token_issuer,
+        available_issuers: Vec::new(),
+        recommended_issuer: String::new(),
         forward_access_token: s.forward_access_token,
         inject_delegation_token: s.inject_delegation_token,
         delegation_token_scope: s.delegation_token_scope,

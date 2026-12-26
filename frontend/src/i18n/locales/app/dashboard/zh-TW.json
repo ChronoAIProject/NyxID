@@ -505,7 +505,6 @@
   "Install NyxID skills in Claude Code, Cursor, or Codex to unlock secure credential brokering.": "在 Claude Code、Cursor 或 Codex 中安裝 NyxID 技能，安全地管理憑證存取。",
   "Install React SDK": "安裝 React SDK",
   "Integration Guide": "整合指南",
-  "Issuer": "簽發者",
   "JWKS": "JWKS",
   "JWT": "JWT",
   "JWT Audience (optional)": "JWT 受眾（選填）",

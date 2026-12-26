@@ -1105,6 +1105,9 @@ fn execution_projection_digest(
     if target.service.identity_include_principal {
         projection["identity_include_principal"] = json!(true);
     }
+    if let Some(issuer) = &target.service.identity_token_issuer {
+        projection["identity_token_issuer"] = json!(issuer);
+    }
     digest(projection)
 }
 

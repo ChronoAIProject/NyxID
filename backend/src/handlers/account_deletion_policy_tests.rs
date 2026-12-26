@@ -205,6 +205,7 @@ impl Fixture {
                 crate::models::oauth_client::COLLECTION_NAME,
             )
             .insert_one(crate::models::oauth_client::OauthClient {
+                token_issuer: None,
                 id: client_id.into(),
                 client_name: "Account deletion authority fixture".into(),
                 client_secret_hash: String::new(),

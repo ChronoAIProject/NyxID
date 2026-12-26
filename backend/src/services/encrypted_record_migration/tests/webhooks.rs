@@ -204,6 +204,7 @@ async fn compatible_partial_writers_clear_only_the_replaced_marker() {
         None,
         Some((&compatible, "revocation-2")),
         None,
+        None,
     )
     .await
     .unwrap();

@@ -1,3 +1,4 @@
+import { TokenIssuerSelect } from "@/components/shared/token-issuer-select";
 import { useUiTranslation } from "@/i18n/use-ui-translation";
 import { translateUi } from "@/i18n/use-ui-translation";
 import { translateErrorMessage } from "@/lib/error-messages";
@@ -620,6 +621,14 @@ function ServiceEditForm({ source }: { readonly source: DownstreamService }) {
                         }
                         onJwtAudienceChange={(v) =>
                           form.setValue("identity_jwt_audience", v)
+                        }
+                      />
+                      <TokenIssuerSelect
+                        issuers={service.available_issuers}
+                        recommended={service.recommended_issuer}
+                        value={form.watch("identity_token_issuer")}
+                        onChange={(value) =>
+                          form.setValue("identity_token_issuer", value, { shouldDirty: true })
                         }
                       />
                     </div>

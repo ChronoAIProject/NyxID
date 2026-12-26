@@ -446,6 +446,7 @@ mod tests {
     fn client(id: &str, owner: &str) -> OauthClient {
         let now = Utc::now();
         OauthClient {
+            token_issuer: None,
             id: id.to_string(),
             client_name: "Webhook Test App".to_string(),
             client_secret_hash: "redacted-hash".to_string(),

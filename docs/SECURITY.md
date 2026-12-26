@@ -340,6 +340,11 @@ The `aud` claim is set to the service's `identity_jwt_audience` (or `base_url` a
 
 ### Identity assertion destination
 
+The service's `identity_token_issuer` chooses `iss` from NyxID's configured
+issuers. Connections inherit the live catalog value, including across identity
+resync. An absent or retired value or a connection without a catalog uses
+`JWT_ISSUER`. This setting leaves audience and destination checks unchanged.
+
 An assertion names a catalog service (`nyx_service_id` and `aud`) only when the request goes to that service: its base URL, a path below it, or one of its destination targets. A person using their own connection, directly or through their own node, always receives the connection's configured values.
 
 For every other destination, including another owner's node, the assertion carries the connection's own ID as `nyx_service_id`. Its `aud` is the audience configured on the connection, or the destination URL when none is configured. An audience that already identifies NyxID, a catalog service or an OAuth client is replaced with the connection ID. The rule is evaluated when the assertion is signed, so it also covers stored connections, and it is the same for HTTP, WebSocket, node, pool and MCP requests.

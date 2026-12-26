@@ -135,12 +135,15 @@ async fn oauth_endpoint_authenticates_client_and_returns_service_bound_evidence(
         return;
     };
     let secret = Uuid::new_v4().to_string();
+    let mut state = crate::test_utils::test_app_state(f.db.clone());
+    state.config.base_url = "https://new.example".into();
+    state.config.jwt_issuer = "https://old.example".into();
+    f.client.token_issuer = Some(state.config.base_url.clone());
     f.client.client_secret_hash = hash_token(&secret);
     f.db.collection::<OauthClient>(crate::models::oauth_client::COLLECTION_NAME)
         .insert_one(&f.client)
         .await
         .unwrap();
-    let state = crate::test_utils::test_app_state(f.db.clone());
     for (credential, service, expected, enabled) in [
         (secret.clone(), Some(f.service.clone()), true, false),
         (secret.clone(), Some(f.service.clone()), true, true),
@@ -190,6 +193,7 @@ async fn oauth_endpoint_authenticates_client_and_returns_service_bound_evidence(
         assert_eq!(status, 200);
         assert_eq!(body["active"], expected);
         if expected {
+            assert_eq!(body["iss"], state.config.base_url);
             assert_eq!(body["aud"], f.service);
             assert_eq!(body["sub"], f.owner);
             assert_eq!(body["token_type"], "api_key");
@@ -231,6 +235,7 @@ impl Fixture {
         let owner = Uuid::new_v4().to_string();
         let now = Utc::now();
         let client = OauthClient {
+            token_issuer: None,
             id: Uuid::new_v4().to_string(),
             client_name: "resource server".into(),
             client_secret_hash: hash_token(&Uuid::new_v4().to_string()),

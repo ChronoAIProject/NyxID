@@ -419,6 +419,9 @@ pub(crate) fn catalog_execution_fingerprint(service: &DownstreamService) -> Stri
     if service.identity_include_principal {
         projection["identity_include_principal"] = json!(true);
     }
+    if let Some(issuer) = &service.identity_token_issuer {
+        projection["identity_token_issuer"] = json!(issuer);
+    }
     let mut digest = Sha256::new();
     digest.update(b"nyxid:cma-management-execution:v1\0");
     digest.update(projection.to_string());

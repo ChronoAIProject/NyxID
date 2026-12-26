@@ -94,7 +94,7 @@ impl Registry {
             validation: {
                 let mut value = jsonwebtoken::Validation::new(jsonwebtoken::Algorithm::RS256);
                 value.set_audience(&[self.server.uri()]);
-                value.set_issuer(&[&state.config.jwt_issuer]);
+                value.set_issuer(&state.config.accepted_jwt_issuers());
                 value
             },
         });
@@ -163,7 +163,7 @@ impl Registry {
     fn assert_identity(&self, request: &wiremock::Request, f: &Fixture, marker: &str) {
         let mut validation = jsonwebtoken::Validation::new(jsonwebtoken::Algorithm::RS256);
         validation.set_audience(&[self.server.uri()]);
-        validation.set_issuer(&[&f.state.config.jwt_issuer]);
+        validation.set_issuer(&f.state.config.accepted_jwt_issuers());
         let claims = request
             .headers
             .get("x-nyxid-identity-token")

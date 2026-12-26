@@ -313,13 +313,14 @@ async fn metrics_initialize_all_jobs_and_states_and_reset_on_restart() {
             .lines()
             .filter(|line| line.starts_with("# HELP "))
             .count(),
-        32
+        33
     );
     let types: Vec<_> = initial
         .lines()
         .filter(|line| line.starts_with("# TYPE "))
         .collect();
-    assert_eq!(types.len(), 32);
+    assert_eq!(types.len(), 33);
+    assert!(types.contains(&"# TYPE nyxid_oidc_discovery_requests_total counter"));
     assert_eq!(
         types.iter().filter(|line| line.ends_with(" gauge")).count(),
         10

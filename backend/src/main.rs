@@ -176,6 +176,7 @@ impl std::ops::DerefMut for AppState {
 
 #[derive(Clone)]
 pub struct AppStateInner {
+    pub(crate) issuer_by_host: Arc<services::feature_flag_service::IssuerByHost>,
     pub(crate) app_management_observations:
         Arc<mw::app_management_observations::AppManagementObservations>,
     pub(crate) refusal_throttle: Arc<mw::refusal_throttle::RefusalThrottle>,
@@ -326,6 +327,16 @@ pub struct AppStateInner {
 }
 
 impl AppState {
+    /// Only dynamic registration follows the actual discovery origin.
+    /// All other new registrations use the canonical API when enabled.
+    async fn issuer_for_new_client(&self, registration_origin: Option<&str>) -> Option<String> {
+        let issuer = registration_origin.unwrap_or(&self.config.base_url);
+        (issuer != self.config.jwt_issuer
+            && self.config.accepts_jwt_issuer(issuer)
+            && self.issuer_by_host.enabled(&self.db).await)
+            .then(|| issuer.to_owned())
+    }
+
     fn cached_broker_policy(&self) -> std::sync::RwLockReadGuard<'_, CachedBrokerPolicy> {
         self.broker_policy.read().unwrap_or_else(|poisoned| {
             tracing::error!("broker policy lock poisoned; checking snapshot age");
@@ -1341,6 +1352,7 @@ async fn server_run(cli: Cli) {
         .expect("Invalid staging QR configuration");
     let guild = services::guild::Config::from_env().map(Arc::new);
     let state = AppState(Arc::new(AppStateInner {
+        issuer_by_host: Default::default(),
         pools,
         jobs: jobs.clone(),
         app_management_observations: Arc::default(),

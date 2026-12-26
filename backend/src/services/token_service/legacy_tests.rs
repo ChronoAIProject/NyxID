@@ -27,6 +27,7 @@ impl Fixture {
         let client = Uuid::new_v4().to_string();
         db.collection::<OauthClient>(OAUTH_CLIENTS)
             .insert_one(OauthClient {
+                token_issuer: None,
                 id: client.clone(),
                 client_name: "Legacy replica".into(),
                 client_secret_hash: String::new(),

@@ -42,6 +42,7 @@ async fn client(state: &AppState, id: &str) -> AppResult<(OauthClient, Option<St
         None,
         None,
         &[],
+        None,
     )
     .await
 }

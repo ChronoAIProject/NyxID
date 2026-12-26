@@ -65,6 +65,7 @@ export function useCreateDeveloperApp() {
 }
 
 export interface UpdateDeveloperAppRequest {
+  readonly token_issuer?: string | null;
   readonly name?: string;
   readonly redirect_uris?: readonly string[];
   readonly delegation_scopes?: string;

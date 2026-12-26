@@ -35,6 +35,7 @@ impl Fixture {
         let now = Utc::now();
         db.collection::<OauthClient>(crate::models::oauth_client::COLLECTION_NAME)
             .insert_one(OauthClient {
+                token_issuer: None,
                 id: client.clone(),
                 client_name: "Authority regression".into(),
                 client_secret_hash: crate::crypto::token::hash_token("fixture-client-secret"),
