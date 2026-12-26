@@ -6,7 +6,7 @@ use axum::{
 };
 
 use crate::AppState;
-use crate::mw::cookie_domain::DiscoveryOrigin;
+use crate::mw::cookie_domain::IssuerAddress;
 use crate::services::oauth_broker_service;
 
 pub(crate) const OPENID_CONFIGURATION_SCOPES_SUPPORTED: &[&str] = &[
@@ -37,7 +37,7 @@ pub(crate) const OAUTH_AUTHORIZATION_SERVER_SCOPES_SUPPORTED: &[&str] = &[
 /// so relying parties can auto-configure themselves.
 pub async fn openid_configuration(
     State(state): State<AppState>,
-    origin: Option<Extension<DiscoveryOrigin>>,
+    origin: Option<Extension<IssuerAddress>>,
 ) -> Json<serde_json::Value> {
     let origin = origin.as_ref().map(|Extension(origin)| origin.0.as_str());
     let base = origin
@@ -87,7 +87,7 @@ pub async fn openid_configuration(
 /// endpoint before falling back to `/.well-known/openid-configuration`.
 pub async fn oauth_authorization_server_metadata(
     State(state): State<AppState>,
-    origin: Option<Extension<DiscoveryOrigin>>,
+    origin: Option<Extension<IssuerAddress>>,
 ) -> Json<serde_json::Value> {
     let origin = origin.as_ref().map(|Extension(origin)| origin.0.as_str());
     let base = origin
@@ -137,7 +137,7 @@ pub async fn oauth_authorization_server_metadata(
 pub async fn oauth_protected_resource(
     State(state): State<AppState>,
     request_origin: Option<Extension<crate::mw::cookie_domain::McpResourceOrigin>>,
-    origin: Option<Extension<DiscoveryOrigin>>,
+    origin: Option<Extension<IssuerAddress>>,
 ) -> Json<serde_json::Value> {
     let base = &state.config.base_url;
     // RFC 9728 §3.3: `resource` must be the identifier the client used. A

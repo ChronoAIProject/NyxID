@@ -368,7 +368,7 @@ pub async fn service_to_response_with_known_eligibility(
     let mut response = service_to_response_with_viewer(keys, service, viewer).await;
     response.tools_manager_eligible = eligible;
     response.available_issuers = config.available_issuers();
-    response.recommended_issuer = config.base_url.clone();
+    response.recommended_issuer = config.recommended_issuer();
     response
 }
 

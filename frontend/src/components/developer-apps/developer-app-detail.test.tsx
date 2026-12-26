@@ -109,7 +109,7 @@ describe("DeveloperAppDetail", () => {
     expect(options.search({ action: "create-key" })).toEqual({ tab: "developer-apps" });
   });
 
-  it("returns to the default issuer without resetting consent", async () => {
+  it("returns to following the sign-in address without resetting consent", async () => {
     const user = userEvent.setup();
     mocks.useDeveloperApp.mockReturnValue({ data: {
       ...oauthClient, token_issuer: "https://new.example",
@@ -119,8 +119,12 @@ describe("DeveloperAppDetail", () => {
     render(<DeveloperAppDetail clientId="client-1" backTo={{ to: "/developer-apps", label: "Developer Apps" }} />);
     await user.click(screen.getByRole("button", { name: "Edit" }));
     await user.click(screen.getByRole("combobox", { name: "Issuer in tokens" }));
-    expect(screen.getAllByRole("option")[0]).toHaveTextContent("https://new.example (recommended)");
-    await user.click(await screen.findByRole("option", { name: "https://old.example" }));
+    const options = screen.getAllByRole("option").map((option) => option.textContent);
+    expect(options).toEqual([
+      "Follow the app's sign-in address (recommended)", "https://old.example", "https://new.example",
+    ]);
+    expect(screen.getByText(/point it and every service that checks its tokens to https:\/\/new\.example/)).toBeInTheDocument();
+    await user.click(screen.getByRole("option", { name: /Follow the app's sign-in address/ }));
     await user.click(screen.getByRole("button", { name: "Save" }));
     const data = mocks.updateMutateAsync.mock.calls[0]![0].data;
     expect(data.token_issuer).toBeNull();

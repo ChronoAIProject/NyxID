@@ -1,4 +1,4 @@
-import { tokenIssuerHint } from "@/lib/token-issuer";
+import { appIssuerHint, tokenIssuerHint } from "@/lib/token-issuer";
 import { TokenIssuerSelect } from "@/components/shared/token-issuer-select";
 import { useUiTranslation } from "@/i18n/use-ui-translation";
 import { translateUi } from "@/i18n/use-ui-translation";
@@ -673,6 +673,7 @@ export function AdminOAuthClientsPage() {
             )}
             {canWrite && (
               <TokenIssuerSelect
+                followsAddress
                 issuers={client.available_issuers}
                 recommended={client.recommended_issuer}
                 value={client.token_issuer}
@@ -681,7 +682,9 @@ export function AdminOAuthClientsPage() {
                   client,
                   data: { token_issuer: issuer },
                   title: translateUi("Issuer in tokens"),
-                  description: `${issuer ?? client.available_issuers?.[0] ?? ""} ${tokenIssuerHint()}`,
+                  description: issuer
+                    ? `${issuer} ${tokenIssuerHint()}`
+                    : appIssuerHint(client.recommended_issuer),
                   confirmLabel: translateUi("Save"),
                 })}
               />

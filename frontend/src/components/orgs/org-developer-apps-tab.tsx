@@ -1,4 +1,4 @@
-import { displayedIssuer } from "@/lib/token-issuer";
+import { issuerForSetup } from "@/lib/token-issuer";
 import { useUiTranslation } from "@/i18n/use-ui-translation";
 import { translateUi } from "@/i18n/use-ui-translation";
 import { translateErrorMessage } from "@/lib/error-messages";
@@ -167,7 +167,7 @@ export function OrgDeveloperAppsTab({
       });
 
       toast.success(translateUi("Developer app created"));
-      const issuer = displayedIssuer(created);
+      const issuer = issuerForSetup(created);
       if (created.client_secret || issuer) {
         setCreatedIssuer(issuer);
         setCreatedClientId(created.id);

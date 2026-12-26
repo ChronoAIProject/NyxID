@@ -441,7 +441,8 @@ See [Token lifecycle security](SECURITY.md#credential-lifetime-configuration-and
 |----------|---------|-------------|
 | `JWT_PRIVATE_KEY_PATH` | `keys/private.pem` | Path to RSA private key PEM file |
 | `JWT_PUBLIC_KEY_PATH` | `keys/public.pem` | Path to RSA public key PEM file |
-| `JWT_ISSUER` | `BASE_URL` | Default token and discovery issuer. Pin during migration. Verification accepts this value, `BASE_URL` and `BASE_URL_ALIASES`. Client and catalog choices override it for client tokens and identity assertions. The global `oauth:issuer-by-host` flag controls host-specific discovery and automatic choices on creation. |
+| `JWT_ISSUER` | `BASE_URL` | Default token and discovery issuer. Pin during migration. Verification accepts this value, `BASE_URL` and `BASE_URL_ALIASES`. Client and catalog choices override it for client tokens and identity assertions. |
+| `ISSUER_URL` | *(empty)* | One new HTTPS origin of this API that announces itself as issuer. Apps that use it get tokens naming it; all other addresses keep `JWT_ISSUER`. Also accepted like an entry of `BASE_URL_ALIASES`. Must differ from `BASE_URL` and must be an address no app has used before. New catalog services sign identity assertions with it. See [Domain migration](DOMAIN_MIGRATION.md#4-verify-and-release-clients-gradually). |
 | `JWT_AUDIENCE` | `BASE_URL` | Default audience for NyxID access, refresh, delegated, service-account and relay access tokens. Client access audiences follow the chosen issuer if this value equals `JWT_ISSUER`. Verification accepts this value, `BASE_URL` and API aliases. ID-token client audiences and dedicated relay reply/callback audiences stay fixed. |
 | `JWT_ACCESS_TTL_SECS` | `900` (15 min) | Access token lifetime in seconds |
 | `JWT_REFRESH_TTL_SECS` | `604800` (7 days) | Rolling refresh-token lifetime; restarts on rotation. First-party account refreshes also require an unexpired session (see below) |

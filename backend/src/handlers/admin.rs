@@ -2109,7 +2109,7 @@ fn oauth_client_response(
     OAuthClientResponse {
         token_issuer: client.token_issuer,
         available_issuers: config.available_issuers(),
-        recommended_issuer: config.base_url.clone(),
+        recommended_issuer: config.recommended_issuer(),
         id: client.id,
         client_name: client.client_name,
         client_type: client.client_type,
@@ -2366,7 +2366,7 @@ pub async fn create_oauth_client(
         revocation_webhook_url,
         revocation_webhook_secret,
         &[],
-        state.issuer_for_new_client(None).await,
+        None,
     )
     .await?;
 
@@ -4262,7 +4262,7 @@ mod operator_route_tests {
             test_auth_user(&admin_id),
             Path(client_id.to_string()),
             Json(UpdateOAuthClientRequest {
-                token_issuer: Some(Some(state.config.base_url.clone())),
+                token_issuer: Some(Some(state.config.jwt_issuer.clone())),
                 first_party_management: None,
                 organization_directory_enabled: None,
                 identity_event_url: None,
@@ -4286,7 +4286,7 @@ mod operator_route_tests {
         assert_eq!(response.0.id, client_id);
         assert_eq!(
             response.0.token_issuer.as_deref(),
-            Some(state.config.base_url.as_str())
+            Some(state.config.jwt_issuer.as_str())
         );
         assert_eq!(
             response.0.available_issuers,
@@ -4341,7 +4341,7 @@ mod operator_route_tests {
                 test_auth_user(&actor_id),
                 Path(client_id.to_string()),
                 Json(UpdateOAuthClientRequest {
-                    token_issuer: Some(Some(state.config.base_url.clone())),
+                    token_issuer: Some(Some(state.config.jwt_issuer.clone())),
                     first_party_management: None,
                     organization_directory_enabled: None,
                     identity_event_url: None,
@@ -4588,7 +4588,6 @@ mod operator_route_tests {
 
         let response = crate::handlers::oauth::register_client(
             State(state.clone()),
-            None,
             Ok(Json(crate::handlers::oauth::RegisterClientRequest {
                 client_id: None,
                 client_name: Some("Allowed Before Override".to_string()),
@@ -4616,7 +4615,6 @@ mod operator_route_tests {
 
         let response = crate::handlers::oauth::register_client(
             State(state),
-            None,
             Ok(Json(crate::handlers::oauth::RegisterClientRequest {
                 client_id: None,
                 client_name: Some("Rejected After Override".to_string()),

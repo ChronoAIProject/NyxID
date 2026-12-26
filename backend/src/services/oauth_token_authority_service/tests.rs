@@ -1167,6 +1167,7 @@ async fn introspection_does_not_call_a_token_inactive_when_a_read_failed() {
         let state = axum::extract::State(f.state.clone());
         let response = crate::handlers::oauth::introspect(
             state,
+            None,
             Default::default(),
             axum_extra::extract::Form(request),
         )
@@ -1250,6 +1251,7 @@ async fn introspection_refuses_an_unknown_client_without_judging_the_token() {
         .unwrap();
         let response = crate::handlers::oauth::introspect(
             axum::extract::State(f.state.clone()),
+            None,
             headers,
             axum_extra::extract::Form(request),
         )
@@ -1330,6 +1332,7 @@ async fn introspection_names_a_person_who_allowed_their_profile() {
         let state = axum::extract::State(f.state.clone());
         let response = crate::handlers::oauth::introspect(
             state,
+            None,
             Default::default(),
             axum_extra::extract::Form(request),
         )

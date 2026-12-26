@@ -143,19 +143,22 @@ NyxID publishes a standard OIDC discovery document. Most OIDC libraries only nee
 $NYXID_ISSUER
 ```
 
-Set `NYXID_ISSUER` to the exact **Issuer** shown after creation or in the
-app's credentials. NyxID assigns it automatically. If only one issuer is
-configured, use your deployment's issuer. The library fetches
-`/.well-known/openid-configuration` from that address.
+Set `NYXID_ISSUER` to the **Issuer** shown after creation. If none is shown, use
+your deployment's issuer. The library fetches `/.well-known/openid-configuration`
+from that address, and the app's tokens name the same issuer.
 
-During a domain migration, prepare the app and every service that checks
-its tokens to accept both issuers (`iss`) and both applicable access-token
-audiences (`aud`). Keep checking the app's client ID as the ID-token audience.
-Confirm that discovery returns the expected issuer at each address. Then use
-**Edit → Issuer in tokens** and update your app's settings together. The
-recommended address appears first. People stay signed in. The next refresh
-uses the new issuer. Keep accepting old tokens until they expire. To go back,
-select the previous issuer and restore the app settings.
+An existing app can keep its address. To move it to a new one:
+
+1. Let every service that checks the app's tokens accept both issuers (`iss`) and
+   both access-token audiences (`aud`). Keep checking the app's client ID as the
+   ID-token audience.
+2. If the app stores accounts by issuer and subject, let it find existing
+   accounts under both issuers. The subject stays the same.
+3. Change the address in the app's settings. People stay signed in, and the next
+   refresh uses the new issuer. Keep accepting old tokens until they expire.
+
+To go back, restore the old address. If the app can't change its address, fix its
+issuer under **Edit → Issuer in tokens** instead.
 
 ## Redirect URI types
 
