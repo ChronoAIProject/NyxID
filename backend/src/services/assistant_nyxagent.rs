@@ -8532,18 +8532,25 @@ pub async fn activity_started_with_identity(
     Ok((result.matched_count == 1).then_some(id))
 }
 
-/// Service calls start unclassified. Release only this call before dispatch,
-/// even if other activity has already pushed it out of the display.
-pub(crate) async fn workspace_read_resolved(
-    db: &Database,
-    chat: &ChatAuthority,
-    activity: &str,
-) -> AppResult<()> {
+/// Release only the current activity when a read is identified or native
+/// input validation refuses it before execution. Never infer this from the
+/// error text or from an error returned by an executing tool.
+pub(crate) async fn workspace_no_change(db: &Database, chat: &ChatAuthority) -> AppResult<()> {
+    if !chat
+        .org_agent_access
+        .as_ref()
+        .is_some_and(|a| a.workspace().is_some())
+    {
+        return Ok(());
+    }
+    let Some(activity) = super::machine_activity_service::activity_id() else {
+        return Ok(());
+    };
     db.collection::<AssistantConversation>(CONVERSATIONS)
         .update_one(
             doc! {"_id":&chat.conversation_id, "user_id":&chat.user_id,
             "active_turn.turn_id":&chat.turn_id, "active_turn.guild.owner_kind":"organization",
-            "active_turn.workspace_actions":activity},
+            "active_turn.workspace_actions":&activity},
             doc! {"$pull":{"active_turn.workspace_actions":activity}},
         )
         .await?;

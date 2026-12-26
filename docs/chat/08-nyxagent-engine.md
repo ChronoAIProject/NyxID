@@ -3478,6 +3478,11 @@ on `TurnActivity`, `AssistantToolResult` (outside `data_encrypted`), and history
   the received wire `downstream_status`. An unconfirmed supervisor-write response
   also uses `response_body` with `response_validation_failed`, retaining the
   wire status even when a provider returns HTTP 200 without confirming the write.
+  The same classification preserves the final status of an unsuccessful
+  redirect chain for a change. A later hop cannot prove the original change
+  was refused. A failed connection after a redirect or a service result
+  without a wire status uses `transport_unknown`. Only an explicit local
+  refusal can establish a policy refusal.
 - `error_code` uses a closed server-owned allowlist. Downstream product codes are
   parsed only from non-2xx, non-HTML JSON bodies of at most 64 KiB; unknown
   provider codes yield no `error_code` while retaining `downstream_status`.

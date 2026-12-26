@@ -4795,6 +4795,8 @@ async fn resolve_gateway_url_override(
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Redirects {
     SameOrigin,
+    /// A later hop cannot disprove dispatch of the original tool change.
+    SameOriginChange,
     Return,
 }
 
@@ -5083,15 +5085,36 @@ pub(crate) fn forward_request_with_resource_proof<'a>(
 #[derive(Clone)]
 pub(crate) struct FollowedLocations(pub Vec<reqwest::header::HeaderValue>);
 
+/// A final error after following a redirect does not establish that the
+/// original request failed. Carry only that fact into the raw proxy response.
+#[derive(Clone, Copy)]
+pub(crate) struct RedirectedFailure;
+
+impl RedirectedFailure {
+    pub(crate) fn from_response(response: &reqwest::Response) -> Option<Self> {
+        (!response.status().is_success()
+            && response.extensions().get::<FollowedLocations>().is_some())
+        .then_some(Self)
+    }
+}
+
 async fn return_or_follow_same_origin(
     target: &ProxyTarget,
     mut client: Client,
     mut request: reqwest::Request,
     path: &str,
     egress_guard: Option<&super::assistant_service_execution::HttpEgressGuard<'_>>,
+    change: bool,
 ) -> Result<reqwest::Response, ForwardRequestError> {
     use reqwest::header::{
         CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, LOCATION, TRANSFER_ENCODING,
+    };
+    let redirect_error = |error| {
+        if change {
+            ForwardRequestError::OutcomeUnknown
+        } else {
+            ForwardRequestError::Application(error)
+        }
     };
     let mut followed = Vec::new();
     let mut response = loop {
@@ -5103,12 +5126,16 @@ async fn return_or_follow_same_origin(
         }
         .await
         .map_err(|error| {
-            if !followed.is_empty()
-                && let Some(failure) = super::proxy_destination::http::connection_failure(&error)
-            {
-                // The first request already reached the provider.
+            if followed.is_empty() {
+                return ForwardRequestError::from(error);
+            }
+            // Even a connect failure here follows a dispatched request.
+            if let Some(failure) = super::proxy_destination::http::connection_failure(&error) {
                 failure.log(&target.service, method.as_str(), path, true);
-                ForwardRequestError::Application(failure.into())
+                return redirect_error(failure.into());
+            }
+            if change || error.is_connect() || error.is_builder() {
+                ForwardRequestError::OutcomeUnknown
             } else {
                 ForwardRequestError::from(error)
             }
@@ -5154,10 +5181,11 @@ async fn return_or_follow_same_origin(
             }
         }
         client = target
-            .http_clients(next.url(), next.method().as_str(), path, true)?
-            .ordinary()?;
+            .http_clients(next.url(), next.method().as_str(), path, true)
+            .and_then(|clients| clients.ordinary())
+            .map_err(redirect_error)?;
         if let Some(guard) = egress_guard {
-            Box::pin(guard.revalidate()).await?;
+            Box::pin(guard.revalidate()).await.map_err(redirect_error)?;
         }
         request = next;
     };
@@ -5600,12 +5628,13 @@ async fn forward_request_with_egress_guard_inner(
     begin_fixed_transfer_dispatch(egress_guard).await?;
     let follow = guest_guard.is_none() && dispatch_guard.is_none() && resource_proof.is_none()
         && target.execution_permission.is_none()
-        && !egress_guard.is_some_and(|g| g.has_supervisor()) && redirects == Redirects::SameOrigin
+        && !egress_guard.is_some_and(|g| g.has_supervisor()) && matches!(redirects, Redirects::SameOrigin | Redirects::SameOriginChange)
         && target.target_id.is_none() && target.auth_method != "github_git"
         && target.service.offering_kind != crate::models::downstream_service::OfferingKind::Tool
         && !super::telegram_new_api::original_bot_api_request(request.url());
     let result = if follow {
-        return_or_follow_same_origin(target, client, request, path, egress_guard).await
+        return_or_follow_same_origin(target, client, request, path, egress_guard,
+            redirects == Redirects::SameOriginChange).await
     } else {
         super::assistant_nyxagent_runtime::upstream_dispatched();
         client.execute(request).await.map_err(ForwardRequestError::from)

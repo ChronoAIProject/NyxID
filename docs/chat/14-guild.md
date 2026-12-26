@@ -1081,10 +1081,15 @@ without a known outcome. Check before settlement converts unfinished
 activity to an error. Track unresolved changes on the active turn independently
 of the display history. Use the same classification as action cards. A known
 read never holds the work, even while running or after an error. Treat an
-unknown call as a change until its operation is resolved. Clear a change on
+unknown call as a change until its operation is resolved. A native team
+tool rejected at schema validation or a native call rejected while decoding
+its arguments releases only its own entry before execution. Clear a change on
 confirmed success, refusal before dispatch or a complete downstream 4xx
-response other than 408. A timeout, 5xx, lost body, unknown transport
-outcome, stop or failure without outcome metadata keeps it open.
+response other than 408 from the original request. After following a
+redirect for a change, only a successful final response confirms it.
+A refusal on a later hop, missing provider status without an explicit
+policy refusal, timeout, 5xx, lost body, unknown transport outcome,
+stop or failure without outcome metadata keeps it open.
 A completed action or an earlier continuation can resume
 at the last confirmed step under a fresh matching claim. Keep an
 admitted turn running during a refresh of the same choice. Recheck the
