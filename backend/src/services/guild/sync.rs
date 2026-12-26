@@ -119,8 +119,14 @@ fn handle_hash(name: Option<&str>) -> Option<String> {
     name.map(|name| hex::encode(Sha256::digest(name.as_bytes())))
 }
 
-fn card_hash(card: Option<&Card>) -> Option<String> {
+fn card_hash(card: Option<&Card>, values: bool) -> Option<String> {
     let card = card?;
+    // Reconcile existing shares when fleet support changes, even without an edit.
+    if values {
+        return Some(crate::services::assistant_continuation::canonical_digest(
+            &serde_json::json!({"card":card,"expected_values":true}),
+        ));
+    }
     // Preserve the existing digest on unchanged, private shares.
     if card.description == card::DEFAULT_DESCRIPTION
         && card.model.is_none()
@@ -161,6 +167,9 @@ async fn local_card(db: &Database, row: &Share) -> AppResult<Option<Card>> {
 async fn reconcile(state: &AppState, row: &Share) -> Result<Outcome, DirectoryError> {
     let db = transaction_service::durable_database(&state.db);
     let card = local_card(&db, row).await.map_err(|_| Unavailable)?;
+    let values = registration::capability_ready(&db, super::VALUES_READINESS)
+        .await
+        .map_err(|_| Unavailable)?;
     let mut inactive = Outcome {
         status: if row.desired {
             Status::Paused
@@ -168,7 +177,7 @@ async fn reconcile(state: &AppState, row: &Share) -> Result<Outcome, DirectoryEr
             Status::Archived
         },
         remote_id: row.remote_id.clone(),
-        handle_hash: card_hash(card.as_ref()),
+        handle_hash: card_hash(card.as_ref(), values),
         live: false,
         ended: false,
     };
@@ -285,8 +294,21 @@ async fn reconcile(state: &AppState, row: &Share) -> Result<Outcome, DirectoryEr
     {
         return Err(Unavailable);
     }
+    if publish
+        && values
+        && !registration::capability_ready(&db, super::VALUES_READINESS)
+            .await
+            .map_err(|_| Unavailable)?
+    {
+        return Err(Unavailable);
+    }
     let (remote, enabled) = directory
-        .put(row, &binding, if publish { card.as_ref() } else { None })
+        .put(
+            row,
+            &binding,
+            if publish { card.as_ref() } else { None },
+            values,
+        )
         .await?;
     if !publish {
         inactive.remote_id = Some(remote);
@@ -387,6 +409,7 @@ pub(super) async fn one(state: &AppState, runtime: &str) -> AppResult<bool> {
 // Re-evaluate personal overrides and membership locally, including changes
 // made while a stream was unavailable. A stable decision sends nothing.
 async fn check_local(db: &Database, runtime: &str) -> AppResult<()> {
+    let values = registration::capability_ready(db, super::VALUES_READINESS).await?;
     let shares = db.collection::<Share>(COLLECTION_NAME);
     let mut after = String::new();
     loop {
@@ -415,7 +438,7 @@ async fn check_local(db: &Database, runtime: &str) -> AppResult<()> {
                 },
                 None => None,
             };
-            if row.handle_hash != card_hash(card.as_ref()) {
+            if row.handle_hash != card_hash(card.as_ref(), values) {
                 changes.push(doc!{"_id":&row.id,"generation":row.generation,"sync_revision":row.sync_revision});
             }
         }
@@ -477,13 +500,14 @@ async fn warn_unconfigured(db: Database) {
 // A private edit must not republish or temporarily suspend a healthy
 // registration. Compare the same public fields as the recovery sweep.
 pub(super) async fn agent_changed(db: &Database, id: &str) -> AppResult<()> {
+    let values = registration::capability_ready(db, super::VALUES_READINESS).await?;
     let shares = db.collection::<Share>(COLLECTION_NAME);
     let mut rows = shares
         .find(doc! {"agent_id":id, "desired":true, "due_at":null})
         .await?;
     while let Some(row) = rows.try_next().await? {
         let card = local_card(db, &row).await?;
-        if row.handle_hash != card_hash(card.as_ref()) {
+        if row.handle_hash != card_hash(card.as_ref(), values) {
             shares
             .update_one(
                 doc! {"_id":&row.id, "generation":row.generation, "sync_revision":row.sync_revision,

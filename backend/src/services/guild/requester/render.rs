@@ -27,6 +27,15 @@ pub(super) async fn question(a: &Access, w: &WorkItem, id: &AskId) -> AppResult<
     })
 }
 
+pub(super) fn result_values(w: &WorkItem) -> Option<&Value> {
+    w.result
+        .as_ref()?
+        .output
+        .as_ref()?
+        .get("values")
+        .filter(|v| v.is_object())
+}
+
 pub(super) async fn outcome(a: &Access, w: &WorkItem) -> AppResult<Value> {
     let mut data =
         json!({"key":w.key,"status":w.status,"assignee":w.assignee,"revision":w.revision});
@@ -37,7 +46,18 @@ pub(super) async fn outcome(a: &Access, w: &WorkItem) -> AppResult<Value> {
                     .as_ref()
                     .map(|r| r.summary.as_str())
                     .unwrap_or("No result was available.")
-            )
+            );
+            if let Some(values) = result_values(w) {
+                if team::looks_secret(&values.to_string()) {
+                    data["values_withheld"] = json!(true);
+                } else {
+                    data["values"] = values.clone();
+                    if !safe(&data.to_string()) {
+                        data.as_object_mut().unwrap().remove("values");
+                        data["result_left_out"] = json!(true);
+                    }
+                }
+            }
         }
         Status::Failed => {
             data["failure"] = json!(w.failure.as_ref().map(|f| f.message.as_str()));

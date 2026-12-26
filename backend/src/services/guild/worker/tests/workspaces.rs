@@ -67,6 +67,7 @@ async fn same_agent_and_remote_ids_route_answers_and_authority_to_the_offering_w
                         let wrong: WorkspaceId = b.clone().try_into().unwrap();
                         assert!(execution_share(db, &thread, Some(&wrong)).await.is_err());
                         let child = requester::create::Request {
+                            expected_values: vec![],
                             workspace: Some(b.clone().try_into().unwrap()),
                             operation: Uuid::new_v4(),
                             target: format!("agt_{:026}", 2).try_into().unwrap(),

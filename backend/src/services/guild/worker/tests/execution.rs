@@ -1368,6 +1368,7 @@ async fn late_result(
         state,
         thread,
         requester::create::Request {
+            expected_values: vec![],
             workspace: None,
             operation: Uuid::new_v4(),
             target: format!("agt_{:026}", 2).try_into().unwrap(),

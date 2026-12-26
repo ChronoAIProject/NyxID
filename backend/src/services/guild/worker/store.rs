@@ -183,6 +183,10 @@ pub(super) async fn defer(db: &Database, row: &Run, delay: Duration) -> AppResul
 }
 
 pub(super) async fn end(db: &Database, row: &Run, reason: &str) -> AppResult<()> {
+    if row.phase == "finishing" && row.reason.is_none() {
+        // A refused submission can still need this idle execution key.
+        turn::cleanup(db, row).await?;
+    }
     finish(db, row, reason).await?;
     wake_next(db, row).await;
     Ok(())

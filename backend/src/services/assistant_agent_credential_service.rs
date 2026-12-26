@@ -234,7 +234,7 @@ pub(crate) async fn authority_with_access(
     resolve_key_authority(db, conversation, session, snapshot, turn_admission).await
 }
 
-/// Only a synthesis or authorization continuation may resolve an idle execution
+/// Only a synthesis, result correction or authorization continuation may resolve an idle execution
 /// key. Admission consumes the checkpoint in this transaction before dispatch.
 pub(super) async fn synthesis_authority(
     db: &Database,
@@ -246,7 +246,7 @@ pub(super) async fn synthesis_authority(
         || claim.prior_run().is_none()
         || conversation.active_turn.is_some()
         || !conversation.automation_thread
-        || (claim.checkpoint.is_none() && claim.children.is_empty())
+        || (claim.checkpoint.is_none() && claim.children.is_empty() && !claim.correction())
     {
         return Err(AppError::AssistantTurnRequired);
     }

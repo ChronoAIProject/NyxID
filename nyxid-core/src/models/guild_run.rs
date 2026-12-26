@@ -85,7 +85,13 @@ pub struct Run {
     pub previous_turns: Vec<String>,
     #[serde(default)]
     pub has_children: bool,
-    /// Only a definite open_children refusal advances the finish key.
+    /// The reply format is determined by the claim, never inferred from prose.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub expects_values: bool,
+    /// Definite refusals of a structured result, separate from open children.
+    #[serde(default)]
+    pub value_attempt: i32,
+    /// Only a definite open_children refusal advances this part of the finish key.
     #[serde(default)]
     pub finish_attempt: u32,
     #[serde(default, skip_serializing_if = "is_false")]

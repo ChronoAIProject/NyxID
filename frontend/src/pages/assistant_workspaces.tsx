@@ -557,6 +557,40 @@ type Picker = {
   runtime?: string | null;
 };
 
+function ExpectedValues({ item }: { item: Item }) {
+  const fields = item.expected_values ?? [];
+  const values = item.result?.values ?? {};
+  const types = new Map([
+    ["number", translateUi("Number")], ["boolean", translateUi("True or false")],
+    ["choice", translateUi("Choice")], ["text", translateUi("Text")],
+  ]);
+  const returned = Object.entries(values);
+  return <>
+    {fields.length > 0 && <section className="space-y-2">
+      <h2 className="type-section-heading">{translateUi("Expected values")}</h2>
+      <dl className="space-y-2">
+        {fields.map(field => <div key={field.name} className={prose}>
+          <dt className="type-secondary-emphasis"><bdi>{field.name}</bdi>
+            {field.required && <> · {translateUi("Required")}</>}</dt>
+          <dd>{types.get(field.type) ?? translateUi("Other type")}
+            {!!field.choices?.length && <> · <bdi>{field.choices.join(" / ")}</bdi></>}</dd>
+          {field.description && <dd><bdi>{field.description}</bdi></dd>}
+        </div>)}
+      </dl>
+    </section>}
+    {returned.length > 0 && <section className="space-y-2">
+      <h2 className="type-section-heading">{translateUi("Returned values")}</h2>
+      <dl className="space-y-2">
+        {returned.map(([name, value]) => <div key={name} className={prose}>
+          <dt className="type-secondary-emphasis"><bdi>{name}</bdi></dt>
+          <dd><bdi>{value == null ? translateUi("Not provided")
+            : typeof value === "string" ? value : JSON.stringify(value)}</bdi></dd>
+        </div>)}
+      </dl>
+    </section>}
+  </>;
+}
+
 function Detail({ board, id, picker, writable }: { board: Board; id: string; picker: Picker; writable: boolean }) {
   const { who, member } = picker;
   const request = { ...board, item: id };
@@ -601,6 +635,7 @@ function Detail({ board, id, picker, writable }: { board: Board; id: string; pic
             {item.acceptance_criteria.map((line, i) => <li key={i}>{line}</li>)}
           </ul>}
         </section>
+        <ExpectedValues item={item} />
         {(item.result || item.failure) && <section className="space-y-2 rounded-lg bg-overlay p-4">
           <h2 className="type-section-heading">{item.failure?.code === "cannot_complete"
             ? translateUi("The agent couldn’t complete this work") : translateUi("Result")}</h2>

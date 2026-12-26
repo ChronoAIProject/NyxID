@@ -477,6 +477,7 @@ impl Directory {
         row: &Share,
         binding: &Binding,
         card: Option<&super::card::Card>,
+        values: bool,
     ) -> Result<(String, bool), DirectoryError> {
         if !binding.manage
             || (card.is_some()
@@ -511,7 +512,11 @@ impl Directory {
             }),
             state: Some(state),
             max_concurrent_runs: Some(active_per_agent()),
-            supports: vec![],
+            supports: if values && card.is_some() {
+                vec![guild_client::contract::values::EXPECTED_VALUES.into()]
+            } else {
+                vec![]
+            },
             capabilities: vec![],
             model: card.and_then(|c| c.model.clone()),
             skills: card
@@ -546,6 +551,7 @@ impl Directory {
             || agent.description != request.description
             || agent.model != request.model
             || agent.skills != request.skills
+            || agent.supports != request.supports
             || agent.owner != binding.owner
             || agent.state != state
             || Some(agent.access) != request.access

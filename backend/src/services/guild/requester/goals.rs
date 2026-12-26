@@ -78,6 +78,14 @@ pub(crate) fn schema(name: &str) -> Value {
             required.extend(["title", "goal"]);
             properties["title"] = text(200);
             properties["goal"] = text(8000);
+            properties["expected_values"] = json!({"type":"array","maxItems":30,
+            "description":"Named result fields. Only for agents supporting expected_values. Mark required only when essential.",
+            "items":{"type":"object","required":["name","type"],"additionalProperties":false,"properties":{
+                "name":{"type":"string","pattern":"^[A-Za-z0-9_.-]{1,64}$"},
+                "type":{"type":"string","enum":["number","text","boolean","choice"]},
+                "choices":{"type":"array","maxItems":50,"items":text(200)},
+                "description":text(500),"required":{"type":"boolean"}
+            }}});
             properties["criteria"] = json!({"type":"array","items":text(1000),"maxItems":10});
             properties["agent_id"] = json!({"type":"string","pattern":"^agt_[A-Za-z0-9]{26}$","description":"Only for a child during assigned work. Omit in chat."});
             properties["acknowledgement_id"] = text(64);
@@ -119,7 +127,7 @@ pub(crate) fn description(name: &str) -> &'static str {
             "Start one workspace goal for the owner. In chat omit agent_id. It goes to the appointed coordinator or NyxBot. During assigned work give a child to an eligible agent_id. Report the key and Map link or the pending receipt. Never poll or repeat a pending create."
         }
         "guild_list_agents" => {
-            "List eligible workspace agents, capabilities and load. Use belongs_to to distinguish agents with the same name. Only say a computer is offline when the waiting note says so. Last seen is for display only. Use include_unavailable to explain exclusions. Follow next_cursor for more."
+            "List eligible workspace agents, capabilities, expected_values support and load. Use belongs_to to distinguish agents with the same name. Only say a computer is offline when the waiting note says so. Last seen is for display only. Use include_unavailable to explain exclusions. Follow next_cursor for more."
         }
         "guild_list_open_work" => {
             "Read current open workspace goals and parts, including who is doing what, holds and decisions. Follow next_cursor. State visibility limits. Never infer progress from chat."
@@ -588,6 +596,14 @@ pub(crate) async fn prepare(
         };
         let work = Box::pin(a.start_for(&state.db, share, c.guild.as_ref())).await?;
         let agent = Box::pin(a.eligible_target(&target, work)).await?.agent;
+        let expected_values = args
+            .get("expected_values")
+            .cloned()
+            .map(serde_json::from_value::<Vec<_>>)
+            .transpose()
+            .map_err(|_| AppError::ValidationError("Check the expected result fields.".into()))?
+            .unwrap_or_default();
+        create::check_values(&state.db, &expected_values, &agent).await?;
         let request = create::Request {
             workspace: Some(a.workspace.clone()),
             operation: Uuid::new_v4(),
@@ -595,6 +611,7 @@ pub(crate) async fn prepare(
             target,
             title: args["title"].as_str().ok_or_else(invalid)?.into(),
             goal: args["goal"].as_str().ok_or_else(invalid)?.into(),
+            expected_values,
             criteria: args["criteria"]
                 .as_array()
                 .into_iter()
@@ -604,7 +621,7 @@ pub(crate) async fn prepare(
                 .collect(),
         };
         create::body(&request).map_err(|_| {
-            AppError::ValidationError("Use a nonempty workspace goal without credentials.".into())
+            AppError::ValidationError("Check the goal and result fields. Use unique field names and leave out credentials.".into())
         })?;
         let name = facts::text(&agent.name, 80);
         prepared.label = a.label(&agent.owner, "Give ", &name);

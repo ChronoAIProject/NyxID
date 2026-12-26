@@ -41,6 +41,21 @@ pub(crate) async fn admit(
     } else if m.round == 0 {
         filter.extend(doc! {"phase":"held","turn_id":null});
         update.insert("$currentDate", doc! {"admitted_at":true});
+    } else if claim.correction() {
+        filter.extend(
+            doc! {"phase":"settled","conversation_id":thread,"round":m.round-1,
+            "has_children":{"$ne":true},"expects_values":true,"sealed":{"$type":"binData"},
+            "value_attempt":{"$gte":1,"$lte":values::MAX_CORRECTIONS}},
+        );
+        let prior = jobs(db)
+            .find_one(filter.clone())
+            .session(&mut *tx)
+            .await?
+            .ok_or_else(invalid)?;
+        update.insert(
+            "$push",
+            doc! {"previous_turns":prior.turn_id.ok_or_else(invalid)?},
+        );
     } else if (1..=limits::SYNTHESIS_ROUNDS).contains(&m.round) {
         filter.extend(
             doc! {"phase":"settled","has_children":true,"round":m.round-1,"conversation_id":thread},

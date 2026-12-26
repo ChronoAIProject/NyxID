@@ -75,13 +75,18 @@ type DepartmentFields = {
   routing: "leader" | "open";
 };
 export const connection = z.object({ runtime_id: id("rtm"), delivery_state: z.string(), scopes: z.array(z.string()).default([]) });
-const result = z.object({ summary: z.string() }).nullish();
+const result = z.object({ summary: z.string(), values: z.record(z.string(), z.unknown()).optional() }).nullish();
+const expectedValue = z.object({
+  name: z.string(), type: z.string(), required: z.boolean().optional(),
+  choices: z.array(z.string()).optional(), description: z.string().optional(),
+});
 const failure = z.object({ code: z.string().optional(), message: z.string() }).nullish();
 export const workItem = z.object({
   local_wait: localWait,
   limits,
   id: itemId, key: z.string(), title: z.string(), goal: z.string(), status: z.string(),
   assignee: actor.nullish(), result, failure,
+  expected_values: z.array(expectedValue).optional(),
   unknown_review: z.boolean().optional(),
   originator: memberId.optional(), leader: actor.nullish(),
   root_id: itemId.nullish(), department_id: id("dep").nullish(), parent_id: itemId.nullish(), parent_open: z.boolean().nullish(),

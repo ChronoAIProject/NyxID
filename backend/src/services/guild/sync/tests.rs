@@ -311,7 +311,7 @@ async fn respond(State(stub): State<Arc<Stub>>, req: Request) -> Json<Value> {
                 "external_id":if stub.wrong_identity.load(Ordering::SeqCst) {"other"} else {external},
                 "name":body["name"],"description":body["description"],"owner":owner,
                 "access":body["access"],"state":body["state"],"enabled":stub.enabled.load(Ordering::SeqCst),
-                "max_concurrent_runs":1,"active_runs":0,"capabilities":[],"model":body["model"],"skills":body["skills"],"created_at":now,"updated_at":now})
+                "max_concurrent_runs":1,"active_runs":0,"capabilities":[],"supports":body.get("supports").cloned().unwrap_or(json!([])),"model":body["model"],"skills":body["skills"],"created_at":now,"updated_at":now})
         }
     };
     Json(result)
@@ -505,7 +505,7 @@ async fn organization_binding_uses_only_the_matching_workspace_owner() {
     };
     assert!(
         directory
-            .put(&share, &binding, Some(&profile))
+            .put(&share, &binding, Some(&profile), false)
             .await
             .is_ok()
     );
@@ -517,7 +517,7 @@ async fn organization_binding_uses_only_the_matching_workspace_owner() {
     stub.wrong_owner.store(true, Ordering::SeqCst);
     assert!(
         directory
-            .put(&share, &binding, Some(&profile))
+            .put(&share, &binding, Some(&profile), false)
             .await
             .is_err()
     );
@@ -525,7 +525,7 @@ async fn organization_binding_uses_only_the_matching_workspace_owner() {
     share.organization.as_mut().unwrap().requires_confirmation = true;
     assert!(
         directory
-            .put(&share, &binding, Some(&profile))
+            .put(&share, &binding, Some(&profile), false)
             .await
             .is_err()
     );
@@ -534,7 +534,7 @@ async fn organization_binding_uses_only_the_matching_workspace_owner() {
     let stopped = verify(subject).await.ok().flatten().unwrap();
     assert!(
         directory
-            .put(&share, &stopped, Some(&profile))
+            .put(&share, &stopped, Some(&profile), false)
             .await
             .is_err()
     );
@@ -642,6 +642,7 @@ async fn fleet_support_does_not_replace_local_configuration_or_consent() {
     let auth = test_auth_user(&owner);
     readiness::ready_test_replica(db).await;
     let older = readiness::overlapping_test_replica(db).await;
+    readiness::remove_test_replica_capability(db, &older, guild::VALUES_READINESS).await;
     readiness::remove_test_replica_capability(db, &older, guild::CARD_READINESS).await;
     readiness::remove_test_replica_capability(db, &older, guild::ASSIGNMENT_READINESS).await;
     assert!(
@@ -694,6 +695,36 @@ async fn fleet_support_does_not_replace_local_configuration_or_consent() {
         .single;
     assert!(shared.enabled && shared.status == Status::Active);
     assert!(!shared.can_show_details);
+    assert!(
+        stub.puts
+            .lock()
+            .unwrap()
+            .last()
+            .unwrap()
+            .get("supports")
+            .is_none()
+    );
+    registration::TEST_READY
+        .scope((), async {
+            check_local(db, &stub.runtime).await.unwrap();
+            assert!(one(&configured, &stub.runtime).await.unwrap());
+            assert_eq!(
+                stub.puts.lock().unwrap().last().unwrap()["supports"],
+                json!(["expected_values"])
+            );
+        })
+        .await;
+    check_local(db, &stub.runtime).await.unwrap();
+    assert!(one(&configured, &stub.runtime).await.unwrap());
+    assert!(
+        stub.puts
+            .lock()
+            .unwrap()
+            .last()
+            .unwrap()
+            .get("supports")
+            .is_none()
+    );
     // An earlier decision remains stored if an older reader rejoins.
     db.collection::<Share>(COLLECTION_NAME)
         .update_one(
@@ -836,9 +867,10 @@ async fn held_publish() {
             puts[0],
             json!({"name":"NyxBot","description":"Personal NyxID agent",
             "owner":{"type":"person","id":owner},"access":"owner","state":"active",
-            "max_concurrent_runs":1,"capabilities":[],"skills":[],"extensions":{},
+            "max_concurrent_runs":1,"supports":["expected_values"],"capabilities":[],"skills":[],"extensions":{},
             "resources":[{"kind":"memory","name":"Memory","uri":resource}]})
         );
+        assert!(puts[1].get("supports").is_none());
         assert_eq!(puts[1]["description"], "");
         assert_eq!(puts[1]["skills"], json!([]));
         assert_eq!(puts[0]["access"], "owner");
@@ -1176,7 +1208,15 @@ async fn eligibility_reads_each_collection_once_per_bounded_page() {
         "enabled":false,"created_at":now,"updated_at":now,"updated_by":"test"
     }).await.unwrap();
     let shares = db.collection::<bson::Document>(COLLECTION_NAME);
-    let digest = handle_hash(Some("worker"));
+    let digest = card_hash(
+        Some(&Card {
+            name: "worker".into(),
+            description: card::DEFAULT_DESCRIPTION.into(),
+            model: None,
+            skills: vec![],
+        }),
+        true,
+    );
     shares.insert_many(pages.map(|i| doc!{
         "_id":format!("{i:04}"),"user_id":format!("user-{i}"),"agent_id":format!("agent-{i}"),
         "workspace_id":workspace(),"runtime_id":"r","member_id":format!("member-{i}"),
