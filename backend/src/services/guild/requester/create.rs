@@ -118,7 +118,7 @@ pub(super) async fn reserve_for(
     state: &AppState,
     thread: &AssistantConversation,
     request: Request,
-    selected: Option<&Share>,
+    selected: Option<(&Share, &goals::Scope)>,
 ) -> AppResult<(String, Option<Link>)> {
     let db = &state.db;
     let mut body = body(&request)?;
@@ -131,7 +131,7 @@ pub(super) async fn reserve_for(
     let share = access::creator(db, thread, request.workspace.as_ref()).await?;
     // Recheck the selection used for the card before taking the first send.
     let inline = selected.is_some();
-    if let Some(expected) = selected
+    if let Some((expected, _)) = selected
         && (share.id != expected.id
             || share.generation != expected.generation
             || share.remote_id != expected.remote_id
@@ -218,8 +218,18 @@ pub(super) async fn reserve_for(
         if access.info.coordinator.as_ref().unwrap_or(&access.creator) != &request.target {
             return Err(invalid());
         }
-        if access::cause(thread)?.is_some() {
-            let prior = Box::pin(access::source(db, thread)).await?;
+        link.source_event = turn.origin == TurnOrigin::Event;
+        let direct;
+        let prior = if let Some((_, scope)) = selected {
+            link.destination.clone_from(&scope.destination);
+            scope.prior.as_deref()
+        } else if access::cause(thread)?.is_some() {
+            direct = Box::pin(access::source(db, thread)).await?;
+            Some(&direct)
+        } else {
+            None
+        };
+        if let Some(prior) = prior {
             if prior.workspace_id != link.workspace_id
                 || prior.generation != link.generation
                 || prior.remote_id != link.remote_id
@@ -227,15 +237,14 @@ pub(super) async fn reserve_for(
             {
                 return Err(invalid());
             }
-            let previous = Box::pin(access.read(&prior)).await?;
+            let previous = Box::pin(access.read(prior)).await?;
             link.follows_id = Some(previous.id.to_string());
             body.follows_id = Some(previous.id);
-            link.source_event = turn.origin == TurnOrigin::Event;
-            link.destination = prior.destination;
+            link.destination.clone_from(&prior.destination);
         }
         match turn.origin {
-            TurnOrigin::Event if link.source_event => {}
-            TurnOrigin::User if thread.channel.is_none() => {}
+            TurnOrigin::Event if prior.is_some() || selected.is_some() => {}
+            TurnOrigin::User if thread.channel.is_none() || link.destination.is_some() => {}
             TurnOrigin::Channel => {
                 link.destination = Some(
                     access::destination(
@@ -318,10 +327,11 @@ async fn save(
         .session(&mut *tx)
         .await?
         .ok_or_else(invalid)?;
-    if row.parent.is_none()
-        && access::cause(&live)?.map(|i| &i.work_item_id) != row.follows_id.as_ref()
-    {
-        return Err(invalid());
+    if row.parent.is_none() {
+        access::same_line(thread, &live)?;
+        if live.guild_continuation.as_ref().map(|m| &m.work_item_id) != row.follows_id.as_ref() {
+            return Err(invalid());
+        }
     }
     if !access::matches(row, &live) {
         return Err(invalid());

@@ -1047,6 +1047,26 @@ it("starts fresh consent here while naming the agent’s other workspace", async
   }]]));
 });
 
+it.each([0, 1, 2])("omits inactive shares and counts %i unnamed workspaces", async count => {
+  const rows = ["active", "pending", "paused", "blocked", "disabled", "retrying", "archiving", "archived"]
+    .map((status, i) => ({ ...shared, workspace_id: workspace.slice(0, -2) + String(i + 10), status, generation: 1 }));
+  rows[0]!.workspace_id = elsewhere;
+  rows.splice(1 + count, 2 - count);
+  sharing({ ...shared, generation: 1, shares: rows, can_share_multiple: true }, true);
+  const { dialog } = await pickAgent(true);
+  const suffix = ["", ", 1 other workspace", ", 2 other workspaces"][count];
+  expect(await screen.findByText(`Also shared with Design studio${suffix}.`)).toBeVisible();
+  expect(dialog).not.toHaveTextContent("wsp_");
+});
+
+it("does not describe blocked places as shared", async () => {
+  const blocked = { ...shared, workspace_id: elsewhere, generation: 1, status: "blocked" };
+  sharing({ ...blocked, shares: [blocked], can_share_multiple: true }, true);
+  const { dialog } = await pickAgent(true);
+  await screen.findByRole("button", { name: "Share" });
+  expect(dialog).not.toHaveTextContent(/Also shared with|wsp_/);
+});
+
 it("explains why another workspace is unavailable while servers are updating", async () => {
   const other = { ...shared, workspace_id: elsewhere, generation: 3 };
   const state = sharing({ ...other, shares: [other], can_share_multiple: false });
@@ -1077,7 +1097,7 @@ it("names the other workspace, waits for archive and requires fresh consent befo
   expect(state.writes).toEqual([["DELETE", null]]);
 });
 
-it("can retry a failed sharing read and shows an inaccessible workspace by ID", async () => {
+it("can retry a failed sharing read without disclosing an inaccessible workspace ID", async () => {
   const hidden = elsewhere.slice(0, -1) + "8";
   const state = sharing({ ...shared, workspace_id: hidden });
   state.loadError = true;
@@ -1087,7 +1107,8 @@ it("can retry a failed sharing read and shows an inaccessible workspace by ID", 
   state.loadError = false;
   await user.click(screen.getByRole("button", { name: "Retry" }));
   expect(await screen.findByRole("button", { name: "Stop sharing" })).toBeEnabled();
-  expect(dialog).toHaveTextContent(hidden);
+  expect(dialog).toHaveTextContent("Workspace name unavailable");
+  expect(dialog).not.toHaveTextContent(hidden);
   await user.keyboard("{Escape}");
   await waitFor(() => expect(opener).toHaveFocus());
   expect(state.writes).toEqual([]);

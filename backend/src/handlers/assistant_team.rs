@@ -1976,13 +1976,14 @@ async fn execute_authorized_tool_impl(
                     // Reaching here consumed the exact action confirmation.
                     approved_memory = args["acknowledgement_id"].is_string();
                 }
-            } else if name == goals::SEND && let Some(id) = args["acknowledgement_id"].as_str() {
-                // A mode change cannot make a stale, changed or spent card a
-                // valid way to carry a contact across the turn boundary.
-                approved_message = Box::pin(acks::consume_action(&state.db, chat, id, tool_name, args)).await?;
-                if !approved_message {
-                    return Ok((json!({"error":"acknowledgement_invalid","message":"No usable confirmation exists for this exact message."}), true));
+            } else if goal.is_some() && goals::writes(name) && !matches!(&chat.guild, Some(crate::services::guild::Authority::Worker(_)))
+                && let Some(id) = args["acknowledgement_id"].as_str() {
+                // A more permissive mode cannot make an explicit changed or
+                // spent confirmation valid across the turn boundary.
+                if !Box::pin(acks::consume_action(&state.db, chat, id, tool_name, args)).await? {
+                    return Ok((json!({"error":"acknowledgement_invalid","message":"No usable confirmation exists for this exact workspace action."}), true));
                 }
+                approved_message = name == goals::SEND;
             } else if recovery.is_some()
                 && let Some(id) = args["acknowledgement_id"].as_str()
             {

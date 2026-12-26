@@ -1029,9 +1029,10 @@ dialog. Show skill and model controls only when publishing is supported.
 The [agent address](../API.md#open-one-agents-settings-from-another-product)
 opens Overview or Skills after a fresh personal ownership check and keeps
 the same optional Back link as the sharing address. **Stop sharing** asks for one confirmation.
-A share elsewhere identifies that workspace by directory name, falling back
-to its ID if access is lost. Agent settings list each workspace and status
-and open its own change review. Sharing here requires fresh consent with
+“Also shared with” includes only active, pending or paused shares elsewhere.
+Show directory names and count unnamed workspaces. Agent settings keep
+individual status and withdrawal controls even for an unavailable share.
+Show a missing-name label in place of a workspace ID in the list and review. Sharing here requires fresh consent with
 private defaults and leaves other workspaces alone. Explain a temporary
 restriction when the fleet cannot yet support another workspace. Organization agents on the board are available for assignment
 under the receiver's access rules.

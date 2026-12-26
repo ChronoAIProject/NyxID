@@ -85,6 +85,9 @@ pub struct AssistantAcknowledgement {
     pub voice_request_id: Option<String>,
     #[serde(default)]
     pub continuation_receipt_id: Option<String>,
+    /// Source for workspace tools only. Never an action grant.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_origin: Option<Box<super::guild_turn::CardOrigin>>,
     #[serde(default)]
     pub trigger_run_id: Option<String>,
     #[serde(with = "bson::serde_helpers::chrono_datetime_as_bson_datetime")]

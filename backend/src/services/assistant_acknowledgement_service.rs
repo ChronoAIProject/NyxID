@@ -1049,6 +1049,7 @@ async fn record_auto_allowed_from_origin(
             .unwrap_or_else(|| chat.turn_id.clone()),
         voice_request_id: origin.and_then(|source| source.voice_request_id.clone()),
         continuation_receipt_id: None,
+        workspace_origin: None,
         trigger_run_id: origin.and_then(|source| source.trigger_run_id.clone()),
         request_excerpt: None,
         reason: None,
@@ -1191,9 +1192,9 @@ async fn confirm_action_inner(
     }
     let message = tool == "nyxid__guild_send_message";
     let mut approval = chat.approval_options();
-    if message && chat.workspace_report() && !chat.execution_voice_task {
-        // Only the live workspace message above may create this private
-        // review on a return. Generic tools keep their report restriction.
+    if chat.workspace_report() && !chat.execution_voice_task {
+        // Only the live native workspace operations checked above can ask
+        // for a private review on a return.
         approval.allow_request = true;
     }
     if let Some(id) = args["acknowledgement_id"].as_str() {
@@ -3645,6 +3646,7 @@ async fn prepare_request_candidate(
         creation_turn_id: None,
         voice_request_id: None,
         continuation_receipt_id: None,
+        workspace_origin: None,
         trigger_run_id: None,
         created_at: now,
         decided_at: None,
@@ -3781,6 +3783,24 @@ async fn request_candidate_inner(
     approval.require_request_support()?;
     let mut row = candidate.clone();
     row.routing = routing;
+    if origin.is_none() && row.decider == "user" && conversation.guild_run_id.is_none() {
+        // Capture only a live, eligible source. Unrelated services can still
+        // ask for approval when workspace access is unavailable.
+        row.workspace_origin = Box::pin(super::guild::requester::goals::decision::capture(
+            db,
+            chat,
+            &conversation,
+        ))
+        .await;
+        if row
+            .tool_name
+            .as_deref()
+            .is_some_and(super::guild::requester::goals::native)
+            && row.workspace_origin.is_none()
+        {
+            return Err(AppError::AssistantTurnRequired);
+        }
+    }
     row.meta_contexts = selected.contexts;
     row.eligibility_revision = access.as_ref().map_or(0, |a| a.eligibility_revision());
     row.org_maintain_revision = access.as_ref().map_or(0, |a| a.maintain_revision());
@@ -3865,6 +3885,16 @@ async fn request_candidate_inner(
     "arguments_digest": &row.arguments_digest,
     "invocation_id": &row.invocation_id,
     "decider": &row.decider, "routing": routing_bson(row.routing.as_ref())};
+    if row
+        .tool_name
+        .as_deref()
+        .is_some_and(super::guild::requester::goals::native)
+    {
+        filter.insert(
+            "workspace_origin",
+            bson::to_bson(&row.workspace_origin).map_err(|_| not_found())?,
+        );
+    }
     if row.machine_context.is_some() {
         // Explicit human machine-context requests reuse only a still-pending
         // card; a denied or expired request can always be retried while
@@ -5129,6 +5159,13 @@ async fn consume_action_with_reason(
                     "status": "allowed",
                     "decided_by": {"$ne": "access_mode"},
                     "expires_at": {"$gt": bson::DateTime::now()}};
+            if conversation.guild_run_id.is_none() && super::guild::requester::goals::native(&tool) {
+                let Some(origin) = Box::pin(super::guild::requester::goals::decision::capture(&db, &chat, &conversation)).await else {
+                    return Ok(false);
+                };
+                filter.extend(doc! {"requester_agent_id":&chat.agent_id,"decided_by":"user",
+                    "workspace_origin": bson::to_bson(&origin).map_err(|_| not_found())?});
+            }
             if let Some(reason) = reason.as_deref() {
                 filter.insert("confirmation.reason", reason);
             }

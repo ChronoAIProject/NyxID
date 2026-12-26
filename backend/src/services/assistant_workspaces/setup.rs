@@ -115,7 +115,9 @@ pub(crate) async fn visible(db: &Database, chat: &ChatAuthority) -> AppResult<bo
         return Ok(false);
     }
     security_readiness_service::require_serving(db, READINESS).await?;
-    live_owner(db, chat).await
+    Ok(live_owner(db, chat).await?
+        && Box::pin(crate::services::guild::requester::goals::decision::private_setup(db, chat))
+            .await?)
 }
 
 /// Also used by personal account tools, independently of workspace rollout.
