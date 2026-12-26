@@ -29,8 +29,10 @@ mod activity;
 pub(crate) mod cma;
 mod connection;
 mod invitations;
+mod leave;
 mod map;
 pub(super) mod provision;
+mod switches;
 
 const PAGE_SIZE: usize = 30;
 const MAX_REPLY: usize = 2 * 1024 * 1024;
@@ -114,6 +116,7 @@ impl Error {
 #[derive(Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum View {
+    Leave,
     Activity,
     Usage,
     PeriodUse,
@@ -140,6 +143,7 @@ enum View {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Read {
+    proposal: Option<String>,
     view: View,
     may_start_for: Option<StartFor>,
     workspace: Option<WorkspaceId>,
@@ -165,6 +169,16 @@ pub(crate) struct Change {
 #[derive(Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 enum Action {
+    Leave {
+        proposal: Option<String>,
+        review: String,
+        new_owner: Option<MemberId>,
+    },
+    SwitchAgent {
+        agent: AgentId,
+        revision: Revision,
+        enabled: bool,
+    },
     NewWorkspace {
         name: String,
         key_prefix: String,
@@ -400,7 +414,16 @@ struct SkillName {
 }
 
 #[derive(Deserialize, Serialize)]
+struct Switch {
+    reason: guild_client::contract::common::OffReason,
+}
+
+#[derive(Deserialize, Serialize)]
 struct Agent {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    revision: Option<Revision>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    switched_off: Option<Switch>,
     #[serde(skip_serializing_if = "Option::is_none")]
     may_start: Option<MayStart>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -626,6 +649,8 @@ pub(super) struct Call {
 }
 
 pub(super) enum Resource<'a> {
+    Subject(Uuid),
+    Agent(&'a AgentId),
     Item(&'a WorkItemId),
     Ask(&'a AskId),
     Department(&'a DepartmentId),
@@ -660,7 +685,11 @@ pub(super) fn call(
                 ("{runtime_id}", Some(Resource::Runtime(id) | Resource::Registration(id, _))) => {
                     id.as_str()
                 }
-                ("{agent_id}", Some(Resource::Key(id, _))) => id.as_str(),
+                ("{agent_id}", Some(Resource::Agent(id) | Resource::Key(id, _))) => id.as_str(),
+                ("{subject}", Some(Resource::Subject(subject))) => {
+                    segments.push(&subject.to_string());
+                    continue;
+                }
                 ("{external_id}", Some(Resource::Registration(_, id)))
                 | ("{key_id}", Some(Resource::Key(_, id))) => {
                     segments.push(&id.to_string());
@@ -674,6 +703,7 @@ pub(super) fn call(
     }
     // Fail closed on any change to the shared contract’s repeat requirements.
     let request = match (op.method, op.repeat) {
+        (Method::Delete, Repeat::Natural) if name == "removeMember" => config.http.delete(url),
         (Method::Get, Repeat::Safe) => config.http.get(url),
         (Method::Post, Repeat::Key) => config.http.post(url),
         (Method::Post, Repeat::Natural) if name == "findWorkspaces" => config.http.post(url),
@@ -683,7 +713,7 @@ pub(super) fn call(
             config.http.put(url)
         }
         (Method::Patch, Repeat::KeyAndRevision)
-            if matches!(name, "updateWorkspace" | "updateDepartment") =>
+            if matches!(name, "updateWorkspace" | "updateDepartment" | "updateAgent") =>
         {
             config.http.patch(url)
         }
@@ -754,7 +784,7 @@ impl Call {
     }
 }
 
-// Only this operation may name a person. No browser-supplied fields.
+// The directory and self-removal use only the authenticated subject.
 async fn directory(state: &AppState, person: Person) -> Result<Value> {
     directory_for(state, DirectoryCaller::Page(person), true, None).await
 }
@@ -963,6 +993,9 @@ pub(crate) async fn read(state: &AppState, person: Person, query: Read) -> Resul
     {
         return Err(Error::Invalid);
     }
+    if query.proposal.is_some() && !matches!(query.view, View::Leave) {
+        return Err(Error::Invalid);
+    }
     if query.may_start_for.is_some() && !matches!(query.view, View::Agents) {
         return Err(Error::Invalid);
     }
@@ -970,6 +1003,7 @@ pub(crate) async fn read(state: &AppState, person: Person, query: Read) -> Resul
         return Box::pin(activity::read(state, person, query)).await;
     }
     let Read {
+        proposal,
         view,
         may_start_for,
         workspace,
@@ -987,6 +1021,12 @@ pub(crate) async fn read(state: &AppState, person: Person, query: Read) -> Resul
         return Err(Error::Invalid);
     };
     let name = match view {
+        View::Leave => {
+            if item.is_some() || cursor.is_some() {
+                return Err(Error::Invalid);
+            }
+            return Box::pin(leave::review(state, person, workspace, proposal, None)).await;
+        }
         View::Activity | View::Usage | View::PeriodUse => return Err(Error::Invalid),
         View::Invitations => {
             if item.is_some() {
@@ -1064,9 +1104,12 @@ pub(crate) async fn read(state: &AppState, person: Person, query: Read) -> Resul
         _ => None,
     };
     let mut page = match view {
-        View::Activity | View::Usage | View::PeriodUse | View::Mine | View::Invitations => {
-            Err(Error::Invalid)
-        }
+        View::Activity
+        | View::Usage
+        | View::PeriodUse
+        | View::Mine
+        | View::Invitations
+        | View::Leave => Err(Error::Invalid),
         View::Identity => {
             let me: Me = parse(&bytes)?;
             if me.subject != person.user.to_string() {
@@ -1237,11 +1280,41 @@ pub(crate) async fn change(state: &AppState, person: Person, change: Change) -> 
     } = change;
     let ws = workspace.as_ref();
     let new_workspace = matches!(action, Action::NewWorkspace { .. });
-    if new_workspace != ws.is_none() {
+    if !matches!(action, Action::Leave { .. }) && new_workspace != ws.is_none() {
         return Err(Error::Invalid);
     }
     let creating = matches!(action, Action::Create { .. });
     let (mut request, body) = match action {
+        Action::Leave {
+            proposal,
+            review,
+            new_owner,
+        } => {
+            return Box::pin(leave::review(
+                state,
+                person,
+                workspace,
+                proposal,
+                Some((review, new_owner)),
+            ))
+            .await;
+        }
+        Action::SwitchAgent {
+            agent,
+            revision,
+            enabled,
+        } => {
+            return Box::pin(switches::change(
+                state,
+                person,
+                ws.ok_or(Error::Invalid)?,
+                agent,
+                revision,
+                enabled,
+                key,
+            ))
+            .await;
+        }
         Action::ConnectNyxid {} => {
             return tokio::time::timeout(
                 Duration::from_secs(15),

@@ -551,6 +551,9 @@ pub fn known_action_class(tool: &str, args: &Value) -> Option<OwnerActionClass> 
             Sensitive
         });
     }
+    if tool == super::assistant_workspaces::setup::LEAVE {
+        return Some(Destructive);
+    }
     if !team::TOOL_NAMES.contains(&name)
         && !team::AGENT_TOOL_NAMES.contains(&name)
         && !super::guild::requester::goals::TOOLS.contains(&name)
@@ -3318,8 +3321,9 @@ pub(crate) async fn request_in_session(
     AssistantAcknowledgement,
     Option<super::assistant_activity_decision::ActivityBinding>,
 )> {
-    let confirmation = if super::assistant_workspaces::setup::cma::card_tool(request.tool) {
+    let confirmation = if super::assistant_workspaces::setup::signed_card_tool(request.tool) {
         let link = request.tool == Some(super::assistant_workspaces::setup::cma::LINK);
+        let leave = request.tool == Some(super::assistant_workspaces::setup::LEAVE);
         Some(
             crate::models::assistant_acknowledgement::ActionConfirmation {
                 mandatory: None,
@@ -3327,7 +3331,7 @@ pub(crate) async fn request_in_session(
                 workspace_label: None,
                 workspace_message: None,
                 image_publication: None,
-                risk: "change".into(),
+                risk: if leave { "destructive" } else { "change" }.into(),
                 reason: if link { "delegation" } else { "access_mode" }.into(),
                 access_mode: Some(effective_access_mode(db, chat).await?),
             },
@@ -4344,7 +4348,7 @@ fn choose_reply(
 ) -> Option<AssistantAcknowledgement> {
     let mut matches = pending.into_iter().filter(|ack| {
         mandatory_confirmation(ack).is_none()
-            && !super::assistant_workspaces::setup::cma::card_tool(ack.tool_name.as_deref())
+            && !super::assistant_workspaces::setup::signed_card_tool(ack.tool_name.as_deref())
             && ack.machine_context.is_none()
             && match code {
                 Some(code) => confirm_code(&ack.id) == code,
@@ -4654,7 +4658,7 @@ pub(crate) async fn decide_in_session(
 }
 
 // The owner decision consumes the card. A model retry can never redeem it.
-pub(crate) async fn claim_cma_card(
+pub(crate) async fn claim_workspace_card(
     db: &Database,
     session: &mut ClientSession,
     owner: &str,
@@ -4703,7 +4707,7 @@ async fn decide_inner(
     decider: Decider,
     reason: Option<&str>,
     voice: Option<&super::voice::confirmation::DecisionFence>,
-    cma: bool,
+    signed_card: bool,
 ) -> AppResult<AssistantAcknowledgement> {
     let by_nyxbot = decider != Decider::User;
     let allow_operation_widening = matches!(decider, Decider::User | Decider::NyxbotOwnerConfirmed);
@@ -4721,10 +4725,12 @@ async fn decide_inner(
         .session(&mut *session)
         .await?
         .ok_or_else(not_found)?;
-    if allow && cma != super::assistant_workspaces::setup::cma::card_tool(row.tool_name.as_deref())
+    if allow
+        && signed_card
+            != super::assistant_workspaces::setup::signed_card_tool(row.tool_name.as_deref())
     {
         return Err(AppError::Forbidden(
-            "Review this action on the CMA agent card".into(),
+            "Review this action on the workspace card".into(),
         ));
     }
     if mandatory_confirmation(&row).is_some() && (voice.is_some() || by_nyxbot) {
