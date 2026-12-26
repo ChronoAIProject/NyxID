@@ -45,7 +45,7 @@ pub(crate) use store::ensure_indexes;
 pub(super) use store::live;
 use store::{change, defer, end, jobs};
 use tokio::sync::broadcast;
-pub(crate) use turn::{admit, authorize, bind_model, check_turn, response_started, settled};
+pub(crate) use turn::{admit, authorize, bind_model, check_turn, response_started, settled, watch};
 pub(super) use turn::{execution_share, lost};
 pub(super) use usage::answer_usage;
 
@@ -437,12 +437,11 @@ async fn execute(
             }
             continue;
         }
+        let mut revision = None;
         let reason = if row.reason.is_some() {
             row.reason.as_deref()
         } else if elapsed >= chrono::TimeDelta::minutes(limits::RUN_MINUTES.into()) {
             Some("timeout")
-        } else if store::share(db, &row).await?.is_none() {
-            Some("access_lost")
         } else if (state.shutdown.is_draining() && row.phase == "held")
             || (cutoff && row.phase == "running")
         {
@@ -451,10 +450,28 @@ async fn execute(
             && elapsed >= chrono::TimeDelta::seconds(limits::CAPACITY_WAIT_SECONDS)
         {
             Some("capacity")
-        } else if abandoned || (row.phase == "settled" && recovery::lost_reply(db, &row).await?) {
-            Some("turn_lost")
+        } else if let Some(share) = store::observed(db, &row).await? {
+            if share.status != guild_share::Status::Active {
+                // Keep the same worker epoch and independent heartbeat.
+                if row.phase == "settled" && state.shutdown.is_draining() {
+                    return defer(db, &row, Duration::ZERO).await;
+                }
+                tokio::select! {
+                    _=wake.recv()=>{},
+                    _=boundary.tick()=>{},
+                    ()=state.shutdown.intake_stopped(), if row.phase!="running"=>{},
+                    ()=state.shutdown.turn_offer_due(), if row.phase=="running"=>cutoff=true,
+                }
+                continue;
+            }
+            revision = Some(share.sync_revision);
+            if abandoned || (row.phase == "settled" && recovery::lost_reply(db, &row).await?) {
+                Some("turn_lost")
+            } else {
+                None
+            }
         } else {
-            None
+            Some("access_lost")
         };
         if reason.is_none() && row.phase == "settled" && row.response_started.is_some() {
             input::acknowledge(db, &row, &session).await?;
@@ -475,7 +492,9 @@ async fn execute(
                     continue;
                 }
                 Err(AppError::AssistantTurnRequired) => {
-                    if store::owned(db, &row).await?.stop_check.is_some() {
+                    if store::owned(db, &row).await?.stop_check.is_some()
+                        || store::share(db, &row).await?.map(|s| s.sync_revision) != revision
+                    {
                         continue;
                     }
                     turn::latch(db, &row, "child_unavailable").await?;
@@ -517,6 +536,7 @@ async fn execute(
                     || latest.reason.is_some()
                     || latest.stop_check.is_some()
                     || store::revoked(db, &latest).await?
+                    || store::share(db, &latest).await?.map(|s| s.sync_revision) != revision
                 {
                     continue;
                 }

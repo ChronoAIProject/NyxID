@@ -413,7 +413,7 @@ async fn warn_unconfigured(db: Database) {
 
 // A private edit must not republish or temporarily suspend a healthy
 // registration. Compare the same public fields as the recovery sweep.
-async fn agent_changed(db: &Database, id: &str) -> AppResult<()> {
+pub(super) async fn agent_changed(db: &Database, id: &str) -> AppResult<()> {
     let shares = db.collection::<Share>(COLLECTION_NAME);
     let mut rows = shares
         .find(doc! {"agent_id":id, "desired":true, "due_at":null})

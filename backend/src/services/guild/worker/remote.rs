@@ -573,9 +573,29 @@ pub(super) async fn finish(state: &AppState, db: &Database, row: &Run) -> AppRes
     }
     let result = match &mut action {
         Finish::Submit(submit) => {
-            let Some(share) = store::share(db, row).await? else {
+            let Some(share) = store::observed(db, row).await? else {
                 return end(db, row, "authority_lost").await;
             };
+            if share.status != guild_share::Status::Active {
+                // A sealed retry has no background heartbeat. Retain the
+                // exact key and result while the registration catches up.
+                if row.sent_at.is_none_or(|at| {
+                    Utc::now() - at.to_chrono()
+                        >= chrono::TimeDelta::minutes(limits::RUN_MINUTES.into())
+                }) {
+                    return end(db, row, "finish_unknown").await;
+                }
+                if let Some(session) = Session::resume(state, db, row).await? {
+                    return defer(
+                        db,
+                        row,
+                        limits::SYNC_SWEEP
+                            .min(session.next.saturating_duration_since(Instant::now())),
+                    )
+                    .await;
+                }
+                return Ok(());
+            }
             submit.model = report_model(db, row, Some(&share)).await;
             client.submit_run(&held, submit, &key).await
         }

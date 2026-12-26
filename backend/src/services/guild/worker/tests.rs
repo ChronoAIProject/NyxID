@@ -1,5 +1,6 @@
 use super::*;
 mod modes;
+mod refresh;
 mod scenarios;
 mod workspaces;
 use crate::services::{
