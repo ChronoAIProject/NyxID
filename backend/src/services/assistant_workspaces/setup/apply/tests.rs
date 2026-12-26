@@ -467,6 +467,14 @@ async fn creation_crash_after_every_receipt_two_replicas_share_and_goal_once() {
     assert_eq!(json!(writer.access_mode_override), "nyxmode");
     assert_eq!(writer.grants.service_ids, vec![service.clone()]);
     assert!(writer.grants.platform_service_ids.is_empty() && !writer.grants.account_read);
+    // The writer leads the only department, so it can give parts of its work away.
+    let share = db
+        .collection::<Document>(crate::models::guild_share::COLLECTION_NAME)
+        .find_one(doc! {"agent_id":&writer.id,"desired":true})
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(share.get_str("tools"), Ok("read_and_create"));
     let ops = &writer.operation_scopes[&service].operations;
     assert_eq!(ops.len(), 1);
     assert_eq!(ops[0].endpoint_id.as_deref(), Some(read.id.as_str()));

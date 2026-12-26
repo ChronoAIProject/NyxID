@@ -809,6 +809,109 @@ async fn live_blockers_have_actors_scoped_pages_and_no_private_fields() {
 }
 
 #[tokio::test]
+async fn finished_work_is_listed_latest_first_with_a_short_outcome() {
+    scenario(async |c| {
+        c.team();
+        let args = c.goal().await;
+        let day = |n: u32| format!("2026-12-{n:02}T09:00:00Z");
+        let done = |n: u32, status: &str, closed: u32| {
+            let mut w = work();
+            w["id"] = json!(format!("wrk_{n:026}"));
+            w["key"] = json!(format!("T-{n}"));
+            w["status"] = json!(status);
+            w["closed_at"] = json!(day(closed));
+            w
+        };
+        let mut first = done(1, "completed", 20);
+        first["result"] = json!({"summary":"x".repeat(900)});
+        let mut last = done(2, "completed", 26);
+        last["result"] = json!({"summary":"The parser reads tabs."});
+        let mut failed = done(3, "failed", 24);
+        failed["failure"] = json!({"code":"cannot_complete","message":"No reviewer was free."});
+        c.set("work-items/completed", json!({"items":[first, last]}));
+        c.set("work-items/failed", json!({"items":[failed]}));
+        c.set("work-items/queued", json!({"items":[]}));
+        let mut read = json!({"workspace":args["workspace"],"finished":true,"limit":2});
+        let page = c.ok("guild_list_open_work", &read).await;
+        let keys = |page: &Value| -> Vec<String> {
+            page["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|w| w["key"].as_str().unwrap().to_owned())
+                .collect()
+        };
+        assert_eq!(keys(&page), ["T-2", "T-3"]);
+        assert_eq!(page["items"][0]["result"], "The parser reads tabs.");
+        assert_eq!(page["items"][0]["finished_at"], day(26));
+        assert_eq!(page["items"][1]["failure"], "No reviewer was free.");
+        assert_eq!(page["partial"], true);
+        read["cursor"] = page["next_cursor"].clone();
+        let rest = c.ok("guild_list_open_work", &read).await;
+        assert_eq!(keys(&rest), ["T-1"]);
+        assert_eq!(
+            rest["items"][0]["result"].as_str().unwrap().chars().count(),
+            301
+        );
+        assert!(rest["next_cursor"].is_null() && rest["older_work_left_out"].is_null());
+        // The two lists never share a cursor, and finished work stays out of the open one.
+        read["finished"] = json!(false);
+        assert!(c.call("guild_list_open_work", &read).await.1);
+        let open = c
+            .ok(
+                "guild_list_open_work",
+                &json!({"workspace":args["workspace"]}),
+            )
+            .await;
+        assert!(!keys(&open).iter().any(|k| k == "T-2" || k == "T-3"));
+        // Only the coordinator reads work it had no part in.
+        assert!(
+            c.remote
+                .work_queries
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|v| v.contains("involves_id=agt_"))
+        );
+    })
+    .await
+}
+
+#[tokio::test]
+async fn an_endless_history_says_that_older_work_was_left_out() {
+    scenario(async |c| {
+        c.team();
+        let args = c.goal().await;
+        let mut w = work();
+        w["status"] = json!("canceled");
+        w["closed_at"] = json!("2026-12-26T09:00:00Z");
+        c.set(
+            "work-items/canceled",
+            json!({"items":[w],"next_cursor":"more"}),
+        );
+        let page = c
+            .ok(
+                "guild_list_open_work",
+                &json!({"workspace":args["workspace"],"finished":true}),
+            )
+            .await;
+        assert_eq!(page["older_work_left_out"], true);
+        assert_eq!(page["partial"], true);
+        assert_eq!(page["items"].as_array().unwrap().len(), 1);
+        let asked = c
+            .remote
+            .work_queries
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|q| q.contains("status=canceled"))
+            .count();
+        assert_eq!(asked, 5);
+    })
+    .await
+}
+
+#[tokio::test]
 async fn discovery_and_calls_reject_revocation_foreign_assignment_and_other_threads() {
     scenario(async |c| {
         let args = c.goal().await;

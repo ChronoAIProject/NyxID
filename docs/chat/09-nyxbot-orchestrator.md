@@ -149,7 +149,8 @@ procedure).
 [Workspace goals and live facts](14-guild.md#work-and-return-routing) use
 the actor-specific workspace tools. For stuck work, call
 `nyxid__guild_list_workspaces` first and `nyxid__guild_list_open_work` for
-the selected workspace. Use `nyxid__guild_get_work` for detail. Only a
+the selected workspace. For a report of what got done or failed, read the
+same list with `finished`. Use `nyxid__guild_get_work` for detail. Only a
 complete empty workspace lookup warrants offering setup. For a requested
 goal use `nyxid__guild_create_work` once and report its receipt. The
 server selects the coordinator. The worker can use `nyxid__guild_list_agents`

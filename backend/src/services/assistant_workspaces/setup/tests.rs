@@ -258,9 +258,10 @@ async fn workspace_setup_exact_decisions_are_private_and_never_apply() {
         card["agents"][0]["sharing"]["description"],
         "Coordinate launch"
     );
+    assert_eq!(card["agents"][0]["sharing"].get("tools"), None);
     assert_eq!(
         card["agents"][1]["sharing"],
-        json!({"description":"Write copy","show_skills":false,"show_model":false})
+        json!({"description":"Write copy","show_skills":false,"show_model":false,"tools":"read_and_create"})
     );
     assert_eq!(card["agents"][1]["mode"], "nyxmode");
     assert_eq!(card["agents"][1]["assigners"], json!(["chief"]));

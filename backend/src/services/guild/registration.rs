@@ -530,7 +530,8 @@ pub(crate) async fn share_for_setup(
         Some(Choice {
             workspace_id,
             reconnect_draft: None,
-            tools: None,
+            tools: serde_json::from_value(reviewed["sharing"]["tools"].clone())
+                .map_err(|_| changed())?,
             access: access.or_else(|| organization.as_ref().map(|_| Assignment::Workspace)),
             generation: if organization.is_some() {
                 Some(previous.unwrap_or(0))
