@@ -57,6 +57,9 @@ pub(in crate::services::guild) struct Remote {
     pub target_reads: AtomicUsize,
     pub guidance_sequence: AtomicUsize,
     pub start_queries: Mutex<Vec<String>>,
+    pub returns_values: std::sync::atomic::AtomicBool,
+    expected: Mutex<Vec<Value>>,
+    invalid_result: std::sync::atomic::AtomicBool,
     pub paused_target: std::sync::atomic::AtomicBool,
     pub team_throttled: std::sync::atomic::AtomicBool,
     pub open_target: std::sync::atomic::AtomicBool,
@@ -253,6 +256,7 @@ impl Remote {
                     "state":if archived{"archived"}else if paused{"paused"}else{"active"},
                     "name":"agent","description":"","active_runs":0,"max_concurrent_runs":1,
                     "capabilities":[],"skills":[],"created_at":now,"updated_at":now,
+                    "supports":if self.returns_values.load(SeqCst){json!(["expected_values"])}else{json!([])},
                     "last_seen_at":"2023-01-01T12:00:00Z",
                     "may_start":{"allowed":!archived && (!foreign || open),"obstacles":obstacles}})
             }).collect();
@@ -531,6 +535,9 @@ impl Remote {
             .next()
             .is_some_and(|s| s.starts_with("wrk_"))
         {
+            if !self.expected.lock().unwrap().is_empty() {
+                assert_eq!(headers["acting-run"], run_id);
+            }
             return Json(self.returned.lock().unwrap().clone().unwrap_or_else(work))
                 .into_response();
         }
@@ -550,6 +557,7 @@ impl Remote {
                 return self.stopped_response();
             }
             let mut item = work();
+            item["expected_values"] = json!(*self.expected.lock().unwrap());
             item["run_id"] = json!(run_id);
             item["fence"] = json!(fence);
             item["parent_id"] = json!(*self.parent.lock().unwrap());
@@ -634,6 +642,11 @@ impl Remote {
             .lock()
             .unwrap()
             .push((key.unwrap(), request.clone()));
+        if self.invalid_result.swap(false, SeqCst) {
+            return (StatusCode::BAD_REQUEST,Json(json!({"type":"about:blank","title":"Invalid request",
+                "code":"invalid_request","detail":"Do not show this detail","status":400,"request_id":"request",
+                "errors":[{"field":"/result/output/values/amount","message":"must be a number"}]}))).into_response();
+        }
         if self.open_children.swap(false, SeqCst) {
             return (StatusCode::CONFLICT,Json(json!({"type":"about:blank","title":"Open children",
                 "code":"open_children","detail":"Child is open","status":409,"request_id":"request"}))).into_response();
@@ -1448,6 +1461,7 @@ async fn child_result_and_directed_message_resume_only_the_held_parent() {
             let operation = Uuid::new_v4();
             stub.disconnected_target.store(true, SeqCst);
             let request = || requester::create::Request {
+                expected_values: vec![],
                 workspace: None,
                 operation,
                 target: format!("agt_{:026}", 2).try_into().unwrap(),
@@ -1537,7 +1551,7 @@ async fn child_result_and_directed_message_resume_only_the_held_parent() {
             assert_eq!(stub.taken.load(SeqCst), 0);
             w["status"] = json!("completed");
             w["revision"] = json!(3);
-            w["result"] = json!({"summary":"Comparison complete"});
+            w["result"] = json!({"summary":"Comparison complete","output":{"values":{"total":0},"other":"omitted data"}});
             *stub.returned.lock().unwrap() = Some(w.clone());
             push(
                 &state,
@@ -1567,6 +1581,8 @@ async fn child_result_and_directed_message_resume_only_the_held_parent() {
             assert!(turn::check_turn(db, &thread).await.is_err());
             assert_eq!(driver.starts.load(SeqCst), 2);
             assert!(driver.reports.lock().unwrap()[1].contains("Comparison complete"));
+            assert!(driver.reports.lock().unwrap()[1].contains(r#""total":0"#));
+            assert!(!driver.reports.lock().unwrap()[1].contains("omitted data"));
             assert!(driver.reports.lock().unwrap()[1].contains("Additional data"));
             assert_eq!(stub.taken.load(SeqCst), 0);
             let active = engine::get(db, &row.user_id, &thread.id).await.unwrap();
@@ -1582,6 +1598,209 @@ async fn child_result_and_directed_message_resume_only_the_held_parent() {
             db.drop().await.unwrap();
         })
         .await
+}
+
+#[tokio::test]
+async fn structured_result_correction_keeps_the_run_and_uses_a_fresh_key() {
+    for org in [false, true] {
+        registration::TEST_READY
+            .scope((), Box::pin(correct_result(org)))
+            .await;
+    }
+}
+
+async fn finish_values(state: &AppState, row: &Run, thread: &AssistantConversation, text: String) {
+    let db = &state.db;
+    let result = engine::TurnResult {
+        text,
+        session_id: None,
+        response_id: None,
+        error: None,
+    };
+    Box::pin(engine::finish_turn(
+        db,
+        thread,
+        &thread.credential_api_key_id,
+        &Uuid::new_v4().to_string(),
+        &result,
+    ))
+    .await
+    .unwrap();
+    let settled = store::owned(db, row).await.unwrap();
+    remote::settle(state, db, &settled, None).await.unwrap();
+}
+
+async fn resume_correction(state: &AppState, retry: &Run, driver: &Driver) -> Run {
+    let db = &state.db;
+    let (_wake, mut rx) = broadcast::channel(1);
+    tokio::select! {
+        result = Box::pin(drive(state, db, retry.clone(), driver, &mut rx)) => {
+            panic!("correction stopped before admission, error = {}", result.is_err());
+        }
+        () = driver.started.notified() => {}
+    }
+    store::owned(db, retry).await.unwrap()
+}
+
+#[tokio::test]
+async fn malformed_structured_results_stop_after_two_corrections_without_submitting() {
+    registration::TEST_READY
+        .scope(
+            (),
+            Box::pin(async {
+                let (state, _, stub, server) = guild::sync::tests::fixture().await;
+                let db = &state.db;
+                stub.expected
+                    .lock()
+                    .unwrap()
+                    .push(json!({"name":"total","type":"number","required":true}));
+                let (held, session) = ready(&state).await;
+                let driver = Driver::default();
+                let (mut row, mut thread) = start(&state, &driver, &held, &session).await;
+                for attempt in 0..=2 {
+                    finish_values(&state, &row, &thread, "missing fields".into()).await;
+                    let pending = acquire(&state).await;
+                    assert_eq!(pending.value_attempt, attempt + 1);
+                    assert!(stub.finishes.lock().unwrap().is_empty());
+                    if attempt == 2 {
+                        assert_eq!(pending.reason.as_deref(), Some("cannot_complete"));
+                        let (_wake, mut rx) = broadcast::channel(1);
+                        Box::pin(drive(&state, db, pending, &driver, &mut rx))
+                            .await
+                            .unwrap();
+                        break;
+                    }
+                    row = resume_correction(&state, &pending, &driver).await;
+                    thread = engine::get(db, &row.user_id, &thread.id).await.unwrap();
+                }
+                assert_eq!(driver.starts.load(SeqCst), 3);
+                assert_eq!(stub.claims.lock().unwrap().len(), 1);
+                {
+                    let posts = stub.finishes.lock().unwrap();
+                    assert_eq!(posts.len(), 1);
+                    assert_eq!(posts[0].1["failure"]["code"], "cannot_complete");
+                    assert_eq!(posts[0].1["retryable"], false);
+                    assert!(posts[0].1.get("result").is_none());
+                }
+                server.abort();
+                db.drop().await.unwrap();
+            }),
+        )
+        .await;
+}
+
+async fn correct_result(org: bool) {
+    let (state, owner, stub, server) = if org {
+        organization::fixture().await
+    } else {
+        guild::sync::tests::fixture().await
+    };
+    let db = &state.db;
+    let unknown = json!({"name":"arrived","type":"future","description":"Untrusted date"});
+    stub.expected.lock().unwrap().push(unknown.clone());
+    let (held, session) = ready(&state).await;
+    let driver = Driver::default();
+    let (row, thread) = start(&state, &driver, &held, &session).await;
+    {
+        let prompts = driver.reports.lock().unwrap();
+        assert!(prompts[0].contains("Untrusted date") && prompts[0].contains("arrived"));
+        assert!(prompts[0].contains("Never invent"));
+    }
+    stub.invalid_result.store(true, SeqCst);
+    finish_values(
+        &state,
+        &row,
+        &thread,
+        json!({"summary":"Ready","values":{"arrived":"Today"}}).to_string(),
+    )
+    .await;
+    let retry = acquire(&state).await;
+    assert!(values::pending(&retry));
+    assert_eq!(retry.run_id, row.run_id);
+    assert_eq!(retry.fence, row.fence);
+    let mut item = work();
+    item["expected_values"] = json!([unknown,{"name":"amount","type":"number","required":true,"description":"Latest list"}]);
+    *stub.returned.lock().unwrap() = Some(item);
+    let raw = db
+        .collection::<Document>(COLLECTION_NAME)
+        .find_one(doc! {"_id":&retry.id})
+        .projection(doc! {"user_id":1,"phase":1,"generation":1,"record_generation":1,"sealed":1})
+        .await
+        .unwrap()
+        .unwrap();
+    guild::record::verify(COLLECTION_NAME, &state.encryption_keys, &raw)
+        .await
+        .unwrap();
+    let corrected = resume_correction(&state, &retry, &driver).await;
+    assert_eq!(corrected.user_id, owner);
+    assert_eq!(corrected.owner_kind.is_person(), !org);
+    assert_eq!(corrected.deadline, row.deadline);
+    assert!(
+        Box::pin(values::start(&state, db, &retry, &session, &driver))
+            .await
+            .is_err()
+    );
+    assert_eq!(driver.starts.load(SeqCst), 2);
+    assert!(corrected.sealed.is_none());
+    assert_eq!(corrected.previous_turns, vec![row.turn_id.unwrap()]);
+    {
+        let prompts = driver.reports.lock().unwrap();
+        assert!(prompts[1].contains("Latest list") && prompts[1].contains("must be a number"));
+        assert!(prompts[1].contains("Today") && !prompts[1].contains("Do not show"));
+    }
+    let current = engine::get(db, &corrected.user_id, &thread.id)
+        .await
+        .unwrap();
+    let output = json!({"arrived":"Today","amount":0,"sent":false,"other":null});
+    stub.finish_unavailable.store(true, SeqCst);
+    finish_values(
+        &state,
+        &corrected,
+        &current,
+        json!({"summary":"Ready","values":output}).to_string(),
+    )
+    .await;
+    jobs(db)
+        .update_one(doc! {"_id":&row.id}, doc! {"$currentDate":{"due_at":true}})
+        .await
+        .unwrap();
+    let replay = acquire(&state).await;
+    assert_eq!(replay.phase, "finishing");
+    remote::finish(&state, db, &replay).await.unwrap();
+    let done = jobs(db)
+        .find_one(doc! {"_id":&row.id})
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(done.reason.as_deref(), Some("submitted"));
+    assert_eq!(stub.claims.lock().unwrap().len(), 1);
+    {
+        let posts = stub.finishes.lock().unwrap();
+        assert_eq!(posts.len(), 3);
+        assert_eq!(posts[1], posts[2]);
+        assert_ne!(posts[0].0, posts[1].0);
+        assert_eq!(posts[0].1["result"]["output"]["values"]["arrived"], "Today");
+        assert_eq!(
+            posts[1].1["result"],
+            json!({"summary":"Ready","output":{"values":output}})
+        );
+    }
+    server.abort();
+    db.drop().await.unwrap();
+}
+
+#[test]
+fn structured_result_requires_an_object_and_bounds_the_output() {
+    assert!(values::submission("plain text").is_none());
+    for (summary, data) in [
+        ("ok", json!([])),
+        ("", json!({})),
+        ("ok", json!({"x":"a".repeat(MAX_JSON_BYTES)})),
+    ] {
+        assert!(
+            values::submission(&json!({"summary":summary,"values":data}).to_string()).is_none()
+        );
+    }
 }
 
 #[tokio::test]
@@ -1672,6 +1891,7 @@ async fn ask_every_time_overrides_child_consent_before_dispatch() {
                 .await
                 .unwrap();
             let child = requester::create::Request {
+                expected_values: vec![],
                 workspace: None,
                 operation: Uuid::new_v4(),
                 target: format!("agt_{:026}", 2).try_into().unwrap(),

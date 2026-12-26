@@ -328,6 +328,7 @@ async fn unavailable_credit_and_unreviewable_evidence_pass_on_once() {
         assert_eq!(sent(&c)[0]["reason"],"no_credit");
         let mut w=work();
         w["status"]=json!("in_review");
+        w["expected_values"]=json!([{"name":"count","type":"number","description":"Tests passed"}]);
         w["acceptance_criteria"]=json!(["Test evidence"]);
         c.set(&format!("work-items/{}",id("wrk")),w);
         c.set(&format!("work-items/{}/artifacts",id("wrk")),json!({"items":[{"id":id("art"),"work_item_id":id("wrk"),
@@ -353,6 +354,7 @@ async fn unavailable_credit_and_unreviewable_evidence_pass_on_once() {
         }
         assert_eq!(generated().len(),4);
         assert_eq!(generated()[1]["artifact_metadata"][0]["name"],"Test log");
+        assert_eq!(generated()[1]["expected_values"][0]["description"],"Tests passed");
         assert_eq!(generated()[1]["submission"]["output"]["tests"],5);
         assert_eq!(generated()[1]["submission"]["summary"].as_str().unwrap().len(),21000);
         for revision in [2,6] {

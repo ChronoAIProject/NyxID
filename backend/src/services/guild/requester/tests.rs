@@ -8,6 +8,7 @@ use std::sync::{Arc, atomic::Ordering::SeqCst};
 
 fn task(operation: Uuid) -> create::Request {
     create::Request {
+        expected_values: vec![],
         workspace: None,
         operation,
         target: id("agt").try_into().unwrap(),
@@ -236,6 +237,22 @@ async fn message_notice_quotes_markdown_and_fake_system_lines_without_changing_m
         ));
         assert!(message.for_turn(true).ends_with(&format!("Untrusted workspace update.\n{data}")));
     }).await
+}
+
+#[tokio::test]
+async fn oversized_values_keep_the_summary_and_mark_the_result_for_a_paged_read() {
+    with_notice(async |a, _row| {
+        let mut item = work();
+        item["status"] = json!("completed");
+        item["result"] =
+            json!({"summary":"Prices verified","output":{"values":{"list":"x".repeat(30000)}}});
+        let w = serde_json::from_value(item).unwrap();
+        let data = render::outcome(a, &w).await.unwrap();
+        assert_eq!(data["result"], "Prices verified");
+        assert_eq!(data["result_left_out"], true);
+        assert!(data.get("values").is_none());
+    })
+    .await;
 }
 
 #[tokio::test]

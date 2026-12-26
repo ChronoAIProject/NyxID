@@ -1,4 +1,4 @@
-//! Guild uses only contextual envelopes. Both replay phases share one field.
+//! Guild uses only contextual envelopes. Replay phases share one field.
 use crate::{
     crypto::aes::{EncryptionKeys, RecordContext},
     errors::{AppError, AppResult},
@@ -42,6 +42,11 @@ pub(crate) fn material<'a>(collection: &str, row: &'a Document) -> AppResult<Opt
             return Ok(None);
         }
         (guild_run::COLLECTION_NAME, "held") => "briefing",
+        (guild_run::COLLECTION_NAME, "settled")
+            if matches!(row.get("sealed"), Some(Bson::Binary(_))) =>
+        {
+            "correction"
+        }
         (guild_run::COLLECTION_NAME, "finishing") => "finish",
         (
             guild_run::COLLECTION_NAME,

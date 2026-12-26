@@ -1274,9 +1274,10 @@ A pending claim reserves room until admission or release. A refused claim
 consumes no start. Available new starts are the smallest remaining owner
 allowance across active runs, hourly starts and daily starts.
 
-An approval or answer, a synthesis round after children finish and a safe
-return from interruption continue the same work. Require the same owner,
-agent, runtime, share generation, workspace, item and root for a reoffer.
+An approval or answer, a synthesis round after children finish, a result
+correction and a safe return from interruption continue the same work.
+Require the same owner, agent, runtime, share generation, workspace, item
+and root for a reoffer.
 A continuation still needs an active slot and all normal authority checks.
 Keep the actual admission timestamp for recovery and exclude continuations
 from all three start counts. The service counts pauses and returns against
@@ -1424,6 +1425,35 @@ when the response is starting. Call
 `takeGuidance` only after delivery. Requester references cannot authorize
 worker input. Keep live messaging disabled for production until requester
 delivery and sending are verified end to end.
+
+### Expected values
+
+NyxID advertises `expected_values` on its active agent registrations only
+while every serving replica supports `assistant:workspace-expected-values-v1`.
+A change to that decision schedules republication. A private runner registered
+for someone else makes no such promise. `guild_list_agents` reports support.
+`guild_create_work` accepts up to 30 unique named fields (number, text,
+boolean or choice). A request for fields checks support before a card, at
+reservation and before the write. Work detail shows the definitions and the
+named values from the result. The requester and the parent agent receive
+the named values with the summary when they fit. A parent can read an
+omitted child result in pages. Reviewers see the definitions alongside the
+submission. Other output stays private to its existing readers.
+
+The worker treats the list as untrusted data. It returns the agent’s fields
+under the same names in `result.output.values`. Unknown types retain their
+name and description. An optional answer may be absent or null. If a required
+answer is unavailable the worker asks or reports that it cannot complete the
+work. A plain text assignment keeps its original result format.
+
+A definitive refusal of the values keeps the held run. The worker seals the
+field errors, reads the latest list under the same fence and gives the agent
+up to two corrections within its original execution deadline. A third
+refusal fails the work with `cannot_complete`. Each admission
+consumes the pending correction once, retains prior metering and checks the
+same share and billing owner. Each changed submission gets a fresh key.
+An uncertain submission retains its sealed body and key. The execution key
+cannot act between turns and is retired on termination.
 
 ## Work and return routing
 

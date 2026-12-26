@@ -504,6 +504,8 @@ struct Item {
         deserialize_with = "unknown_review"
     )]
     unknown_review: Option<bool>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    expected_values: Vec<guild_client::contract::values::ExpectedValue>,
     acceptance_criteria: Vec<String>,
     result: Option<Submission>,
     failure: Option<Failure>,
@@ -531,6 +533,24 @@ struct Waiting {
 #[derive(Deserialize, Serialize)]
 struct Submission {
     summary: String,
+    #[serde(
+        default,
+        rename(deserialize = "output"),
+        deserialize_with = "result_values",
+        skip_serializing_if = "Option::is_none"
+    )]
+    values: Option<Value>,
+}
+
+// Only the named values belong on the page. Other output is opaque.
+fn result_values<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> std::result::Result<Option<Value>, D::Error> {
+    let mut output = Value::deserialize(d)?;
+    Ok(output
+        .get_mut("values")
+        .filter(|v| v.is_object())
+        .map(Value::take))
 }
 
 fn public_failure_code<'de, D: serde::Deserializer<'de>>(
@@ -1585,6 +1605,26 @@ mod contract_tests {
                 .contains("50")
         );
         assert!(name_text("A\u{2028}B".into(), 100).is_err());
+    }
+
+    #[test]
+    fn work_page_reads_only_named_result_values() {
+        let item: Item=serde_json::from_value(json!({"id":format!("wrk_{:026}",1),"key":"P-1","title":"Title","goal":"Goal","status":"completed",
+            "originator":format!("mem_{:026}",1),"holds":[],"blocked_by":[],"acceptance_criteria":[],
+            "expected_values":[{"name":"arrived","type":"future","description":"Arrival date"}],
+            "result":{"summary":"Done","output":{"other":"private","values":{"arrived":"Today","price":0,"late":false}}}})).unwrap();
+        let view = json!(item);
+        assert_eq!(view["expected_values"][0]["description"], "Arrival date");
+        assert_eq!(
+            view["result"]["values"],
+            json!({"arrived":"Today","price":0,"late":false})
+        );
+        assert!(!view.to_string().contains("private"));
+        for output in [json!(42), json!({"values":[1]}), Value::Null] {
+            let result: Submission =
+                serde_json::from_value(json!({"summary":"Done","output":output})).unwrap();
+            assert!(result.values.is_none());
+        }
     }
 
     #[test]
