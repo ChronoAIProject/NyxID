@@ -41,6 +41,28 @@ Later, `Error::Misconfigured` says that NyxID refuses your client. NyxID up to 0
 a client the same answer as for a token that has ended. Ask `check_client` again before you sign many
 people out at once.
 
+## A NyxID with two names
+
+While NyxID moves to another address, each app chooses whether its tokens name the old address or the
+new one. Accept both. `Settings` keeps the first name, and `Aliases` has the others:
+
+```rust,ignore
+let settings = Settings::at("https://old-api.example.com");
+let aliases = Aliases {
+    issuers: vec!["https://api.example.com".into()],
+    audiences: vec!["https://api.example.com".into()],
+};
+let nyxid = NyxId::with_aliases(settings, aliases)?;
+```
+
+- A token counts if its issuer is one of the issuers and its audience is one of the audiences. Every
+  other check stays as it is, and people and agents have the same ids under both names.
+- `settings.url` is the only address that the library asks. The names are never opened.
+- Accept both names on every replica before you let an app of yours change to the new one.
+- `Assertion::once` works across replicas with different settings, because its ids take the name that
+  the token has.
+- Name only one NyxID. Another one has other people under its ids.
+
 ## Rules
 
 - **Accept only your own clients.** Every access token of NyxID names the same audience. `access_token`

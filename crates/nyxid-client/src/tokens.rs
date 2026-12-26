@@ -140,6 +140,7 @@ impl AccessToken {
 
 #[derive(Deserialize)]
 struct AssertionClaims {
+    iss: String,
     sub: String,
     aud: String,
     exp: i64,
@@ -206,7 +207,8 @@ impl NyxId {
             organization: claims.org_id,
             agent: claims.agent_id,
         })?;
-        let id = digest(&[&self.0.settings.issuer, &service.id, &claims.jti]);
+        // With the name in the token, replicas make the same id whatever names their settings have.
+        let id = digest(&[&claims.iss, &service.id, &claims.jti]);
         let identity = Identity {
             subject: claims.sub,
             caller,
@@ -232,10 +234,10 @@ impl NyxId {
         accepted: &Accepted,
         token: &str,
     ) -> Result<AccessToken, Error> {
-        let audience = self.0.settings.audience.as_str();
+        let audiences = names(&self.0.settings.audience, &self.0.aliases.audiences);
         let claims: AccessClaims = self
             .0
-            .claims(token, &[audience], &["JWT", "nyxid-workspaces+jwt"])
+            .claims(token, &audiences, &["JWT", "nyxid-workspaces+jwt"])
             .await?;
         let yes = |flag: Option<bool>| flag == Some(true);
         let holder = rules::holder(Marks {
@@ -308,17 +310,27 @@ impl Inner {
         let key = self.keys.get(self, &id).await?.ok_or(Refusal::UnknownKey)?;
         let mut rules = Validation::new(Algorithm::RS256);
         rules.set_audience(audiences);
-        rules.set_issuer(&[&self.settings.issuer]);
+        rules.set_issuer(&names(&self.settings.issuer, &self.aliases.issuers));
         rules.set_required_spec_claims(&["exp", "iss", "aud", "sub"]);
         // `rules::in_time` decides, to the second.
         rules.validate_exp = false;
         rules.validate_nbf = false;
         let claims = jsonwebtoken::decode::<serde_json::Value>(token, &key, &rules)
             .map_err(|error| why(&error))?;
+        // `jsonwebtoken` takes a list too, if one of the names is in it.
+        if !claims.claims["iss"].is_string() {
+            return Err(Refusal::Malformed.into());
+        }
         let times = Times::deserialize(&claims.claims).map_err(|_| Refusal::Malformed)?;
         rules::in_time(times.nbf, times.exp, now())?;
         Ok(C::deserialize(claims.claims).map_err(|_| Refusal::Malformed)?)
     }
+}
+
+fn names<'a>(first: &'a str, more: &'a [String]) -> Vec<&'a str> {
+    std::iter::once(first)
+        .chain(more.iter().map(String::as_str))
+        .collect()
 }
 
 fn why(error: &jsonwebtoken::errors::Error) -> Refusal {
