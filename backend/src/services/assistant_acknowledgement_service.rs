@@ -3790,6 +3790,7 @@ async fn request_candidate_inner(
             db,
             chat,
             &conversation,
+            None,
         ))
         .await;
         if row
@@ -5160,7 +5161,9 @@ async fn consume_action_with_reason(
                     "decided_by": {"$ne": "access_mode"},
                     "expires_at": {"$gt": bson::DateTime::now()}};
             if conversation.guild_run_id.is_none() && super::guild::requester::goals::native(&tool) {
-                let Some(origin) = Box::pin(super::guild::requester::goals::decision::capture(&db, &chat, &conversation)).await else {
+                use super::guild::requester::goals::decision;
+                let action = decision::Action { id: &id, tool: &tool, digest: &digest };
+                let Some(origin) = Box::pin(decision::capture(&db, &chat, &conversation, Some(action))).await else {
                     return Ok(false);
                 };
                 filter.extend(doc! {"requester_agent_id":&chat.agent_id,"decided_by":"user",

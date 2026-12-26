@@ -270,11 +270,21 @@ pub(super) async fn reserve_for(
             .encrypt_record(&plain, &context)
             .await?,
     });
-    let saved =
-        transaction_service::run_db_only(db, &(db, &link, thread), |tx, (db, row, thread)| {
-            Box::pin(save(db, tx, row, thread))
-        })
-        .await?;
+    // A one-use approval may predate a live return. The server selected
+    // its original line before consumption. Fence the current marker too.
+    let source_item = match selected {
+        Some((_, scope)) => scope.prior.as_ref().and_then(|row| row.item.as_deref()),
+        None => thread
+            .guild_continuation
+            .as_ref()
+            .map(|m| m.work_item_id.as_str()),
+    };
+    let saved = transaction_service::run_db_only(
+        db,
+        &(db, &link, thread, source_item),
+        |tx, (db, row, thread, item)| Box::pin(save(db, tx, row, thread, *item)),
+    )
+    .await?;
     if let Some(config) = &state.guild {
         let _ = config.wake.send(());
     }
@@ -287,6 +297,7 @@ async fn save(
     tx: &mut ClientSession,
     row: &Link,
     thread: &AssistantConversation,
+    source_item: Option<&str>,
 ) -> AppResult<String> {
     access::fence(db, tx, row, thread).await?;
     let mut identity =
@@ -329,7 +340,7 @@ async fn save(
         .ok_or_else(invalid)?;
     if row.parent.is_none() {
         access::same_line(thread, &live)?;
-        if live.guild_continuation.as_ref().map(|m| &m.work_item_id) != row.follows_id.as_ref() {
+        if source_item != row.follows_id.as_deref() {
             return Err(invalid());
         }
     }

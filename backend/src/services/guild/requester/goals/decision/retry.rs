@@ -103,9 +103,6 @@ pub(super) async fn trace(
             steered = Some(Box::new(steering(db, c, &previous, events).await?));
         }
         let Some(prior) = &input.retry_of else {
-            if input.continuation_of.is_some() && steered.is_some() {
-                return Err(invalid());
-            }
             return Ok(Source {
                 card: input.continuation_of.clone(),
                 task,
@@ -124,7 +121,7 @@ pub(super) async fn trace(
 
 /// A result delivered during the failed owner turn has no live event
 /// on Retry. Require the server's steering ledger and one original link.
-/// resolve and line still check the current marker, item, route and share.
+/// resolve still checks the current marker, item, route and share.
 async fn steering(
     db: &Database,
     c: &ChatAuthority,
