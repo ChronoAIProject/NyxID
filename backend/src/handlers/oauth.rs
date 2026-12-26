@@ -3316,7 +3316,7 @@ async fn token_inner(
                     state.encryption_keys.clone(),
                     &state.http_client,
                     &state.jwt_keys,
-                    &state.config,
+                    crate::crypto::jwt::TokenIssuer::for_client(&state.config, &client),
                     state.broker_require_sender_constraint().await?,
                     client_id,
                     subject_token,
@@ -3841,7 +3841,12 @@ pub async fn introspect(
             iat: Some(evidence.created_at.timestamp()),
             jti: Some(evidence.key_id),
             permissions: Some(evidence.permissions),
-            iss: Some(state.config.jwt_issuer.clone()),
+            iss: Some(
+                state
+                    .config
+                    .token_issuer("oauth_client", &client.id, client.token_issuer.as_deref())
+                    .to_owned(),
+            ),
             ..inactive
         })
         .into_response();
@@ -4387,6 +4392,7 @@ pub struct RegisterClientResponse {
 // developer_apps path only.
 pub async fn register_client(
     State(state): State<AppState>,
+    origin: Option<axum::Extension<crate::mw::cookie_domain::DiscoveryOrigin>>,
     payload: Result<Json<RegisterClientRequest>, JsonRejection>,
 ) -> Response {
     let body = match payload {
@@ -4427,7 +4433,14 @@ pub async fn register_client(
         }
     };
     let diagnostics = DcrDiagnostics::new(&body);
-    match register_client_inner(&state, body).await {
+    let issuer = state
+        .issuer_for_new_client(
+            origin
+                .as_ref()
+                .map(|axum::Extension(origin)| origin.0.as_str()),
+        )
+        .await;
+    match register_client_inner(&state, issuer, body).await {
         Ok((status, Json(response))) => {
             diagnostics.log(
                 "registered",
@@ -4648,6 +4661,7 @@ impl DcrDiagnostics {
 
 async fn register_client_inner(
     state: &AppState,
+    token_issuer: Option<String>,
     body: RegisterClientRequest,
 ) -> Result<(StatusCode, Json<RegisterClientResponse>), DcrError> {
     if !matches!(
@@ -4697,8 +4711,9 @@ async fn register_client_inner(
     }
     // DCR is public-only even when the request proposes a confidential method.
     // Empty delegation scopes and disabled broker capability retain admin gates.
-    let (client, _secret) = oauth_client_service::create_client(
+    let (client, _secret) = oauth_client_service::create_client_with_id(
         &state.db,
+        &uuid::Uuid::new_v4().to_string(),
         &client_name,
         &redirect_uris,
         "public",
@@ -4710,6 +4725,7 @@ async fn register_client_inner(
         None,
         None,
         &[],
+        token_issuer,
     )
     .await?;
     Ok((
@@ -5083,6 +5099,7 @@ mod tests {
     async fn insert_public_client(db: &mongodb::Database, client_id: &str, allowed_scopes: &str) {
         let now = Utc::now();
         let client = OauthClient {
+            token_issuer: None,
             id: client_id.to_string(),
             client_name: "Public Broker Test Client".to_string(),
             client_secret_hash: String::new(),
@@ -6861,6 +6878,7 @@ mod tests {
 
         let (status, Json(response)) = register_client_inner(
             &state,
+            None,
             RegisterClientRequest {
                 client_id: None,
                 client_name: Some("Aevatar".to_string()),
@@ -6903,6 +6921,7 @@ mod tests {
 
         let (status, Json(response)) = register_client_inner(
             &state,
+            None,
             RegisterClientRequest {
                 client_id: None,
                 client_name: Some("MCP Client".to_string()),
@@ -6952,6 +6971,7 @@ mod tests {
 
         let (status, Json(response)) = register_client_inner(
             &state,
+            None,
             RegisterClientRequest {
                 client_id: None,
                 client_name: Some("Narrow Client".to_string()),
@@ -7000,6 +7020,7 @@ mod tests {
 
         let err = register_client_inner(
             &state,
+            None,
             RegisterClientRequest {
                 client_id: None,
                 client_name: Some("Aevatar".to_string()),
@@ -7026,6 +7047,7 @@ mod tests {
 
         let (status, Json(response)) = register_client_inner(
             &state,
+            None,
             RegisterClientRequest {
                 client_id: None,
                 client_name: Some("Aevatar".to_string()),
@@ -7053,6 +7075,8 @@ mod tests {
             .expect("client exists");
         assert_eq!(client.allowed_scopes, response.scope);
     }
+
+    mod issuer_tests;
 
     struct BrokerCodeFixture {
         state: AppState,
@@ -7798,6 +7822,7 @@ mod tests {
 
         let result = register_client_inner(
             &state,
+            None,
             RegisterClientRequest {
                 client_id: None,
                 client_name: Some("Bad Scope".to_string()),
@@ -7823,6 +7848,7 @@ mod tests {
 
         let (_status, Json(response)) = register_client_inner(
             &state,
+            None,
             RegisterClientRequest {
                 client_id: None,
                 client_name: Some("Default Scope".to_string()),
@@ -8796,6 +8822,7 @@ mod tests {
         insert_person_user(&db, &user_id).await;
         db.collection::<OauthClient>(OAUTH_CLIENTS)
             .insert_one(OauthClient {
+                token_issuer: None,
                 id: client_id.to_string(),
                 client_name: "Resource Tamper Test".to_string(),
                 client_secret_hash: String::new(),
@@ -9628,6 +9655,7 @@ mod tests {
             .expect("insert user service");
 
         let mut client = OauthClient {
+            token_issuer: None,
             id: Uuid::new_v4().to_string(),
             client_name: "Hint App".to_string(),
             client_secret_hash: "NONE".to_string(),

@@ -201,6 +201,7 @@ mod authorization_tests {
             crate::models::oauth_client::COLLECTION_NAME,
         )
         .insert_one(crate::models::oauth_client::OauthClient {
+            token_issuer: None,
             id: "private-client-id".into(),
             client_name: "Admin reservation authority fixture".into(),
             client_secret_hash: String::new(),

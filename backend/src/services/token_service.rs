@@ -799,7 +799,7 @@ pub async fn refresh_tokens_for_client(
     // collection. The auth-code path already filters by `is_active`
     // (see `oauth_service::exchange_authorization_code`), so this is
     // the matching gate on the refresh side.
-    if stored.client_id != Uuid::nil().to_string() {
+    let issuer = if stored.client_id != Uuid::nil().to_string() {
         let client = db
             .collection::<OauthClient>(OAUTH_CLIENTS)
             .find_one(doc! { "_id": &stored.client_id, "is_active": true })
@@ -833,11 +833,13 @@ pub async fn refresh_tokens_for_client(
         client_credentials
             .check(db, &stored.client_id, Some(&client))
             .await?;
+        jwt::TokenIssuer::for_client(config, &client)
     } else {
         client_credentials
             .check(db, &stored.client_id, None)
             .await?;
-    }
+        config.into()
+    };
 
     let within_grace = stored
         .revoked_at
@@ -1103,7 +1105,7 @@ pub async fn refresh_tokens_for_client(
     } else {
         jwt::generate_oauth_access_token_with_consent(
             jwt_keys,
-            config,
+            issuer,
             &user_id,
             scope,
             Some(&rbac_data),
@@ -2094,6 +2096,7 @@ mod tests {
 
         db.collection::<OauthClient>(OAUTH_CLIENTS)
             .insert_one(OauthClient {
+                token_issuer: None,
                 id: client_id.clone(),
                 client_name: "Scoped OAuth Client".to_string(),
                 client_secret_hash: String::new(),
@@ -2304,6 +2307,7 @@ mod tests {
 
         db.collection::<OauthClient>(OAUTH_CLIENTS)
             .insert_one(OauthClient {
+                token_issuer: None,
                 id: client_id.clone(),
                 client_name: "Consent Only OAuth Client".to_string(),
                 client_secret_hash: String::new(),

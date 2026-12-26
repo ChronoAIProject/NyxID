@@ -443,6 +443,7 @@ mod tests {
     ) -> OauthClient {
         let now = Utc::now();
         OauthClient {
+            token_issuer: None,
             id: id.to_string(),
             client_name: "Connection Webhook App".to_string(),
             client_secret_hash: "hash".to_string(),
