@@ -270,12 +270,18 @@ impl Plan {
                 return Err(bad("mode", "person_only"));
             }
             match a.kind {
-                Kind::NewSpecialist | Kind::Cma => {
+                Kind::NewSpecialist => {
                     let name = a.name.as_deref().unwrap_or_default().to_ascii_lowercase();
                     if a.id.is_some() {
                         return Err(bad("id", "unexpected_field"));
                     }
                     if !team::valid_name(&name) || !names.insert(name) {
+                        return Err(bad("name", "invalid_name"));
+                    }
+                }
+                // Keep older unbound CMA placeholders readable. They cannot be approved.
+                Kind::Cma if a.id.is_none() => {
+                    if !a.name.as_deref().is_some_and(team::valid_name) {
                         return Err(bad("name", "invalid_name"));
                     }
                 }
@@ -292,6 +298,13 @@ impl Plan {
                         return Err(bad("mode", "person_only"));
                     }
                 }
+            }
+            if a.kind == Kind::Cma
+                && a.id.as_deref().is_some_and(|id| {
+                    crate::services::assistant_cma_gateway::validate_remote_id(id).is_err()
+                })
+            {
+                return Err(bad("id", "invalid_selection"));
             }
             let external = matches!(a.kind, Kind::Connected | Kind::Cma);
             if (external && (a.mode.is_some() || a.model.is_some() || !a.skill_ids.is_empty()))

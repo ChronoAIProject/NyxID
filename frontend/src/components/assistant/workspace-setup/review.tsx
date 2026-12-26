@@ -1,3 +1,4 @@
+import { CmaTerms } from "../workspace-cma-agents";
 import { FieldHelp, Label } from "@/components/ui/label";
 import { useId, type ReactNode } from "react";
 import { Brain, Coins, FileText, Monitor, Pencil, ShieldCheck, Users, Zap, type LucideIcon } from "lucide-react";
@@ -102,6 +103,10 @@ export function Review({ owner, card, agent, submit, edit, pending, error }: {
     {agent.sharing && <p className="type-secondary text-muted-foreground">{t("Workspace members will see this description. The model and skill names stay private.")}</p>}
     {agent.kind === "connected" && agent.ready && <p className="type-secondary">{t("Starts when its runner is connected")}</p>}
     {!agent.ready && <Blocked agent={agent} />}
+    {agent.kind === "cma" ? <div className="space-y-3 type-body">
+      {agent.cma_preset && <CmaTerms preset={agent.cma_preset} />}
+      {agent.ready && <p>{t("You’ll link this agent after the workspace is created.")}</p>}
+    </div> : <>
     {(agent.id || agent.existing.all_nodes || agent.existing.all_services) && <>
       <h3 className="mt-5 type-section-heading">{t("Existing access")}</h3>
       <Grants access={agent.existing} />
@@ -114,9 +119,10 @@ export function Review({ owner, card, agent, submit, edit, pending, error }: {
     </div>
     <Grants access={agent.added} />
     {agent.model && <Fact icon={Brain} label={t("Model")}>{agent.model}</Fact>}
-    {(card.can_choose_access || agent.access) && agent.kind !== "cma"
+    {(card.can_choose_access || agent.access)
       ? <WorkspaceAssignment department={card.can_choose_department} nyxbot={agent.kind === "nyxbot"} value={access} choose={submit && !pending && card.can_choose_access ? value => form.setValue("access", value) : undefined} />
       : <Fact icon={Users} label={t("Who can assign work")}>{[t("You"), ...assigners].join(" · ")}</Fact>}
+    </>}
     <Fact icon={Coins} label={t("Who pays")}>{payerName(card, owner, agent.payer)}</Fact>
     {mode && <Modes value={mode} choose={submit && !pending ? value => form.setValue("mode", value) : undefined} />}
     {error}

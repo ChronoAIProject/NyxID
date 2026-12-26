@@ -42,11 +42,11 @@ export function workspaceSetupEnabled(user: User, thread: NyxAgentConversation) 
 const base = "/assistant/nyxagent/workspaces/proposals";
 const options = { retry: false, staleTime: Infinity, gcTime: 0, refetchOnWindowFocus: false, refetchOnReconnect: false } as const;
 const listKey = (s: Scope) => [...nyxBotQueryKeys.proposals(s.owner, s.conversation), s.revision];
-const pendingKey = (s: Scope) => [...nyxBotQueryKeys.root(s.owner), "workspace-pending", s.revision];
-const cardKey = (s: Scope, id: string, version?: number) =>
+export const pendingKey = (s: Scope) => [...nyxBotQueryKeys.root(s.owner), "workspace-pending", s.revision];
+export const cardKey = (s: Scope, id: string, version?: number) =>
   [...nyxBotQueryKeys.root(s.owner), "workspace-card", s.conversation, s.revision, id, version ?? "current"];
 
-function guard(scope: Scope) {
+export function guard(scope: Scope) {
   const user = useAuthStore.getState().user;
   if (!user || user.id !== scope.owner || !enabled(user) || getAssistantIdentityRevision() !== scope.revision)
     throw new Error("403");

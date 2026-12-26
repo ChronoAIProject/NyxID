@@ -42,12 +42,14 @@ const availability = z.object({
 });
 export const inventory = resources.extend({
   agents: z.array(named.extend({
-    ...availability.shape, kind: z.enum(["nyxbot", "specialist", "connected"]), existing: access.optional(),
+    ...availability.shape, kind: z.enum(["nyxbot", "specialist", "connected", "cma"]), existing: access.optional(),
   })),
+  cma_available: z.boolean().optional(), cma_incomplete: z.boolean().optional(),
   organizations: z.array(named), models: z.array(named),
 });
 const resolved = availability.extend({
   ref, kind, name: id, job: id, id: id.nullable(), existing: access, added: access,
+  cma_preset: z.enum(["guarded","autonomous"]).nullable().optional(),
   assigners: z.array(ref), payer: id, access: assignment.optional(),
   sharing: z.object({ description: z.string(), show_model: z.boolean(), show_skills: z.boolean() }).optional(),
 });
@@ -55,9 +57,9 @@ const progress = z.object({
   status: z.enum(["running","paused","complete","stopped"]), start_goal: z.boolean(),
   workspace_id: z.string().regex(/^wsp_[0-7][0-9a-hjkmnp-tv-z]{25}$/).nullable(),
   steps: z.array(z.object({
-    kind: z.enum(["workspace","connection","agent","consent","share","runtime","connect_runtime","register","bind","department","coordinator","limits","goal"]),
+    kind: z.enum(["workspace","connection","agent","consent","share","runtime","connect_runtime","register","bind","cma_permission","cma_registration","department","coordinator","limits","goal"]),
     index: z.number().int().min(0).max(31).nullable(), status: z.enum(["done","running","pending","blocked"]),
-    reason: z.enum(["unknown","limit","changed","access","conflict","publishing","unavailable"]).nullish(),
+    reason: z.enum(["unknown","limit","changed","access","conflict","publishing","unavailable","cma_waiting","cma_paused"]).nullish(),
   })).max(128),
 });
 const reference = z.object({

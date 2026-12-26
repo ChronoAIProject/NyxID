@@ -911,6 +911,12 @@ time, the owner accepts or denies the proposed ending on the card. In Auto
 and Full access, show the named agent and workspace with one Stop taking work
 or Unlink button. Show the current response only after the click succeeds.
 
+The proposal team picker includes the owner's CMA inventory when available.
+The diagram identifies the agent by its CMA name. Review shows the existing
+preset and both notices. After the workspace is created, the proposal presents
+the personal link decision with duration and date. Pending or paused registration
+is distinct from an outstanding permission. Retry only checks registration.
+
 ### Proposals in private NyxBot chat
 
 With the personal `assistant:workspace-setup`, Workspaces and NyxAgent

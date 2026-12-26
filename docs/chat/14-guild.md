@@ -161,6 +161,21 @@ decision transaction consumes the request once before calling CMA outside the
 transaction. If the response is uncertain, refresh current status before a
 fresh decision. Erasure removes the receipt and the encrypted request.
 
+Setup with `assistant:workspace-cma-setup-v1` accepts a personal CMA inventory
+ID. Confirming an agent in the diagram approves its place on the team. After
+Create obtains a workspace ID, the job pauses for a separate signed-in owner
+review on the proposal. Check the original owner, workspace, agent, deployment,
+name and preset. The owner confirms the duration and current rules. A previously
+active grant can be acknowledged without replacement. The immutable proposal
+ID identifies grants issued here. Only the foreground path can fill the
+permission step with the resulting share ID.
+
+The worker checks just the workspace directory for a unique registration for
+that member and external share ID. It never provisions a local runtime for
+these agents. Missing, ambiguous and paused registrations hold dependent steps.
+Try again checks the workspace without repeating the grant. Check the exact
+active, enabled, owner-only registration again before dependent writes.
+
 Bind a review to the owner, membership, catalog execution fingerprint, workspace,
 agent, share version and last permission. Verify the live preset and ownership at
 confirmation. Only a member with more than viewer access can grant permission.
@@ -348,7 +363,7 @@ Resolve IDs against live personal authority. A connected agent uses a live ordin
 personal key chosen by ID. Register it in the owner's private stream runtime
 with the reviewed assignment choice and bind only that ID. Never issue, accept or forward a
 key value. The agent starts when its runner connects. Missing keys point to the
-private key request. Show **Cannot take work yet** for those rows, CMA or
+private key request. Show **Cannot take work yet** for those rows, unbound CMA placeholders or
 another blocked worker. Connected rows may set assignment access. They and CMA rows take no model or permission settings.
 Keep existing modes unless the person edits them. New specialists default
 explicitly to Auto even when NyxBot uses Full access. Only the person may

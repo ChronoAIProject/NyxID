@@ -179,7 +179,7 @@ fn mapping(case: &str) -> Value {
 pub(crate) struct Test {
     state: AppState,
     auth: AuthUser,
-    _ws: MockServer,
+    pub(crate) _ws: MockServer,
     _cma: MockServer,
     stub: Arc<Mutex<Stub>>,
 }

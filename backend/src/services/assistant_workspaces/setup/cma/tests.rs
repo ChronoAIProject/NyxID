@@ -232,3 +232,223 @@ async fn a_denial_or_disabled_inventory_cannot_grant_work() {
     );
     assert_eq!(t.owner_calls(), 0);
 }
+
+#[tokio::test]
+async fn reviewed_team_waits_for_the_signed_owner_to_link_the_exact_cma_agent() {
+    use crate::services::assistant_workspaces::setup::tests::{confirm, plan, proposal_id};
+    use wiremock::{Mock, ResponseTemplate, matchers::path};
+    let (f, auth, t) = Box::pin(ready(AccessMode::Nyxmode)).await;
+    let person = Person::authenticated(&auth).unwrap();
+    let db = &f.state.db;
+    let inv = Box::pin(human(&f.state, person, "", Request::Inventory))
+        .await
+        .unwrap();
+    assert_eq!(inv["cma_available"], true);
+    assert!(
+        inv["agents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a["kind"] == "cma" && a["id"] == "agt_one")
+    );
+    let mut team = plan(&f.chat.agent_id);
+    team["agents"][1] = json!({"ref":"writer","kind":"cma","id":"agt_one","job":"Write"});
+    let mut invalid = team.clone();
+    invalid["agents"][1]["mode"] = json!("autopilot");
+    assert!(
+        Box::pin(propose(
+            &f.state,
+            &f.chat,
+            "draft_workspace",
+            &json!({"plan":invalid})
+        ))
+        .await
+        .is_err()
+    );
+    let reference = Box::pin(propose(
+        &f.state,
+        &f.chat,
+        "draft_workspace",
+        &json!({"plan":team}),
+    ))
+    .await
+    .unwrap();
+    let id = proposal_id(&reference);
+    for who in ["chief", "writer"] {
+        let review = Box::pin(human(&f.state, person, id, confirm(&reference, who)))
+            .await
+            .unwrap();
+        assert_eq!(review["agents"][1]["cma_preset"], "guarded");
+        assert_eq!(review["agents"][1]["name"], "Writer");
+        if who == "writer" {
+            assert_eq!(review["can_approve"], true);
+        }
+    }
+    assert_eq!(t.grants(), 0);
+    let head = store::current(db, &f.owner, id).await.unwrap();
+    let plan = serde_json::from_value(team).unwrap();
+    let mut creation = apply::prepare(&head, &plan, person, false);
+    let kinds: Vec<_> = creation
+        .steps
+        .iter()
+        .filter(|s| s.index == Some(1))
+        .map(|s| s.kind.as_str())
+        .collect();
+    assert_eq!(kinds, ["cma_permission", "cma_registration"]);
+    creation.paused = true;
+    creation.session_id.clear();
+    creation.steps[0].result = Some(WS.into());
+    let key = creation.steps[0].key.clone();
+    store::save(
+        &f.state,
+        Actor::Human(person),
+        &head,
+        Write::Create(creation),
+    )
+    .await
+    .unwrap();
+    assert!(
+        Box::pin(planning::decision(&f.state, &auth, id, 1, None))
+            .await
+            .is_err()
+    );
+    let _place=Mock::given(path(format!("/v1/workspaces/{WS}")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "state":"active","id":WS,"name":"Studio","owner":{"type":"person","id":f.owner},
+            "key_prefix":"ST","revision":1,"spend_unit":"credit","extensions":{"nyxid.ai/setup":key},
+            "limits":{"period_seconds":86400,"max_runs_per_period":30}}))).with_priority(1).mount_as_scoped(&t._ws).await;
+    let _member=Mock::given(path("/v1/me"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"subject":f.owner,"person_present":true,
+            "memberships":[{"workspace_id":WS,"member_id":"mem_00000000000000000000000000","role":"owner"}]})))
+        .with_priority(1).mount_as_scoped(&t._ws).await;
+    assert!(
+        Box::pin(planning::decision(&f.state, &f.auth, id, 1, None))
+            .await
+            .is_err()
+    );
+    assert!(
+        Box::pin(planning::decision(&f.state, &auth, id, 0, None))
+            .await
+            .is_err()
+    );
+    let view = Box::pin(planning::decision(&f.state, &auth, id, 1, None))
+        .await
+        .unwrap();
+    assert_eq!(view["workspace_name"], "Studio");
+    assert_eq!(view["agent"], "agt_one");
+    let choice = |review: &Value| {
+        Some(
+            serde_json::from_value(json!({"review":review,
+        "expires_at":Utc::now()+chrono::Duration::days(2)}))
+            .unwrap(),
+        )
+    };
+    assert_eq!(
+        Box::pin(planning::decision(
+            &f.state,
+            &auth,
+            id,
+            1,
+            choice(&json!("old"))
+        ))
+        .await,
+        Err(Error::Changed)
+    );
+    assert_eq!(t.grants(), 0);
+    let grant = Box::pin(planning::decision(
+        &f.state,
+        &auth,
+        id,
+        1,
+        choice(&view["review"]),
+    ))
+    .await
+    .unwrap();
+    assert_eq!(grant["linked"], true);
+    let receipt = db
+        .collection::<workspace_cma_link::Receipt>(workspace_cma_link::COLLECTION_NAME)
+        .find_one(doc! {"user_id":&f.owner,"source_id":id})
+        .await
+        .unwrap()
+        .unwrap();
+    let run = store::current(db, &f.owner, id)
+        .await
+        .unwrap()
+        .creation
+        .unwrap();
+    assert_eq!(
+        apply::result(&run, "cma_permission", Some(1)),
+        Some(receipt.share_id.as_str())
+    );
+    assert!(run.epoch > 0);
+    assert!(apply::remote(&run, 1).is_none());
+    assert!(
+        Box::pin(planning::decision(
+            &f.state,
+            &auth,
+            id,
+            1,
+            choice(&view["review"])
+        ))
+        .await
+        .is_err()
+    );
+    assert_eq!(t.grants(), 1);
+}
+
+#[tokio::test]
+async fn only_the_last_of_two_link_decisions_wakes_creation() {
+    use crate::services::assistant_workspaces::setup::tests::plan;
+    let (f, person) = Box::pin(fixture()).await;
+    let db = &f.state.db;
+    let mut head = store::initial(&f.chat).unwrap();
+    head.approved_at = Some(Utc::now());
+    let mut team = plan(&f.chat.agent_id);
+    for (i, name) in ["chief", "writer"].into_iter().enumerate() {
+        team["agents"][i] =
+            json!({"kind":"cma","ref":name,"id":format!("agt_{name}"),"job":"Write"});
+    }
+    let mut run = apply::prepare(&head, &serde_json::from_value(team).unwrap(), person, false);
+    run.paused = true;
+    run.session_id.clear();
+    run.steps[0].result = Some(WS.into());
+    let slots: Vec<_> = run
+        .steps
+        .iter()
+        .enumerate()
+        .filter_map(|(index, step)| (step.kind == "cma_permission").then_some(index))
+        .collect();
+    assert_eq!(slots.len(), 2);
+    head.creation = Some(run);
+    db.collection::<Proposal>(COLLECTION_NAME)
+        .insert_one(&head)
+        .await
+        .unwrap();
+    let mut fence = apply::identity(&head);
+    fence.extend(doc! {"creation.epoch":0_i64,"creation.paused":true,"creation.stopped":false});
+    let (one, two) = tokio::join!(
+        planning::record(db, person, &fence, "share_one", slots[0]),
+        planning::record(db, person, &fence, "share_two", slots[1])
+    );
+    assert_ne!(one.unwrap(), two.unwrap());
+    let run = store::current(db, &f.owner, &head.id)
+        .await
+        .unwrap()
+        .creation
+        .unwrap();
+    assert!(!run.paused);
+    assert_eq!(run.epoch, 1);
+    assert_eq!(
+        apply::result(&run, "cma_permission", Some(0)),
+        Some("share_one")
+    );
+    assert_eq!(
+        apply::result(&run, "cma_permission", Some(1)),
+        Some("share_two")
+    );
+    assert!(
+        planning::record(db, person, &fence, "repeat", slots[0])
+            .await
+            .is_err()
+    );
+}

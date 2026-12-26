@@ -163,7 +163,7 @@ export function Editor({ card, scope, initial, save, pending, error, issue }: {
     const next: PlanAgent = {
       ref: replace?.ref ?? crypto.randomUUID(), job: replace?.job ?? "", services: [], skill_ids: [], machine_ids: [],
       ...(existing ? { kind: existing.kind, id: existing.id } :
-        { kind: value === "cma" ? "cma" : "new_specialist", name: "" }),
+        { kind: "new_specialist", name: "" }),
     };
     if (replace) update(next);
     else form.setValue("agents", [...agents, next]);
@@ -174,7 +174,6 @@ export function Editor({ card, scope, initial, save, pending, error, issue }: {
       {inventory?.agents.filter(a => !agents.some(item => item.id === a.id)).map(a =>
         <option value={"id:" + a.id} key={a.id}>{a.name} · {kindName(a.kind)}{!a.ready && " · " + t("Cannot take work yet")}</option>)}
       <option value="new">{t("New specialist")}</option>
-      <option value="cma">{t("New CMA agent")} · {t("Cannot take work yet")}</option>
     </>;
   }
   return <>
@@ -232,6 +231,8 @@ export function Editor({ card, scope, initial, save, pending, error, issue }: {
             <option value="" disabled>{t("Add agent")}</option>{choices()}
           </NativeSelect>}
         </div>
+        {inventory?.cma_available && <p className="type-secondary">{t("Choose an existing CMA agent or ask NyxBot to create one first.")}</p>}
+        {inventory?.cma_incomplete && <p className="type-secondary text-ask">{t("Some CMA agents couldn’t be listed. Ask NyxBot to find yours.")}</p>}
         <div key={agent.ref} className="space-y-3 rounded-2xl border border-line bg-slab p-3">
           <h4 className="type-body-strong">{name(agent)}</h4>
           <NativeSelect className={field} value="" aria-label={t("Replace agent")} onChange={e => choose(e.target.value, agent)}>
@@ -243,7 +244,9 @@ export function Editor({ card, scope, initial, save, pending, error, issue }: {
             <Input className={field} value={agent.name ?? ""} maxLength={32} onChange={e => update({ ...agent, name: e.target.value })} />
           </Label>}
           {hint(prefix+".name")}
-          {agent.kind === "cma" && <p className="type-secondary text-ask">{t("CMA cannot take workspace assignments yet.")}</p>}
+          {agent.kind === "cma" && <p className="type-secondary text-ask">{agent.id
+            ? t("You’ll link this agent after the workspace is created.")
+            : t("Choose an existing CMA agent or ask NyxBot to create one first.")}</p>}
           {source && !source.ready && <p className="type-secondary text-ask">{reasonText(source.reason)}</p>}
           <Label className="block">{t("Agent job")}<Input className={field} value={agent.job} maxLength={240}
             onChange={e => update({ ...agent, job: e.target.value })} /></Label>

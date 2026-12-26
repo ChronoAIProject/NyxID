@@ -3482,6 +3482,12 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
             get(handlers::assistant_workspaces::read_proposal),
         )
         .route(
+            "/nyxagent/workspaces/proposals/{id}/cma/{index}",
+            get(handlers::assistant_workspaces::proposal_cma_review)
+                .post(handlers::assistant_workspaces::proposal_cma_decide)
+                .layer(DefaultBodyLimit::max(4096)),
+        )
+        .route(
             "/nyxagent/workspaces/proposals/{id}/edit",
             post(handlers::assistant_workspaces::edit_proposal)
                 .layer(axum::extract::DefaultBodyLimit::max(68 * 1024)),

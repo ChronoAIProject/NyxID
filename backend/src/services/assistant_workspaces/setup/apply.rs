@@ -58,17 +58,21 @@ fn steps_for(
         })
     };
     add("workspace", None);
-    if plan.agents.iter().any(|a| a.kind != Kind::Connected) {
+    if plan
+        .agents
+        .iter()
+        .any(|a| !matches!(a.kind, Kind::Connected | Kind::Cma))
+    {
         add("connection", None);
     }
     for (i, a) in plan.agents.iter().enumerate() {
-        if a.kind != Kind::Connected {
+        if !matches!(a.kind, Kind::Connected | Kind::Cma) {
             add("agent", Some(i as i32));
         }
     }
     for kind in ["consent", "share"] {
         for (i, a) in plan.agents.iter().enumerate() {
-            if a.kind != Kind::Connected {
+            if !matches!(a.kind, Kind::Connected | Kind::Cma) {
                 add(kind, Some(i as i32));
             }
         }
@@ -81,6 +85,12 @@ fn steps_for(
                 add("register", Some(i as i32));
                 add("bind", Some(i as i32));
             }
+        }
+    }
+    for (i, a) in plan.agents.iter().enumerate() {
+        if a.kind == Kind::Cma {
+            add("cma_permission", Some(i as i32));
+            add("cma_registration", Some(i as i32));
         }
     }
     for i in 0..plan.departments.len() {
@@ -122,7 +132,9 @@ pub(in crate::services::assistant_workspaces) fn remote(
     index: usize,
 ) -> Option<&str> {
     let i = Some(index as i32);
-    result(run, "share", i).or_else(|| result(run, "bind", i))
+    result(run, "share", i)
+        .or_else(|| result(run, "bind", i))
+        .or_else(|| result(run, "cma_registration", i))
 }
 
 pub(in crate::services::assistant_workspaces) fn dependencies(plan: &Plan, s: &Step) -> Vec<usize> {
@@ -152,6 +164,9 @@ fn runnable(plan: &Plan, run: &Creation, s: &Step) -> bool {
         return false;
     }
     match s.kind.as_str() {
+        // The background process never has permission to send a grant.
+        "cma_permission" => false,
+        "cma_registration" => result(run, "cma_permission", s.index).is_some(),
         "agent" => result(run, "connection", None).is_some(),
         "consent" => result(run, "agent", s.index).is_some(),
         "share" => result(run, "consent", s.index).is_some(),
@@ -193,7 +208,9 @@ pub(super) fn progress(row: &Proposal) -> Value {
                 "done"
             } else if s.reason.as_deref() == Some(WAIT) {
                 "running"
-            } else if s.reason.is_some() {
+            } else if s.reason.is_some()
+                || (s.kind == "cma_permission" && result(run, "workspace", None).is_some())
+            {
                 "blocked"
             } else {
                 "pending"
@@ -225,7 +242,7 @@ pub(super) async fn pending(db: &Database, owner: &str) -> Result<Value> {
     Ok(json!({"proposals":proposals}))
 }
 
-fn identity(head: &Proposal) -> Document {
+pub(super) fn identity(head: &Proposal) -> Document {
     doc! {"_id":&head.id,"phase":"head","user_id":&head.user_id,"generation":head.generation,"digest":&head.digest,
     "approved_at":{"$type":"date"},"creation.complete":false}
 }
@@ -317,6 +334,18 @@ pub(super) async fn stop(
     Ok(())
 }
 
+pub(super) fn wake(run: &mut Creation, person: Person) {
+    run.paused = false;
+    run.session_id = person.sid.to_string();
+    run.due_at = bson::DateTime::now();
+    run.epoch += 1;
+    for s in &mut run.steps {
+        if !matches!(s.reason.as_deref(), Some("changed" | "unknown")) {
+            s.reason = None;
+        }
+    }
+}
+
 pub(super) async fn resume(
     state: &AppState,
     person: Person,
@@ -339,15 +368,7 @@ pub(super) async fn resume(
     }
     let mut filter = identity(&head);
     filter.extend(doc! {"creation.paused":true,"creation.epoch":run.epoch});
-    run.paused = false;
-    run.session_id = person.sid.to_string();
-    run.due_at = bson::DateTime::now();
-    run.epoch += 1;
-    for s in &mut run.steps {
-        if !matches!(s.reason.as_deref(), Some("changed" | "unknown")) {
-            s.reason = None;
-        }
-    }
+    wake(&mut run, person);
     let saved = state
         .db
         .collection::<Proposal>(COLLECTION_NAME)
@@ -589,6 +610,8 @@ async fn execute(w: &Work<'_>, slot: usize) -> Result<()> {
         Ok(Some(v)) => doc! {format!("{prefix}.result"):v,format!("{prefix}.reason"):null},
         Err(e) => {
             let reason = match e {
+                Error::Reason(_, "cma_waiting") => "cma_waiting",
+                Error::Reason(_, "cma_paused") => "cma_paused",
                 Error::Reason(_, "unknown") => "unknown",
                 _ if !provision::within_window(s) && !local_step(s) => "unknown",
                 Error::Reason(_, "limit_reached") => "limit",
@@ -738,7 +761,14 @@ async fn finish_in_session(
     let mut set = doc! {
         "creation.complete":complete,"creation.paused":!complete,"creation.session_id":"",
     };
-    if !run.notified {
+    if !run.notified
+        && (complete
+            || result(run, "workspace", None).is_none()
+            || !run
+                .steps
+                .iter()
+                .any(|s| s.kind == "cma_permission" && s.result.is_none()))
+    {
         notify(db, tx, head, run, complete).await?;
         set.insert("creation.notified", true);
     }

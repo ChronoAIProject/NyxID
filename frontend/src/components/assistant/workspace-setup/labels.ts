@@ -8,7 +8,7 @@ export function kindName(kind: PlanAgent["kind"]) {
     case "nyxbot": return t("NyxBot");
     case "new_specialist": return t("New specialist");
     case "connected": return t("Connected agent");
-    case "cma": return t("New CMA agent");
+    case "cma": return t("CMA agent");
   }
 }
 

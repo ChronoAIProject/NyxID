@@ -77,6 +77,11 @@ beforeEach(() => {
     if (init.method === "POST") {
       const data = JSON.parse(String(init.body));
       writes.push({ data, path });
+      if (path === "/" + id + "/cma/2" && current.progress) {
+        current.progress.steps[1]!.status = "done";
+        current.progress.steps[2] = { kind: "cma_registration", index: 2, status: "blocked", reason: "cma_paused" };
+        return Response.json({ linked: true, until: data.expires_at });
+      }
       if (detail) return Response.json({error:"invalid", ...detail}, {status:400});
       if (path.endsWith("/stop") && current.progress) current.progress.status = "stopped";
       if (path.endsWith("/create") || path.endsWith("/resume")) {
@@ -102,11 +107,17 @@ beforeEach(() => {
       return Response.json(current);
     }
     reads.push(path);
+    if (path === "/" + id + "/cma/2") return Response.json({
+      review: "a".repeat(64), version: current.version, digest: current.digest, workspace: current.progress?.workspace_id,
+      agent: "agt_one", agent_name: "Writer", workspace_name: "Studio", preset: "guarded", can_confirm: true,
+      closed: false, stopping: false, now: "2026-12-01T12:00:00Z", active_until: null,
+    });
     if (path === "/pending") return Response.json({ proposals: current.progress?.status === "stopped" ? [] : [current] });
     if (path.startsWith("?conversation_id=")) return Response.json({ proposals: [current] });
     if (refusedRead) return Response.json({ error: "untrusted response" }, { status: refusedRead });
     if (path === "/inventory") return Response.json({
-      ...access, agents: current.agents.filter(a => a.id), organizations: [], models: [{ id: "mini", name: "Mini" }],
+      ...access, cma_available: true, agents: [...current.agents.filter(a => a.id),
+        { kind: "cma", name: "Illustrator", id: "agt_new", ready: true }], organizations: [], models: [{ id: "mini", name: "Mini" }],
     });
     return Response.json(path.endsWith("?version=1") ? { ...fixture(), current_version: current.version } : current);
   };
@@ -525,4 +536,42 @@ it.each([0, 1, 2])("requires review of the current sharing generation (%i) befor
   await actor.click(click("Share"));
   await waitFor(() => expect(writes).toEqual([{ path: "/assistant/nyxagent/agents/" + id + "/guild",
     data: { workspace_id: workspace, generation: 0, description, show_model: false, show_skills: true } }]));
+});
+
+it("selects a personal CMA agent without copying the specialist’s permissions", async () => {
+  const u = mount();
+  await u.click(await screen.findByRole("button", { name: /Writer.*Write/ }));
+  await u.click(click("Edit"));
+  await u.selectOptions(await screen.findByLabelText("Replace agent"), "id:agt_new");
+  expect(screen.getByText("You’ll link this agent after the workspace is created.")).toBeVisible();
+  await u.click(click("Save new draft"));
+  await screen.findByText("Draft 2");
+  expect((writes[0]!.data.plan as Plan).agents[2]).toEqual({
+    ref: "writer", kind: "cma", id: "agt_new", job: "Write", services: [], skill_ids: [], machine_ids: [],
+  });
+});
+
+it("requires a signed link after creation and keeps the paused registration separate", async () => {
+  current.plan.agents[2] = { ref: "writer", kind: "cma", id: "agt_one", job: "Write", services: [], skill_ids: [], machine_ids: [] };
+  Object.assign(current.agents[2]!, { kind: "cma", id: "agt_one", cma_preset: "guarded", added: empty, mode: null, model: null });
+  current.status = "approved";
+  current.creating = true;
+  current.progress = { status: "paused", start_goal: false, workspace_id: "wsp_00000000000000000000000000", steps: [
+    { kind: "workspace", index: null, status: "done" },
+    { kind: "cma_permission", index: 2, status: "blocked" },
+    { kind: "cma_registration", index: 2, status: "pending" },
+  ] };
+  const u = mount();
+  const link = await screen.findByRole("button", { name: "Link agent" });
+  expect(link).toBeDisabled();
+  expect(screen.getByText(/Earlier chats with this agent/)).toBeVisible();
+  expect(screen.getByText(/Guarded · Starts read-only/)).toBeVisible();
+  expect(screen.queryByRole("button", { name: "Try again" })).toBeNull();
+  await u.selectOptions(screen.getByRole("combobox"), "7");
+  await u.click(screen.getByRole("checkbox", { name: "Use these rules in this workspace." }));
+  await u.click(link);
+  expect(await screen.findByText(/Linked but can’t take work yet/)).toBeVisible();
+  await act(() => client.invalidateQueries());
+  expect(screen.queryByRole("button", { name: "Link agent" })).toBeNull();
+  expect(writes).toEqual([{ path: "/" + id + "/cma/2", data: { review: "a".repeat(64), expires_at: "2026-12-08T12:00:00.000Z" } }]);
 });
