@@ -42,6 +42,7 @@ pub(in crate::services::guild) struct Remote {
     pub offline_target: std::sync::atomic::AtomicBool,
     pub stopped_target: std::sync::atomic::AtomicBool,
     pub workspace_read_status: AtomicUsize,
+    pub failed_workspace_reads: AtomicUsize,
     pub fail_read: Mutex<Option<(String, u16)>>,
     pub create_status: AtomicUsize,
     pub stored: Mutex<std::collections::HashMap<String, Value>>,

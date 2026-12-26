@@ -64,36 +64,59 @@ pub(crate) async fn resolve(
     db: &Database,
     agent: &AssistantAgent,
 ) -> AppResult<Option<ModelRoute>> {
-    resolve_profile(db, agent, profile(db, agent).await?).await
+    Ok(selection(db, agent).await?.route)
 }
 
-pub(crate) const CHANNEL: &str = "nyxagent/channel";
+const CHANNEL: &str = "nyxagent/channel";
 pub(crate) const CHANNEL_MESSAGE: &str = "This agent uses the model for messaging channels, which isn't available in Workspaces. Choose another model.";
 
-pub(crate) async fn profile(db: &Database, agent: &AssistantAgent) -> AppResult<String> {
-    let owner = &agent.user_id;
-    if agent.model == CHANNEL && agent.model_choice.is_none() {
-        return Ok(CHANNEL.to_owned());
-    }
-    let selected = policy::preference(&agent.model, agent.model_choice.as_deref(), true, true);
-    let mut profile = policy::legacy_default(selected).to_owned();
-    if policy::active(db, owner).await? {
-        let policies = policy::for_agent(db, owner, owner).await?;
-        let work = if selected == policy::THINKING {
-            policy::Work::Thinking
-        } else {
-            policy::Work::Channel
-        };
-        let choice = policy::resolve(&policies, selected, work, &profile, &Default::default());
-        if choice.displaced {
-            return Ok(String::new());
-        }
-        profile = choice.model.to_owned();
-    }
-    Ok(profile)
+pub(in crate::services::guild) struct Selection {
+    pub channel_model: bool,
+    pub route: Option<ModelRoute>,
 }
 
-pub(crate) async fn resolve_profile(
+pub(in crate::services::guild) async fn selection(
+    db: &Database,
+    agent: &AssistantAgent,
+) -> AppResult<Selection> {
+    let owner = &agent.user_id;
+    let mut selection = Selection {
+        channel_model: false,
+        route: None,
+    };
+    if agent.model == CHANNEL && agent.model_choice.is_none() {
+        selection.channel_model = true;
+        return Ok(selection);
+    }
+    let selected = policy::preference(&agent.model, agent.model_choice.as_deref(), true, true);
+    let builtin = policy::legacy_default(selected);
+    let policies = if policy::active(db, owner).await? {
+        policy::for_agent(db, owner, owner).await?
+    } else {
+        Vec::new()
+    };
+    let work = if selected == policy::THINKING {
+        policy::Work::Thinking
+    } else {
+        policy::Work::Channel
+    };
+    for candidate in policy::candidates(&policies, selected, work, builtin, Default::default()) {
+        if candidate.displaced {
+            break;
+        }
+        let profile = candidate.model;
+        selection.channel_model = profile == CHANNEL;
+        // Only a definite denial of an automatic candidate allows fallback.
+        // Price, readiness and database failures leave the publication intact.
+        selection.route = Box::pin(resolve_profile(db, agent, profile.to_owned())).await?;
+        if selection.route.is_some() || !policy::automatic(selected) {
+            break;
+        }
+    }
+    Ok(selection)
+}
+
+pub(super) async fn resolve_profile(
     db: &Database,
     agent: &AssistantAgent,
     profile: String,

@@ -911,7 +911,9 @@ async fn organization_starts_share_one_budget_and_notices_go_only_to_its_admins(
         .unwrap();
     members.delete_one(doc! {"_id":"admin"}).await.unwrap();
     let state = crate::test_utils::test_app_state(db.clone());
-    guild::capacity::deliver(&state, &notice).await.unwrap();
+    guild::capacity::deliver(&state, &notice, &mut false)
+        .await
+        .unwrap();
     assert_eq!(
         notices
             .count_documents(doc! {"pending":true})

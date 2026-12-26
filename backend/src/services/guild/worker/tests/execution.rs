@@ -1717,16 +1717,33 @@ async fn workspace_stop_withdrawal_and_ended_run_cancel_only_the_bound_engine_wi
 
 #[tokio::test]
 async fn workspace_republishing_a_running_agent_fences_the_turn_and_continues_once() {
-    republish_interrupted(Some(true)).await;
-    republish_interrupted(None).await;
+    republish_interrupted(Action::Finished).await;
+    republish_interrupted(Action::None).await;
 }
 
 #[tokio::test]
 async fn workspace_republishing_an_interrupted_action_requires_human_resume() {
-    republish_interrupted(Some(false)).await;
+    republish_interrupted(Action::Running).await;
 }
 
-pub(super) async fn read_action(db: &Database, thread: &AssistantConversation, finished: bool) {
+#[tokio::test]
+async fn workspace_republishing_an_unknown_outcome_requires_human_resume() {
+    republish_interrupted(Action::Unknown).await;
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Action {
+    None,
+    Running,
+    Finished,
+    Unknown,
+}
+
+pub(super) async fn read_action(
+    db: &Database,
+    thread: &AssistantConversation,
+    finished: bool,
+) -> String {
     let turn = &thread.active_turn.as_ref().unwrap().turn_id;
     let read = engine::activity_started_for_turn(db, &thread.user_id, &thread.id, turn, "read")
         .await
@@ -1769,9 +1786,10 @@ pub(super) async fn read_action(db: &Database, thread: &AssistantConversation, f
         .await
         .unwrap();
     }
+    read
 }
 
-async fn republish_interrupted(finished: Option<bool>) {
+async fn republish_interrupted(action: Action) {
     registration::TEST_READY
         .scope(
             (),
@@ -1783,8 +1801,30 @@ async fn republish_interrupted(finished: Option<bool>) {
                 let driver = Driver::default();
                 let (original, thread) = start(&state, &driver, &held, &session).await;
                 response(db, &thread).await;
-                if let Some(known) = finished {
-                    read_action(db, &thread, known).await;
+                if action != Action::None {
+                    let first = read_action(db, &thread, action == Action::Finished).await;
+                    if action == Action::Unknown {
+                        use crate::services::service_tool_outcome as outcome;
+                        let lost = outcome::build(
+                            outcome::ServiceToolStage::TransportUnknown,
+                            None,
+                            Some("provider_outcome_unknown"),
+                            None,
+                            None,
+                        );
+                        engine::activity_finished_for_turn_with_outcome(
+                            db,
+                            &org,
+                            &thread.id,
+                            original.turn_id.as_ref().unwrap(),
+                            &first,
+                            false,
+                            None,
+                            Some(&lost),
+                        )
+                        .await
+                        .unwrap();
+                    }
                 }
                 db.collection::<Document>("assistant_agents")
                     .update_one(
@@ -1808,7 +1848,7 @@ async fn republish_interrupted(finished: Option<bool>) {
                 ))
                 .await
                 .unwrap();
-                if finished == Some(false) {
+                if matches!(action, Action::Running | Action::Unknown) {
                     let last = jobs(db)
                         .find_one(doc! {"_id":&current.id})
                         .await
@@ -2416,4 +2456,133 @@ async fn workspace_organization_default_changes_once_and_explicit_profile_stays_
             db.drop().await.unwrap();
         })).await;
     }
+}
+
+#[tokio::test]
+async fn workspace_default_without_a_grant_uses_the_next_policy_route() {
+    registration::TEST_READY
+        .scope(
+            (),
+            Box::pin(default_change(false, true, Some("nyxagent/research"))),
+        )
+        .await;
+}
+
+#[tokio::test]
+async fn workspace_default_without_organization_entitlement_uses_the_builtin() {
+    registration::TEST_READY
+        .scope(
+            (),
+            Box::pin(default_change(true, false, Some(engine::DEFAULT_MODEL))),
+        )
+        .await;
+}
+
+#[tokio::test]
+async fn workspace_default_without_an_authorized_route_requests_confirmation_once() {
+    registration::TEST_READY
+        .scope((), Box::pin(default_change(false, true, None)))
+        .await;
+}
+
+async fn default_change(granted: bool, entitled: bool, expected: Option<&str>) {
+    use crate::models::platform_model::{COLLECTION_NAME as MODELS, PlatformModel};
+    use guild::organization::{Publication, publication};
+    let (state, org, stub, server) = organization::fixture().await;
+    let db = &state.db;
+    let agent = stub.agent.lock().unwrap().clone();
+    let admin = guild::sync::tests::reviewer(db, &stub, &org, "admin").await;
+    readiness::ready_test_replica(db).await;
+    let offering = install_platform(&state, &org).await;
+    let models = db.collection::<PlatformModel>(MODELS);
+    let model = models.find_one(doc! {}).await.unwrap().unwrap();
+    db.collection::<Document>("feature_flag_overrides").insert_one(doc!{"_id":"policy","flag_key":crate::services::assistant_model_policy::FLAG,
+        "target_kind":"global","enabled":true,"created_at":DateTime::now(),"updated_at":DateTime::now(),"updated_by":"test"}).await.unwrap();
+    let grants: Vec<_> = granted.then_some(offering).into_iter().collect();
+    db.collection::<Document>("assistant_agents").update_one(doc!{"_id":&agent},
+        doc!{"$set":{"model":engine::DEFAULT_MODEL,"model_choice":"auto","grants.platform_service_ids":grants}}).await.unwrap();
+    Box::pin(publish(&state, &admin, &agent)).await.unwrap();
+    let current = async || {
+        registration::current(db, &org, &agent, &id("wsp"))
+            .await
+            .unwrap()
+            .unwrap()
+    };
+    let before = current().await;
+    let policies = db.collection::<Document>("assistant_model_policies");
+    let policy = |scope: &str, profile: &str| {
+        doc! {"_id":scope,"routes":{"channel":profile},
+        "revision":"changed","updated_by":"test","updated_at":DateTime::now()}
+    };
+    policies
+        .insert_one(policy(&format!("org:{org}"), &model.public_id))
+        .await
+        .unwrap();
+    if !entitled {
+        models
+            .update_one(
+                doc! {"_id":&model.id},
+                doc! {"$set":{"entitlements.rules":[]}},
+            )
+            .await
+            .unwrap();
+    }
+    if expected == Some("nyxagent/research") {
+        policies
+            .insert_one(policy("global", "nyxagent/research"))
+            .await
+            .unwrap();
+    } else if expected.is_none() {
+        // The built-in has lost its connection as well.
+        db.collection::<Document>("downstream_services")
+            .delete_one(doc! {"slug":crate::services::assistant_direct::DIRECT_LLM_SLUG})
+            .await
+            .unwrap();
+    }
+    let notices =
+        db.collection::<Document>(crate::services::assistant_service_execution::COLLECTION);
+    let confirmation = doc! {"reason":"needs_confirmation","organization":&org,"user_id":&admin,"share":&before.id};
+    let runtime = &state.guild.as_ref().unwrap().runtime_id;
+    for _ in 0..2 {
+        let mut tx = db.client().start_session().await.unwrap();
+        guild::sync::workspace_changed(db, &mut tx, runtime, &id("wsp"))
+            .await
+            .unwrap();
+        assert!(Box::pin(guild::sync::one(&state, runtime)).await.unwrap());
+        let share = current().await;
+        assert_eq!(share.generation, before.generation);
+        assert_eq!(
+            share.organization.as_ref().unwrap().requires_confirmation,
+            expected.is_none()
+        );
+        assert_eq!(
+            notices.count_documents(confirmation.clone()).await.unwrap(),
+            u64::from(expected.is_none())
+        );
+        let published = Box::pin(publication(db, &share)).await.unwrap();
+        if expected.is_some() {
+            assert!(matches!(published, Publication::Available(_)));
+        } else {
+            assert!(matches!(published, Publication::Confirmation));
+        }
+    }
+    let form = registration::get(db, &test_auth_user(&admin), &agent)
+        .await
+        .unwrap();
+    assert_eq!(form.organization.unwrap().available, expected.is_some());
+    if let Some(profile) = expected {
+        let (held, session) = ready(&state).await;
+        let (row, thread) = start(&state, &Driver::default(), &held, &session).await;
+        assert_eq!(thread.model, profile);
+        let access = guild::organization::conversation(db, &thread)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(access.workspace().unwrap().route.profile, profile);
+        response(db, &thread).await;
+        Box::pin(finish(&state, &row, &thread)).await;
+    }
+    readiness::stop_test_replica(db).await;
+    server.abort();
+    db.drop().await.unwrap();
 }

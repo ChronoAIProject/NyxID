@@ -2,26 +2,55 @@
 use super::*;
 use crate::services::assistant_service_execution::{COLLECTION, readiness_notice};
 use crate::services::guild::capacity;
+
+pub(crate) fn due_notices() -> bson::Document {
+    let now = bson::DateTime::now();
+    doc! {"kind":{"$in":[readiness_notice::KIND,capacity::KIND]},"pending":true,
+    "$or":[{"notice_due_at":null},{"notice_due_at":{"$lte":now}}],
+    "expires_at":{"$gt":now}}
+}
+
+pub(crate) fn notice_order() -> bson::Document {
+    // Missing retry dates sort first, including notices from older replicas.
+    doc! {"notice_due_at":1,"created_at":1}
+}
+
 pub(crate) async fn sweep(state: &AppState) -> AppResult<()> {
     let rows: Vec<bson::Document> = state
         .db
         .collection::<bson::Document>(COLLECTION)
-        .find(
-            doc! {"kind":{"$in":[readiness_notice::KIND,capacity::KIND]},"pending":true,
-            "$or":[{"notice_due_at":null},{"notice_due_at":{"$lte":bson::DateTime::now()}}],
-            "expires_at":{"$gt":bson::DateTime::now()}},
-        )
-        .sort(doc! {"created_at":1})
+        .find(due_notices())
+        .sort(notice_order())
         .limit(25)
         .await?
         .try_collect()
         .await?;
+    let mut directory_unavailable = false;
     for notice in rows {
         let Some(_claim) = state.shutdown.background() else {
             break;
         };
-        if Box::pin(deliver(state, &notice)).await.is_err() {
+        let workspace = notice.get_str("kind").ok() == Some(capacity::KIND);
+        let defer = workspace
+            && directory_unavailable
+            && notice.get_str("reason") == Ok("needs_confirmation");
+        let failed = if defer {
+            false
+        } else if workspace {
+            Box::pin(capacity::deliver(
+                state,
+                &notice,
+                &mut directory_unavailable,
+            ))
+            .await
+            .is_err()
+        } else {
+            Box::pin(deliver(state, &notice)).await.is_err()
+        };
+        if failed {
             tracing::warn!("Assistant notice deferred");
+        }
+        if defer || failed {
             // Reused keys can already refer to a newer notice window.
             state
                 .db
@@ -38,9 +67,6 @@ pub(crate) async fn sweep(state: &AppState) -> AppResult<()> {
 }
 
 async fn deliver(state: &AppState, notice: &bson::Document) -> AppResult<()> {
-    if notice.get_str("kind").ok() == Some(capacity::KIND) {
-        return capacity::deliver(state, notice).await;
-    }
     let owner = notice
         .get_str("user_id")
         .map_err(|_| AppError::Internal("Invalid setup notice".into()))?;

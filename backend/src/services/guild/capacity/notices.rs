@@ -358,7 +358,12 @@ fn label(value: &str) -> String {
         .collect()
 }
 
-async fn confirmations(state: &AppState, owner: &str, org: &str) -> AppResult<Vec<Confirmation>> {
+async fn confirmations(
+    state: &AppState,
+    owner: &str,
+    org: &str,
+    directory_unavailable: &mut bool,
+) -> AppResult<Vec<Confirmation>> {
     use crate::models::{assistant_agent, guild_share};
     use futures::TryStreamExt;
     use guild_client::contract::{ids::WorkspaceId, org::Owner};
@@ -411,7 +416,10 @@ async fn confirmations(state: &AppState, owner: &str, org: &str) -> AppResult<Ve
                     let directory = directory
                         .get_or_try_init(|| super::super::directory::Directory::connect(state))
                         .await
-                        .map_err(|_| invalid())?;
+                        .map_err(|_| {
+                            *directory_unavailable = true;
+                            invalid()
+                        })?;
                     let ws = WorkspaceId::try_from(current.workspace_id.clone())
                         .map_err(|_| invalid())?;
                     let disconnected = "a workspace that is no longer connected";
@@ -426,7 +434,10 @@ async fn confirmations(state: &AppState, owner: &str, org: &str) -> AppResult<Ve
                         Ok(_) => disconnected.into(),
                         Err(e) => match directory.rejected(&e) {
                             super::super::directory::DirectoryError::Refused => disconnected.into(),
-                            _ => return Err(invalid()),
+                            _ => {
+                                *directory_unavailable = true;
+                                return Err(invalid());
+                            }
                         },
                     })
                 }
@@ -438,7 +449,11 @@ async fn confirmations(state: &AppState, owner: &str, org: &str) -> AppResult<Ve
     Ok(batch)
 }
 
-pub(crate) async fn deliver(state: &AppState, notice: &Document) -> AppResult<()> {
+pub(crate) async fn deliver(
+    state: &AppState,
+    notice: &Document,
+    directory_unavailable: &mut bool,
+) -> AppResult<()> {
     let owner = notice
         .get_str("user_id")
         .map_err(|_| AppError::AssistantTurnRequired)?;
@@ -506,7 +521,7 @@ pub(crate) async fn deliver(state: &AppState, notice: &Document) -> AppResult<()
     }
     let batch = match org {
         Some(org) if notice.get_str("reason") == Ok("needs_confirmation") => {
-            Some(Box::pin(confirmations(state, owner, org)).await?)
+            Some(Box::pin(confirmations(state, owner, org, directory_unavailable)).await?)
         }
         _ => None,
     };

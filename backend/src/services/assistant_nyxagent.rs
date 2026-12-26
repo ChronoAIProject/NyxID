@@ -3643,7 +3643,10 @@ async fn begin_owner_turn_with_handoff(
             // A resumed claim uses the specialist confirmed for this share.
             // Never inherit a previous generation's provider session.
             if claim.prior_run().is_some() {
-                row.model = Box::pin(super::guild::organization::model::profile(db, agent)).await?;
+                row.model = Box::pin(super::guild::organization::model::resolve(db, agent))
+                    .await?
+                    .ok_or(AppError::AssistantModelUnavailable)?
+                    .profile;
                 let choice = super::assistant_model_policy::preference(
                     &agent.model,
                     agent.model_choice.as_deref(),
@@ -9263,6 +9266,7 @@ pub async fn activity_finished_for_turn_with_outcome(
             doc! { "$literal": bson::to_bson(outcome).expect("service tool outcome") },
         );
     }
+    let settled = super::service_tool_outcome::workspace_action_settled(ok, service_outcome);
     let recorded = db.collection::<bson::Document>(CONVERSATIONS)
         .find_one_and_update(
             doc! {
@@ -9274,7 +9278,9 @@ pub async fn activity_finished_for_turn_with_outcome(
             vec![doc! {"$set": {
                 "active_turn.workspace_actions":{"$cond":[
                     {"$isArray":"$active_turn.workspace_actions"},
-                    {"$setDifference":["$active_turn.workspace_actions",[{"$literal":activity_id}]]},
+                    {"$cond":[settled,
+                        {"$setDifference":["$active_turn.workspace_actions",[{"$literal":activity_id}]]},
+                        "$active_turn.workspace_actions"]},
                     "$$REMOVE"
                 ]},
                 "active_turn.timing.tool_ms": {"$add":[{"$ifNull":["$active_turn.timing.tool_ms",0]},

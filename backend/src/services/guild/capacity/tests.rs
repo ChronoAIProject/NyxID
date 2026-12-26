@@ -5,6 +5,10 @@ use crate::services::{
 };
 use serde_json::json;
 
+async fn deliver_once(state: &crate::AppState, notice: &Document) -> AppResult<()> {
+    deliver(state, notice, &mut false).await
+}
+
 #[tokio::test]
 async fn wait_details_are_private_and_only_annotate_visible_rows_in_the_same_workspace() {
     registration::TEST_READY
@@ -105,8 +109,8 @@ async fn two_replicas_deliver_one_private_event_per_window_and_separate_question
                 use crate::services::assistant_notification_service as feed;
                 feed::cache_features(db, &owner, &[feed::FLAG_KEY.to_owned()]);
                 let (a, b) = tokio::join!(
-                    Box::pin(deliver(&state, &first)),
-                    Box::pin(deliver(&state, &first))
+                    Box::pin(deliver_once(&state, &first)),
+                    Box::pin(deliver_once(&state, &first))
                 );
                 a.unwrap();
                 b.unwrap();
@@ -300,8 +304,8 @@ async fn workspace_confirmation_groups_agents_and_guides_outside_administrators(
             .unwrap()
             .unwrap();
         let (a, b) = tokio::join!(
-            Box::pin(deliver(&state, &first)),
-            Box::pin(deliver(&state, &second))
+            Box::pin(deliver_once(&state, &first)),
+            Box::pin(deliver_once(&state, &second))
         );
         a.unwrap();
         b.unwrap();
@@ -402,6 +406,85 @@ async fn failed_notices_leave_room_for_another_person_and_retry_after_recovery()
             .store(404, std::sync::atomic::Ordering::SeqCst);
         Box::pin(sweep(&state)).await.unwrap();
         assert_eq!(queue.count_documents(filter).await.unwrap(), 0);
+        server.abort();
+        db.drop().await.unwrap();
+    };
+    registration::TEST_READY.scope((), Box::pin(check)).await;
+}
+
+#[tokio::test]
+async fn workspace_outage_retries_after_new_notices_and_checks_the_directory_once_per_sweep() {
+    use crate::{
+        handlers::nyxbot::guest_model_notices::sweep, models::guild_share, services::guild,
+    };
+    use std::sync::atomic::Ordering::SeqCst;
+    let check = async {
+        let (state, org, remote, server) = guild::worker::tests::organization::fixture().await;
+        let db = &state.db;
+        for _ in 0..25 {
+            sync::tests::reviewer(db, &remote, &org, "admin").await;
+        }
+        let person = sync::tests::reviewer(db, &remote, &org, "viewer").await;
+        let agent = remote.agent.lock().unwrap().clone();
+        let mut share = registration::current(db, &org, &agent, &id("wsp"))
+            .await
+            .unwrap()
+            .unwrap();
+        share.workspace_id = format!("wsp_{:026}", 3);
+        db.collection::<guild_share::Share>(guild_share::COLLECTION_NAME)
+            .replace_one(doc! {"_id":&share.id}, &share)
+            .await
+            .unwrap();
+        remote.workspace_read_status.store(503, SeqCst);
+        guild::organization::confirmation(db, &share).await.unwrap();
+        let queue = db.collection::<Document>(assistant_service_execution::COLLECTION);
+        let waiting = doc! {"pending":true, "reason":"needs_confirmation"};
+        Box::pin(sweep(&state)).await.unwrap();
+        assert_eq!(remote.failed_workspace_reads.load(SeqCst), 1);
+        assert_eq!(
+            queue
+                .count_documents(doc! {"pending":true,"notice_due_at":{"$gt":DateTime::now()}})
+                .await
+                .unwrap(),
+            25
+        );
+
+        // Simulate a slow sweep. Even the last failed confirmation is due again.
+        let now = Utc::now();
+        let past = DateTime::from_chrono(now - TimeDelta::seconds(1));
+        queue.update_many(waiting.clone(),doc!{"$set":{"notice_due_at":past,"created_at":DateTime::from_chrono(now-TimeDelta::minutes(2))}}).await.unwrap();
+        queue
+            .insert_one(
+                doc! {"_id":"ordinary","kind":KIND,"user_id":&person,"reason":"hour",
+                "pending":true,"created_at":DateTime::from_chrono(now),
+                "expires_at":DateTime::from_chrono(now+TimeDelta::hours(1))},
+            )
+            .await
+            .unwrap();
+        Box::pin(sweep(&state)).await.unwrap();
+        assert_eq!(remote.failed_workspace_reads.load(SeqCst), 2);
+        assert_eq!(queue.count_documents(waiting).await.unwrap(), 25);
+        assert_eq!(
+            queue
+                .count_documents(doc! {"pending":true,"notice_due_at":past})
+                .await
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            queue
+                .count_documents(doc! {"_id":"ordinary","pending":false})
+                .await
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            db.collection::<Document>(crate::models::assistant_message::COLLECTION_NAME)
+                .count_documents(doc! {"user_id":&person,"role":"event"})
+                .await
+                .unwrap(),
+            1
+        );
         server.abort();
         db.drop().await.unwrap();
     };

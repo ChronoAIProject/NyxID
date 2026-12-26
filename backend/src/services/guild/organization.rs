@@ -81,16 +81,16 @@ pub(super) fn runtime() -> Option<&'static str> {
 }
 
 pub(crate) async fn enabled(db: &Database, owner: &str, runtime: &str) -> AppResult<bool> {
-    Ok(ready(db, runtime).await? && features(db, owner).await?.is_some())
+    Ok(ready(db, runtime).await? && features_enabled(db, owner).await?)
 }
 
-// None withdraws this organization. A missing model feature only delays
-// specialists using it, without withdrawing their publication.
-async fn features(db: &Database, owner: &str) -> AppResult<Option<Vec<String>>> {
+// These are publication gates. A disabled model feature only pauses
+// specialists that need it.
+async fn features_enabled(db: &Database, owner: &str) -> AppResult<bool> {
     if db.collection::<Document>("users")
         .find_one(doc!{"_id":owner,"user_type":"org","is_active":true,"credit_funding_deleting":{"$ne":true}})
         .projection(doc!{"_id":1}).await?.is_none() {
-        return Ok(None);
+        return Ok(false);
     }
     let features = flags::resolve_enabled_features(
         db,
@@ -105,12 +105,16 @@ async fn features(db: &Database, owner: &str) -> AppResult<Option<Vec<String>>> 
         flags::NYXAGENT_ENGINE_FLAG_KEY,
     ]
     .iter()
-    .all(|k| features.iter().any(|f| f == k))
-    .then_some(features))
+    .all(|k| features.iter().any(|f| f == k)))
+}
+
+pub(super) struct Published {
+    pub agent: AssistantAgent,
+    route: guild_share::ModelRoute,
 }
 
 pub(super) enum Publication {
-    Available(Box<AssistantAgent>),
+    Available(Box<Published>),
     Withdrawn,
     Deferred,
     Confirmation,
@@ -131,9 +135,9 @@ pub(super) async fn publication(db: &Database, share: &Share) -> AppResult<Publi
     {
         return Ok(Withdrawn);
     }
-    let Some(features) = features(db, &share.user_id).await? else {
+    if !features_enabled(db, &share.user_id).await? {
         return Ok(Withdrawn);
-    };
+    }
     if !ready(db, &share.runtime_id).await? {
         return Ok(Deferred);
     }
@@ -145,27 +149,19 @@ pub(super) async fn publication(db: &Database, share: &Share) -> AppResult<Publi
     {
         return Ok(Confirmation);
     }
-    let Ok(profile) = model::profile(db, &agent).await else {
-        return Ok(Deferred);
-    };
-    if profile.starts_with("nyxid/")
-        && !features
-            .iter()
-            .any(|f| f == crate::services::platform_model_service::FLAG)
-    {
-        return Ok(Deferred);
-    }
-    let automatic = model::automatic(&agent);
-    let approved = choice.model_route.as_ref();
-    match Box::pin(model::resolve_profile(db, &agent, profile.clone())).await {
-        Ok(current) if model::matches_choice(automatic, approved, current.as_ref()) => {}
-        // A policy change can temporarily point at an unavailable default.
-        Ok(None) if automatic && approved.is_some_and(|r| r.profile != profile) => {
-            return Ok(Deferred);
+    let route = match Box::pin(model::resolve(db, &agent)).await {
+        Ok(Some(current))
+            if model::matches_choice(
+                model::automatic(&agent),
+                choice.model_route.as_ref(),
+                Some(&current),
+            ) =>
+        {
+            current
         }
         Ok(_) => return Ok(Confirmation),
         Err(_) => return Ok(Deferred),
-    }
+    };
     agent.memory.clear();
     agent.grants.account_read = false;
     agent.machine_node_ids.clear();
@@ -178,12 +174,12 @@ pub(super) async fn publication(db: &Database, share: &Share) -> AppResult<Publi
     agent.skillsets.clear();
     agent.skill_metadata.clear();
     agent.skillset_metadata.clear();
-    Ok(Available(Box::new(agent)))
+    Ok(Available(Box::new(Published { agent, route })))
 }
 
 pub(super) async fn specialist(db: &Database, share: &Share) -> AppResult<Option<AssistantAgent>> {
     Ok(match Box::pin(publication(db, share)).await? {
-        Publication::Available(agent) => Some(*agent),
+        Publication::Available(current) => Some(current.agent),
         _ => None,
     })
 }
@@ -349,7 +345,10 @@ async fn run(db: &Database, row: &AssistantConversation) -> AppResult<Option<Acc
     {
         return Err(denied());
     }
-    let agent = specialist(db, &share).await?.ok_or_else(denied)?;
+    let Publication::Available(current) = Box::pin(publication(db, &share)).await? else {
+        return Err(denied());
+    };
+    let agent = current.agent;
     let route = share
         .organization
         .as_ref()
@@ -358,8 +357,7 @@ async fn run(db: &Database, row: &AssistantConversation) -> AppResult<Option<Acc
         .ok_or_else(denied)?;
     // A new default takes effect on the next admission. A turn in flight
     // still needs the original exact route and current grants.
-    if model::automatic(&agent)
-        && model::profile(db, &agent).await? != route.profile
+    if current.route != route
         && Box::pin(model::resolve_profile(db, &agent, route.profile.clone()))
             .await?
             .as_ref()

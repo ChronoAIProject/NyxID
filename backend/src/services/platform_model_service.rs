@@ -753,7 +753,12 @@ impl<'a> Subject<'a> {
             crate::models::org_membership::OrgRole::Member,
         )
         .await?;
-        if !flags.iter().any(|f|f==FLAG) || db.collection::<Document>(USERS)
+        // Turning off platform inference pauses a workspace route. It
+        // does not revoke the organization's entitlement to that model.
+        if !flags.iter().any(|f| f == FLAG) {
+            return Err(workspace_route_paused());
+        }
+        if db.collection::<Document>(USERS)
             .find_one(doc!{"_id":owner,"user_type":"org","is_active":true,"credit_funding_deleting":{"$ne":true}})
             .projection(doc!{"_id":1}).await?.is_none() {return Err(unavailable())}
         let model = db

@@ -46,6 +46,31 @@ impl ServiceToolStage {
     }
 }
 
+/// A workspace publication pause can resume automatically only after a
+/// confirmed completion or a pre-dispatch refusal. A wire status alone
+/// cannot confirm an effect, including when a successful body was lost.
+pub(super) fn workspace_action_settled(ok: bool, outcome: Option<&ServiceToolOutcome>) -> bool {
+    use ServiceToolStage::*;
+    let Some(outcome) = outcome else {
+        // Native tools and completed proxy streams can have no service metadata.
+        return ok;
+    };
+    let stage = outcome.stage.as_str();
+    if stage == Downstream.as_str() {
+        return ok && matches!(outcome.downstream_status, Some(200..=299));
+    }
+    // ResponseBody, TransportUnknown, TurnStopped and unfamiliar stages
+    // cannot establish that the call was never sent.
+    [
+        PolicyRefusal,
+        InvalidRequest,
+        ConnectionUnavailable,
+        TransportUnreachable,
+    ]
+    .iter()
+    .any(|s| s.as_str() == stage)
+}
+
 /// Sanitize a published operation name (`endpoint.name` or `"request"`).
 /// Credential-shaped names and control characters are omitted; long names are
 /// capped to `MAX_ACTIVITY_LABEL_CHARS`.

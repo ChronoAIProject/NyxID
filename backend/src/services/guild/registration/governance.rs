@@ -144,11 +144,8 @@ pub(crate) async fn policy(
         vec![]
     };
     let (channel_model, route) = if available {
-        let profile = organization::model::profile(db, agent).await?;
-        (
-            profile == organization::model::CHANNEL,
-            Box::pin(organization::model::resolve_profile(db, agent, profile)).await?,
-        )
+        let selected = Box::pin(organization::model::selection(db, agent)).await?;
+        (selected.channel_model, selected.route)
     } else {
         (false, None)
     };
@@ -225,17 +222,13 @@ impl Approval {
             vec![]
         };
         let route = if publication.is_some() {
-            let profile = organization::model::profile(db, agent).await?;
-            if profile == organization::model::CHANNEL {
+            let selected = Box::pin(organization::model::selection(db, agent)).await?;
+            if selected.channel_model {
                 return Err(AppError::BadRequest(
                     organization::model::CHANNEL_MESSAGE.into(),
                 ));
             }
-            Some(
-                Box::pin(organization::model::resolve_profile(db, agent, profile))
-                    .await?
-                    .ok_or(AppError::AssistantModelUnavailable)?,
-            )
+            Some(selected.route.ok_or(AppError::AssistantModelUnavailable)?)
         } else {
             None
         };

@@ -137,7 +137,7 @@ async fn local_card(db: &Database, row: &Share) -> AppResult<Option<Card>> {
     if row.organization.is_some() {
         use super::organization::{self, Publication};
         let agent = match Box::pin(organization::publication(db, row)).await? {
-            Publication::Available(agent) => *agent,
+            Publication::Available(current) => current.agent,
             Publication::Deferred if row.may_be_live => {
                 return Err(crate::errors::AppError::SecurityReadinessUnavailable);
             }

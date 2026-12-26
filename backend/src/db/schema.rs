@@ -21,6 +21,9 @@ pub(super) async fn ensure_assistant_execution_indexes(
             IndexModel::builder().keys(doc! {"user_id": 1, "conversation_id": 1, "api_key_id": 1, "turn_id": 1, "kind": 1}).build(),
             IndexModel::builder().keys(doc! {"kind":1,"user_id":1,"agent_id":1,"profile":1}).build(),
             IndexModel::builder().keys(doc! {"kind":1,"status":1,"until":1}).build(),
+            IndexModel::builder().keys(doc! {"notice_due_at":1,"created_at":1})
+                .options(IndexOptions::builder().name("assistant_notice_due".to_owned())
+                    .partial_filter_expression(doc! {"pending":true}).build()).build(),
         ]).await?;
     Ok(())
 }

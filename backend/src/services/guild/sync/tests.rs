@@ -346,6 +346,9 @@ async fn dispatch(State(stub): State<Arc<Stub>>, req: Request) -> axum::response
     if req.method() == "GET" {
         let status = stub.worker.workspace_read_status.load(Ordering::SeqCst);
         if status != 0 && req.uri().path().ends_with(&format!("wsp_{:026}", 3)) {
+            stub.worker
+                .failed_workspace_reads
+                .fetch_add(1, Ordering::SeqCst);
             return axum::http::StatusCode::from_u16(status as u16)
                 .unwrap()
                 .into_response();

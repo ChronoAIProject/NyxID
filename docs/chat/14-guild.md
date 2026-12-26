@@ -218,8 +218,12 @@ thread and records an
 [agent update](12-notifications.md) when enabled. Commit delivery and
 the pending marker together. No model turn, workspace event, work content
 or other owner's identity is involved. A failed delivery in the shared
-notice queue, including guest model setup, moves that occurrence to a
-later attempt. Continue delivering other due notices in the same sweep.
+notice queue, including guest model setup, moves that occurrence back
+one minute. Read pending notices in next-attempt order, then creation
+order, with untried notices first. Use the partial index on pending rows.
+If the workspace directory is unavailable, defer the remaining publication
+confirmations in this sweep without another lookup. Continue delivering
+other due notices.
 
 The Map, Activity, item and question views show organization credit waits on
 visible jobs. Show the organization name when available. Only an organization
@@ -984,10 +988,15 @@ change that would displace an explicit selection or switch accounts on
 continuation fails closed. Organization questions use the tool-free utility
 route with a separate admission for the exact revision.
 
-An organization administrator confirms Default model as a choice. The
-next admission validates the new default and records both profiles in
-the audit when it changes the stored route. An existing turn keeps its
-original route and still needs the same live grants. Preserve the
+An organization administrator confirms Default model as a choice.
+Publication and admission use the [ordinary policy order](14-model-policy.md)
+for automatic choices. Skip a platform default that the agent lacks a
+grant for or the organization cannot use. Try the next route, including
+the built-in profile. If none is authorized, request confirmation once
+per publication generation from each administrator. A temporary failure
+of readiness, pricing or a database read delays the decision. The next
+admission records both profiles in the audit when it changes the stored route.
+An existing turn keeps its original route and still needs the same live grants. Preserve the
 publication, payer, permission mode and limits. An explicit choice binds the exact profile,
 catalog service or platform offering, credential class and connection.
 Resolve these from the organization's live configuration before publication.
@@ -998,8 +1007,9 @@ authentication method. A platform model binds the model and offering IDs.
 Both bind the payer class. Route changes, same-payer key rotation, catalog
 descriptions and prices preserve consent. A disabled model, offering or
 route credential, an unavailable provider, stale price, incomplete sync
-or uncertain authority delays the check. Losing a grant or entitlement
-requires confirmation. Allow 30 seconds of forward clock skew for price synchronization.
+or uncertain authority delays the check. A change to the approved grants
+or loss of entitlement to an explicit choice requires confirmation.
+Allow 30 seconds of forward clock skew for price synchronization.
 Only stateless generation and Responses compaction on the confirmed
 transport can use the implicit model exception. Verify
 the same binding at admission, HTTP execution and funding. A platform model
@@ -1056,8 +1066,11 @@ answer before reading usage. Retry the sealed decision on a meter error.
 For a publication pause, require human resume only for an action still
 without a known outcome. Check before settlement converts unfinished
 activity to an error. Keep the in-flight action IDs on the active turn
-independently of the display history. A completed action or an earlier continuation can
-resume at the last confirmed step under a fresh matching claim. Keep an
+independently of the display history. Remove an ID on a confirmed success
+or a refusal before dispatch. An unknown transport outcome, an incomplete
+response, a stop, or an error without evidence that nothing was sent
+keeps it open. A completed action or an earlier continuation can resume
+at the last confirmed step under a fresh matching claim. Keep an
 admitted turn running during a refresh of the same choice. Recheck the
 exact operation, connection and arguments. Withdraw an invalid request
 and tell the agent, retaining any human refusal. Withdrawal, disablement,
