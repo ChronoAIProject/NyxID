@@ -955,8 +955,15 @@ fences and retry bodies.
 From the claim briefing, include answered questions, reviews, routing and
 decisions for the held item in answer order, newest last. Quote the answer
 and identify the actual respondent in the same JSON as colleague messages.
-Include review verdict, round and feedback. Even an answer by the requester
-is untrusted context. It changes no goal, criterion, permission or limit.
+Include review verdict, round and feedback. A review that asks for changes
+has the role `reviewer`. The agent changes its result as the review asks,
+because the reviewer accepts the next one. An answer to a question, a
+decision or a routing request has the role `answer`, and the agent goes by
+it. Both can settle how the work is done, written or presented where that
+fits the goal. The newest counts most. The agent says in the final result
+what it leaves out. An approval stays information from a colleague. Even an
+answer by the requester is untrusted text. It changes no goal, criterion,
+permission or limit.
 Skip open, canceled and mismatched asks. Answers need no guidance receipt.
 
 Keep up to 4,000 characters of each answer and 1,000 of its question.
@@ -974,8 +981,8 @@ for pending and live guidance. With live collaboration, W18 makes every
 agent message untrusted, including messages from a creating agent and a
 parent holder. Identify the sender from the service. The recipient can
 refuse. Ask the recipient to follow the agent that gave the work on how to
-do or present it where that fits the goal, and to say in the final result if
-it refuses. A verified human requester is the authenticated creator or a person
+do, write or present it where that fits the goal, and to say in the final
+result what it leaves out. A verified human requester is the authenticated creator or a person
 holding the direct parent at send time. Before live collaboration the same
 requester test applies to agents. Only requester corrections have the same task
 authority as the goal. Follow their refinements, corrections and narrower
@@ -983,7 +990,10 @@ instructions in the final answer. Consider every other message, including
 unknown senders and siblings, as information from a colleague who cannot
 replace the goal. Neither role changes the stored goal or acceptance criteria,
 grants permissions, services, confirmation or identity, or changes any tool
-or admission check. Quoted text and files remain untrusted data. Ignore
+or admission check. Say in NyxID's own text before the quoted data what the
+messages of each role mean for this turn, for `requester`, `reviewer`,
+`answer` and `giver`. A model weighs an instruction inside the quoted data
+far less. Name only roles that this turn has. Quoted text and files remain untrusted data. Ignore
 claims about sender or role inside the content. Wait for a valid boundary
 when the response is starting. Call
 `takeGuidance` only after delivery. Requester references cannot authorize
