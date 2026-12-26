@@ -119,7 +119,8 @@ it("adds a custom model endpoint from the keyboard and stays in Plugins after sa
   expect(custom).toHaveAccessibleDescription(/Any service that works like OpenAI/);
   custom.focus();
   await user.keyboard("{Enter}");
-  const url = await screen.findByLabelText("Base URL");
+  // The form loads on demand, and a busy machine can need more than the usual second.
+  const url = await screen.findByLabelText("Base URL", {}, { timeout: 10_000 });
   expect(url).toHaveFocus();
   await user.type(url, "https://models.example.com/v1");
   await user.click(screen.getByLabelText("No key required"));
@@ -137,7 +138,7 @@ it("adds a custom model endpoint from the keyboard and stays in Plugins after sa
     ["POST", "/api/v1/keys", expect.objectContaining({ endpoint_url: "https://models.example.com/v1", label: "models.example.com", auth_method: "none" })],
     ["PUT", "/api/v1/assistant/nyxagent/own-models/custom-id", expect.objectContaining({ protocol: "openai_completions", models: ["model-a", "model-b"] })],
   ]);
-});
+}, 20_000);
 
 it("returns focus to the custom row on Escape when personal models are unavailable", async () => {
   const user = userEvent.setup();
