@@ -74,7 +74,7 @@ pub(super) async fn destination(
 }
 
 pub(super) fn share_filter(row: &Link) -> Document {
-    doc! {"user_id":&row.user_id,"agent_id":&row.agent_id,"generation":row.generation,"remote_id":&row.remote_id,
+    doc! {"organization":null,"user_id":&row.user_id,"agent_id":&row.agent_id,"generation":row.generation,"remote_id":&row.remote_id,
     "member_id":&row.member_id,"workspace_id":&row.workspace_id,"runtime_id":&row.runtime_id,
     "desired":true,"status":"active","observed_generation":row.generation,"tools":"read_and_create"}
 }
@@ -96,7 +96,8 @@ pub(super) async fn local(
     thread: &AssistantConversation,
 ) -> AppResult<()> {
     ready(db).await?;
-    if !matches(row, thread)
+    if !row.owner_kind.is_person()
+        || !matches(row, thread)
         || !registration::enabled(db, &row.user_id).await?
         || registration::agent(db, &row.user_id, &row.agent_id)
             .await?
@@ -260,8 +261,10 @@ impl Access {
     }
 
     pub async fn resolve(state: &AppState, share: &Share, labels: bool) -> AppResult<Self> {
+        if share.organization.is_some() {
+            return Err(invalid());
+        }
         let owner = &share.user_id;
-        let member = share.member_id.as_str();
         let agent = share.agent_id.as_str();
         let remote = share.remote_id.as_deref().ok_or_else(invalid)?;
         let runtime = share.runtime_id.as_str();
@@ -279,10 +282,10 @@ impl Access {
         let creator = AgentId::try_from(remote.to_owned()).map_err(|_| invalid())?;
         let client = directory.client.as_agent(&creator);
         let mut b = directory
-            .lookup(workspace.clone(), owner, labels)
+            .lookup(workspace.clone(), owner, share.owner_kind(), labels)
             .await
             .map_err(directory_error)?
-            .filter(|b| b.publish && b.member.as_str() == member)
+            .filter(|b| b.publish && b.matches(share))
             .ok_or_else(invalid)?;
         if labels {
             b.names.organization(&state.db, owner, &b.info.owner).await;
@@ -296,7 +299,7 @@ impl Access {
             creator,
             client,
             info: b.info,
-            giver: AgentOwner::Member(b.member.clone()),
+            giver: b.owner.clone(),
             shared_targets,
         };
         let a = access
@@ -310,7 +313,7 @@ impl Access {
             || a.runtime_id.as_str() != runtime
             || !a.enabled
             || a.state != AgentState::Active
-            || a.owner != AgentOwner::Member(b.member)
+            || a.owner != b.owner
             || a.access != assignment::remote(share.access)
         {
             return Err(invalid());

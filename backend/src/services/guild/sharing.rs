@@ -55,7 +55,10 @@ impl Check {
         let cfg = state.guild.as_ref().ok_or(Reason::Unavailable)?;
         let id = WorkspaceId::try_from(workspace.to_owned()).map_err(|_| Reason::Unavailable)?;
         let b = tokio::time::timeout(limits::DIRECTORY_TIMEOUT, async {
-            Directory::connect(state).await?.binding(id, owner).await
+            Directory::connect(state)
+                .await?
+                .binding(id, owner, crate::models::guild_share::OwnerKind::Person)
+                .await
         })
         .await
         .map_err(|_| Reason::Unavailable)?
@@ -67,8 +70,11 @@ impl Check {
         if b.info.state != Lifecycle::Active {
             return Err(Reason::Archived);
         }
+        let guild_client::contract::runtime::AgentOwner::Member(member) = b.owner else {
+            return Err(Reason::Permission);
+        };
         Ok(Self {
-            member: b.member.into(),
+            member: member.into(),
             runtime: cfg.runtime_id.clone(),
             publish: b.publish,
         })

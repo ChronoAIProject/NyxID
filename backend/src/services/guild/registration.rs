@@ -2,7 +2,7 @@
 //! committed choice can cause publication, and only the worker publishes.
 use chrono::Utc;
 use futures::TryStreamExt;
-use guild_client::contract::ids::WorkspaceId;
+use guild_client::contract::{ids::WorkspaceId, runtime::AgentOwner};
 use mongodb::{
     ClientSession, Database, IndexModel,
     bson::{self, doc},
@@ -17,7 +17,7 @@ use crate::{
     errors::{AppError, AppResult},
     models::{
         assistant_agent::{AgentKind, COLLECTION_NAME as AGENTS},
-        guild_share::{Assignment, COLLECTION_NAME, Share, Status, Tools},
+        guild_share::{Assignment, COLLECTION_NAME, OwnerKind, Share, Status, Tools},
         user::COLLECTION_NAME as USERS,
     },
     mw::auth::{AuthUser, require_first_party_human},
@@ -153,7 +153,11 @@ pub(super) async fn eligible_names(
     if !ready(db).await? {
         return Ok(names);
     }
-    let owners: Vec<_> = rows.iter().map(|s| s.user_id.as_str()).collect();
+    let owners: Vec<_> = rows
+        .iter()
+        .filter(|s| s.organization.is_none())
+        .map(|s| s.user_id.as_str())
+        .collect();
     let users: Vec<bson::Document> = db
         .collection(USERS)
         .find(doc! {
@@ -199,7 +203,7 @@ pub(super) async fn eligible_names(
         if valid_agent(&a.agent)
             && rows
                 .iter()
-                .any(|s| s.agent_id == a._id && s.user_id == a.user_id)
+                .any(|s| s.organization.is_none() && s.agent_id == a._id && s.user_id == a.user_id)
         {
             names.insert((a.user_id, a._id), a.agent.name);
         }
@@ -580,7 +584,7 @@ async fn update_as(
         let binding = tokio::time::timeout(limits::DIRECTORY_TIMEOUT, async {
             Directory::connect(state)
                 .await?
-                .binding(choice.workspace_id.clone(), owner)
+                .binding(choice.workspace_id.clone(), owner, OwnerKind::Person)
                 .await
         })
         .await
@@ -591,12 +595,16 @@ async fn update_as(
         if !enabled(db, owner).await? {
             return Err(absent());
         }
+        let AgentOwner::Member(member) = binding.owner else {
+            return Err(changed());
+        };
         // Only an edit of this exact consent can inherit omitted fields.
         let same = previous.as_ref().filter(|s| {
             s.desired
                 && s.runtime_id == config.runtime_id
                 && s.workspace_id == choice.workspace_id.as_str()
-                && s.member_id == binding.member.as_str()
+                && s.organization.is_none()
+                && s.member_id == member.as_str()
         });
         let description = choice
             .description
@@ -626,7 +634,7 @@ async fn update_as(
                 .unwrap_or_else(|| same.is_some_and(|s| s.show_model)),
             runtime_id: config.runtime_id.clone(),
             workspace_id: choice.workspace_id.into(),
-            member_id: binding.member.into(),
+            member_id: member.into(),
             tools,
         })
     } else {
@@ -703,7 +711,10 @@ async fn apply(tx: &mut ClientSession, change: &Change<'_>) -> AppResult<()> {
         .find_one(doc! {"agent_id":id,"workspace_id":&change.workspace})
         .session(&mut *tx)
         .await?;
-    if old.as_ref().is_some_and(|r| &r.user_id != owner) {
+    if old
+        .as_ref()
+        .is_some_and(|r| &r.user_id != owner || r.organization.is_some())
+    {
         return Err(absent());
     }
     if old.as_ref().map(|r| r.generation) != change.previous {
@@ -718,6 +729,7 @@ async fn apply(tx: &mut ClientSession, change: &Change<'_>) -> AppResult<()> {
             runtime_id: target.runtime_id.clone(),
             workspace_id: target.workspace_id.clone(),
             member_id: target.member_id.clone(),
+            organization: None,
             remote_id: None,
             desired: false,
             tools: Tools::Off,
@@ -818,7 +830,7 @@ async fn apply(tx: &mut ClientSession, change: &Change<'_>) -> AppResult<()> {
             "max_depth":limits::MAX_DEPTH, "max_children":limits::CHILDREN_PER_PARENT,
             "max_descendants":limits::DESCENDANTS_PER_ROOT, "starts_per_root":limits::STARTS_PER_ROOT,
             "starts_per_hour":limits::STARTS_PER_HOUR, "starts_per_day":limits::STARTS_PER_DAY,
-            "active_per_owner":slots, "active_per_agent":limits::ACTIVE_PER_AGENT,
+            "active_per_owner":slots, "active_per_agent":limits::active_per_agent(),
             "run_minutes":limits::RUN_MINUTES,
         })),
     )?;

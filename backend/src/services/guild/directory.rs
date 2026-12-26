@@ -4,8 +4,8 @@ use guild_client::{
     Client, Credential,
     contract::{
         common::{PageQuery, ResourceRef},
-        ids::{AgentId, MemberId, RuntimeId, WorkspaceId},
-        org::Lifecycle,
+        ids::{AgentId, RuntimeId, WorkspaceId},
+        org::{Lifecycle, Owner},
         runtime::{
             AgentAccess, AgentOwner, AgentState, Delivery, DeliveryState, NewAgentOwner, PutAgent,
             RuntimeVisibility, Scope, SkillRef,
@@ -13,9 +13,14 @@ use guild_client::{
     },
 };
 
-use crate::{AppState, crypto::jwt, models::guild_share::Share, services::service_account_service};
+use crate::{
+    AppState,
+    crypto::jwt,
+    models::guild_share::{OwnerKind, Share},
+    services::service_account_service,
+};
 
-use super::limits::{ACTIVE_PER_AGENT, DIRECTORY_TIMEOUT};
+use super::limits::{DIRECTORY_TIMEOUT, active_per_agent};
 
 /// Do not propagate kit errors. They can include remote messages or URLs.
 pub(super) enum DirectoryError {
@@ -63,12 +68,25 @@ pub(super) struct Directory {
 
 pub(super) struct Binding {
     workspace: WorkspaceId,
-    pub member: MemberId,
+    subject: String,
+    pub owner: AgentOwner,
     pub names: super::owners::Names,
     pub info: guild_client::contract::org::Workspace,
     pub manage: bool,
     pub publish: bool,
     pub stopped: bool,
+}
+
+impl Binding {
+    pub fn matches(&self, share: &Share) -> bool {
+        self.workspace.as_str() == share.workspace_id
+            && self.subject == share.user_id
+            && match (&self.owner, share.owner_kind()) {
+                (AgentOwner::Member(id), OwnerKind::Person) => id.as_str() == share.member_id,
+                (AgentOwner::Workspace, OwnerKind::Organization) => share.member_id.is_empty(),
+                _ => false,
+            }
+    }
 }
 
 impl Directory {
@@ -163,20 +181,22 @@ impl Directory {
             .map_or(DirectoryError::Refused, DirectoryError::Retry)
     }
 
-    /// None is authoritative disconnection or member removal. Transport
+    /// None is authoritative disconnection or personal member removal. Transport
     /// errors, an incomplete scan and missing scopes never prove archive.
     pub async fn binding(
         &self,
         workspace: WorkspaceId,
-        owner: &str,
+        subject: &str,
+        kind: OwnerKind,
     ) -> Result<Option<Binding>, DirectoryError> {
-        self.lookup(workspace, owner, false).await
+        self.lookup(workspace, subject, kind, false).await
     }
 
     pub async fn lookup(
         &self,
         workspace: WorkspaceId,
-        owner: &str,
+        subject: &str,
+        kind: OwnerKind,
         labels: bool,
     ) -> Result<Option<Binding>, DirectoryError> {
         let mut query = PageQuery {
@@ -207,48 +227,65 @@ impl Directory {
         if info.id != workspace {
             return Err(Unavailable);
         }
+        let organization = kind == OwnerKind::Organization;
+        if organization
+            && !matches!(&info.owner, Owner::Organization(id) if id == subject && !id.is_empty())
+        {
+            return Err(Unavailable);
+        }
         query.cursor = None;
         // Reuse the mandatory membership scan. Extra pages for labels
         // never affect authorization or turn a partial roster into a refusal.
         let mut names = super::owners::Names::default();
         let mut member = None;
         let mut pages = 0;
-        loop {
-            let page = match self.client.list_members(&workspace, &query).await {
-                Ok(page) => page,
-                Err(e) if member.is_none() => return Err(self.rejected(&e)),
-                Err(_) => {
-                    names = super::owners::Names::unavailable();
+        if !organization || labels {
+            loop {
+                let page = match self.client.list_members(&workspace, &query).await {
+                    Ok(page) => page,
+                    Err(e) if !organization && member.is_none() => return Err(self.rejected(&e)),
+                    Err(_) => {
+                        names = super::owners::Names::unavailable();
+                        break;
+                    }
+                };
+                pages += 1;
+                for m in page.items.into_iter().filter(|m| m.active) {
+                    if !organization && m.subject == subject && member.is_none() {
+                        member = Some((m.id.clone(), m.role));
+                    }
+                    if labels && pages <= 3 {
+                        names.add(m.id.as_str(), &m.display_name);
+                    }
+                }
+                if (organization || member.is_some())
+                    && (!labels || pages >= 3 || page.next_cursor.is_none())
+                {
                     break;
                 }
-            };
-            pages += 1;
-            for m in page.items.into_iter().filter(|m| m.active) {
-                if m.subject == owner && member.is_none() {
-                    member = Some((m.id.clone(), m.role));
-                }
-                if labels && pages <= 3 {
-                    names.add(m.id.as_str(), &m.display_name);
-                }
-            }
-            if member.is_some() && (!labels || pages >= 3 || page.next_cursor.is_none()) {
-                break;
-            }
-            match advance(&mut query, page.next_cursor) {
-                Ok(true) => (),
-                Ok(false) => return Ok(None),
-                Err(e) if member.is_none() => return Err(e),
-                Err(_) => {
-                    names = super::owners::Names::unavailable();
-                    break;
+                match advance(&mut query, page.next_cursor) {
+                    Ok(true) => (),
+                    Ok(false) => return Ok(None),
+                    Err(e) if !organization && member.is_none() => return Err(e),
+                    Err(_) => {
+                        names = super::owners::Names::unavailable();
+                        break;
+                    }
                 }
             }
         }
-        let Some((member, role)) = member else {
+        let (owner, may_publish) = if organization {
+            (AgentOwner::Workspace, true)
+        } else if let Some((member, role)) = member {
+            (
+                AgentOwner::Member(member),
+                role != guild_client::contract::org::Role::Viewer,
+            )
+        } else {
             return Ok(None);
         };
         let manage = connection.scopes.contains(&Scope::AgentsManage);
-        let publish = role != guild_client::contract::org::Role::Viewer
+        let publish = may_publish
             && manage
             && connection.scopes.contains(&Scope::WorkPerform)
             && connection.scopes.contains(&Scope::WorkCreate)
@@ -260,7 +297,8 @@ impl Directory {
             && info.spend_unit == "credit";
         Ok(Some(Binding {
             workspace,
-            member,
+            subject: subject.to_owned(),
+            owner,
             names,
             stopped: info.stopped.is_some(),
             info,
@@ -313,10 +351,14 @@ impl Directory {
     }
 
     pub async fn archive(&self, row: &Share, binding: &Binding) -> Result<(), DirectoryError> {
+        let departed = !row.desired
+            && row.organization.is_none()
+            && matches!(binding.owner, AgentOwner::Member(_))
+            && binding.workspace.as_str() == row.workspace_id
+            && binding.subject == row.user_id;
         if !binding.manage
-            || binding.workspace.as_str() != row.workspace_id
             || self.runtime.as_str() != row.runtime_id
-            || (row.desired && binding.member.as_str() != row.member_id)
+            || !(binding.matches(row) || departed)
         {
             return Err(Unavailable);
         }
@@ -333,10 +375,16 @@ impl Directory {
         card: Option<&super::card::Card>,
     ) -> Result<(String, bool), DirectoryError> {
         if !binding.manage
-            || (card.is_some() && !binding.publish)
-            || binding.workspace.as_str() != row.workspace_id
+            || (card.is_some()
+                && (!binding.publish
+                    || binding.stopped
+                    || !row.desired
+                    || row
+                        .organization
+                        .as_ref()
+                        .is_some_and(|c| c.requires_confirmation)))
             || self.runtime.as_str() != row.runtime_id
-            || binding.member.as_str() != row.member_id
+            || !binding.matches(row)
         {
             return Err(Unavailable);
         }
@@ -348,14 +396,17 @@ impl Directory {
         let request = PutAgent {
             name: card.map_or("Archived agent", |c| &c.name).to_owned(),
             description: card.map_or_else(String::new, |c| c.description.clone()),
-            owner: NewAgentOwner::Person(row.user_id.clone()),
+            owner: match binding.owner {
+                AgentOwner::Workspace => NewAgentOwner::Workspace,
+                AgentOwner::Member(_) => NewAgentOwner::Person(row.user_id.clone()),
+            },
             access: Some(if card.is_some() {
                 super::assignment::remote(row.access)
             } else {
                 AgentAccess::Owner
             }),
             state: Some(state),
-            max_concurrent_runs: Some(ACTIVE_PER_AGENT),
+            max_concurrent_runs: Some(active_per_agent()),
             capabilities: vec![],
             model: card.and_then(|c| c.model.clone()),
             skills: card
@@ -368,7 +419,7 @@ impl Directory {
                 })
                 .collect(),
             extensions: Default::default(),
-            resources: if card.is_some() {
+            resources: if card.is_some() && row.organization.is_none() {
                 vec![ResourceRef {
                     kind: "memory".into(),
                     name: "Memory".into(),
@@ -390,10 +441,10 @@ impl Directory {
             || agent.description != request.description
             || agent.model != request.model
             || agent.skills != request.skills
-            || agent.owner != AgentOwner::Member(binding.member.clone())
+            || agent.owner != binding.owner
             || agent.state != state
             || Some(agent.access) != request.access
-            || agent.max_concurrent_runs != ACTIVE_PER_AGENT
+            || agent.max_concurrent_runs != active_per_agent()
             || row
                 .remote_id
                 .as_deref()

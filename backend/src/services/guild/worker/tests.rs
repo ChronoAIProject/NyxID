@@ -2042,3 +2042,68 @@ async fn stopped_workspace_skips_an_old_offer_but_keeps_a_finished_result() {
         })
         .await
 }
+
+#[tokio::test]
+async fn inherited_workspace_access_without_readiness_never_publishes_or_claims() {
+    use crate::{models::org_membership::OrgRole, services::feature_flag_service as flags};
+    let (state, owner, stub, server) = registration::TEST_READY
+        .scope((), guild::sync::tests::fixture())
+        .await;
+    let db = &state.db;
+    let runtime = &state.guild.as_ref().unwrap().runtime_id;
+    let enabled = flags::resolve_enabled_features(db, &owner, "", OrgRole::Member)
+        .await
+        .unwrap();
+    assert!(
+        enabled
+            .iter()
+            .any(|f| f == flags::WORKSPACE_ORG_AGENTS_FLAG_KEY)
+    );
+    assert!(
+        !registration::capability_ready(db, guild::ORG_STORAGE_READINESS)
+            .await
+            .unwrap()
+    );
+
+    let shares = db.collection::<Share>(guild_share::COLLECTION_NAME);
+    shares
+        .update_one(
+            doc! {"user_id":&owner},
+            doc! {"$set":{
+                "organization":{"mode":"nyxmode","requires_confirmation":false},"member_id":"",
+                "may_be_live":false,"due_at":DateTime::now()
+            }},
+        )
+        .await
+        .unwrap();
+    offer(&state).await;
+    if let Some(row) = store::acquire(db, runtime).await.unwrap() {
+        let directory = Directory::connect(&state).await.ok().unwrap();
+        assert!(remote::claim(&state, db, &row, &directory).await.is_err());
+    }
+    assert!(stub.claims.lock().unwrap().is_empty());
+    assert!(guild::publish_one(&state).await.unwrap());
+    let share = shares
+        .find_one(doc! {"user_id":&owner})
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(share.status == guild_share::Status::Paused && !share.may_be_live);
+
+    let now = DateTime::now();
+    db.collection::<Document>("feature_flag_overrides").insert_one(doc!{
+        "_id":"deny","flag_key":flags::WORKSPACE_ORG_AGENTS_FLAG_KEY,
+        "target_kind":"global","enabled":false,"created_at":now,"updated_at":now,"updated_by":"test"
+    }).await.unwrap();
+    let enabled = flags::resolve_enabled_features(db, &owner, "", OrgRole::Member)
+        .await
+        .unwrap();
+    assert!(enabled.iter().any(|f| f == flags::ASSISTANT_GUILD_FLAG_KEY));
+    assert!(
+        !enabled
+            .iter()
+            .any(|f| f == flags::WORKSPACE_ORG_AGENTS_FLAG_KEY)
+    );
+    server.abort();
+    db.drop().await.unwrap();
+}

@@ -221,7 +221,7 @@ impl Effect {
             .collection::<Share>(guild_share::COLLECTION_NAME)
             .find(doc! {
                 "workspace_id":&id.workspace_id,"runtime_id":&id.runtime_id,"desired":true,
-                "remote_id":{"$in":candidates}
+                "organization":null,"remote_id":{"$in":candidates}
             })
             .session(&mut *tx)
             .await?;

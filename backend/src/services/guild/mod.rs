@@ -52,6 +52,9 @@ pub const LIVE_READINESS: &str = "assistant:workspace-live-v1";
 pub const GOALS_READINESS: &str = "assistant:guild-goals-v1";
 pub const REQUESTER_READINESS: &str = "assistant:guild-requester-v1";
 
+/// Reading organization ownership does not enable publication or execution.
+pub const ORG_STORAGE_READINESS: &str = "assistant:workspace-org-storage-v1";
+
 /// Request-local only. A report has no assignment, tools or approval path.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Authority {

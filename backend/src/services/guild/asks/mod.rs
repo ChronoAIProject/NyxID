@@ -24,7 +24,7 @@ use guild_client::{
         ask::{Answer, Ask, AskBody, AskState},
         common::{Assignee, PageQuery, Party, Usage},
         ids::{AgentId, AskId, WorkspaceId},
-        runtime::{AgentOwner, AgentState},
+        runtime::AgentState,
     },
 };
 use mongodb::{
@@ -121,7 +121,8 @@ impl Access {
         else {
             return Ok(None);
         };
-        if !registration::enabled(db, &row.user_id).await?
+        if !row.owner_kind.is_person()
+            || !registration::enabled(db, &row.user_id).await?
             || registration::agent(db, &row.user_id, &row.agent_id)
                 .await?
                 .is_none()
@@ -130,10 +131,10 @@ impl Access {
         }
         let Some(binding) = self
             .directory
-            .binding(self.workspace.clone(), &row.user_id)
+            .binding(self.workspace.clone(), &row.user_id, row.owner_kind)
             .await
             .map_err(|_| invalid())?
-            .filter(|b| b.publish && b.member.as_str() == share.member_id)
+            .filter(|b| b.publish && b.matches(&share))
         else {
             return Ok(None);
         };
@@ -146,12 +147,12 @@ impl Access {
         Ok((agent.id == self.agent
             && agent.enabled
             && agent.state == AgentState::Active
-            && agent.owner == AgentOwner::Member(binding.member)
+            && agent.owner == binding.owner
             && agent.access == super::assignment::remote(share.access)
             && agent.external_id == row.agent_id
             && agent.runtime_id.as_str() == row.runtime_id
-            && agent.max_concurrent_runs == limits::ACTIVE_PER_AGENT)
-            .then_some((agent, binding.info.name)))
+            && agent.max_concurrent_runs == limits::active_per_agent())
+        .then_some((agent, binding.info.name)))
     }
 }
 

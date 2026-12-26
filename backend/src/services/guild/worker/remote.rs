@@ -1,5 +1,5 @@
 use super::*;
-use guild_client::contract::runtime::{AgentOwner, AgentState};
+use guild_client::contract::runtime::AgentState;
 use tokio::time::Instant;
 
 // The first admission freezes the name. Only a freshly checked share
@@ -49,7 +49,7 @@ pub(super) async fn eligible(
 ) -> AppResult<Eligibility> {
     let workspace = WorkspaceId::try_from(row.workspace_id.clone()).map_err(|_| invalid())?;
     let Some(binding) = directory
-        .binding(workspace.clone(), &row.user_id)
+        .binding(workspace.clone(), &row.user_id, row.owner_kind)
         .await
         .map_err(|_| invalid())?
         .filter(|b| b.publish)
@@ -74,11 +74,10 @@ pub(super) async fn eligible(
             && a.external_id == row.agent_id
             && a.enabled
             && a.state == AgentState::Active
-            && a.owner == AgentOwner::Member(binding.member.clone())
-            && a.max_concurrent_runs == limits::ACTIVE_PER_AGENT
+            && a.owner == binding.owner
+            && a.max_concurrent_runs == limits::active_per_agent()
             && store::share(db, row).await?.is_some_and(|s| {
-                s.member_id == binding.member.as_str()
-                    && a.access == super::super::assignment::remote(s.access)
+                binding.matches(&s) && a.access == super::super::assignment::remote(s.access)
             })
         {
             Eligibility::Ready

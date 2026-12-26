@@ -79,7 +79,7 @@ A collection may use separate adapters for different fields.
 | `workspace_proposals` | `sealed` | [Workspace proposals](../chat/14-guild.md#workspace-setup-in-chat) | Implemented |
 | `guild_answers` | `sealed` | [Workspace answers](../chat/14-guild.md#answering-workspace-asks) | Implemented |
 
-The workspace worker binds each envelope to the row, owner, share generation and briefing, finish or answer purpose. The worker clears it on consumption or termination.
+The workspace worker binds each envelope to the row, owner (the organization ID for an organization agent), share generation and briefing, finish or answer purpose. The worker clears it on consumption or termination.
 
 The shared `guild_events` [receipts](../chat/14-guild.md#signed-event-receipts)
 have no encrypted fields. They retain no webhook bodies, signatures, signing

@@ -135,6 +135,9 @@ struct Stub {
     active: AtomicBool,
     manage: AtomicBool,
     enabled: AtomicBool,
+    organization: AtomicBool,
+    wrong_owner: AtomicBool,
+    members_read: AtomicBool,
     wrong_identity: AtomicBool,
     lose_reply: AtomicBool,
 }
@@ -207,6 +210,9 @@ async fn respond(State(stub): State<Arc<Stub>>, req: Request) -> Json<Value> {
                 .then(|| json!({"at":now,"reason":"Maintenance"}));
             let owner = match stub.worker.workspace_org.lock().unwrap().as_deref() {
                 Some(id) => json!({"type":"organization","id":id}),
+                None if stub.organization.load(Ordering::SeqCst) => {
+                    json!({"type":"organization","id":stub.owner})
+                }
                 None => json!({"type":"person","id":stub.owner}),
             };
             json!({"id":wsp,"revision":1,"name":if wsp==other{"Studio"}else{"Test"},"owner":owner,"stopped":stopped,
@@ -217,6 +223,7 @@ async fn respond(State(stub): State<Arc<Stub>>, req: Request) -> Json<Value> {
             if req.uri().query().is_some_and(|q| q.contains("cursor=tail")) {
                 return Json(json!({"malformed":true}));
             }
+            stub.members_read.store(true, Ordering::SeqCst);
             if !next {
                 stub.worker.member_reads.fetch_add(1, Ordering::SeqCst);
                 return Json(json!({"items":[],"next_cursor":"next"}));
@@ -263,9 +270,16 @@ async fn respond(State(stub): State<Arc<Stub>>, req: Request) -> Json<Value> {
             } else {
                 format!("mem_{index:026}")
             };
+            let owner = if body["owner"]["type"] == "workspace"
+                && !stub.wrong_owner.load(Ordering::SeqCst)
+            {
+                json!({"type":"workspace"})
+            } else {
+                json!({"type":"member","id":member})
+            };
             json!({"id":format!("agt_{index:026}"),"revision":1,"runtime_id":runtime,
                 "external_id":if stub.wrong_identity.load(Ordering::SeqCst) {"other"} else {external},
-                "name":body["name"],"description":body["description"],"owner":{"type":"member","id":member},
+                "name":body["name"],"description":body["description"],"owner":owner,
                 "access":body["access"],"state":body["state"],"enabled":stub.enabled.load(Ordering::SeqCst),
                 "max_concurrent_runs":1,"active_runs":0,"capabilities":[],"model":body["model"],"skills":body["skills"],"created_at":now,"updated_at":now})
         }
@@ -375,6 +389,199 @@ pub(in crate::services::guild) async fn publish_fixture(
     let remote = stub.worker.clone();
     *remote.agent.lock().unwrap() = agent.into();
     (remote, server)
+}
+
+#[tokio::test]
+async fn organization_binding_uses_only_the_matching_workspace_owner() {
+    use crate::models::guild_share::{Assignment, OrganizationConsent, OwnerKind};
+    use guild_client::contract::runtime::AgentOwner;
+
+    let (mut state, subject, agent) = setup().await;
+    let (stub, server) = serve(&mut state, &subject).await;
+    let directory = Directory::connect(&state).await.ok().unwrap();
+    let ws = WorkspaceId::try_from(workspace()).unwrap();
+    let verify = |subject: String| {
+        let directory = &directory;
+        let ws = ws.clone();
+        async move {
+            directory
+                .binding(ws, &subject, OwnerKind::Organization)
+                .await
+        }
+    };
+    // Matching a person ID, even exactly, does not establish organization ownership.
+    assert!(verify(subject.clone()).await.is_err());
+    stub.organization.store(true, Ordering::SeqCst);
+    assert!(verify(Uuid::new_v4().to_string()).await.is_err());
+    let binding = verify(subject.clone()).await.ok().flatten().unwrap();
+    assert!(binding.publish && binding.owner == AgentOwner::Workspace);
+    assert!(!stub.members_read.load(Ordering::SeqCst));
+
+    let now = bson::DateTime::now();
+    let mut share: Share = bson::from_document(doc! {"_id":"share","agent_id":agent.id,
+    "user_id":&subject,"workspace_id":workspace(),"runtime_id":&stub.runtime,
+    "member_id":format!("mem_{:026}",1),"desired":true,"status":"pending","generation":1_i64,"may_be_live":false,
+    "created_at":now,"updated_at":now})
+    .unwrap();
+    assert_eq!(share.owner_kind(), OwnerKind::Person);
+    assert!(
+        !bson::to_document(&share)
+            .unwrap()
+            .contains_key("organization")
+    );
+    assert!(!binding.matches(&share));
+    share.organization = Some(OrganizationConsent {
+        mode: Default::default(),
+        requires_confirmation: false,
+    });
+    assert!(!binding.matches(&share));
+    share.member_id.clear();
+    share.access = Assignment::Workspace;
+    let stored = bson::to_document(&share).unwrap();
+    assert_eq!(stored.get_str("member_id").unwrap(), "");
+    assert_eq!(
+        stored
+            .get_document("organization")
+            .unwrap()
+            .get_str("mode")
+            .unwrap(),
+        "nyxmode"
+    );
+    let mut share: Share = bson::from_document(stored).unwrap();
+    assert!(binding.matches(&share));
+    // A reader alone cannot make the existing personal publisher expose it.
+    assert!(local_card(&state.db, &share).await.unwrap().is_none());
+    let profile = Card {
+        name: "Atlas".into(),
+        description: "Research".into(),
+        model: None,
+        skills: vec![],
+    };
+    assert!(
+        directory
+            .put(&share, &binding, Some(&profile))
+            .await
+            .is_ok()
+    );
+    let body = stub.puts.lock().unwrap()[0].clone();
+    assert_eq!(body["owner"], json!({"type":"workspace"}));
+    assert_eq!(body["access"], "workspace");
+    assert!(body["resources"].is_null() || body["resources"] == json!([]));
+    assert!(!body.to_string().contains(&subject));
+    stub.wrong_owner.store(true, Ordering::SeqCst);
+    assert!(
+        directory
+            .put(&share, &binding, Some(&profile))
+            .await
+            .is_err()
+    );
+    stub.wrong_owner.store(false, Ordering::SeqCst);
+    share.organization.as_mut().unwrap().requires_confirmation = true;
+    assert!(
+        directory
+            .put(&share, &binding, Some(&profile))
+            .await
+            .is_err()
+    );
+    share.organization.as_mut().unwrap().requires_confirmation = false;
+    stub.worker.stopped.store(true, Ordering::SeqCst);
+    let stopped = verify(subject).await.ok().flatten().unwrap();
+    assert!(
+        directory
+            .put(&share, &stopped, Some(&profile))
+            .await
+            .is_err()
+    );
+    assert_eq!(stub.puts.lock().unwrap().len(), 2);
+    assert!(directory.archive(&share, &stopped).await.is_ok());
+    assert_eq!(stub.archived.lock().unwrap().len(), 1);
+    server.abort();
+    state.db.drop().await.unwrap();
+}
+
+#[test]
+fn legacy_receipts_are_personal_and_preserve_their_wire_format() {
+    use crate::models::{guild_answer::Job, guild_run::Run, guild_share::OwnerKind};
+    let mut row = doc! {"_id":"job","user_id":"owner","agent_id":"agent","runtime_id":"runtime",
+    "workspace_id":"workspace","remote_id":"remote","generation":1_i64,"ask":"ask","revision":1_i64,
+    "item":"item","root":"root","offer":1_i64,"event_id":"event","sequence":1_i64,
+    "created_at":bson::DateTime::now(),"phase":"pending","epoch":0_i64};
+    let run: Run = bson::from_document(row.clone()).unwrap();
+    let job: Job = bson::from_document(row.clone()).unwrap();
+    assert!(run.owner_kind.is_person() && job.owner_kind.is_person());
+    for d in [
+        bson::to_document(&job).unwrap(),
+        bson::to_document(&run).unwrap(),
+    ] {
+        assert!(!d.contains_key("owner_kind"));
+    }
+    row.insert("owner_kind", "organization");
+    assert_eq!(
+        bson::from_document::<Job>(row.clone()).unwrap().owner_kind,
+        OwnerKind::Organization
+    );
+    assert_eq!(
+        bson::from_document::<Run>(row.clone()).unwrap().owner_kind,
+        OwnerKind::Organization
+    );
+    row.insert("owner_kind", "unsupported");
+    assert!(bson::from_document::<Job>(row.clone()).is_err());
+    assert!(bson::from_document::<Run>(row).is_err());
+}
+
+#[tokio::test]
+async fn workspace_organization_records_are_outside_a_members_export_and_erasure() {
+    use crate::models::{guild_answer, guild_link, guild_run};
+    use crate::services::{account_export_service, personal_data_registry};
+
+    let (state, member, _) = setup().await;
+    let db = &state.db;
+    let organization = Uuid::new_v4().to_string();
+    for name in [
+        COLLECTION_NAME,
+        guild_run::COLLECTION_NAME,
+        guild_answer::COLLECTION_NAME,
+        guild_link::COLLECTION_NAME,
+    ] {
+        let rows = db.collection::<bson::Document>(name);
+        let mut row =
+            doc! {"_id":"organization","user_id":&organization,"workspace_id":"w","agent_id":"a"};
+        if name == COLLECTION_NAME {
+            row.extend(
+                doc! {"organization":{"mode":"nyxmode","requires_confirmation":false},
+                "member_id":"","may_be_live":true},
+            );
+        } else {
+            row.insert("owner_kind", "organization");
+        }
+        rows.insert_one(row).await.unwrap();
+        rows.insert_one(doc! {"_id":"personal","user_id":&member,"agent_id":"b","workspace_id":"w2",
+            "runtime_id":"other","ask":"other","creator_ref":"other","conversation_id":"other","turn_id":"other"}).await.unwrap();
+        let export = account_export_service::owner_filter(
+            personal_data_registry::find(name).unwrap(),
+            &member,
+        )
+        .unwrap();
+        let erase = local::inventory(&member)
+            .into_iter()
+            .find(|(n, _)| *n == name)
+            .unwrap()
+            .1;
+        for selector in [export, erase] {
+            let selected = rows
+                .find(selector)
+                .await
+                .unwrap()
+                .try_collect::<Vec<_>>()
+                .await
+                .unwrap();
+            assert_eq!(selected.len(), 1);
+            assert_eq!(selected[0].get_str("_id").unwrap(), "personal");
+        }
+    }
+    assert!(cleanup_clear(db, &member).await);
+    assert!(!cleanup_clear(db, &organization).await);
+    db.drop().await.unwrap();
 }
 
 #[tokio::test]

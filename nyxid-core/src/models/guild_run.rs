@@ -1,4 +1,4 @@
-//! One personal candidate for a pushed offer. The claim key is the row ID.
+//! One candidate for a pushed offer. The claim key is the row ID.
 //! No Debug implementation. Remote fences and sealed replay bodies stay local.
 use bson::{Binary, DateTime};
 use serde::{Deserialize, Serialize};
@@ -10,6 +10,11 @@ pub struct Run {
     #[serde(rename = "_id")]
     pub id: String,
     pub user_id: String,
+    #[serde(
+        default,
+        skip_serializing_if = "super::guild_share::OwnerKind::is_person"
+    )]
+    pub owner_kind: super::guild_share::OwnerKind,
     pub agent_id: String,
     pub generation: i64,
     /// Frozen at first admission only if the share permits disclosure.

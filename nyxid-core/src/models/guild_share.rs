@@ -1,4 +1,4 @@
-//! A person's independent choice for one durable agent. No remote credentials.
+//! One owner's independent choice per agent and workspace. No remote credentials.
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
@@ -37,6 +37,32 @@ pub enum Assignment {
     Workspace,
 }
 
+/// The owner ID stays in user_id. A receipt carries the kind of the share
+/// that produced it, even after retirement or transfer of the specialist.
+#[derive(Clone, Copy, Default, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OwnerKind {
+    #[default]
+    Person,
+    Organization,
+}
+
+impl OwnerKind {
+    pub fn is_person(&self) -> bool {
+        *self == Self::Person
+    }
+}
+
+/// An administrator confirms this destination independently of direct chat.
+/// The publisher's identity is audit evidence only.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct OrganizationConsent {
+    pub mode: super::assistant_settings::AccessMode,
+    /// Narrowing by an administrator requires fresh consent. Removing a
+    /// departing member from a list does not revoke the organization grant.
+    pub requires_confirmation: bool,
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Share {
     #[serde(rename = "_id")]
@@ -45,7 +71,11 @@ pub struct Share {
     pub agent_id: String,
     pub runtime_id: String,
     pub workspace_id: String,
+    /// Old readers require a string. Empty means no member and cannot
+    /// parse as a remote member ID. Only organization shares permit it.
     pub member_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub organization: Option<OrganizationConsent>,
     #[serde(default)]
     pub remote_id: Option<String>,
     #[serde(default)]
@@ -85,4 +115,13 @@ pub struct Share {
     pub created_at: DateTime<Utc>,
     #[serde(with = "bson::serde_helpers::chrono_datetime_as_bson_datetime")]
     pub updated_at: DateTime<Utc>,
+}
+
+impl Share {
+    pub fn owner_kind(&self) -> OwnerKind {
+        match self.organization {
+            Some(_) => OwnerKind::Organization,
+            None => OwnerKind::Person,
+        }
+    }
 }

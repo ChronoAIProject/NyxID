@@ -100,7 +100,7 @@ pub(in crate::services::guild) async fn project(
     let Some(share) = db
         .collection::<Share>(guild_share::COLLECTION_NAME)
         .find_one(doc! {
-            "runtime_id":&id.runtime_id,"workspace_id":&id.workspace_id,"remote_id":remote.as_str(),
+            "organization":null,"runtime_id":&id.runtime_id,"workspace_id":&id.workspace_id,"remote_id":remote.as_str(),
             "$or":[{"desired":true},{"may_be_live":true}]
         })
         .session(&mut *tx)
@@ -246,7 +246,7 @@ pub(super) async fn defer(db: &Database, row: &Job, at: DateTime) -> AppResult<(
 }
 
 pub(super) fn share(row: &Job) -> Document {
-    doc! {"runtime_id":&row.runtime_id,"workspace_id":&row.workspace_id,"remote_id":&row.remote_id,
+    doc! {"organization":null,"runtime_id":&row.runtime_id,"workspace_id":&row.workspace_id,"remote_id":&row.remote_id,
     "user_id":&row.user_id,"agent_id":&row.agent_id,"generation":row.generation,
     "desired":true,"status":{"$in":["active","pending","retrying"]},"observed_generation":row.generation}
 }

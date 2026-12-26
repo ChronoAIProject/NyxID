@@ -853,6 +853,49 @@ call. Other access refusals retain their usual error. The receiver enforces
 administrative rights. Its PUT is an upsert without a conditional-create
 option. Administrators should avoid concurrent setup of the same runtime.
 
+### Organization ownership
+
+`assistant:workspace-org-agents` follows `assistant:guild`. Readiness and
+explicit administrator consent remain separate gates. An override wins
+over the inherited value. Require a configured runtime and serving support
+for storage, execution and consent before publication, claim or charge.
+Storage support alone cannot authorize spending. Drain and archive before
+reverting to personal-only workers.
+
+An organization share binds a specialist to a workspace belonging to the
+same live organization. The service account verifies the exact organization
+on the workspace. It registers the agent with workspace ownership, checks the
+returned owner and never registers a person in its place. Omit memory
+resources. Keep the existing per-agent, per-workspace uniqueness and the
+current generation, retry, lease and archive rules. The share’s `user_id` is
+the organization. Its `organization` field holds the permission mode and
+whether renewed confirmation is required. The legacy string `member_id`
+is empty because no member acts. A personal share has no organization field
+and must match the active remote member. Runs, questions and outgoing links
+store the same owner ID and default missing `owner_kind` to personal. An
+owner kind alone confers no rights. Personal processors exclude organization
+shares.
+
+An organization administrator approves publication and any widening of
+audience, tools, disclosures or permission mode. Maintainers and organization
+admins can propose, narrow, withdraw and review actions. Recheck live
+membership and authority before showing the full request and at decision.
+Apply the same masking as on personal cards. Refuse an action whose request
+cannot be shown. The first valid decision wins. Auto is the default.
+The initial audience is **Everyone in this workspace**. The dialog and
+NyxBot explain before confirmation when that exceeds direct chat access.
+Narrowing the direct use list by policy suspends sharing until an admin
+confirms again. Pruning a departing member revokes that person's authority
+without suspending organization work.
+
+Each part uses its own agent's connections, mode and payer. When an
+organization agent hands work to a member's personal agent open to the
+workspace, that member pays for the part. In the reverse direction the
+organization pays for its specialist. Never fall back to another account.
+Workspace administrators see all workspace spend. A current maintainer can
+also see that specialist's spend. Never infer other agents' spend from a
+partial total.
+
 ### Registration and withdrawal
 
 The runtime authenticates with its own service account. Reuse one token
@@ -860,8 +903,8 @@ per process until a minute before expiry. A 401 invalidates that generation.
 Changing the configured account or secret discards the cached token. Verify the token
 subject against `getMe` and the active public push runtime's principal.
 Read connections and members through all required pages, even across empty
-pages. Require an active workspace with spend unit `credit`, the owner's
-active membership, working delivery and the scopes `agents_manage`,
+pages. Personal sharing requires the owner's active membership. All sharing
+requires an active workspace with spend unit `credit`, working delivery and the scopes `agents_manage`,
 `work_perform` and `work_create`. Never change scopes or infer the person's
 membership from the service account. No user token is forwarded.
 

@@ -260,7 +260,15 @@ pub(crate) async fn present(
                         .get_or_init(|| async { Directory::connect(state).await.ok() })
                         .await
                         .as_ref()?;
-                    let mut b = directory.lookup(workspace, viewer, true).await.ok()??;
+                    let mut b = directory
+                        .lookup(
+                            workspace,
+                            viewer,
+                            crate::models::guild_share::OwnerKind::Person,
+                            true,
+                        )
+                        .await
+                        .ok()??;
                     if b.names.failed
                         || !b.names.organization(&state.db, viewer, &b.info.owner).await
                     {

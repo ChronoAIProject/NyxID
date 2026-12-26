@@ -184,7 +184,8 @@ pub(super) async fn observed(db: &Database, row: &Run) -> AppResult<Option<Share
         .collection::<Share>(guild_share::COLLECTION_NAME)
         .find_one(filter)
         .await?;
-    if binding.is_none()
+    if !row.owner_kind.is_person()
+        || binding.is_none()
         || !registration::enabled(db, &row.user_id).await?
         || registration::agent(db, &row.user_id, &row.agent_id)
             .await?
@@ -202,7 +203,7 @@ pub(super) fn share_filter(row: &Run) -> Document {
 }
 
 fn choice(row: &Run) -> Document {
-    doc! {"user_id":&row.user_id,"agent_id":&row.agent_id,"generation":row.generation,
+    doc! {"organization":null,"user_id":&row.user_id,"agent_id":&row.agent_id,"generation":row.generation,
     "runtime_id":&row.runtime_id,"workspace_id":&row.workspace_id,"remote_id":&row.remote_id,
     "desired":true}
 }

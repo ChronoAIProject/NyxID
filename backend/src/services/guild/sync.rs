@@ -134,7 +134,10 @@ fn card_hash(card: Option<&Card>) -> Option<String> {
 }
 
 async fn local_card(db: &Database, row: &Share) -> AppResult<Option<Card>> {
-    if !row.desired || !registration::enabled(db, &row.user_id).await? {
+    if row.organization.is_some()
+        || !row.desired
+        || !registration::enabled(db, &row.user_id).await?
+    {
         return Ok(None);
     }
     let Some(agent) = registration::agent(db, &row.user_id, &row.agent_id).await? else {
@@ -174,11 +177,11 @@ async fn reconcile(state: &AppState, row: &Share) -> Result<Outcome, DirectoryEr
         inactive.ended = true;
         return Ok(inactive);
     }
-    let binding = directory.binding(workspace, &row.user_id).await?;
+    let binding = directory.binding(workspace, &row.user_id, row.owner_kind()).await?;
     let Some(binding) = binding else {
         return Ok(inactive);
     };
-    if binding.member.as_str() != row.member_id {
+    if !binding.matches(row) {
         // A missed leave can leave a cleanup duty against a former member.
         // DELETE targets only this runtime's external agent. Never PUT a
         // new member on the strength of the previous member's consent.
@@ -221,7 +224,7 @@ async fn reconcile(state: &AppState, row: &Share) -> Result<Outcome, DirectoryEr
     {
         return Err(Unavailable);
     }
-    if binding.stopped {
+    if binding.stopped || (!publish && row.organization.is_some()) {
         directory.archive(row, &binding).await?;
         return Ok(inactive);
     }
