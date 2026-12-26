@@ -1,4 +1,4 @@
-import { workspaceLabels } from "@/lib/assistant/workspace-labels";
+import { offMessage, workspaceLabels } from "@/lib/assistant/workspace-labels";
 import { useState, type ReactNode } from "react";
 import { Link, useNavigate } from "@tanstack/react-router";
 import { ListTree, MessageCircle, Network } from "lucide-react";
@@ -76,7 +76,7 @@ export default function WorkspaceMap({ board, workspace, organization, work, rol
   const incomplete = !!errors.length || !!more.length || queries.some(q => q.interrupted);
   const teamPages = isTeam ? groups.data?.pages ?? [] : [];
   const pages = isTeam ? [] : plans.data?.pages ?? [];
-  // Keep the snapshot's agent name and use the directory just for ownership.
+  // The snapshot has no switch reasons. Use the agent directory for these and ownership.
   const snapshot = new Map([...teamPages.flatMap(p => p.agents), ...pages.flatMap(p => p.agents)]
     .map(a => [a.id, a.name]));
   const labels = workspaceLabels(directory.rows.map(a => ({ ...a, name: snapshot.get(a.id) ?? a.name })),
@@ -132,6 +132,11 @@ export default function WorkspaceMap({ board, workspace, organization, work, rol
   function hierarchy() {
     const model = teamModel(teamPages, work.rows, waits.data?.pages.flatMap(p => p.items) ?? [], identity.data, who, label);
     const { agents, tasks } = model;
+    const directoryById = new Map(directory.rows.map(row => [row.id, row]));
+    for (const card of model.data.agents) {
+      const row = directoryById.get(card.id);
+      if (row && !row.enabled && !agents.get(card.id)?.enabled) card.activity = { tone: "paused", text: offMessage(row) };
+    }
     return <TeamDiagram owners={labels.lines} data={{ ...model.data, name: workspace.name }} outline={outline} toolbar={toolbar} actions={actions}
       incomplete={incomplete || model.incomplete || loading}
       empty={!groups.hasNextPage && !model.incomplete && <div className="flex flex-wrap items-center justify-center gap-3 px-3 pb-4 type-secondary text-text-tertiary">

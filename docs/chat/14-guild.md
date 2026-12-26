@@ -8,9 +8,10 @@ tools are separate from the tools available during a workspace assignment.
 
 ## Availability
 
-The server pins the workspace client and contract to
-`fc48511b50e83e3806987bdff3415385e5287a34`. Upgrade the receiver before
-NyxID. The receiver must support `may_start_for` on `getAgent` as well
+The server pins the workspace client and contract in
+[`backend/Cargo.toml`](../../backend/Cargo.toml). Upgrade the receiver before
+NyxID. It must support member handover with `new_owner`, agent switches with
+`switched_off` and `may_start_for` on `getAgent` as well
 as on agent lists. An older receiver can refuse the query or return an
 agent without a decision. The receiver and all
 workspace readers must support the [disclosure fields](#personal-sharing-and-consent)
@@ -117,6 +118,44 @@ The page receives no upstream event bodies and does no periodic list reads.
 A local capacity change sends a workspace-scoped `capacity` hint without
 a position. Refresh the board without moving the cursor or rereading the
 directory. Refresh again on reconnection to recover missed local hints.
+
+### Leaving and switching agents
+
+A signed-in person leaves only for themselves. The page opens a review.
+In a private owner chat, `nyxid__workspace_leave` prepares the same action
+for an entered workspace. Auto and Ask every time show one destructive
+approval card. Full access shows one Leave workspace button. The chat
+cannot supply the departing subject, choose the successor or send the
+departure. The signed-in click is the decision. A consumed or expired
+proposal cannot send a second request.
+
+The review checks active membership, workspace ownership and, for owners,
+the complete owner list. It explains the effect on personal agents, their
+runs and triggers. The last owner must make someone else an owner first.
+When the workspace belongs to the departing person,
+the review shows the sole successor or asks them to choose one of the
+other active owners. The workspace's own agents stop until the new owner
+accepts their costs by turning them on. Before sending, the server checks
+the membership revision, destination, owner and choices again. This
+works while the workspace is stopped.
+
+Only a confirmed removal or a complete read back showing absence can
+report a departure. An uncertain write is never automatically repeated.
+The read back uses `getMe` to avoid entering a workspace by opening it.
+A missing organization role or an incomplete list leaves the outcome
+unconfirmed. A confirmed departure withdraws all personal shares here,
+including unpublished choices, and invalidates their waiting approvals.
+It leaves organization shares and other workspaces alone. Rejoining
+requires a new sharing choice. The receiver archives the person's
+agents, ends their runs and disables their triggers.
+
+Agent cards name the reason an agent is off. A member can stop new work
+for their own agent. Administrators can do so for others. Only the
+person who owns the agent can undo the owner switch. An administrator
+can undo an admin switch. Administrators manage workspace-owned agents
+except when the new paying owner must agree. Unknown reasons offer no
+switch. The receiver checks authority and revision. After a change,
+read the current state again because another switch can still hold it off.
 
 ### Personal CMA agents
 
