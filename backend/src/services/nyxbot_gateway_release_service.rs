@@ -1909,7 +1909,7 @@ async fn observe_inner(
             if release.create_provider_refused
                 && release.platform == "telegram"
                 && release.gateway_channel_id.is_none()
-                && state.config.jwt_issuer == release.creator_issuer
+                && state.config.accepts_jwt_issuer(&release.creator_issuer)
                 && release.record_id.as_deref().is_some_and(|record| {
                     Uuid::parse_str(record).is_ok_and(|id| {
                         id.to_string() == record

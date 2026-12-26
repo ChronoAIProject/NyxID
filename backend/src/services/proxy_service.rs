@@ -3958,6 +3958,7 @@ async fn finish_resolution(
 
 #[derive(Clone, Default)]
 struct CatalogProxyAuthorization {
+    identity_token_issuer: Option<String>,
     approved_private_base_url: Option<String>,
     managed_target: Option<(String, String, Option<String>)>,
     catalog_id: Option<String>,
@@ -4048,6 +4049,7 @@ async fn catalog_proxy_authorization(
         None
     };
     Ok(CatalogProxyAuthorization {
+        identity_token_issuer: service.identity_token_issuer.clone(),
         approved_private_base_url,
         managed_target,
         catalog_id: Some(service.id.clone()),
@@ -4081,6 +4083,9 @@ fn apply_catalog_proxy_authorization(
     service
         .approved_private_base_url
         .clone_from(&authorization.approved_private_base_url);
+    service
+        .identity_token_issuer
+        .clone_from(&authorization.identity_token_issuer);
     service.offering_kind = authorization.offering_kind;
     service.auth_scheme = authorization.auth_scheme.clone();
     service.platform_key = authorization.platform_key.clone();
@@ -4655,6 +4660,7 @@ fn build_minimal_downstream_service(
         identity_include_email: user_service.identity_include_email,
         identity_include_name: user_service.identity_include_name,
         identity_jwt_audience: user_service.identity_jwt_audience.clone(),
+        identity_token_issuer: None,
         forward_access_token: user_service.forward_access_token,
         inject_delegation_token: user_service.inject_delegation_token,
         delegation_token_scope: user_service.delegation_token_scope.clone(),
@@ -6285,6 +6291,7 @@ mod tests {
         let app_id = uuid::Uuid::new_v4().to_string();
         let now = chrono::Utc::now();
         let oauth_client = crate::models::oauth_client::OauthClient {
+            token_issuer: None,
             id: app_id.clone(),
             client_name: "master credential test app".to_string(),
             client_secret_hash: "hash".to_string(),
@@ -8510,6 +8517,7 @@ mod tests {
                 identity_include_email: false,
                 identity_include_name: false,
                 identity_jwt_audience: None,
+                identity_token_issuer: None,
                 forward_access_token: false,
                 inject_delegation_token: false,
                 delegation_token_scope: "llm:proxy".to_string(),
@@ -10279,6 +10287,7 @@ mod tests {
                 identity_include_email: false,
                 identity_include_name: false,
                 identity_jwt_audience: None,
+                identity_token_issuer: None,
                 forward_access_token: false,
                 inject_delegation_token: false,
                 delegation_token_scope: "llm:proxy".to_string(),
@@ -10756,6 +10765,7 @@ mod tests {
                 identity_include_email: false,
                 identity_include_name: false,
                 identity_jwt_audience: None,
+                identity_token_issuer: None,
                 forward_access_token: false,
                 inject_delegation_token: false,
                 delegation_token_scope: "llm:proxy".to_string(),
@@ -11010,6 +11020,7 @@ mod tests {
                 identity_include_email: false,
                 identity_include_name: false,
                 identity_jwt_audience: None,
+                identity_token_issuer: None,
                 forward_access_token: false,
                 inject_delegation_token: false,
                 delegation_token_scope: "proxy:*".to_string(),
@@ -11275,6 +11286,7 @@ mod tests {
             identity_include_email: false,
             identity_include_name: false,
             identity_jwt_audience: None,
+            identity_token_issuer: None,
             forward_access_token: false,
             inject_delegation_token: false,
             delegation_token_scope: String::new(),

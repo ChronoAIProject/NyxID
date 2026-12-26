@@ -301,7 +301,7 @@ async fn attempt(
             &response.body,
             gateway_id,
             owner,
-            &state.config.jwt_issuer,
+            state.config,
             &route,
             inbound,
             &bot,
@@ -438,7 +438,7 @@ fn permits(
     body: &Value,
     id: &str,
     owner: &str,
-    issuer: &str,
+    config: &crate::config::AppConfig,
     route: &AgentRoute,
     inbound: &InboundMessage,
     bot: &ChannelBot,
@@ -460,7 +460,9 @@ fn permits(
     let mut matched = sources.iter().filter(|s| {
         s["type"] == "nyxid_relay"
             && s["platform"] == "telegram"
-            && s["issuer"] == issuer
+            && s["issuer"]
+                .as_str()
+                .is_some_and(|value| config.accepts_jwt_issuer(value))
             && s["key_id"] == route.api_key_id.as_str()
             && s["route_ids"]
                 .as_array()

@@ -1791,6 +1791,7 @@ mod tests {
 
         db.collection::<OauthClient>(OAUTH_CLIENTS)
             .insert_one(OauthClient {
+                token_issuer: None,
                 id: client_id.clone(),
                 client_name: "Revoked Client".to_string(),
                 client_secret_hash: String::new(),

@@ -2127,6 +2127,7 @@ mod tests {
     ) -> OauthClient {
         let now = Utc::now();
         let client = OauthClient {
+            token_issuer: None,
             id: Uuid::new_v4().to_string(),
             client_name: name.to_string(),
             client_secret_hash: String::new(),

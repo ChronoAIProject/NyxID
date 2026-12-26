@@ -3667,6 +3667,35 @@ async fn assistant_skills_card_is_one_use_and_cannot_be_bypassed() {
             .headers
             .contains_key("x-nyxid-identity-token")
     );
+    crate::test_utils::check_identity_issuer(
+        requests.last().unwrap().headers["x-nyxid-identity-token"]
+            .to_str()
+            .unwrap(),
+        &f.state.config.jwt_issuer,
+    );
+    f.state
+        .db
+        .collection::<bson::Document>(crate::models::downstream_service::COLLECTION_NAME)
+        .update_one(
+            doc! {"_id":&catalog.id},
+            doc! {"$set":{"identity_token_issuer":&f.state.config.base_url}},
+        )
+        .await
+        .unwrap();
+    let switched = result(
+        call(&f, &concrete_auth, "nyxid__skill_read", json!({"skill":id})).await,
+        false,
+    )
+    .await;
+    assert_eq!(switched["content"], "Pinned guidance only");
+    let requests = upstream.received_requests().await.unwrap();
+    assert_eq!(requests.len(), before_concrete + 2);
+    crate::test_utils::check_identity_issuer(
+        requests.last().unwrap().headers["x-nyxid-identity-token"]
+            .to_str()
+            .unwrap(),
+        &f.state.config.base_url,
+    );
     // The actual ordinary HTTP proxy ingress cannot borrow the server marker.
     {
         use tower::ServiceExt;

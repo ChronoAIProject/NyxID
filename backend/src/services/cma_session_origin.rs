@@ -82,7 +82,7 @@ pub fn personal_binding<'a>(
         }
         let Some(catalog) = db.collection::<bson::Document>("downstream_services")
         .find_one(doc! {"_id":catalog_id,"is_active":true,"slug":"cma"}).projection(doc! {
-            "_id":1,"auth_method":1,"auth_key_name":1,"auth_scheme":1,"default_request_headers":1,"token_exchange_config":1,
+            "_id":1,"identity_token_issuer":1,"auth_method":1,"auth_key_name":1,"auth_scheme":1,"default_request_headers":1,"token_exchange_config":1,
             "requires_user_credential":1,"provider_config_id":1,"platform_key":1,"base_url":1,"service_category":1,"destination_targets":1,
         }).await? else { return Ok(None) };
         let platform_key_configured = catalog
@@ -131,7 +131,7 @@ pub fn personal_binding<'a>(
             None
         };
         use sha2::{Digest, Sha256};
-        let projection = serde_json::json!({
+        let mut projection = serde_json::json!({
         "connection":row.id,"owner":user,"endpoint":row.endpoint_id,
         "base_url":endpoint.get_str("url").ok(),"credential":credential,
         "credential_binding":super::platform_key_service::binding(&row),
@@ -153,6 +153,9 @@ pub fn personal_binding<'a>(
         "identity_fields":[row.identity_include_user_id,row.identity_include_email,row.identity_include_name,
             row.forward_access_token,row.inject_delegation_token],
         });
+        if let Ok(issuer) = catalog.get_str("identity_token_issuer") {
+            projection["catalog"]["identity_token_issuer"] = issuer.into();
+        }
         let bytes = serde_json::to_vec(&projection)
             .map_err(|_| AppError::Internal("CMA connection projection failed".into()))?;
         Ok(Some(hex::encode(Sha256::digest(bytes))))

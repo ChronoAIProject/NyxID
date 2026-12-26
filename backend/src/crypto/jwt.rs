@@ -503,6 +503,44 @@ impl TokenRestrictionClaims {
     }
 }
 
+/// Only external access and ID tokens use this selection. The underlying
+/// config remains unchanged for refresh tokens, resources and verification.
+#[derive(Clone, Copy)]
+pub(crate) struct TokenIssuer<'a> {
+    pub(crate) config: &'a AppConfig,
+    issuer: &'a str,
+}
+
+impl<'a> From<&'a AppConfig> for TokenIssuer<'a> {
+    fn from(config: &'a AppConfig) -> Self {
+        Self {
+            config,
+            issuer: &config.jwt_issuer,
+        }
+    }
+}
+
+impl<'a> TokenIssuer<'a> {
+    pub(crate) fn for_client(
+        config: &'a AppConfig,
+        client: &crate::models::oauth_client::OauthClient,
+    ) -> Self {
+        Self {
+            config,
+            issuer: config.token_issuer("oauth_client", &client.id, client.token_issuer.as_deref()),
+        }
+    }
+
+    fn audience(self) -> &'a str {
+        let audience = self.config.jwt_audience();
+        if audience == self.config.jwt_issuer {
+            self.issuer
+        } else {
+            audience
+        }
+    }
+}
+
 /// Generate an access token for the given user.
 // Access token issuance carries optional TTL, RBAC, DPoP, and mTLS knobs.
 // Keeping these explicit avoids hiding security-sensitive claim inputs.
@@ -565,9 +603,9 @@ pub fn generate_oauth_access_token(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn generate_oauth_access_token_with_consent(
+pub fn generate_oauth_access_token_with_consent<'a>(
     keys: &JwtKeys,
-    config: &AppConfig,
+    config: impl Into<TokenIssuer<'a>>,
     user_id: &Uuid,
     scope: &str,
     rbac: Option<&RbacClaimData>,
@@ -594,9 +632,9 @@ pub fn generate_oauth_access_token_with_consent(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn generate_access_token_for_client(
+fn generate_access_token_for_client<'a>(
     keys: &JwtKeys,
-    config: &AppConfig,
+    config: impl Into<TokenIssuer<'a>>,
     user_id: &Uuid,
     scope: &str,
     rbac: Option<&RbacClaimData>,
@@ -607,6 +645,8 @@ fn generate_access_token_for_client(
     client_id: Option<&str>,
     protected_consent: Option<&crate::models::consent::ProtectedConsentRef>,
 ) -> Result<String, AppError> {
+    let selected = config.into();
+    let config = selected.config;
     let now = Utc::now().timestamp();
     let cnf = if dpop_jkt.is_some() || mtls_x5t_s256.is_some() {
         Some(Cnf {
@@ -621,8 +661,8 @@ fn generate_access_token_for_client(
         delegation_origin: None,
         oauth_lineage: None,
         sub: user_id.to_string(),
-        iss: config.jwt_issuer.clone(),
-        aud: config.jwt_audience().to_owned(),
+        iss: selected.issuer.to_owned(),
+        aud: selected.audience().to_owned(),
         exp: now + ttl_override_secs.unwrap_or(config.jwt_access_ttl_secs),
         iat: now,
         jti: Uuid::new_v4().to_string(),
@@ -1155,9 +1195,9 @@ pub fn generate_delegated_access_token(
 /// registered OAuth client receiving the token. Returns the token and its JTI
 /// so callers can anchor high-value capabilities in online grant state.
 #[allow(clippy::too_many_arguments)]
-pub fn generate_delegated_access_token_for_client(
+pub fn generate_delegated_access_token_for_client<'a>(
     keys: &JwtKeys,
-    config: &AppConfig,
+    config: impl Into<TokenIssuer<'a>>,
     user_id: &Uuid,
     scope: &str,
     acting_client_id: &str,
@@ -1180,9 +1220,9 @@ pub fn generate_delegated_access_token_for_client(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn generate_delegated_access_token_inner(
+fn generate_delegated_access_token_inner<'a>(
     keys: &JwtKeys,
-    config: &AppConfig,
+    config: impl Into<TokenIssuer<'a>>,
     user_id: &Uuid,
     scope: &str,
     acting_client_id: &str,
@@ -1191,6 +1231,8 @@ fn generate_delegated_access_token_inner(
     restrictions: Option<&TokenRestrictionClaims>,
     origin: DelegationOrigin,
 ) -> Result<(String, String), AppError> {
+    let selected = config.into();
+    let config = selected.config;
     let now = Utc::now().timestamp();
     let jti = Uuid::new_v4().to_string();
 
@@ -1198,8 +1240,8 @@ fn generate_delegated_access_token_inner(
         delegation_origin: Some(origin),
         oauth_lineage: restrictions.and_then(|restrictions| restrictions.oauth_lineage.clone()),
         sub: user_id.to_string(),
-        iss: config.jwt_issuer.clone(),
-        aud: config.jwt_audience().to_owned(),
+        iss: selected.issuer.to_owned(),
+        aud: selected.audience().to_owned(),
         exp: now + ttl_secs,
         iat: now,
         jti: jti.clone(),
@@ -1255,9 +1297,9 @@ pub struct IdTokenAuthContext {
 
 /// Generate an OIDC ID token.
 #[allow(clippy::too_many_arguments)]
-pub fn generate_id_token(
+pub fn generate_id_token<'a>(
     keys: &JwtKeys,
-    config: &AppConfig,
+    config: impl Into<TokenIssuer<'a>>,
     user_id: &Uuid,
     email: Option<&str>,
     email_verified: Option<bool>,
@@ -1268,6 +1310,7 @@ pub fn generate_id_token(
     access_token: Option<&str>,
     auth_ctx: Option<&IdTokenAuthContext>,
 ) -> Result<String, AppError> {
+    let selected = config.into();
     let now = Utc::now().timestamp();
 
     // Compute at_hash per OIDC Core Section 3.1.3.6: left half of SHA-256
@@ -1281,7 +1324,7 @@ pub fn generate_id_token(
 
     let claims = IdTokenClaims {
         sub: user_id.to_string(),
-        iss: config.jwt_issuer.clone(),
+        iss: selected.issuer.to_owned(),
         aud: audience.to_string(),
         exp: now + 3600, // ID tokens are valid for 1 hour
         iat: now,

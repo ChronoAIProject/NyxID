@@ -66,8 +66,19 @@ fn callback_origin<'a>(
     if config.domain_aliases.base_urls.is_empty() {
         return None;
     }
+    configured_api_origin(config, headers, trusted_proxy)
+}
+
+fn configured_api_origin<'a>(
+    config: &'a AppConfig,
+    headers: &HeaderMap,
+    trusted_proxy: bool,
+) -> Option<&'a str> {
     let authority: axum::http::uri::Authority =
         request_authority(headers, trusted_proxy)?.parse().ok()?;
+    if authority.as_str().len() > authority.host().len() && authority.port_u16().is_none() {
+        return None;
+    }
     config.accepted_base_urls().find(|base| {
         url::Url::parse(base).is_ok_and(|url| {
             url.host_str()
@@ -81,6 +92,10 @@ fn callback_origin<'a>(
         })
     })
 }
+
+/// Configured host for registration, or for discovery when enabled.
+#[derive(Clone)]
+pub(crate) struct DiscoveryOrigin(pub(crate) String);
 
 /// The configured API alias an MCP client connected through. RFC 9728 requires
 /// protected-resource metadata to name the exact resource the client used, and
@@ -148,9 +163,18 @@ pub async fn middleware(
 ) -> Response {
     let path = request.uri().path();
     let mcp_route = is_mcp_metadata_route(path);
-    if (state.config.domain_aliases.cookie_domains.is_empty()
-        && state.config.domain_aliases.base_urls.is_empty())
-        || !(mcp_route || path.starts_with("/api/v1/auth/"))
+    let document = match path {
+        "/.well-known/openid-configuration" => Some("openid-configuration"),
+        "/.well-known/oauth-authorization-server" => Some("oauth-authorization-server"),
+        "/.well-known/oauth-protected-resource" => Some("oauth-protected-resource"),
+        _ => None,
+    };
+    let registration = path == "/oauth/register";
+    if document.is_none()
+        && !registration
+        && ((state.config.domain_aliases.cookie_domains.is_empty()
+            && state.config.domain_aliases.base_urls.is_empty())
+            || !(mcp_route || path.starts_with("/api/v1/auth/")))
     {
         return next.run(request).await;
     }
@@ -160,6 +184,42 @@ pub async fn middleware(
         .is_some_and(|ConnectInfo(peer)| {
             super::rate_limit::is_trusted_proxy(peer.ip(), &state.config.trusted_proxy_ips)
         });
+    if document.is_some() || registration {
+        let origin = configured_api_origin(&state.config, request.headers(), trusted);
+        let by_host =
+            document.is_some() && origin.is_some() && state.issuer_by_host.enabled(&state.db).await;
+        if let Some(origin) = origin {
+            if registration || by_host {
+                request
+                    .extensions_mut()
+                    .insert(DiscoveryOrigin(origin.to_owned()));
+            }
+            if mcp_route {
+                request
+                    .extensions_mut()
+                    .insert(McpResourceOrigin(origin.to_owned()));
+            }
+        }
+        if let Some(document) = document {
+            let agent = request
+                .headers()
+                .get(header::USER_AGENT)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("");
+            state
+                .jobs
+                .discovery
+                .record(document, origin.unwrap_or("other"), agent);
+        }
+        let mut response = next.run(request).await;
+        if by_host {
+            response.headers_mut().insert(
+                header::CACHE_CONTROL,
+                axum::http::HeaderValue::from_static("no-store"),
+            );
+        }
+        return response;
+    }
     if mcp_route {
         return with_mcp_resource_origin(&state.config, request, trusted, next).await;
     }

@@ -92,6 +92,46 @@ pub(super) fn parse_cookie_domains(raw: &str) -> Result<Vec<String>, &'static st
         .collect()
 }
 
+/// Suppress repeated log messages without retaining unbounded User-Agent data.
+/// At capacity, wait for the next expiry before admitting new keys.
+#[derive(Default)]
+pub(crate) struct LogWindow(std::sync::Mutex<LogEntries>);
+
+#[derive(Default)]
+struct LogEntries {
+    keys: std::collections::HashMap<(String, String), std::time::Instant>,
+    next_expiry: Option<std::time::Instant>,
+}
+
+impl LogWindow {
+    pub(crate) fn admit(&self, namespace: &str, key: &str, seconds: u64) -> bool {
+        let now = std::time::Instant::now();
+        let mut entries = self.0.lock().unwrap_or_else(|err| err.into_inner());
+        if entries.keys.len() >= 8192 {
+            if entries.next_expiry.is_some_and(|deadline| deadline > now) {
+                return false;
+            }
+            entries.keys.retain(|_, deadline| *deadline > now);
+            entries.next_expiry = entries.keys.values().copied().min();
+            if entries.keys.len() >= 8192 {
+                return false;
+            }
+        }
+        let key = (namespace.to_owned(), key.to_owned());
+        if entries
+            .keys
+            .get(&key)
+            .is_some_and(|deadline| *deadline > now)
+        {
+            return false;
+        }
+        entries
+            .keys
+            .insert(key, now + std::time::Duration::from_secs(seconds));
+        true
+    }
+}
+
 impl AppConfig {
     pub fn jwt_audience(&self) -> &str {
         self.domain_aliases
@@ -99,16 +139,55 @@ impl AppConfig {
             .as_deref()
             .unwrap_or(&self.base_url)
     }
+    fn trusted_names<'a>(&'a self, default: &'a str) -> Vec<&'a str> {
+        let mut names = vec![default];
+        for origin in self.accepted_base_urls() {
+            if !names.contains(&origin) {
+                names.push(origin);
+            }
+        }
+        names
+    }
     pub fn accepted_jwt_issuers(&self) -> Vec<&str> {
-        std::iter::once(self.jwt_issuer.as_str())
-            .chain(self.domain_aliases.base_urls.iter().map(String::as_str))
-            .collect()
+        self.trusted_names(&self.jwt_issuer)
     }
     pub fn accepted_jwt_audiences(&self) -> Vec<&str> {
-        std::iter::once(self.jwt_audience())
-            .chain(self.domain_aliases.base_urls.iter().map(String::as_str))
+        self.trusted_names(self.jwt_audience())
+    }
+    pub fn available_issuers(&self) -> Vec<String> {
+        self.accepted_jwt_issuers()
+            .into_iter()
+            .map(str::to_owned)
             .collect()
     }
+    pub fn validate_token_issuer(&self, value: Option<&str>) -> crate::errors::AppResult<()> {
+        if value.is_some_and(|issuer| !self.accepts_jwt_issuer(issuer)) {
+            return Err(crate::errors::AppError::ValidationError(
+                "Token issuer must be one of the available issuers".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// A retired alias must never interrupt sign-in. Return only configured strings.
+    pub fn token_issuer(&self, kind: &'static str, id: &str, value: Option<&str>) -> &str {
+        if let Some(value) = value {
+            if let Some(issuer) = self
+                .accepted_jwt_issuers()
+                .into_iter()
+                .find(|s| *s == value)
+            {
+                return issuer;
+            }
+            use std::sync::LazyLock;
+            static WARNINGS: LazyLock<LogWindow> = LazyLock::new(LogWindow::default);
+            if WARNINGS.admit(kind, id, 3600) {
+                tracing::warn!(kind, id, "Configured token issuer retired, using default");
+            }
+        }
+        &self.jwt_issuer
+    }
+
     pub fn accepts_jwt_issuer(&self, issuer: &str) -> bool {
         self.accepted_jwt_issuers().contains(&issuer)
     }
@@ -278,8 +357,30 @@ mod tests {
     }
 
     #[test]
+    fn two_issuers_log_windows_are_per_origin_and_agent() {
+        let window = LogWindow::default();
+        assert!(window.admit("one", "agent", 600));
+        assert!(!window.admit("one", "agent", 600));
+        assert!(window.admit("two", "agent", 600));
+        assert!(window.admit("one", "other", 600));
+    }
+
+    #[test]
+    fn two_issuers_include_canonical_origin_once_with_pinned_defaults() {
+        let mut config = crate::test_utils::test_app_config();
+        config.jwt_issuer = "https://old.example".into();
+        config.domain_aliases.jwt_audience = Some(config.jwt_issuer.clone());
+        config.base_url = "https://new.example".into();
+        config.domain_aliases.base_urls = vec![config.jwt_issuer.clone(), config.base_url.clone()];
+        let expected = ["https://old.example", "https://new.example"];
+        assert_eq!(config.accepted_jwt_issuers(), expected);
+        assert_eq!(config.accepted_jwt_audiences(), expected);
+    }
+
+    #[test]
     fn domain_alias_defaults_preserve_single_origin_and_audience() {
-        let config = crate::test_utils::test_app_config();
+        let mut config = crate::test_utils::test_app_config();
+        config.jwt_issuer = config.base_url.clone();
         assert_eq!(config.jwt_audience(), config.base_url);
         assert_eq!(config.accepted_jwt_issuers(), [config.jwt_issuer.as_str()]);
         assert_eq!(config.accepted_jwt_audiences(), [config.base_url.as_str()]);

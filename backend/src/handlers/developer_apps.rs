@@ -110,6 +110,11 @@ pub struct CreateDeveloperOAuthClientRequest {
 
 #[derive(Deserialize)]
 pub struct UpdateDeveloperOAuthClientRequest {
+    #[serde(
+        default,
+        deserialize_with = "crate::models::nullable_field::deserialize"
+    )]
+    pub token_issuer: Option<Option<String>>,
     pub name: Option<String>,
     pub redirect_uris: Option<Vec<String>>,
     /// Space-separated delegation scopes (empty = token exchange disabled).
@@ -126,6 +131,9 @@ pub struct UpdateDeveloperOAuthClientRequest {
 
 #[derive(Serialize)]
 pub struct DeveloperOAuthClientResponse {
+    pub token_issuer: Option<String>,
+    pub available_issuers: Vec<String>,
+    pub recommended_issuer: String,
     pub id: String,
     pub client_name: String,
     pub client_type: String,
@@ -198,8 +206,26 @@ pub struct RotateDeveloperClientSecretResponse {
 
 // ── Shared helpers ──
 
-fn to_response(c: OauthClient, secret: Option<String>) -> DeveloperOAuthClientResponse {
+fn audit_issuer(state: &AppState, actor: &AuthUser, client: &OauthClient) {
+    crate::services::audit_service::log_for_user(
+        state.db.clone(),
+        actor,
+        "developer_oauth_client_updated",
+        Some(
+            serde_json::json!({"client_id": client.id, "changed_fields": ["token_issuer"], "token_issuer": client.token_issuer}),
+        ),
+    );
+}
+
+fn to_response(
+    config: &crate::config::AppConfig,
+    c: OauthClient,
+    secret: Option<String>,
+) -> DeveloperOAuthClientResponse {
     DeveloperOAuthClientResponse {
+        token_issuer: c.token_issuer,
+        available_issuers: config.available_issuers(),
+        recommended_issuer: config.base_url.clone(),
         id: c.id,
         client_name: c.client_name,
         client_type: c.client_type,
@@ -370,43 +396,25 @@ pub(crate) async fn create_my_oauth_client_with_id(
         None => Vec::new(),
     };
 
-    let (client, raw_secret) = match reserved_id {
-        Some(id) => {
-            oauth_client_service::create_client_with_id(
-                &state.db,
-                id,
-                &body.name,
-                &validated_uris,
-                client_type,
-                &user_id,
-                delegation_scopes,
-                &allowed_scopes,
-                crate::models::oauth_client::ScopeProvenance::Explicit,
-                body.broker_capability_enabled.unwrap_or(false),
-                revocation_webhook_url,
-                revocation_webhook_secret,
-                &default_service_catalog_slugs,
-            )
-            .await?
-        }
-        None => {
-            oauth_client_service::create_client(
-                &state.db,
-                &body.name,
-                &validated_uris,
-                client_type,
-                &user_id,
-                delegation_scopes,
-                &allowed_scopes,
-                crate::models::oauth_client::ScopeProvenance::Explicit,
-                body.broker_capability_enabled.unwrap_or(false),
-                revocation_webhook_url,
-                revocation_webhook_secret,
-                &default_service_catalog_slugs,
-            )
-            .await?
-        }
-    };
+    let (client, raw_secret) = oauth_client_service::create_client_with_id(
+        &state.db,
+        &reserved_id
+            .map(str::to_owned)
+            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
+        &body.name,
+        &validated_uris,
+        client_type,
+        &user_id,
+        delegation_scopes,
+        &allowed_scopes,
+        crate::models::oauth_client::ScopeProvenance::Explicit,
+        body.broker_capability_enabled.unwrap_or(false),
+        revocation_webhook_url,
+        revocation_webhook_secret,
+        &default_service_catalog_slugs,
+        state.issuer_for_new_client(None).await,
+    )
+    .await?;
 
     emit_event(
         state.telemetry.as_deref(),
@@ -417,7 +425,7 @@ pub(crate) async fn create_my_oauth_client_with_id(
     )
     .await;
 
-    Ok(Json(to_response(client, raw_secret)))
+    Ok(Json(to_response(&state.config, client, raw_secret)))
 }
 
 #[derive(Debug, Deserialize)]
@@ -447,7 +455,10 @@ pub async fn list_my_oauth_clients(
     };
     let clients = oauth_client_service::list_clients_by_creator(&state.db, &user_id).await?;
 
-    let items = clients.into_iter().map(|c| to_response(c, None)).collect();
+    let items = clients
+        .into_iter()
+        .map(|c| to_response(&state.config, c, None))
+        .collect();
 
     Ok(Json(DeveloperOAuthClientListResponse { clients: items }))
 }
@@ -461,7 +472,7 @@ pub async fn get_my_oauth_client(
     let actor = auth_user.user_id.to_string();
     let user_id = resolve_developer_app_read_owner(&state, &actor, &client_id).await?;
     let c = oauth_client_service::get_client_for_creator(&state.db, &client_id, &user_id).await?;
-    Ok(Json(to_response(c, None)))
+    Ok(Json(to_response(&state.config, c, None)))
 }
 
 /// GET /api/v1/developer/oauth-clients/{client_id}/authorization
@@ -474,7 +485,7 @@ pub async fn get_my_oauth_client_authorization(
     let owner = resolve_developer_app_read_owner(&state, &actor, &client_id).await?;
     let client =
         oauth_client_service::get_client_for_creator(&state.db, &client_id, &owner).await?;
-    let detail = to_response(client, None);
+    let detail = to_response(&state.config, client, None);
     Ok(Json(
         DeveloperOAuthClientAuthorizationEvidenceResponse::from_client_response(&detail),
     ))
@@ -532,6 +543,10 @@ pub async fn update_my_oauth_client(
         None => None,
     };
 
+    let issuer_changed = body.token_issuer.is_some();
+    state
+        .config
+        .validate_token_issuer(body.token_issuer.as_ref().and_then(Option::as_deref))?;
     let updated = oauth_client_service::update_client_for_creator(
         &state.db,
         &client_id,
@@ -544,10 +559,14 @@ pub async fn update_my_oauth_client(
         revocation_webhook_url,
         revocation_webhook_secret,
         validated_default_slugs.as_deref(),
+        body.token_issuer,
     )
     .await?;
 
-    Ok(Json(to_response(updated, None)))
+    if issuer_changed {
+        audit_issuer(&state, &auth_user, &updated);
+    }
+    Ok(Json(to_response(&state.config, updated, None)))
 }
 
 /// POST /api/v1/developer/oauth-clients/:client_id/rotate-secret
@@ -658,7 +677,7 @@ pub async fn disable_connection_webhook(
         "connection_webhook_disabled",
         Some(serde_json::json!({ "app_id": &client.id })),
     );
-    Ok(Json(to_response(client, None)))
+    Ok(Json(to_response(&state.config, client, None)))
 }
 
 /// DELETE /api/v1/developer/oauth-clients/:client_id
@@ -831,6 +850,106 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn two_issuers_developer_owner_only_exact_patch_null_and_audit() {
+        let db = crate::test_utils::connect_transaction_test_database("dev_issuers").await;
+        let mut state = test_app_state(db.clone());
+        let owner = uuid::Uuid::new_v4().to_string();
+        let other = uuid::Uuid::new_v4().to_string();
+        for id in [&owner, &other] {
+            db.collection::<User>(USERS)
+                .insert_one(test_user(id, UserType::Person))
+                .await
+                .unwrap();
+        }
+        let Json(app) = create_my_oauth_client(State(state.clone()), test_auth_user(&owner), tele(),
+            Json(serde_json::from_value(serde_json::json!({"name":"Issuer","token_issuer":state.config.base_url,"redirect_uris":["https://app.example/callback"]})).unwrap())
+        ).await.unwrap();
+        assert_eq!(app.available_issuers, state.config.available_issuers());
+        assert!(app.token_issuer.is_none());
+        use crate::services::feature_flag_service::{self as flags, FlagTarget};
+        flags::set_platform_override(
+            &db,
+            "oauth:issuer-by-host",
+            &FlagTarget::Global,
+            true,
+            &owner,
+        )
+        .await
+        .unwrap();
+        state.issuer_by_host = Default::default();
+        let Json(new) = create_my_oauth_client(
+            State(state.clone()),
+            test_auth_user(&owner),
+            tele(),
+            Json(
+                serde_json::from_value(
+                    serde_json::json!({"name":"New app","token_issuer":"ignored",
+                "redirect_uris":["https://app.example/callback"]}),
+                )
+                .unwrap(),
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(new.token_issuer.as_ref(), Some(&state.config.base_url));
+        assert_eq!(new.recommended_issuer, state.config.base_url);
+        assert!(
+            oauth_client_service::get_client(&db, &app.id)
+                .await
+                .unwrap()
+                .token_issuer
+                .is_none()
+        );
+        let patch = |actor: &str, data| {
+            update_my_oauth_client(
+                State(state.clone()),
+                test_auth_user(actor),
+                Path(app.id.clone()),
+                Json(serde_json::from_value(data).unwrap()),
+            )
+        };
+        let change = serde_json::json!({"token_issuer":state.config.base_url});
+        assert!(patch(&other, change.clone()).await.is_err());
+        assert!(
+            patch(
+                &owner,
+                serde_json::json!({"token_issuer":"https://foreign.example"})
+            )
+            .await
+            .is_err()
+        );
+        let audit = crate::services::audit_service::notify_on_audit_write_for_user(
+            "developer_oauth_client_updated",
+            &owner,
+        );
+        let Json(saved) = patch(&owner, change).await.unwrap();
+        assert_eq!(saved.token_issuer.as_ref(), Some(&state.config.base_url));
+        tokio::time::timeout(std::time::Duration::from_secs(3), audit)
+            .await
+            .unwrap()
+            .unwrap();
+        let Json(unchanged) = patch(&owner, serde_json::json!({"name":"Renamed"}))
+            .await
+            .unwrap();
+        assert_eq!(unchanged.token_issuer, saved.token_issuer);
+        assert!(
+            patch(&owner, serde_json::json!({"token_issuer":null}))
+                .await
+                .unwrap()
+                .0
+                .token_issuer
+                .is_none()
+        );
+        let row = db
+            .collection::<mongodb::bson::Document>("oauth_clients")
+            .find_one(mongodb::bson::doc! {"_id":app.id})
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!row.contains_key("token_issuer"));
+    }
+
+    #[tokio::test]
     async fn update_oauth_client() {
         let Some(db) = connect_test_database("h_dev_apps_update").await else {
             return;
@@ -868,6 +987,7 @@ mod tests {
             auth,
             Path(created.id.clone()),
             Json(UpdateDeveloperOAuthClientRequest {
+                token_issuer: None,
                 name: Some("After Update".to_string()),
                 redirect_uris: None,
                 delegation_scopes: None,
@@ -919,6 +1039,7 @@ mod tests {
             test_auth_user(&user_id),
             Path("client-id".to_string()),
             Json(UpdateDeveloperOAuthClientRequest {
+                token_issuer: None,
                 name: None,
                 redirect_uris: None,
                 delegation_scopes: Some("account:read".to_string()),
@@ -1182,6 +1303,7 @@ mod tests {
             auth,
             Path(created.id.clone()),
             Json(UpdateDeveloperOAuthClientRequest {
+                token_issuer: None,
                 name: None,
                 redirect_uris: None,
                 delegation_scopes: None,
@@ -1222,6 +1344,7 @@ mod tests {
             admin_auth,
             Path(admin_created.id),
             Json(UpdateDeveloperOAuthClientRequest {
+                token_issuer: None,
                 name: None,
                 redirect_uris: None,
                 delegation_scopes: None,
@@ -1274,6 +1397,7 @@ mod tests {
             auth,
             Path(created.id.clone()),
             Json(UpdateDeveloperOAuthClientRequest {
+                token_issuer: None,
                 name: None,
                 redirect_uris: None,
                 delegation_scopes: None,
@@ -1314,6 +1438,7 @@ mod tests {
             admin_auth,
             Path(admin_created.id),
             Json(UpdateDeveloperOAuthClientRequest {
+                token_issuer: None,
                 name: None,
                 redirect_uris: None,
                 delegation_scopes: None,
@@ -1370,6 +1495,7 @@ mod tests {
             auth,
             Path(created.id),
             Json(UpdateDeveloperOAuthClientRequest {
+                token_issuer: None,
                 name: None,
                 redirect_uris: None,
                 delegation_scopes: None,
@@ -1645,6 +1771,7 @@ mod tests {
     fn to_response_maps_oauth_client_fields() {
         use chrono::Utc;
         let client = OauthClient {
+            token_issuer: None,
             secret_context_versions: Default::default(),
             id: "client_1".to_string(),
             client_name: "My App".to_string(),
@@ -1669,7 +1796,11 @@ mod tests {
             created_at: Utc::now(),
             updated_at: Utc::now(),
         };
-        let resp = to_response(client, Some("secret_value".to_string()));
+        let resp = to_response(
+            &crate::test_utils::test_app_config(),
+            client,
+            Some("secret_value".to_string()),
+        );
         assert_eq!(resp.id, "client_1");
         assert_eq!(resp.client_name, "My App");
         assert_eq!(resp.client_type, "confidential");
@@ -1682,6 +1813,7 @@ mod tests {
     fn to_response_omits_secret_when_none() {
         use chrono::Utc;
         let client = OauthClient {
+            token_issuer: None,
             secret_context_versions: Default::default(),
             id: "client_2".to_string(),
             client_name: "Read App".to_string(),
@@ -1706,7 +1838,7 @@ mod tests {
             created_at: Utc::now(),
             updated_at: Utc::now(),
         };
-        let resp = to_response(client, None);
+        let resp = to_response(&crate::test_utils::test_app_config(), client, None);
         assert!(resp.client_secret.is_none());
         assert!(!resp.is_active);
     }
@@ -1714,6 +1846,9 @@ mod tests {
     #[test]
     fn developer_oauth_client_response_serialization() {
         let resp = DeveloperOAuthClientResponse {
+            token_issuer: None,
+            available_issuers: vec![],
+            recommended_issuer: String::new(),
             id: "c1".to_string(),
             client_name: "App".to_string(),
             client_type: "public".to_string(),
@@ -1738,6 +1873,9 @@ mod tests {
     #[test]
     fn developer_oauth_client_response_includes_secret_when_present() {
         let resp = DeveloperOAuthClientResponse {
+            token_issuer: None,
+            available_issuers: vec![],
+            recommended_issuer: String::new(),
             id: "c2".to_string(),
             client_name: "App".to_string(),
             client_type: "confidential".to_string(),
@@ -1761,6 +1899,9 @@ mod tests {
     #[test]
     fn developer_app_authorization_projection_excludes_names_urls_and_secret() {
         let detail = DeveloperOAuthClientResponse {
+            token_issuer: None,
+            available_issuers: vec![],
+            recommended_issuer: String::new(),
             id: "client-1".to_string(),
             client_name: "Bearer nyxid_ag_abcdefghijklmnop".to_string(),
             client_type: "confidential".to_string(),
