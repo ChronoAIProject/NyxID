@@ -394,15 +394,11 @@ impl LeaseStore {
             .collection::<CoordinationLease>(LEASE_COLLECTION_NAME)
             .update_one(
                 active_lease_filter(&token.name, &token.holder, &token.lease_id),
-                vec![doc! {
-                    "$set": {
-                        "updated_at": "$$NOW",
-                        "expires_at": date_add_now(ttl_ms),
-                    }
-                }],
+                renewal_update(ttl_ms),
             )
             .await?;
-        Ok(result.modified_count == 1)
+        // Acquisition and renewal can share the same MongoDB millisecond.
+        Ok(result.matched_count == 1)
     }
 
     pub async fn release(db: &mongodb::Database, token: &LeaseToken) -> AppResult<bool> {
@@ -454,6 +450,9 @@ impl LeaseStore {
         token: &LeaseToken,
         checkpoint: Bson,
     ) -> AppResult<bool> {
+        let now = DateTime::now();
+        #[cfg(test)]
+        let now = TEST_LEASE_WRITE_AT.try_with(|at| *at).unwrap_or(now);
         let result = db
             .collection::<CoordinationLease>(LEASE_COLLECTION_NAME)
             .update_one(
@@ -461,11 +460,12 @@ impl LeaseStore {
                 doc! { "$set": {
                     "checkpoint": checkpoint,
                     "record_kind": "checkpoint",
-                    "updated_at": bson::DateTime::now(),
+                    "updated_at": now,
                 }},
             )
             .await?;
-        Ok(result.modified_count == 1)
+        // Rewriting an identical checkpoint still confirms the live holder.
+        Ok(result.matched_count == 1)
     }
 }
 
@@ -1065,15 +1065,10 @@ impl EventDedupStore {
                     "state": event_state(EventDedupState::Claimed),
                     "$expr": { "$gt": ["$expires_at", "$$NOW"] },
                 },
-                vec![doc! {
-                    "$set": {
-                        "updated_at": "$$NOW",
-                        "expires_at": date_add_now(ttl_ms),
-                    }
-                }],
+                renewal_update(ttl_ms),
             )
             .await?;
-        Ok(result.modified_count == 1)
+        Ok(result.matched_count == 1)
     }
 
     pub async fn commit(
@@ -1134,10 +1129,29 @@ fn hash_parts(parts: &[&str]) -> String {
     hex::encode(digest.finalize())
 }
 
+// Pin only the values written by the test. Expiry predicates always use server time.
+#[cfg(test)]
+tokio::task_local! {
+    pub(crate) static TEST_LEASE_WRITE_AT: DateTime;
+}
+
+fn renewal_update(ttl_ms: i64) -> Vec<Document> {
+    let now = Bson::String("$$NOW".into());
+    #[cfg(test)]
+    let now = TEST_LEASE_WRITE_AT
+        .try_with(|at| Bson::DateTime(*at))
+        .unwrap_or(now);
+    vec![doc! {"$set": {"updated_at": &now, "expires_at": date_add(&now, ttl_ms)}}]
+}
+
 fn date_add_now(amount_ms: i64) -> Document {
+    date_add(&Bson::String("$$NOW".into()), amount_ms)
+}
+
+fn date_add(start: &Bson, amount_ms: i64) -> Document {
     doc! {
         "$dateAdd": {
-            "startDate": "$$NOW",
+            "startDate": start,
             "unit": "millisecond",
             "amount": amount_ms,
         }
