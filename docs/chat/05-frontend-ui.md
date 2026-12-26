@@ -887,6 +887,36 @@ the browser retries from the last position. A live stream can stay idle.
 Changes keep one key across identical retries and refresh
 the board on success or a stale revision.
 
+### Personal CMA links
+
+When [personal CMA links](14-guild.md#personal-cma-agents) are enabled,
+**Add an agent** offers **CMA agent**. Show the current rule set and require
+explicit agreement, with a choice of 1, 7, 14 or 30 days and the expiry date.
+Full access never asks. Guarded starts read-only and asks when an action needs
+more access. Change rules in CMA. Before confirmation explain that prior chats
+can influence work, later chats can see it and workspace participants can read
+final answers. Distinguish a grant from workspace readiness. Show both names
+when they differ. No unique match means waiting for CMA. A paused registration
+means the agent is linked but cannot take work yet. Show daily usage,
+end reason, stopping progress and separate stop and unlink controls. Explain
+ renewal next to the active expiry. Offer Renew only after permission ends.
+ While stopping, show no action. A cancelled link presents as Not linked with
+ Link agent even if an earlier grant exists. A replaced agent cannot be linked
+ again. A permanently closed link directs the person to choose another agent.
+
+A CMA action card loads its review from the signed-in owner's session. Link and
+renewal require explicit agreement to the current preset and show the same
+expiry, owner-only access and two privacy notices as the page. In Ask every
+time, the owner accepts or denies the proposed ending on the card. In Auto
+and Full access, show the named agent and workspace with one Stop taking work
+or Unlink button. Show the current response only after the click succeeds.
+
+The proposal team picker includes the owner's CMA inventory when available.
+The diagram identifies the agent by its CMA name. Review shows the existing
+preset and both notices. After the workspace is created, the proposal presents
+the personal link decision with duration and date. Pending or paused registration
+is distinct from an outstanding permission. Retry only checks registration.
+
 ### Proposals in private NyxBot chat
 
 With the personal `assistant:workspace-setup`, Workspaces and NyxAgent

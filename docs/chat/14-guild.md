@@ -27,13 +27,13 @@ and consent are independent requirements. Ordinary turns use the existing
 personal feature snapshot. Reading a conversation without workspace markers adds
 no database commands.
 
-Every other workspace flag takes its default from `assistant:guild`, person by
-person. Whoever has that flag also has the workspace page and setup in chat,
-and gets later parts without another switch. A global, organization or personal
+The page and chat setup take their defaults from `assistant:guild`, person by
+person. A global, organization or personal
 override of one of these flags wins over that default, so a global off still
 turns one part off for everyone without an override of their own. Add a new
-workspace flag to `FOLLOWED_FLAGS` in `feature_flag_service.rs`. A test
-enforces this. A followed flag never replaces the readiness or configuration
+workspace flag to `FOLLOWED_FLAGS` in `feature_flag_service.rs`. The independent
+[CMA link switch](#personal-cma-agents) stays outside this list until CMA supports
+the required identity in the target environment. A followed flag never replaces the readiness or configuration
 that a part needs.
 
 [Readiness](../SECURITY_ROLLOUT_READINESS.md) advertises `assistant:guild-v1`
@@ -74,7 +74,7 @@ The receiver verifies each candidate and returns accessible workspaces,
 effective roles, entry state and organizations eligible for creation. NyxID
 supplies organization names. No browser input selects the subject or candidates.
 
-All other page operations, including workspace creation and settings, use the
+All other page calls to the workspace service, including creation and settings, use the
 [person token](../OIDC.md#first-party-workspaces-token) in zeroizing server
 memory. The browser receives only selected fields. The receiver recognizes
 the reserved client as a first-party people client and uses the verified
@@ -111,6 +111,84 @@ The page receives no upstream event bodies and does no periodic list reads.
 A local capacity change sends a workspace-scoped `capacity` hint without
 a position. Refresh the board without moving the cursor or rereading the
 directory. Refresh again on reconnection to recover missed local hints.
+
+### Personal CMA agents
+
+`assistant:workspace-cma-agents` is an independent personal switch, off by default.
+Enable it only after all serving replicas have these routes and the target CMA
+deployment accepts [principal claims](../SECURITY.md#principal-claims). This feature
+never changes the catalog. CMA runs its own agents, registers them and archives
+them on withdrawal. NyxID issues no work, lease or launch command for these links.
+It ignores CMA run and workspace headers for billing.
+
+[Owner requests](../API.md#nyxbot-notifications) require the live
+Workspaces session and an active membership for the same subject. Only the resolved
+personal CMA catalog deployment receives a fresh signed assertion with the owner's
+`sub` and `principal_kind=person`. The owner's bearer is never sent. Reject keys,
+delegations, automation and service identities before any CMA request. If the
+catalog lacks `identity_include_principal`, send nothing. A missing route or
+`guild_share_owner_session_required` also means linking is unavailable.
+
+Read the owner's current agents and shares, including cancelled and closed
+mappings. A prior agent in a mapping's `agent_lineage` is replaced. Display that
+ fact without disclosing its successor. A stale write for it returns 409
+ `cma_replaced`. Read the newest launch grant per matching share. A partial share
+inventory cannot establish absence. Check registration separately using the
+workspace's `may_start_for=new` answer for the member and external share ID.
+Display the registered name next to the current CMA name when they differ.
+Zero or multiple matches mean waiting for CMA. A paused registration, missing
+limits or a waiting obstacle cannot establish that a start is possible.
+For each owner and share, `workspace_cma_links` keeps the latest grant ID and
+grant time observed on a grant made through NyxID and the originating card or
+proposal ID when present. This is an exportable receipt only. The owner can
+issue a newer grant elsewhere. Always inspect CMA before reporting status or
+choosing the grant to revoke. Never store profiles, limits or usage here.
+
+In an owner's private NyxBot message with the CMA and setup features and
+`assistant:workspace-cma-agents-v1` ready, `workspace_cma_agents` lists personal
+agents through ordinary scoped inventory. Names are data. For a new agent use
+the [existing creation flow](12-cma-sessions.md). `workspace_cma_link` creates a
+mandatory action card in every mode for a link or renewal. `workspace_cma_end`
+uses an action card in Ask every time and one direct owner button otherwise.
+Both require the owner's live browser session. The model cannot accept or
+redeem a decision. Do not report a link or an ending from an intent.
+
+Store exact requests and the deployment fingerprint in encrypted proposal
+versions without a creation head, with a ten-minute expiry. Replace the previous
+button in that chat. Bind a card to the matching action and arguments. The
+owner's review includes the live names, preset, share and grant revision. The
+decision transaction consumes the request once before calling CMA outside the
+transaction. If the response is uncertain, refresh current status before a
+fresh decision. Erasure removes the receipt and the encrypted request.
+
+Setup with `assistant:workspace-cma-setup-v1` accepts a personal CMA inventory
+ID. Confirming an agent in the diagram approves its place on the team. After
+Create obtains a workspace ID, the job pauses for a separate signed-in owner
+review on the proposal. Check the original owner, workspace, agent, deployment,
+name and preset. The owner confirms the duration and current rules. A previously
+active grant can be acknowledged without replacement. The immutable proposal
+ID identifies grants issued here. Only the foreground path can fill the
+permission step with the resulting share ID.
+
+The worker checks just the workspace directory for a unique registration for
+that member and external share ID. It never provisions a local runtime for
+these agents. Missing, ambiguous and paused registrations hold dependent steps.
+Try again checks the workspace without repeating the grant. Check the exact
+active, enabled, owner-only registration again before dependent writes.
+
+Bind a review to the owner, membership, catalog execution fingerprint, workspace,
+agent, share version and last permission. Verify the live preset and ownership at
+confirmation. Only a member with more than viewer access can grant permission.
+Create a missing mapping once, or restore a cancelled one at its reviewed version.
+Issue only `owner` access with the returned mapping version, fixed UTC expiry
+within 30 days and a stable idempotency key. CMA permits one active grant.
+Renew only after the previous one ends and any stopping work settles.
+Read back uncertain writes. On a definite refusal, undo only a confirmed create
+or restore after verifying the mapping version and that no new grant appeared.
+Never cancel a previously active link as compensation. Revoke the exact
+grant to stop, or cancel the versioned share to unlink. These two actions still
+accept existing reviews when the link switch is off. Display `stopping` until
+CMA reports `done`.
 
 ### Waiting for an agent
 
@@ -285,7 +363,7 @@ Resolve IDs against live personal authority. A connected agent uses a live ordin
 personal key chosen by ID. Register it in the owner's private stream runtime
 with the reviewed assignment choice and bind only that ID. Never issue, accept or forward a
 key value. The agent starts when its runner connects. Missing keys point to the
-private key request. Show **Cannot take work yet** for those rows, CMA or
+private key request. Show **Cannot take work yet** for those rows, unbound CMA placeholders or
 another blocked worker. Connected rows may set assignment access. They and CMA rows take no model or permission settings.
 Keep existing modes unless the person edits them. New specialists default
 explicitly to Auto even when NyxBot uses Full access. Only the person may

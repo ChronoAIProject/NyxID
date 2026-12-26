@@ -1923,6 +1923,14 @@ pub static ENTRIES: &[Entry] = &[
         why: "guild_events deduplicates runtime deliveries without a person binding or payload. Shared receipts expire independently of account deletion.",
     },
     Entry {
+        collection: "workspace_cma_links",
+        owner: OwnerSelector::Fields(&["user_id"]),
+        erasure: Erasure::LocalInventory,
+        export: Export::Section("assistant"),
+        export_selector: ExportSelector::Person("user_id"),
+        why: "workspace_cma_links relates a personal share to the latest grant given through NyxID. Export the references and time.",
+    },
+    Entry {
         collection: "workspace_proposals",
         owner: OwnerSelector::Fields(&["user_id"]),
         erasure: Erasure::LocalInventory,

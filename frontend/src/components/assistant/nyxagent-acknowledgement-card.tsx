@@ -20,6 +20,7 @@ import { ASSISTANT_BOX } from "./ui/surfaces";
 import { TimeLeft, URGENT_THRESHOLD_MS, remainingLabel } from "./blocks/approval-card";
 import { cn } from "@/lib/utils";
 import { actionRiskLabel, confirmationReason } from "@/lib/assistant/nyxbot-labels";
+import { CmaDecision } from "./workspace-setup/cma-decision";
 import type { NyxAgentAcknowledgement, NyxAgentAccessMode } from "@/schemas/assistant-nyxagent";
 
 // Only the card's fixed labels are translated. Names, identifiers and
@@ -108,6 +109,11 @@ export function NyxAgentAcknowledgementCard({
 
   const confirmationsBypassed = ownerConfirmationBypassed(acknowledgement, accessMode);
   if (acknowledgement.authored_skill) return <AuthoredSkillCard acknowledgement={acknowledgement} confirmationsBypassed={confirmationsBypassed} deciding={deciding} onDecision={onDecision} />;
+  if (!expired && acknowledgement.status === "pending" &&
+      (acknowledgement.tool_name === "nyxid__workspace_cma_link" || acknowledgement.tool_name === "nyxid__workspace_cma_end")) {
+    return <CmaDecision id={acknowledgement.id} key={acknowledgement.id}
+      disabled={deciding} deny={() => onDecision("deny")} />;
+  }
   const key = acknowledgement.confirmation?.key_request;
   const message = acknowledgement.confirmation?.workspace_message?.text;
   const messagePreview = message && (

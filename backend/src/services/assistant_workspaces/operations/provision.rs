@@ -381,6 +381,25 @@ fn limits(w: &Work<'_>, place: &Value) -> Result<()> {
     )
 }
 
+fn cma_registration<'a>(rows: &'a [Value], member: &MemberId, share: &str) -> Result<&'a Value> {
+    let owner = json!(AgentOwner::Member(member.clone()));
+    let mut matches = rows
+        .iter()
+        .filter(|row| row["owner"] == owner && row["external_id"] == share);
+    let waiting = Error::Reason(StatusCode::CONFLICT, "cma_waiting");
+    let Some(row) = matches.next() else {
+        return Err(waiting);
+    };
+    if matches.next().is_some() {
+        return Err(waiting);
+    }
+    if row["state"] == "paused" {
+        return Err(Error::Reason(StatusCode::CONFLICT, "cma_paused"));
+    }
+    require(row["state"] == "active" && row["enabled"] == true && row["access"] == "owner")?;
+    Ok(row)
+}
+
 // Never treat an old receipt as authority to route work to a changed
 // agent. Check remote identity, membership and the reviewed assignment choice too.
 async fn workers(
@@ -403,7 +422,9 @@ async fn workers(
                 && row["access"] == json!(w.plan.agents[i].access.unwrap_or_default())
                 && row["owner"] == json!(AgentOwner::Member(member.clone())),
         )?;
-        if let Some(local) = result(w.run, "agent", index) {
+        if let Some(share) = result(w.run, "cma_permission", index) {
+            require(cma_registration(&rows, member, share)?["id"] == agent)?;
+        } else if let Some(local) = result(w.run, "agent", index) {
             require(
                 row["runtime_id"] == w.state.guild.as_ref().ok_or(Error::Changed)?.runtime_id
                     && row["external_id"] == local,
@@ -498,6 +519,12 @@ pub(in crate::services::assistant_workspaces) async fn execute(
             .await?;
             Ok(ws.to_string())
         }
+        "cma_registration" => {
+            let share = result(w.run, "cma_permission", s.index).ok_or(Error::Changed)?;
+            let rows = pages(w, "listAgents", Some(&ws)).await?;
+            let row = cma_registration(&rows, &member, share)?;
+            Ok(id::<AgentId>(&row["id"])?.to_string())
+        }
         "runtime" => Box::pin(runtime(w, ticket, s)).await,
         "register" | "bind" => Box::pin(connected(w, ticket, &ws, &member, s)).await,
         "department" => Box::pin(department(w, ticket, &ws, s)).await,
@@ -537,4 +564,38 @@ pub(in crate::services::assistant_workspaces) async fn existing(w: &Work<'_>) ->
     let ws: WorkspaceId = id(&json!(result(w.run, "workspace", None)))?;
     workspace(w, &ws).await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod cma_tests {
+    use super::*;
+
+    #[test]
+    fn setup_requires_one_enabled_owner_only_registration_for_the_signed_share() {
+        let member = id::<MemberId>(&json!("mem_00000000000000000000000000")).unwrap();
+        let row = json!({"external_id":"share","owner":{"type":"member","id":member},"state":"active","enabled":true,"access":"owner"});
+        let waiting = Error::Reason(StatusCode::CONFLICT, "cma_waiting");
+        assert_eq!(cma_registration(&[], &member, "share"), Err(waiting));
+        assert!(cma_registration(std::slice::from_ref(&row), &member, "another").is_err());
+        assert!(cma_registration(&[row.clone(), row.clone()], &member, "share").is_err());
+        for (field, value) in [
+            ("access", json!("workspace")),
+            ("enabled", json!(false)),
+            ("owner", json!({"type":"workspace"})),
+        ] {
+            let mut changed = row.clone();
+            changed[field] = value;
+            assert!(cma_registration(&[changed], &member, "share").is_err());
+        }
+        let mut paused = row.clone();
+        paused["state"] = json!("paused");
+        assert_eq!(
+            cma_registration(&[paused], &member, "share"),
+            Err(Error::Reason(StatusCode::CONFLICT, "cma_paused"))
+        );
+        assert_eq!(
+            cma_registration(std::slice::from_ref(&row), &member, "share").unwrap(),
+            &row
+        );
+    }
 }

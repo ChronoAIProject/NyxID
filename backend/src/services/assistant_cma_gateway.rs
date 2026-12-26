@@ -1091,9 +1091,6 @@ impl CatalogCmaGateway {
         idempotency_key: Option<&str>,
         body: Option<Vec<u8>>,
     ) -> CmaResult<(u16, Value)> {
-        let (service, owner, base) = self.resolve(owner_id).await?;
-        let url = endpoint_url_with_query(&base, segments, cursor, extra_query)?;
-        let principal = super::identity_service::Principal::from(&owner);
         // Only this request path revalidates native chat and leased watch
         // authority before sending. Management-only requests have no key.
         use super::identity_service::PrincipalClaims;
@@ -1110,12 +1107,54 @@ impl CatalogCmaGateway {
         } else {
             PrincipalClaims::delegated()
         };
+        let (response, base) = self
+            .exchange(
+                owner_id,
+                method,
+                segments,
+                cursor,
+                extra_query,
+                idempotency_key,
+                body,
+                &caller,
+            )
+            .await?;
+        let status = response.status().as_u16();
+        let body = bounded_body(response).await;
+        if !(200..300).contains(&status) {
+            return Err(map_status(status, body.as_ref().ok(), &base));
+        }
+        Ok((status, body?))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn exchange(
+        &self,
+        owner_id: &str,
+        method: reqwest::Method,
+        segments: &[&str],
+        cursor: Option<&str>,
+        extra_query: &[(&str, &str)],
+        idempotency_key: Option<&str>,
+        body: Option<Vec<u8>>,
+        caller: &super::identity_service::PrincipalClaims,
+    ) -> CmaResult<(reqwest::Response, Url)> {
+        let (service, owner, base) = self.resolve(owner_id).await?;
+        let url = endpoint_url_with_query(&base, segments, cursor, extra_query)?;
+        let principal = super::identity_service::Principal::from(&owner);
+        if matches!(caller, super::identity_service::PrincipalClaims::Person)
+            && (!service.identity_include_principal
+                || self.native_authority.is_some()
+                || self.watch_authority.is_some())
+        {
+            return Err(CmaGatewayError::ConfigurationRequired);
+        }
         let assertion = zeroize::Zeroizing::new(
             super::identity_service::generate_identity_assertion(
                 &self.jwt_keys,
                 &self.config,
                 &principal,
-                &caller,
+                caller,
                 &service,
                 &self.db,
             )
@@ -1198,12 +1237,7 @@ impl CatalogCmaGateway {
             .execute(request)
             .await
             .map_err(|e| catalog_http_error(&service, method.as_str(), url.path(), e))?;
-        let status = response.status().as_u16();
-        let body = bounded_body(response).await;
-        if !(200..300).contains(&status) {
-            return Err(map_status(status, body.as_ref().ok(), &base));
-        }
-        Ok((status, body?))
+        Ok((response, base))
     }
 
     async fn lifecycle(
@@ -2416,6 +2450,25 @@ fn parse_transcript(body: &Value, agent_id: &str) -> CmaResult<CmaTranscript> {
     })
 }
 
+fn parse_agents(body: &Value, owner_id: &str) -> CmaResult<CmaPage<CmaAgent>> {
+    let items = page_items(body, "agents")?;
+    if items.len() > 8 {
+        return Err(CmaGatewayError::InvalidResponse);
+    }
+    let mut owned = Vec::with_capacity(items.len());
+    for value in items {
+        match parse_agent(value, owner_id, &id(value, "id")?) {
+            Ok(agent) => owned.push(agent),
+            Err(CmaGatewayError::ResourceNotOwned) => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(CmaPage {
+        items: owned,
+        next_cursor: next_cursor(body)?,
+    })
+}
+
 fn parse_agent(body: &Value, owner_id: &str, agent_id: &str) -> CmaResult<CmaAgent> {
     let value = body.get("agent").unwrap_or(body);
     if id(value, "id")? != agent_id {
@@ -2668,22 +2721,7 @@ impl CmaGateway for CatalogCmaGateway {
                 None,
             )
             .await?;
-        let items = page_items(&body, "agents")?;
-        if items.len() > 8 {
-            return Err(CmaGatewayError::InvalidResponse);
-        }
-        let mut owned = Vec::with_capacity(items.len());
-        for value in items {
-            match parse_agent(value, owner_id, &id(value, "id")?) {
-                Ok(agent) => owned.push(agent),
-                Err(CmaGatewayError::ResourceNotOwned) => continue,
-                Err(error) => return Err(error),
-            }
-        }
-        Ok(CmaPage {
-            items: owned,
-            next_cursor: next_cursor(&body)?,
-        })
+        parse_agents(&body, owner_id)
     }
     async fn write_agent_file(
         &self,
@@ -3833,3 +3871,5 @@ mod tests {
         ));
     }
 }
+
+pub(crate) mod workspace;

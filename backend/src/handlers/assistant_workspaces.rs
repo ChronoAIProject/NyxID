@@ -49,6 +49,83 @@ async fn proposal(
     reply(Box::pin(setup::human(&state, person, id, request)).await)
 }
 
+use operations::cma;
+
+pub async fn cma_agents(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    params: Result<Query<cma::List>, QueryRejection>,
+) -> Response {
+    let Ok(Query(list)) = params else {
+        return reply(Err(Error::Invalid));
+    };
+    reply(Box::pin(cma::list(&state, &auth, list)).await)
+}
+
+pub async fn cma_change(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    payload: Result<Json<cma::Decision>, JsonRejection>,
+) -> Response {
+    let Ok(Json(decision)) = payload else {
+        return reply(Err(Error::Invalid));
+    };
+    reply(Box::pin(cma::change(&state, &auth, decision)).await)
+}
+
+pub async fn cma_review(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path(id): Path<String>,
+) -> Response {
+    reply(Box::pin(setup::cma::review(&state, &auth, &id, None)).await)
+}
+
+pub async fn cma_decide(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path(id): Path<String>,
+    payload: Result<Json<setup::cma::Accept>, JsonRejection>,
+) -> Response {
+    let Ok(Json(accept)) = payload else {
+        return reply(Err(Error::Invalid));
+    };
+    reply(Box::pin(setup::cma::review(&state, &auth, &id, Some(accept))).await)
+}
+
+pub async fn proposal_cma_review(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path((id, index)): Path<(String, usize)>,
+) -> Response {
+    reply(
+        Box::pin(setup::cma::planning::decision(
+            &state, &auth, &id, index, None,
+        ))
+        .await,
+    )
+}
+pub async fn proposal_cma_decide(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path((id, index)): Path<(String, usize)>,
+    payload: Result<Json<setup::cma::planning::ConfirmLink>, JsonRejection>,
+) -> Response {
+    let Ok(Json(accept)) = payload else {
+        return reply(Err(Error::Invalid));
+    };
+    reply(
+        Box::pin(setup::cma::planning::decision(
+            &state,
+            &auth,
+            &id,
+            index,
+            Some(accept),
+        ))
+        .await,
+    )
+}
+
 pub async fn inventory(State(state): State<AppState>, auth: AuthUser) -> Response {
     proposal(state, auth, "", Ok(Request::Inventory)).await
 }

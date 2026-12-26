@@ -26,6 +26,7 @@ use super::{AppState, Person, Uuid};
 use crate::errors::AppError;
 
 mod activity;
+pub(crate) mod cma;
 mod connection;
 mod invitations;
 mod map;

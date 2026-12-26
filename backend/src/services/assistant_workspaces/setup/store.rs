@@ -20,6 +20,14 @@ pub(super) const MAX_LIST: i64 = 50;
 
 pub(crate) async fn ensure_indexes(db: &Database) -> mongodb::error::Result<()> {
     let index = |keys| IndexModel::builder().keys(keys).build();
+    db.collection::<Document>(crate::models::workspace_cma_link::COLLECTION_NAME)
+        .create_index(
+            IndexModel::builder()
+                .keys(doc! {"user_id":1,"share_id":1})
+                .options(IndexOptions::builder().unique(true).build())
+                .build(),
+        )
+        .await?;
     db.collection::<Proposal>(COLLECTION_NAME)
         .create_indexes([
             index(doc! {"user_id":1,"_id":1}),
@@ -116,7 +124,20 @@ pub(super) async fn open(
     Ok((row, payload))
 }
 
-async fn seal(state: &AppState, row: &mut Proposal, payload: &Value) -> Result<()> {
+// A stand-alone, short-lived intent has no mutable creation head.
+pub(super) fn bind_intent(row: &mut Proposal, payload: &Value) {
+    row.digest = digest(row, payload);
+}
+
+pub(super) async fn open_intent(state: &AppState, row: &Proposal) -> Result<Value> {
+    let payload = unseal(state, row).await?;
+    if digest(row, &payload) != row.digest {
+        return Err(Error::Changed);
+    }
+    Ok(payload)
+}
+
+pub(super) async fn seal(state: &AppState, row: &mut Proposal, payload: &Value) -> Result<()> {
     let plain = Zeroizing::new(serde_json::to_vec(payload).map_err(|_| Error::Invalid)?);
     if plain.len() > 2 * 1024 * 1024 {
         return Err(Error::Invalid);

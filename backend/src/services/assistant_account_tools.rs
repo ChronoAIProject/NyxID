@@ -408,9 +408,13 @@ pub async fn virtual_service_for(
         let sharing = super::guild::registration::can_draft(db, &chat.user_id)
             .await
             .unwrap_or(false);
+        let cma = super::assistant_workspaces::setup::cma::visible(db, chat)
+            .await
+            .unwrap_or(false);
         let visible: Vec<_> = super::assistant_workspaces::setup::TOOLS
             .iter()
             .copied()
+            .filter(|name| !super::assistant_workspaces::setup::cma::owns(name) || cma)
             .filter(|name| *name != "draft_workspace_share" || sharing)
             .collect();
         service

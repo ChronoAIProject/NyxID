@@ -15,7 +15,7 @@ pub(super) fn plan(id: &str) -> Value {
         "departments":[{"name":"Brand","lead":"writer","agents":[]}]})
 }
 
-async fn flag(f: &fixtures::Fixture, key: &str, on: bool) {
+pub(super) async fn flag(f: &fixtures::Fixture, key: &str, on: bool) {
     flags::set_platform_override(
         &f.state.db,
         key,
@@ -453,7 +453,10 @@ async fn workspace_setup_is_private_live_owner_only_and_gated_at_dispatch() {
             "nyxid__{name}"
         )));
         assert!(!assistant_team_tools::is_agent_tool(name));
-        assert!(tools.endpoints.iter().any(|e| e.name == name));
+        assert_eq!(
+            tools.endpoints.iter().any(|e| e.name == name),
+            !cma::owns(name)
+        );
     }
     assert!(guidance(&f.state, &f.row).await);
     assert!(Person::authenticated(&f.auth).is_err());
@@ -539,7 +542,7 @@ async fn workspace_setup_works_with_execution_permissions_on() {
     assert!(
         TOOLS
             .iter()
-            .all(|name| tools.endpoints.iter().any(|e| e.name == *name))
+            .all(|name| tools.endpoints.iter().any(|e| e.name == *name) != cma::owns(name))
     );
     let (inventory, error) = tool(&f.state, &f.chat, "inspect_workspace_setup", &json!({}))
         .await

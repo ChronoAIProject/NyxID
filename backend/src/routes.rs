@@ -3453,6 +3453,18 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
                 .layer(axum::extract::DefaultBodyLimit::max(96 * 1024)),
         )
         .route(
+            "/nyxagent/workspaces/cma-agents",
+            get(handlers::assistant_workspaces::cma_agents)
+                .post(handlers::assistant_workspaces::cma_change)
+                .layer(DefaultBodyLimit::max(4096)),
+        )
+        .route(
+            "/nyxagent/workspaces/cma-agents/{id}",
+            get(handlers::assistant_workspaces::cma_review)
+                .post(handlers::assistant_workspaces::cma_decide)
+                .layer(DefaultBodyLimit::max(4096)),
+        )
+        .route(
             "/nyxagent/workspaces/share-return",
             post(handlers::assistant_workspaces::share_return)
                 .layer(DefaultBodyLimit::max(16 * 1024)),
@@ -3468,6 +3480,12 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
         .route(
             "/nyxagent/workspaces/proposals/{id}",
             get(handlers::assistant_workspaces::read_proposal),
+        )
+        .route(
+            "/nyxagent/workspaces/proposals/{id}/cma/{index}",
+            get(handlers::assistant_workspaces::proposal_cma_review)
+                .post(handlers::assistant_workspaces::proposal_cma_decide)
+                .layer(DefaultBodyLimit::max(4096)),
         )
         .route(
             "/nyxagent/workspaces/proposals/{id}/edit",

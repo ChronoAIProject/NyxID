@@ -359,6 +359,7 @@ fn export_spec(collection: &str) -> Option<(&'static str, &'static str)> {
         "assistant_agent_private_notes" => Some(("assistant", "assistant_agent_private_notes")),
         "assistant_agent_shares" => Some(("assistant", "assistant_agent_shares")),
         "assistant_agent_sharing" => Some(("assistant", "assistant_agent_sharing")),
+        "workspace_cma_links" => Some(("assistant", "workspace_cma_links")),
         "workspace_proposals" => Some(("assistant", "workspace_proposals")),
         "guild_answers" => Some(("assistant", "guild_answers")),
         "guild_links" => Some(("assistant", "guild_links")),
@@ -711,6 +712,7 @@ fn fields_for(collection: &str) -> Result<&'static [&'static str], ExportSpecErr
         ],
         "assistant_agent_shares" => &["role", "created_at"],
         "assistant_agent_sharing" => &["owner_id", "updated_at"],
+        "workspace_cma_links" => &["user_id", "share_id", "grant_id", "source_id", "granted_at"],
         "workspace_proposals" => &[
             "user_id",
             "proposal_id",

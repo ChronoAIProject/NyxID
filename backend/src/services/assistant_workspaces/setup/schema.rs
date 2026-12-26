@@ -270,12 +270,18 @@ impl Plan {
                 return Err(bad("mode", "person_only"));
             }
             match a.kind {
-                Kind::NewSpecialist | Kind::Cma => {
+                Kind::NewSpecialist => {
                     let name = a.name.as_deref().unwrap_or_default().to_ascii_lowercase();
                     if a.id.is_some() {
                         return Err(bad("id", "unexpected_field"));
                     }
                     if !team::valid_name(&name) || !names.insert(name) {
+                        return Err(bad("name", "invalid_name"));
+                    }
+                }
+                // Keep older unbound CMA placeholders readable. They cannot be approved.
+                Kind::Cma if a.id.is_none() => {
+                    if !a.name.as_deref().is_some_and(team::valid_name) {
                         return Err(bad("name", "invalid_name"));
                     }
                 }
@@ -292,6 +298,13 @@ impl Plan {
                         return Err(bad("mode", "person_only"));
                     }
                 }
+            }
+            if a.kind == Kind::Cma
+                && a.id.as_deref().is_some_and(|id| {
+                    crate::services::assistant_cma_gateway::validate_remote_id(id).is_err()
+                })
+            {
+                return Err(bad("id", "invalid_selection"));
             }
             let external = matches!(a.kind, Kind::Connected | Kind::Cma);
             if (external && (a.mode.is_some() || a.model.is_some() || !a.skill_ids.is_empty()))
@@ -353,6 +366,9 @@ pub(crate) fn tool_schema(name: &str) -> Value {
     let string = |max: usize| json!({"type":"string","minLength":1,"maxLength":max});
     let strings = json!({"type":"array","items":string(256),"uniqueItems":true});
     let access = json!({"type":"string","enum":["owner","department","workspace"],"description":"Who can assign work. Default owner. Department includes people with an agent in the same department. Wider audiences can use this agent's access at its owner's expense. Only the owner can confirm."});
+    if super::cma::owns(name) {
+        return super::cma::schema(name);
+    }
     if name == "draft_workspace_share" {
         let fields = json!({"reconnect":{"type":"boolean","description":"Review the existing share and continue this request after the owner saves. Supply only agent_id and workspace_id with this option."},"access":access,"agent_id":string(64),"workspace_id":string(30),"workspace_name":string(200),
             "description":{"type":"string","maxLength":2000},

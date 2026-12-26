@@ -81,6 +81,7 @@ pub(super) fn changed(before: &Value, after: &Value, i: usize) -> bool {
         "id",
         "mode",
         "model",
+        "cma_preset",
         "assigners",
         "access",
         "payer",
@@ -100,6 +101,7 @@ pub(super) fn changed(before: &Value, after: &Value, i: usize) -> bool {
     let new = &after["revisions"][i];
     for key in [
         "share",
+        "cma_deployment",
         "pins",
         "contracts",
         "platform",

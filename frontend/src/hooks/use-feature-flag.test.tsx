@@ -154,6 +154,7 @@ describe("feature flag catalog", () => {
       ASSISTANT_GUILD: "assistant:guild",
       ASSISTANT_WORKSPACES: "assistant:workspaces",
       ASSISTANT_WORKSPACE_SETUP: "assistant:workspace-setup",
+      ASSISTANT_WORKSPACE_CMA_AGENTS: "assistant:workspace-cma-agents",
       ASSISTANT_AVATARS: "assistant:avatars",
       OWN_MODEL_KEYS: "assistant:own-model-keys",
       INFERENCE_PLATFORM_MODELS: "inference:platform-models",

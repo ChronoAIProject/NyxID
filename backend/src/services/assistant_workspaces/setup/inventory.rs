@@ -364,8 +364,21 @@ pub(super) async fn inspect(state: &AppState, actor: Actor<'_>) -> Result<Value>
             |k| json!({"id":k.id,"name":k.name,"kind":"connected","ready":true,"note":RUNNER}),
         ),
     );
+    let mut cma_available = false;
+    let mut cma_incomplete = false;
+    if matches!(actor, Actor::Human(_)) {
+        match Box::pin(cma::planning::inventory(state, actor)).await {
+            Ok(Some((items, more))) => {
+                agents.extend(items);
+                cma_available = true;
+                cma_incomplete = more;
+            }
+            Err(_) => cma_incomplete = true,
+            _ => {}
+        }
+    }
     Ok(
-        json!({"agents":agents,"organizations":inv.organizations,"key_request":"nyxid__create_key_request",
+        json!({"agents":agents,"cma_available":cma_available,"cma_incomplete":cma_incomplete,"organizations":inv.organizations,"key_request":"nyxid__create_key_request",
         "models":inv.models.values().collect::<Vec<_>>(),"skills":inv.skills.values().map(skill).collect::<Vec<_>>(),
         "machines":inv.machines.values().collect::<Vec<_>>(),"services":inv.services.values().map(|s|service(s,None,None)).collect::<Vec<_>>()}),
     )
@@ -714,7 +727,7 @@ async fn resolve_inner(
     .await
     .is_ok();
     for index in 0..plan.agents.len() {
-        let (mut resolved, revision) = match Box::pin(resolve_agent(
+        let (mut resolved, mut revision) = match Box::pin(resolve_agent(
             &state.db, &inv, &owner, plan, index, over_limit,
         ))
         .await
@@ -728,6 +741,11 @@ async fn resolve_inner(
             Err(e) => return Err(e),
         };
         let agent = &plan.agents[index];
+        if agent.kind == Kind::Cma
+            && let Some(id) = agent.id.as_deref()
+        {
+            revision = Box::pin(cma::planning::resolve(state, actor, id, &mut resolved)).await?;
+        }
         if let Some(choice) = agent.access {
             if choice == guild_share::Assignment::Department
                 && !crate::services::guild::requester::live(&state.db).await?
@@ -913,7 +931,15 @@ pub(super) async fn check_step(
         let index = Some(i as i32);
         let old = &approved["agents"][i];
         let previous = &approved["revisions"][i];
-        let (row, rev) = if let Some(id) = result(run, "agent", index) {
+        let (row, rev) = if plan.agents[i].kind == Kind::Cma {
+            // A worker may only verify the registration through the workspace.
+            // The signed-in decision already checked the preset and ownership.
+            cma::planning::gate(&state.db, &owner).await?;
+            if old["id"] != json!(plan.agents[i].id) || old["ready"] != true {
+                return Err(Error::Changed);
+            }
+            (old.clone(), previous.clone())
+        } else if let Some(id) = result(run, "agent", index) {
             let a = inv
                 .agents
                 .iter()

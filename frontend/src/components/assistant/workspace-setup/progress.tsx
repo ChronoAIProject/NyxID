@@ -4,16 +4,19 @@ import { translateUi as t } from "@/i18n/use-ui-translation";
 import type { Proposal, Reference } from "@/schemas/workspace-setup";
 import { usePendingSetups, useProposal, useProposalChange, type Scope } from "@/hooks/use-workspace-setup";
 import { AssistantButton as Button } from "../ui/button";
+import { CmaSetupDecision } from "./cma-setup-decision";
 import { Problem } from "./common";
 
 function StepList({ card, show = "all" }: { card: Proposal; show?: "all" | "done" | "left" }) {
   const names = {
+    cma_permission: t("Link CMA agent"), cma_registration: t("Check availability"),
     workspace: t("Create workspace"), connection: t("Connect NyxID"), agent: t("Set up agent"),
     consent: t("Share agent"), share: t("Check availability"), runtime: t("Set up private runner"),
     connect_runtime: t("Connect private runner"), register: t("Register agent"), bind: t("Link agent key"),
     department: t("Create department"), coordinator: t("Appoint coordinator"), limits: t("Check daily limit"), goal: t("Start goal"),
   };
   const reasons = {
+    cma_waiting: t("Linked, waiting for CMA"), cma_paused: t("Linked but can’t take work yet"),
     unknown: t("Check the workspace before repeating this step. Its result is unknown."),
     changed: t("The reviewed settings or access changed. Check them before finishing this step."), access: t("Check your sign-in and permissions."),
     limit: t("A workspace limit was reached."), conflict: t("This step conflicts with an existing setting."),
@@ -45,7 +48,8 @@ export function Progress({ card, scope, onStopped }: { card: Proposal; scope: Sc
   const canStop = status === "running" || status === "paused";
   const permanent = (step: typeof steps[number]) => step.reason === "changed" || step.reason === "unknown";
   const needsReview = steps.some(permanent);
-  const canRetry = status === "paused" && (!needsReview || steps.some(step => step.status === "blocked" && !permanent(step)));
+  const permissions = steps.filter(step => step.kind === "cma_permission" && step.status === "blocked");
+  const canRetry = status === "paused" && !permissions.length && (!needsReview || steps.some(step => step.status === "blocked" && !permanent(step)));
   const title = {
     running: t("Creating workspace…"), paused: t("Setup needs your attention"),
     complete: t("Workspace created"), stopped: t("Setup stopped"),
@@ -64,6 +68,8 @@ export function Progress({ card, scope, onStopped }: { card: Proposal; scope: Sc
           : t("Check your workspaces first, then ask NyxBot to help with the remaining steps.")}</p>
       </>}
     </> : <StepList card={card} />}
+    {status === "paused" && workspace && permissions.map(step => step.index !== null &&
+      <CmaSetupDecision key={step.index} card={card} scope={scope} index={step.index} />)}
     {!stopped && card.agents.some(a => a.kind === "connected") && <p>{t("Connect your runner with the personal agent key selected for this workspace. Keep the key on your device.")}</p>}
     {!card.progress.start_goal && <p>{t("The goal will not start automatically.")}</p>}
     {status === "paused" && needsReview && <p>{t("Stop setup to finish the remaining steps yourself or with NyxBot.")}</p>}
