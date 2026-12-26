@@ -45,6 +45,46 @@ async fn write(w: &Work<'_>, ticket: &Ticket, request: Call) -> Result<Value> {
     parse(&request.send_for_setup(w.state, w.person, ticket).await?)
 }
 
+// The marker identifies the resource even after a cached refusal. Only an
+// actual write response can advance the wire key, never a failed preflight.
+async fn keyed(w: &Work<'_>, ticket: &Ticket, s: &Step, mut request: Call) -> Result<Value> {
+    let attempt = w.head.write_attempts.get(&s.key).copied().unwrap_or(0);
+    let key = if attempt == 0 {
+        s.key.clone()
+    } else {
+        format!("{}-{attempt}", s.key)
+    };
+    request.request = request.request.header("Idempotency-Key", key);
+    let bearer = w.person.bearer(w.state).await?;
+    ticket.check_dispatch(w.state).await?;
+    match request.send_with(bearer).await {
+        Err(
+            e @ (Error::Conflict
+            | Error::Missing
+            | Error::Refused
+            | Error::Invalid
+            | Error::Changed),
+        )
+        | Err(e @ Error::Reason(_, _))
+            if !matches!(
+                e,
+                Error::Reason(StatusCode::TOO_MANY_REQUESTS, _)
+                    | Error::Reason(
+                        _,
+                        "person_required" | "idempotency_in_flight" | "workspace_stopped"
+                    )
+            ) =>
+        {
+            ticket.refused(w.state, s, attempt).await?;
+            if s.kind == "workspace" && matches!(e, Error::Reason(_, "already_exists")) {
+                return Err(Error::Reason(StatusCode::CONFLICT, "prefix_taken"));
+            }
+            Err(e)
+        }
+        other => parse(&other?),
+    }
+}
+
 async fn pages(w: &Work<'_>, name: &'static str, ws: Option<&WorkspaceId>) -> Result<Vec<Value>> {
     let mut rows = Vec::new();
     let mut cursor: Option<String> = None;
@@ -164,8 +204,8 @@ async fn create(w: &Work<'_>, ticket: &Ticket, s: &Step) -> Result<String> {
     input.limits.ceilings.max_runs_per_period = Some(id(&w.payload["daily_starts"])?);
     input.extensions = id(&json!({(MARKER):s.key}))?;
     let mut req = call(w.state, "createWorkspace", None, None)?;
-    req.request = req.request.header("Idempotency-Key", &s.key).json(&input);
-    let v = write(w, ticket, req).await?;
+    req.request = req.request.json(&input);
+    let v = keyed(w, ticket, s, req).await?;
     verify_workspace(w, &v)?;
     Ok(id::<WorkspaceId>(&v["id"])?.to_string())
 }
@@ -186,16 +226,13 @@ async fn runtime(w: &Work<'_>, ticket: &Ticket, s: &Step) -> Result<String> {
     }
     may_write(s)?;
     let mut req = call(w.state, "createRuntime", None, None)?;
-    req.request = req
-        .request
-        .header("Idempotency-Key", &s.key)
-        .json(&CreateRuntime {
-            name: RUNTIME_NAME.into(),
-            principal: Some(w.head.user_id.clone()),
-            visibility: Some(RuntimeVisibility::Private),
-            delivery: Delivery::Stream,
-        });
-    let v = write(w, ticket, req).await?;
+    req.request = req.request.json(&CreateRuntime {
+        name: RUNTIME_NAME.into(),
+        principal: Some(w.head.user_id.clone()),
+        visibility: Some(RuntimeVisibility::Private),
+        delivery: Delivery::Stream,
+    });
+    let v = keyed(w, ticket, s, req).await?;
     let row = v.get("runtime").unwrap_or(&v);
     require(private(row, &w.head.user_id))?;
     Ok(id::<RuntimeId>(&row["id"])?.to_string())
@@ -379,8 +416,8 @@ async fn department(w: &Work<'_>, ticket: &Ticket, ws: &WorkspaceId, s: &Step) -
     }
     may_write(s)?;
     let mut req = call(w.state, "createDepartment", Some(ws), None)?;
-    req.request = req.request.header("Idempotency-Key", &s.key).json(&input);
-    let v = write(w, ticket, req).await?;
+    req.request = req.request.json(&input);
+    let v = keyed(w, ticket, s, req).await?;
     Ok(department_id(&v, &input, s)?.to_string())
 }
 
@@ -497,8 +534,8 @@ async fn goal(
         "extensions":{(MARKER):s.key}}),
     )?;
     let mut req = call(w.state, "createWorkItem", Some(ws), None)?;
-    req.request = req.request.header("Idempotency-Key", &s.key).json(&body);
-    let v = write(w, ticket, req).await?;
+    req.request = req.request.json(&body);
+    let v = keyed(w, ticket, s, req).await?;
     goal_id(&v, w, s)
 }
 
@@ -554,15 +591,12 @@ pub(in crate::services::assistant_workspaces) async fn execute(
             ticket.revision(w.state, s, revision.0 as i64).await?;
             let mut req =
                 call(w.state, "updateWorkspace", Some(&ws), None)?.at_revision(revision)?;
-            req.request = req
-                .request
-                .header("Idempotency-Key", &s.key)
-                .json(&UpdateWorkspace {
-                    coordinator: Some(Some(target.clone())),
-                    coordinator_reads_all: true,
-                    ..Default::default()
-                });
-            let updated = write(w, ticket, req).await?;
+            req.request = req.request.json(&UpdateWorkspace {
+                coordinator: Some(Some(target.clone())),
+                coordinator_reads_all: true,
+                ..Default::default()
+            });
+            let updated = keyed(w, ticket, s, req).await?;
             require(updated["id"] == ws.as_str() && updated["coordinator"] == target.as_str())?;
             Ok(target.to_string())
         }

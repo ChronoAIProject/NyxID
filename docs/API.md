@@ -10487,7 +10487,7 @@ Responses are private and uncached.
 | POST `/{id}/confirm` | Supply version, digest and agent_ref. For an organization specialist also supply the reviewed organization.version as publication_version. Echo the reviewed agent’s `access` when set. An omitted choice can only confirm `owner`. |
 | POST `/{id}/approve` | Supply version, digest and confirm_coordinator set to true. Records approval only, permanently inert. |
 | POST `/{id}/create` | Supply version, digest, confirm_coordinator true and required boolean start_goal. Requires create_ready and all agent confirmations. |
-| POST `/{id}/resume` | Supply version and digest. The same owner retries eligible paused steps with the original choice. |
+| POST `/{id}/resume` | Supply version and digest. The same owner retries eligible paused steps with the original choice. Only a paused workspace step with `prefix_taken` requires and accepts a different `key_prefix`. It returns the next approved version with only this change. |
 | POST `/{id}/stop` | Supply version and digest. The same owner permanently stops a running or paused setup. Returns the stopped card. |
 | GET `/pending` | Up to 50 pending creations for this owner. Returns references with progress only. |
 
@@ -10496,7 +10496,8 @@ An open draft prepared before creation became available has
 review it before creating. A reference with `creating` has a creation job.
 The card exposes `daily_starts`, `create_ready` and optional `progress` with
 status (running, paused, complete or stopped), start_goal, workspace_id
-and ordered steps (kind, index, status and safe reason). References include
+and ordered steps (kind, index, status and safe reason). A prefix conflict
+includes `progress.suggested_prefix` when another version is possible. References include
 this status as `setup_status`, null before creation. Changed or unknown
 steps need human review and are excluded from retries. Stop preserves
 completed work and reports any uncertain dispatch. It removes the job from

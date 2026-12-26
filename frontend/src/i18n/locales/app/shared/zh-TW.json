@@ -2417,6 +2417,7 @@
   "Written by": "撰寫者",
   "Yes": "是",
   "You": "你",
+  "You already have a workspace with this prefix. Choose another one.": "你已有一個使用此前綴的工作區。請改用其他前綴。",
   "You can choose again in the automation’s settings.": "可在自動化設定中重新選擇。",
   "You can keep working. Save your changes before refreshing.": "你可以繼續工作。重新整理前請儲存變更。",
   "Your": "你的",

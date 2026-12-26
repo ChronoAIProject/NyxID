@@ -38,6 +38,9 @@ pub struct Proposal {
     pub draft_expires_at: Option<DateTime<Utc>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub creation: Option<Creation>,
+    /// Keyed by immutable step marker. Older replicas replace creation on wake.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub write_attempts: std::collections::BTreeMap<String, i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reconnect: Option<Reconnect>,
 }

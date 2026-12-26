@@ -103,7 +103,9 @@ impl Error {
     pub(super) fn status(status: StatusCode) -> Self {
         match status.as_u16() {
             400 | 422 => Self::Invalid,
-            401 | 403 => Self::Refused,
+            // A rejected downstream token is not a denial of the browser session.
+            401 => Self::Unavailable,
+            403 => Self::Refused,
             404 => Self::Missing,
             409 => Self::Conflict,
             412 => Self::Changed,

@@ -268,6 +268,9 @@ pub(super) async fn stop(
     id: &str,
     request: JobRequest,
 ) -> Result<()> {
+    if request.key_prefix.is_some() {
+        return Err(Error::Invalid);
+    }
     let head = job(state, person, id, &request).await?;
     let run = head.creation.as_ref().ok_or(Error::Conflict)?;
     if run.stopped {
@@ -309,7 +312,7 @@ pub(super) async fn stop(
             }
             let expiry = expire_version(db, tx, &current).await?;
             if !run.notified {
-                notify(db, tx, &current, &run, false).await?;
+                notify(db, tx, &current, &run, false, None).await?;
                 run.notified = true;
             }
             let job = bson::to_bson(&run).map_err(|_| invalid())?;
@@ -346,6 +349,105 @@ pub(super) fn wake(run: &mut Creation, person: Person) {
     }
 }
 
+fn prefix_taken(run: &Creation) -> bool {
+    run.steps
+        .first()
+        .is_some_and(|s| s.kind == "workspace" && s.reason.as_deref() == Some("prefix_taken"))
+        && run.steps.iter().all(|s| s.result.is_none())
+}
+
+pub(super) fn suggestion(head: &Proposal, run: &Creation, payload: &Value) -> Option<String> {
+    if run.stopped || !prefix_taken(run) || head.generation >= store::MAX_VERSIONS {
+        return None;
+    }
+    // Validated prefixes have at most ten ASCII characters and start with a letter.
+    let prefix = payload["plan"]["key_prefix"].as_str()?;
+    let stem = prefix.trim_end_matches(|c: char| c.is_ascii_digit());
+    let n = prefix[stem.len()..].parse::<u32>().unwrap_or(1);
+    let taken = payload["rejected_prefixes"].as_array();
+    (1..=store::MAX_VERSIONS as u32)
+        .map(|offset| {
+            let suffix = ((n + offset) % 1_000_000_000).to_string();
+            format!("{}{suffix}", &stem[..stem.len().min(10 - suffix.len())])
+        })
+        .find(|candidate| taken.is_none_or(|list| !list.iter().any(|v| v == candidate)))
+}
+
+// The owner can amend only the rejected prefix. No write has succeeded, so
+// the replacement version can use ordinary creation even on an older replica.
+async fn change_prefix(
+    state: &AppState,
+    person: Person,
+    head: &Proposal,
+    run: &Creation,
+    mut payload: Value,
+    prefix: String,
+) -> Result<()> {
+    if head.generation >= store::MAX_VERSIONS {
+        return Err(schema::issue("version", "version_limit"));
+    }
+    if payload["plan"]["key_prefix"] == prefix {
+        return Err(Error::Conflict);
+    }
+    let mut rejected = payload["rejected_prefixes"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    rejected.push(payload["plan"]["key_prefix"].clone());
+    payload["rejected_prefixes"] = Value::Array(rejected);
+    payload["plan"]["key_prefix"] = json!(prefix);
+    payload["changes"] = json!(["key_prefix"]);
+    payload["revision_turn_id"] = Value::Null;
+    let plan =
+        serde_json::from_value::<Plan>(payload["plan"].clone()).map_err(|_| Error::Changed)?;
+    plan.validate(true)?;
+    let mut next = head.clone();
+    next.generation += 1;
+    next.digest = store::digest(&next, &payload);
+    next.write_attempts.clear();
+    next.approved_at = Some(bson::DateTime::now().to_chrono());
+    next.creation = None;
+    let mut version = next.clone();
+    version.phase = "proposal".into();
+    version.id = Uuid::new_v4().to_string();
+    version.created_at = bson::DateTime::now().to_chrono();
+    store::seal(state, &mut version, &payload).await?;
+    next.creation = Some(prepare(&next, &plan, person, run.start_goal));
+    let db = &state.db;
+    let mut filter = identity(head);
+    filter.extend(doc! {"creation.paused":true,"creation.epoch":run.epoch,
+    "creation.steps.0.reason":"prefix_taken","creation.steps.0.result":null});
+    let actor = Actor::Human(person);
+    let context = (db, actor, head, &next, &version, &filter);
+    transaction_service::run_db_only(
+        db,
+        &context,
+        |tx, &(db, actor, head, next, version, filter)| {
+            Box::pin(async move {
+                store::recheck(tx, db, &head.user_id, actor).await?;
+                let rows = db.collection::<Proposal>(COLLECTION_NAME);
+                if rows
+                    .replace_one(filter.clone(), next)
+                    .session(&mut *tx)
+                    .await?
+                    .matched_count
+                    != 1
+                {
+                    return Err(invalid());
+                }
+                expire_version(db, tx, head).await?;
+                rows.insert_one(version).session(&mut *tx).await?;
+                store::audit(tx, db, actor, next, "workspace_creation_approved").await
+            })
+        },
+    )
+    .await
+    .map_err(|e| match e {
+        AppError::Conflict(_) => Error::Changed,
+        other => other.into(),
+    })
+}
+
 pub(super) async fn resume(
     state: &AppState,
     person: Person,
@@ -358,6 +460,22 @@ pub(super) async fn resume(
         return Err(Error::Conflict);
     }
     let (_, payload) = store::open(state, &head, head.generation).await?;
+    if prefix_taken(&run) {
+        Box::pin(change_prefix(
+            state,
+            person,
+            &head,
+            &run,
+            payload,
+            r.key_prefix.ok_or(Error::Conflict)?,
+        ))
+        .await?;
+        kick(state, id);
+        return Ok(());
+    }
+    if r.key_prefix.is_some() {
+        return Err(Error::Conflict);
+    }
     let plan: Plan = serde_json::from_value(payload["plan"].clone()).map_err(|_| Error::Changed)?;
     if !run.steps.iter().any(|s| {
         s.result.is_none()
@@ -554,6 +672,19 @@ impl Ticket {
         )
         .await
     }
+    pub(in crate::services::assistant_workspaces) async fn refused(
+        &self,
+        state: &AppState,
+        step: &Step,
+        attempt: i64,
+    ) -> Result<()> {
+        self.update(
+            state,
+            doc! {format!("write_attempts.{}",step.key):attempt+1},
+        )
+        .await
+    }
+
     async fn update(&self, state: &AppState, set: Document) -> Result<()> {
         let db = transaction_service::durable_database(&state.db);
         let saved = db
@@ -610,6 +741,7 @@ async fn execute(w: &Work<'_>, slot: usize) -> Result<()> {
         Ok(Some(v)) => doc! {format!("{prefix}.result"):v,format!("{prefix}.reason"):null},
         Err(e) => {
             let reason = match e {
+                Error::Reason(_, "prefix_taken") => "prefix_taken",
                 Error::Reason(_, "cma_waiting") => "cma_waiting",
                 Error::Reason(_, "cma_paused") => "cma_paused",
                 Error::Reason(_, "unknown") => "unknown",
@@ -657,6 +789,7 @@ async fn notify(
     head: &Proposal,
     run: &Creation,
     complete: bool,
+    suggestion: Option<&str>,
 ) -> AppResult<()> {
     let source = doc! {
         "_id":&head.conversation_id,"user_id":&head.user_id,"role":"orchestrator",
@@ -702,14 +835,34 @@ async fn notify(
         .collect();
     let notice = json!({"proposal_id":head.id,"version":head.generation,"turn_id":head.turn_id,"complete":complete,"stopped":run.stopped,
         "workspace":link,"goal_requested":run.start_goal,"goal_started":result(run,"goal",None).is_some(),"unfinished":blocked});
+    let guidance = if !run.stopped && prefix_taken(run) {
+        let next = match suggestion {
+            Some(prefix) => format!(
+                "Propose {prefix} now. Show that only the prefix changes on the plan and ask the owner to confirm it on the card."
+            ),
+            None => {
+                "Ask the owner to stop setup and request a new proposal with a different prefix."
+                    .into()
+            }
+        };
+        format!(
+            "You already have a workspace with this prefix. Choose another one. {next} Never propose the rejected prefix again."
+        )
+    } else {
+        String::new()
+    };
     let mut event = assistant_team_service::event(
         "notice",
         format!(
-            "Workspace setup result. Report this status to the owner. Do not perform setup actions. {notice}"
+            "Workspace setup result. Report this status to the owner. Do not perform setup actions. {guidance} {notice}"
         ),
         None,
     );
-    event.id = format!("workspace-setup-{}", head.id);
+    event.id = if prefix_taken(run) {
+        format!("workspace-setup-{}-prefix-{}", head.id, head.generation)
+    } else {
+        format!("workspace-setup-{}", head.id)
+    };
     if !assistant_nyxagent::append_events_in_session(
         db,
         &head.user_id,
@@ -744,10 +897,17 @@ async fn expire_version(
     Ok(expiry)
 }
 
-async fn finish(db: &Database, head: &Proposal, run: &Creation, person: Person) -> Result<()> {
-    let context = (db, head, run, person);
-    transaction_service::run_db_only(db, &context, |tx, &(db, head, run, person)| {
-        Box::pin(finish_in_session(db, tx, head, run, person))
+async fn finish(
+    db: &Database,
+    head: &Proposal,
+    run: &Creation,
+    person: Person,
+    payload: &Value,
+) -> Result<()> {
+    let proposed = suggestion(head, run, payload);
+    let context = (db, head, run, person, proposed.as_deref());
+    transaction_service::run_db_only(db, &context, |tx, &(db, head, run, person, proposed)| {
+        Box::pin(finish_in_session(db, tx, head, run, person, proposed))
     })
     .await?;
     Ok(())
@@ -759,6 +919,7 @@ async fn finish_in_session(
     head: &Proposal,
     run: &Creation,
     person: Person,
+    proposed: Option<&str>,
 ) -> AppResult<()> {
     store::recheck(tx, db, &head.user_id, Actor::Human(person)).await?;
     let complete = run.steps.iter().all(|s| s.result.is_some());
@@ -774,7 +935,7 @@ async fn finish_in_session(
                 .iter()
                 .any(|s| s.kind == "cma_permission" && s.result.is_none()))
     {
-        notify(db, tx, head, run, complete).await?;
+        notify(db, tx, head, run, complete, proposed).await?;
         set.insert("creation.notified", true);
     }
     if complete {
@@ -873,7 +1034,7 @@ async fn drive(state: &AppState, head: &Proposal) -> Result<()> {
             () = tokio::time::sleep(Duration::from_secs(3)) => {},
         }
     }
-    Box::pin(finish(&db, head, &run, person)).await
+    Box::pin(finish(&db, head, &run, person, &payload)).await
 }
 
 async fn process(state: &AppState, id: Option<&str>) -> Result<()> {

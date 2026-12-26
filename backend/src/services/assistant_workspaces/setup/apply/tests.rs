@@ -24,6 +24,7 @@ struct Receiver {
     goals: Vec<Value>,
     attempts: Vec<(String, String)>,
     fail_workspace: bool,
+    refusal: Option<&'static str>,
     writes: Vec<String>,
 }
 
@@ -100,6 +101,9 @@ fn respond(
             }
         }
         ("POST", "/v1/workspaces") => {
+            if let Some(code) = r.refusal {
+                return ResponseTemplate::new(409).set_body_json(json!({"code":code}));
+            }
             if r.fail_workspace {
                 return ResponseTemplate::new(503);
             }
@@ -581,6 +585,130 @@ async fn creation_requires_new_review_and_exact_human_and_version() {
 }
 
 #[tokio::test]
+async fn creation_prefix_conflict_proposes_only_a_new_prefix_for_owner_review() {
+    let (mut f, person) = fixture().await;
+    let (_server, records) = serve(&mut f).await;
+    let mut p = plan(&f.chat.agent_id);
+    p["key_prefix"] = json!("ABCDEFGHI2");
+    let card = reviewed(&f, person, &p).await;
+    let id = proposal_id(&card);
+    prepared(&f, person, &card, true).await;
+    records.lock().unwrap().refusal = Some("already_exists");
+    process(&f.state, Some(id)).await.unwrap();
+    let paused = human(&f.state, person, id, Request::Read(None))
+        .await
+        .unwrap();
+    assert_eq!(paused["progress"]["steps"][0]["reason"], "prefix_taken");
+    let suggestion = paused["progress"]["suggested_prefix"].as_str().unwrap();
+    assert_ne!(suggestion, p["key_prefix"]);
+    let thread = f
+        .state
+        .db
+        .collection::<AssistantConversation>(assistant_conversation::COLLECTION_NAME)
+        .find_one(doc! {"_id":&f.chat.conversation_id})
+        .await
+        .unwrap()
+        .unwrap();
+    let notice = &thread.pending_events.last().unwrap().text;
+    assert!(notice.contains("You already have a workspace with this prefix. Choose another one."));
+    assert!(notice.contains(suggestion));
+    let resume = |prefix| {
+        Request::Resume(
+            serde_json::from_value(json!({
+                "version":card["version"],"digest":card["digest"],"key_prefix":prefix
+            }))
+            .unwrap(),
+        )
+    };
+    assert!(
+        human(&f.state, person, id, resume("ABCDEFGHI2"))
+            .await
+            .is_err()
+    );
+    assert!(human(&f.state, person, id, resume("!")).await.is_err());
+    assert!(
+        human(&f.state, person, id, Request::Resume(decision(&card)))
+            .await
+            .is_err()
+    );
+    assert_eq!(records.lock().unwrap().attempts.len(), 1);
+    let next = human(&f.state, person, id, resume("ABCDEFGHI1"))
+        .await
+        .unwrap();
+    assert_eq!(next["version"], 2);
+    assert_eq!(next["changes"], json!(["key_prefix"]));
+    let mut expected = card["plan"].clone();
+    expected["key_prefix"] = json!("ABCDEFGHI1");
+    assert_eq!(next["plan"], expected);
+    assert_eq!(next["confirmed_agents"], card["confirmed_agents"]);
+    assert_eq!(next["progress"]["start_goal"], true);
+    assert_eq!(
+        human(&f.state, person, id, Request::Read(Some(1)))
+            .await
+            .unwrap()["plan"],
+        card["plan"]
+    );
+    assert_eq!(
+        human(&f.state, person, id, resume("NEW"))
+            .await
+            .unwrap_err(),
+        Error::Changed
+    );
+    for _ in 0..100 {
+        let row = store::current(&f.state.db, &f.owner, id).await.unwrap();
+        if progress(&row)["status"] == "paused" {
+            let again = human(&f.state, person, id, Request::Read(None))
+                .await
+                .unwrap();
+            assert_eq!(again["progress"]["suggested_prefix"], "ABCDEFGHI3");
+            let data = records.lock().unwrap();
+            assert_ne!(data.attempts[0].0, data.attempts[1].0);
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+    panic!("missing second refusal");
+}
+
+#[tokio::test]
+async fn creation_rotates_only_a_refused_write_key_and_keeps_the_resource_marker() {
+    let (mut f, person) = fixture().await;
+    let (_server, records) = serve(&mut f).await;
+    let card = reviewed(&f, person, &plan(&f.chat.agent_id)).await;
+    let id = proposal_id(&card);
+    let head = prepared(&f, person, &card, false).await;
+    let marker = head.creation.unwrap().steps[0].key.clone();
+    records.lock().unwrap().refusal = Some("limit_reached");
+    process(&f.state, Some(id)).await.unwrap();
+    records.lock().unwrap().refusal = None;
+    let db = &f.state.db;
+    for lost in [true, false] {
+        db.collection::<Document>(COLLECTION_NAME).update_one(doc!{"_id":id},
+            doc!{"$set":{"creation.paused":false,"creation.session_id":person.sid.to_string(),"creation.due_at":later(-1)}}).await.unwrap();
+        let head = claim(db, Some(id)).await.unwrap().unwrap();
+        let run = head.creation.as_ref().unwrap();
+        let (_, payload) = store::open(&f.state, &head, head.generation).await.unwrap();
+        let plan = serde_json::from_value(payload["plan"].clone()).unwrap();
+        let w = Work {
+            state: &f.state,
+            person,
+            head: &head,
+            payload: &payload,
+            plan: &plan,
+            run,
+        };
+        records.lock().unwrap().fail_workspace = lost;
+        execute(&w, 0).await.unwrap();
+    }
+    let data = records.lock().unwrap();
+    assert_eq!(data.attempts.len(), 3);
+    assert_ne!(data.attempts[0].0, data.attempts[1].0);
+    assert_eq!(data.attempts[0].1, data.attempts[1].1);
+    assert_eq!(data.attempts[1], data.attempts[2]);
+    assert_eq!(data.place["extensions"]["nyxid.ai/setup"], marker);
+}
+
+#[tokio::test]
 async fn creation_stop_and_resume_reuses_keys_survives_draft_expiry_and_skips_goal() {
     let (mut f, person) = fixture().await;
     let (_server, records) = serve(&mut f).await;
@@ -641,6 +769,7 @@ async fn creation_stop_and_resume_reuses_keys_survives_draft_expiry_and_skips_go
     wait("paused").await;
     let resume = || {
         Request::Resume(JobRequest {
+            key_prefix: None,
             version: 3,
             digest: card["digest"].as_str().unwrap().into(),
         })
@@ -759,6 +888,7 @@ async fn creation_revoked_key_blocks_only_its_branch_and_never_replays_after_sev
 
 fn decision(card: &Value) -> JobRequest {
     JobRequest {
+        key_prefix: None,
         version: card["version"].as_i64().unwrap(),
         digest: card["digest"].as_str().unwrap().into(),
     }

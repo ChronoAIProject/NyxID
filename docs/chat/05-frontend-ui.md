@@ -884,8 +884,8 @@ by those events waits until the last directory snapshot is ten seconds old.
 A gap requests both immediately. Each connection has 15 seconds to receive
 its first live notice. A silent stream closes and shows Reconnecting while
 the browser retries from the last position. A live stream can stay idle.
-Changes keep one key across identical retries and refresh
-the board on success or a stale revision.
+Changes follow the [request key rules](14-guild.md#planning-and-invitations)
+and refresh the board on success or a stale revision.
 
 ### Personal CMA links
 
@@ -965,7 +965,9 @@ cannot be used. A create-ready version shows editable daily starts and a
 checked-by-default goal choice. Explain coordinator visibility before Create.
 Older approvals stay inert. Poll progress while creating. Show blocked steps
 with reasons, a link to the workspace and an owner-only retry on the card
-and workspace page. For changed or unknown steps, explain how to check
+and workspace page. A [prefix conflict](14-guild.md#workspace-setup-in-chat)
+offers an editable suggestion and an explicit confirmation to continue.
+For changed or unknown steps, explain how to check
 the result and offer retry only for other eligible steps. Offer Stop setup
 while running or paused. Explain that created work stays and remaining
 steps will not run. Show the stopped result with completed and outstanding

@@ -98,7 +98,7 @@ function label(code: string): string {
   return Object.hasOwn(labels, code) ? labels[code]! : code.replaceAll("_", " ");
 }
 
-function problem(error: unknown, command?: Command) {
+function problem(error: unknown, command?: Command | "new_workspace") {
   if (error instanceof ApiError) {
     const limit = workspaceLimit(error.errorResponse.error);
     if (limit) return limit;
@@ -107,7 +107,9 @@ function problem(error: unknown, command?: Command) {
       case "open_children": return translateUi("Finish the open plan parts first.");
       case "workspace_stopped": return translateUi("This workspace is stopped by a platform administrator.");
       case "invalid_state": return command === "start" ? translateUi("This workspace can’t start this item in its current state.") : translateUi("This action is unavailable at the current stage of work.");
-      case "already_exists": return translateUi("This workspace already exists.");
+      case "already_exists": return command === "new_workspace"
+        ? translateUi("You already have a workspace with this prefix. Choose another one.")
+        : translateUi("This workspace already exists.");
       case "idempotency_in_flight": return translateUi("This request is still in progress.");
       case "idempotency_conflict": return translateUi("The earlier request had different details. Review the work and try again.");
       case "partial": return translateUi("Some workspaces may be missing. Try again later.");
@@ -957,7 +959,7 @@ function WorkspaceForm({ session, organizations = [], workspace, children }: {
             </NativeSelect>
           </Label>}
           {changed ? <p role="alert" className={secondary}>{translateUi("Settings changed. Reopen this dialog to review them.")}</p>
-            : submit.isError && <p role="alert" className="type-secondary text-destructive">{problem(submit.error)}</p>}
+            : submit.isError && <p role="alert" className="type-secondary text-destructive">{problem(submit.error, workspace ? undefined : "new_workspace")}</p>}
           <DialogFooter>
             <Button type="button" variant="ghost" disabled={submit.isPending} onClick={() => setOpen(false)}>{translateUi("Back")}</Button>
             <Button variant="primary" type="submit" disabled={submit.isPending || changed}>{workspace ? translateUi("Save") : title}</Button>

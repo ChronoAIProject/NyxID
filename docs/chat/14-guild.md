@@ -470,7 +470,7 @@ Each proposal has a current pointer and immutable encrypted versions in
 `workspace_proposals`. Bind owner, source conversation and turn, expiry,
 version, destination, plan, server-resolved access and source revisions to
 the digest. Both editors compare the same current version and digest.
-Revisions clear every confirmation. A chat admits at most eight open
+Draft edits clear every confirmation. A chat admits at most eight open
 unexpired drafts and a proposal has at most 32 versions. Recheck authority
 on review and decision. Return the stored review with live machine status
 and mark the affected agent refs when identity, requested access, effective
@@ -492,6 +492,15 @@ The setup records the existing agent ID and uses the same publication check
 as sharing from the workspace. Revalidate the exact organization at each step.
 
 Creation keeps the approved version and progress through interruptions.
+If workspace creation returns `already_exists`, pause with `prefix_taken`.
+An archived workspace still reserves its prefix. NyxBot and the creation form
+say “You already have a workspace with this prefix. Choose another one.”
+The private notice and the card propose a different prefix. The sealed
+version keeps the rejected prefixes so suggestions skip them. Only the owner
+can accept it or type another on the paused card. With no workspace created,
+the server seals a new version changing just the prefix, retains the reviewed
+team, confirmations and start choice, and resumes under a fresh request key.
+At the version limit the owner stops setup and requests a new proposal.
 An expiring single-writer lease fences each receipt. Recheck the owner's
 live session, flags, approved version and relevant grants before each action.
 Only identifiers are stored for authority. Use a freshly minted credential
@@ -499,8 +508,11 @@ per request. The owner can resume with another live session. Connect NyxID,
 configure the approved personal agents, use ordinary Share and wait for
 publication, bind connected agents, create departments, appoint the coordinator,
 verify limits and optionally start one goal last. Independent steps continue
-past a blocked agent. Never undo by deletion. Use the same request identity
-and payload for up to seven days. After that require positive readback for
+past a blocked agent. Never undo by deletion. Keep the resource marker
+stable. After a definitive refusal of a keyed write, the next attempt uses a
+new key. Read failures never rotate a write key. For uncertain outcomes and
+the [repeat exceptions](#planning-and-invitations), keep the same request
+identity and payload for up to seven days. After that require positive readback for
 an uncertain write and stop if the outcome cannot be proved. Queue a single
 result in the originating private chat. An administrator stop leaves the approved job
 for lease recovery with the same receipts, session checks and retry window.
@@ -541,7 +553,10 @@ An unfamiliar open question stays visible without answer controls.
 A named `limit_reached` response identifies the affected resource or budget.
 The page and tools translate only known reasons. With 50 open invitations,
 revoke one or wait for a link to expire. A full log stops further log entries
-and leaves the run active. Preserve the same key for transient failures.
+and leaves the run active. For each unchanged page action, including creating
+or accepting an invitation, retain its key on a lost or unreadable answer,
+5xx, 401, 408, 429, `person_required`, `idempotency_in_flight` or
+`workspace_stopped`. Clear the key on success or any other refusal.
 
 Administrators list, create and revoke invitations. Only an owner can
 offer admin access and nobody can offer owner access. Preview and acceptance

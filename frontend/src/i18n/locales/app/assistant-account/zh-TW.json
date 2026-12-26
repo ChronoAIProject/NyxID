@@ -56,6 +56,7 @@
   "CMA cannot take workspace assignments yet.": "CMA 尚無法接收工作區任務。",
   "Cannot take work yet": "暫時無法接收任務",
   "Capabilities unspecified": "未指定功能",
+  "Change prefix and continue": "變更前綴並繼續",
   "Changed access for {{name}}": "變更了{{name}}的存取權限",
   "Chat account": "聊天帳號",
   "Chat with {{name}}": "與{{name}}聊天",

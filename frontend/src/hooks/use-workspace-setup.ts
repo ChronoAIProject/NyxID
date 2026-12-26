@@ -10,7 +10,7 @@ import type { User } from "@/types/api";
 import { nyxBotQueryKeys } from "./use-nyxbot-agents";
 
 export type Scope = { owner: string; conversation: string; revision: number };
-export type Change = { plan: Plan; daily_starts?: number } | { agent_ref: string; publication_version?: string; access?: import("@/schemas/workspace-setup").Assignment } | { confirm_coordinator: true; start_goal?: boolean } | { resume: true } | { stop: true };
+export type Change = { plan: Plan; daily_starts?: number } | { agent_ref: string; publication_version?: string; access?: import("@/schemas/workspace-setup").Assignment } | { confirm_coordinator: true; start_goal?: boolean } | { resume: true; key_prefix?: string } | { stop: true };
 
 export class PlanIssue extends Error {
   readonly path: string;
@@ -134,10 +134,11 @@ export function useProposalChange(scope: Scope, card: Proposal) {
       if (version !== card.current_version || !allowed) throw new Error("412");
       if (Date.parse(card.expires_at) <= Date.now()) throw new Error("410");
       const action = stop ? "stop" : resume ? "resume" : "start_goal" in change ? "create" : "plan" in change ? "edit" : "agent_ref" in change ? "confirm" : "approve";
-      const raw = await request(scope, "/" + proposal_id + "/" + action, undefined, { version, digest, ...(resume || stop ? {} : change) });
+      const fields = resume ? { key_prefix: change.key_prefix } : stop ? {} : change;
+      const raw = await request(scope, "/" + proposal_id + "/" + action, undefined, { version, digest, ...fields });
       const next = parseCard(raw, card);
-      if (next.version !== (action === "edit" ? version + 1 : version) ||
-          (action !== "edit" && next.digest !== digest)) throw new Error("412");
+      const revised = action === "edit" || (resume && change.key_prefix !== undefined);
+      if (next.version !== (revised ? version + 1 : version) || (!revised && next.digest !== digest)) throw new Error("412");
       return next;
     },
     onSuccess: async next => {
@@ -151,14 +152,14 @@ export function useProposalChange(scope: Scope, card: Proposal) {
       client.setQueryData<ReturnType<typeof proposalList.parse>>(index, data => data && ({
         ...data,
         proposals: data.proposals.map(row =>
-          row.proposal_id === next.proposal_id && row.version <= next.version && row.status !== "approved"
+          row.proposal_id === next.proposal_id && (row.version < next.version || (row.version === next.version && row.status !== "approved"))
             ? { ...row, version: next.version, status: next.status, digest: next.digest, expires_at: next.expires_at, creating: next.creating } : row),
       }));
       if (next.progress) {
         client.setQueryData<Reference[]>(pending, rows => rows?.flatMap(row => {
           if (row.proposal_id !== next.proposal_id) return [row];
           if (next.progress?.status === "stopped" || next.progress?.status === "complete") return [];
-          return [{ ...row, progress: next.progress }];
+          return [{ ...row, version: next.version, digest: next.digest, progress: next.progress }];
         }));
       }
       void client.invalidateQueries({ queryKey: index });

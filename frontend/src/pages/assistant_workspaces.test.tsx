@@ -145,6 +145,8 @@ beforeEach(() => {
         return Response.json({ ...agent, revision: sent.action.revision + 1, enabled: sent.action.enabled });
       }
       if (sent.action.kind === "preview_invitation") return Response.json({ ...link, workspace_name: "Team North" });
+      if (response !== 200 && ["create_invitation", "accept_invitation"].includes(sent.action.kind))
+        return Response.json({ error: refusal }, { status: response });
       if (sent.action.kind === "create_invitation") return Response.json({ token: secret, invitation: link });
       if (["accept_invitation","revoke_invitation"].includes(sent.action.kind)) return Response.json({ok:true});
       return Response.json([409,403].includes(response) ? { error: refusal } :
@@ -614,6 +616,31 @@ it("starts at the snapshot, refreshes on gaps and resumes a single stream until 
   expect(signal?.aborted).toBe(true);
 });
 
+it("explains a reused prefix and rotates keys only after final refusals", async () => {
+  delete location.workspace;
+  const user = userEvent.setup();
+  show();
+  await user.click(await screen.findByRole("button", { name: "Create workspace" }));
+  const dialog = within(screen.getByRole("dialog"));
+  await user.type(dialog.getByLabelText("Workspace name"), "Review");
+  await user.type(dialog.getByLabelText("Work item prefix"), "ops");
+  const submit = dialog.getByRole("button", { name: "Create workspace" });
+  for (const [status, code] of [
+    [409, "already_exists"], [409, "idempotency_in_flight"], [403, "person_required"],
+    [409, "workspace_stopped"], [429, "busy"], [503, "unavailable"], [409, "limit_reached"], [200, ""],
+  ] as const) {
+    response = status;
+    refusal = code;
+    await user.click(submit);
+    if (code === "already_exists") expect(await dialog.findByRole("alert")).toHaveTextContent(
+      "You already have a workspace with this prefix. Choose another one.");
+  }
+  expect(keys).toHaveLength(8);
+  expect(keys[1]).not.toBe(keys[0]);
+  expect(new Set(keys.slice(1, 7)).size).toBe(1);
+  expect(keys[7]).not.toBe(keys[6]);
+});
+
 it("only offers creation for organizations returned by the receiver", async () => {
   delete location.workspace;
   const user = userEvent.setup();
@@ -845,6 +872,29 @@ it("scrubs a link opened on the current directory before routing and allows dism
   await user.click(screen.getByRole("button", { name: "Dismiss" }));
   expect(screen.queryByText("Team North")).toBeNull();
   expect(actions).toHaveLength(1);
+  history.replaceState(null, "", "/");
+});
+
+it.each(["Create link", "Join workspace"])("retries %s with a new key only for a final refusal", async name => {
+  const user = userEvent.setup();
+  role = "owner";
+  if (name === "Join workspace") {
+    delete location.workspace;
+    history.replaceState(null, "", workspaceLink(workspace, link.id, secret));
+    captureWorkspaceInvite();
+  }
+  show();
+  if (name === "Create link") {
+    await user.click(await screen.findByRole("button", { name: "Workspace settings" }));
+    await user.click(await screen.findByRole("button", { name: "Invitations" }));
+  }
+  const submit = await screen.findByRole("button", { name });
+  keys.length = 0;
+  refusal = "limit_reached";
+  for (response of [503, 409, 200]) await user.click(submit);
+  expect(keys).toHaveLength(3);
+  expect(keys[1]).toBe(keys[0]);
+  expect(keys[2]).not.toBe(keys[1]);
   history.replaceState(null, "", "/");
 });
 

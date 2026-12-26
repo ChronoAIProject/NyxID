@@ -194,6 +194,7 @@ pub(super) fn initial(chat: &ChatAuthority) -> Result<Proposal> {
         confirmed: vec![],
         draft_expires_at: None,
         creation: None,
+        write_attempts: Default::default(),
         reconnect: None,
         approved_at: None,
         created_at: now,

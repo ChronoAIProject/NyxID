@@ -85,6 +85,12 @@ beforeEach(() => {
       if (detail) return Response.json({error:"invalid", ...detail}, {status:400});
       if (path.endsWith("/stop") && current.progress) current.progress.status = "stopped";
       if (path.endsWith("/create") || path.endsWith("/resume")) {
+        if (data.key_prefix) {
+          current.plan.key_prefix = data.key_prefix;
+          current.current_version = ++current.version;
+          current.digest = "server-" + current.version;
+          current.changes = ["key_prefix"];
+        }
         current.status = "approved";
         current.can_approve = false;
         current.creating = true;
@@ -389,6 +395,26 @@ it("expires an open review without a poll or another action", async () => {
   expect(await screen.findByText(/draft expired/)).toBeVisible();
   expect(screen.queryByRole("dialog")).toBeNull();
   expect(reads).toEqual(["?conversation_id=" + conversation, "/" + id]);
+});
+
+it("offers a changed prefix on the paused plan and sends only the confirmed prefix", async () => {
+  current.status = "approved";
+  current.progress = {
+    status: "paused", workspace_id: null, start_goal: false, suggested_prefix: "ST2",
+    steps: [{ kind: "workspace", status: "blocked", index: null, reason: "prefix_taken" }],
+  };
+  const u = mount();
+  expect(await screen.findByText("You already have a workspace with this prefix. Choose another one.")).toBeVisible();
+  const prefix = screen.getByLabelText("Key prefix");
+  expect(prefix).toHaveValue("ST2");
+  expect(writes).toHaveLength(0);
+  await u.clear(prefix);
+  await u.type(prefix, "ST");
+  expect(click("Change prefix and continue")).toBeDisabled();
+  await u.type(prefix, "3");
+  await u.click(click("Change prefix and continue"));
+  expect(await screen.findByText("Workspace created")).toBeVisible();
+  expect(writes).toEqual([{ path: "/" + id + "/resume", data: { version: 1, digest: "server-1", key_prefix: "ST3" } }]);
 });
 
 it("creates only the reviewed version, preserves the goal choice and resumes from the same card", async () => {
