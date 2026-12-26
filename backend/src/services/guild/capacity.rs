@@ -1,11 +1,13 @@
-//! Personal workspace limits. Count only actual starts and keep pending
+//! Per-owner workspace limits. Count only actual starts and keep pending
 //! reservations separate so a refused claim never consumes a start.
 mod notices;
+pub(super) use notices::funding_notice;
 mod view;
 pub(crate) use notices::{KIND, deliver};
 pub(crate) use view::{Surface, annotate};
 
 use super::limits;
+use crate::models::guild_share::OwnerKind;
 use crate::{
     errors::{AppError, AppResult},
     models::{assistant_settings, guild_answer, guild_run},
@@ -110,14 +112,15 @@ pub(super) enum Budget {
     Questions,
 }
 impl Budget {
-    fn limit(self, reason: Reason) -> u32 {
+    fn limit(self, kind: OwnerKind, reason: Reason) -> u32 {
+        let allowance = limits::allowance(kind);
         match (self, reason) {
             (_, Reason::Busy) => 0,
-            (Self::Work, Reason::Hour) => limits::STARTS_PER_HOUR,
-            (Self::Work, Reason::Day) => limits::STARTS_PER_DAY,
+            (Self::Work, Reason::Hour) => allowance.work_hour,
+            (Self::Work, Reason::Day) => allowance.work_day,
             (Self::Work, Reason::Root) => limits::STARTS_PER_ROOT,
-            (Self::Questions, Reason::Hour) => limits::ANSWERS_PER_HOUR,
-            (Self::Questions, Reason::Day) => limits::ANSWERS_PER_DAY,
+            (Self::Questions, Reason::Hour) => allowance.question_hour,
+            (Self::Questions, Reason::Day) => allowance.question_day,
             (Self::Questions, Reason::Root) => limits::ANSWERS_PER_ROOT,
         }
     }
@@ -129,14 +132,15 @@ impl Budget {
         db: &Database,
         tx: &mut ClientSession,
         owner: &'a str,
+        kind: OwnerKind,
         goal: Option<(&'a str, &'a str)>,
     ) -> AppResult<Windows<'a>> {
         let now = Utc::now();
         let since = DateTime::from_chrono(now - TimeDelta::days(1));
         let hour = DateTime::from_chrono(now - TimeDelta::hours(1));
-        let daily = self.limit(Reason::Day);
-        let hourly = self.limit(Reason::Hour);
-        let per_root = self.limit(Reason::Root);
+        let daily = self.limit(kind, Reason::Day);
+        let hourly = self.limit(kind, Reason::Hour);
+        let per_root = self.limit(kind, Reason::Root);
         let same_goal = match goal {
             Some((workspace, root)) => doc! {"$and":[
                 {"$eq":["$workspace_id",{"$literal":workspace}]},
@@ -181,7 +185,7 @@ impl Budget {
             .await?;
         let row = result.next(tx).await.transpose()?;
         let read = |reason: Reason, field: &str, duration: TimeDelta| -> AppResult<_> {
-            let max = self.limit(reason);
+            let max = self.limit(kind, reason);
             let Some(row) = &row else {
                 return Ok((max, None));
             };
@@ -207,6 +211,7 @@ impl Budget {
         Ok(Windows {
             owner,
             budget: self,
+            kind,
             goal,
             hour: read(Reason::Hour, "hour", TimeDelta::hours(1))?,
             day: read(Reason::Day, "day", TimeDelta::days(1))?,
@@ -217,6 +222,7 @@ impl Budget {
 
 pub(super) struct Windows<'a> {
     owner: &'a str,
+    kind: OwnerKind,
     budget: Budget,
     goal: Option<(&'a str, &'a str)>,
     hour: (u32, Option<Wait>),
@@ -253,7 +259,7 @@ impl Windows<'_> {
     /// Whether every full window already has its notice.
     pub async fn notified(&self, db: &Database, tx: &mut ClientSession) -> AppResult<bool> {
         for (reason, scope) in self.with_left(0) {
-            if !notices::exists(db, tx, self.owner, self.budget, reason, scope).await? {
+            if !notices::exists(db, tx, self.owner, self.kind, self.budget, reason, scope).await? {
                 return Ok(false);
             }
         }
@@ -267,7 +273,11 @@ impl Windows<'_> {
         remaining: u32,
     ) -> AppResult<()> {
         for (reason, scope) in self.with_left(remaining) {
-            notices::enqueue(db, tx, self.owner, self.budget, reason, scope).await?;
+            if self.kind.is_person() {
+                notices::enqueue(db, tx, self.owner, self.budget, reason, scope).await?;
+            } else {
+                notices::organization(db, tx, self.owner, self.budget, reason, scope).await?;
+            }
         }
         Ok(())
     }

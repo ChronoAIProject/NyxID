@@ -512,17 +512,19 @@ and key. Never convert it into a pass. The resume notice wakes the same
 revision, even without another ask event. A delayed retry covers a missed
 notice. Recheck the open revision, deadline and authority on recovery.
 
-Each owner has one answer slot independent of work runs. When busy, put
+A person has one answer slot and an organization has three, independent
+of work runs. When busy, put
 the question back in the database queue, release its lease and wake the
-oldest ready question as soon as the turn leaves `running`, including
+oldest ready question as soon as a slot is released, including
 while its saved answer is being sent. A short local retry repairs missed
 wakes. Pass on a still-blocked question when only the 60-second answer
 budget and five-second safety margin remain. Each answer turn has at
 most 60 seconds within the service deadline.
 
 Count the first model admission for each question revision under the same
-owner fence, separately from work starts. Allow 240 in the preceding hour
-and 2,000 in the preceding 24 hours. Of those, at most 64 may be for the
+owner fence, separately from work starts. Allow 240 per person in the
+preceding hour and 2,000 in the preceding 24 hours. For an organization
+allow 960 and 8,000 respectively. Of those, at most 64 may be for the
 same workspace root in 24 hours. One replacement after interruption
 keeps the same start and has its own turn receipt.
 Wait for a rolling slot only if it opens before the deadline. Otherwise
@@ -798,12 +800,14 @@ If the approved call comes without its card, do not send it and answer with the
 card it needs. The note also tells the agent to make a call that could need
 approval instead of refusing it, because only a call lets NyxID ask the owner.
 Ordinary commands, service calls and result queries can be repeated under the
-usual rules. Keep only the identities of denied or expired requests across
-pauses. Direct and wrapped calls identify the same action regardless of the
+usual rules. Only an explicit human denial puts a request in the refusal
+list. Direct and wrapped calls identify the same action regardless of the
 one-use handle or the part of the result requested. A pending action needs its
 original card even if the mode has changed to Full access. Consume it once,
-atomically with the decision check. An unused authorization expires when
-superseded by another pause.
+atomically with the decision check. Another approval pause supersedes an
+unused authorization. An organization funding wait preserves an unused
+one-use approval only until its original deadline. An expired approval
+requires fresh confirmation.
 
 With `assistant:guild-action-arguments-v1` ready, seal the callable tool and
 decoded arguments (excluding the decision handle and wrapper projection) on
@@ -896,6 +900,43 @@ Workspace administrators see all workspace spend. A current maintainer can
 also see that specialist's spend. Never infer other agents' spend from a
 partial total.
 
+### Organization execution
+
+The organization owns the hidden automation thread, turn, credential and
+model session for a single piece of work. Check the active organization,
+specialist, approved grants and mode, exact workspace, runtime, agent,
+share generation and lease. A stop, changed claim, disabled flag or changed
+grants fences dispatch. No member supplies a key or acts as an implicit
+administrator. A continuation needs a higher claim for the same checkpoint
+and a fresh key. A background call is bound to its original turn. A model
+change that would displace an explicit selection or switch accounts on
+continuation fails closed. Organization questions use the tool-free utility
+route with a separate admission for the exact revision.
+
+Use only the approved organization connections and platform services of
+the active specialist. Exclude machines, saved logins, personal accounts,
+unpublished memory, automatic learning and skills that could depend on
+personal authority. Never create a personal approval for organization work.
+Until organization review is available a request requiring a card is refused.
+
+The [organization payer](../BILLING_EXACT_ACCOUNTING.md#organization-execution-in-workspaces)
+records the failed funding requirement on the job. Pause the run with
+the reason for waiting and release capacity. Distinguish adding credits,
+a suspended wallet, a payment under review and billing setup. Queue one
+private notice per organization, reason and current administrator per hour.
+Include no balances. Recheck the administrator when delivering. A funding wake never grants permission.
+Consume a credit checkpoint only under a fresh matching claim, preserving
+completed actions and earlier usage. Recheck the exact entitlement, route,
+price and available funding without invoking a model. A new admission after
+a funding wait counts against the owner's start windows. When only an
+optional tool lacks a price or entitlement, return its unavailability to
+the agent and continue the turn. Release the answer slot while waiting.
+An unfunded generation preserves the question’s one replacement. Pass with `no_credit`
+when the remaining time reaches the answer budget and safety margin.
+The existing personal running index remains. A separate partial unique
+index on owner and answer slot enforces the organization limit. Only
+current organization administrators receive its private limit notices.
+
 ### Registration and withdrawal
 
 The runtime authenticates with its own service account. Reuse one token
@@ -968,8 +1009,9 @@ Serialize reservations by owner and recheck all limits at reservation.
 Across all workspaces allow one active run per agent. Use the owner's
 assistant concurrency setting (`max_concurrent_subagent_turns`, default
 three, range one to eight) for active workspace runs and same-owner child
-capacity. Lowering it lets active runs finish. Allow 120 new starts in
-the preceding hour and 1,000 in the preceding 24 hours. Of those, at most
+capacity. Lowering it lets active runs finish. Allow 120 new starts per
+person in the preceding hour and 1,000 in the preceding 24 hours. For an
+organization allow 480 and 4,000 respectively. Of those, at most
 48 may be for the same workspace root in 24 hours. A start leaves a window
 exactly one or 24 hours after admission. Receipt retention does not extend
 these windows. An exhausted root leaves other roots eligible under the

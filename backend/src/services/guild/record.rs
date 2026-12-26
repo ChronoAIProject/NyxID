@@ -23,9 +23,10 @@ pub(crate) fn material<'a>(collection: &str, row: &'a Document) -> AppResult<Opt
         }
         (crate::models::workspace_proposal::COLLECTION_NAME, "proposal") => "proposal",
         (guild_answer::COLLECTION_NAME, "sending") => "answer",
-        (guild_answer::COLLECTION_NAME, "pending" | "running" | "ended")
-            if matches!(row.get("sealed"), None | Some(Bson::Null)) =>
-        {
+        (
+            guild_answer::COLLECTION_NAME,
+            "pending" | "running" | super::asks::ORG_ANSWER | "ended",
+        ) if matches!(row.get("sealed"), None | Some(Bson::Null)) => {
             return Ok(None);
         }
         (guild_link::COLLECTION_NAME, "creating") => "create",

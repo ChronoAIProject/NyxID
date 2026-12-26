@@ -37,6 +37,14 @@ pub struct Run {
     pub event_id: String,
     pub sequence: i64,
     pub phase: String,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub credit_wait: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_attempt: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credit_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub credit_resume: bool,
     pub created_at: DateTime,
     pub epoch: i64,
     /// The last signed stop or resume notice that requires a live check.
@@ -93,7 +101,7 @@ pub struct Run {
     pub card: Option<String>,
     #[serde(default)]
     pub card_at: Option<DateTime>,
-    /// Denied or expired requests, at most one per prior authorization pause.
+    /// Requests explicitly denied by a person, at most one per prior authorization pause.
     #[serde(default)]
     pub refused_calls: Vec<String>,
     #[serde(default)]
@@ -107,6 +115,9 @@ pub struct Run {
     pub arguments_too_large: bool,
     #[serde(default)]
     pub approved_call: Option<String>,
+    /// Expired decisions need a fresh prompt even if the mode now allows the action.
+    #[serde(default)]
+    pub reconfirm_calls: Vec<String>,
     /// Previous claims whose child links were rebound at authorization.
     /// These turns were metered on their own leases.
     #[serde(default)]
@@ -139,4 +150,8 @@ pub struct EarlierUsage {
     pub input_tokens: u64,
     pub output_tokens: u64,
     pub spend_micros: u64,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }

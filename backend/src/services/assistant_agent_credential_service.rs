@@ -34,6 +34,11 @@ pub(crate) fn redact_key(text: &str, key: &str) -> String {
 /// access; specialist threads carry exactly their agent's grants.
 #[derive(Clone, Debug)]
 pub enum KeyAuthority {
+    OrgWorkspace(
+        AgentGrants,
+        crate::models::agent_operation_scope::OperationScopes,
+        String,
+    ),
     OrgChannelGuest(
         AgentGrants,
         crate::models::agent_operation_scope::OperationScopes,
@@ -58,6 +63,31 @@ pub enum KeyAuthority {
 }
 
 impl KeyAuthority {
+    pub(crate) fn workspace(agent: &AssistantAgent) -> Self {
+        let mut grants = agent.grants.clone();
+        grants.account_read = false;
+        Self::OrgWorkspace(
+            grants,
+            agent.operation_scopes.clone(),
+            agent.user_id.clone(),
+        )
+    }
+
+    /// Use the grants fenced in the admission transaction. The caller's
+    /// agent snapshot may have been read before a concurrent grant edit.
+    pub(crate) fn into_workspace(self, organization: &str) -> AppResult<Self> {
+        match self {
+            Self::Subagent(mut grants, scopes, owner, _)
+            | Self::OrgWorkspace(mut grants, scopes, owner)
+                if owner == organization =>
+            {
+                grants.account_read = false;
+                Ok(Self::OrgWorkspace(grants, scopes, owner))
+            }
+            _ => Err(AppError::AssistantTurnRequired),
+        }
+    }
+
     pub fn is_shared(&self) -> bool {
         match self {
             Self::Shared(..) => true,
@@ -107,7 +137,9 @@ impl KeyAuthority {
                 "allow_all_services":false,"allow_all_nodes":false,"allow_auto_connected_services":false,
                 "allowed_service_ids":[],"allowed_platform_service_ids":[],"allowed_node_ids":[],"scopes":ASSISTANT_SCOPES,
             },
-            Self::Shared(grants, scopes, owner) | Self::OrgChannelGuest(grants, scopes, owner) => {
+            Self::OrgWorkspace(grants, scopes, owner)
+            | Self::Shared(grants, scopes, owner)
+            | Self::OrgChannelGuest(grants, scopes, owner) => {
                 doc! {
                     "assistant_agent_owner_id": owner,
                     "assistant_operation_scopes": bson::to_bson(scopes).expect("operation scope serialization"),
@@ -381,6 +413,11 @@ async fn resolve_key_authority(
             .await?
             .ok_or_else(destroyed)?
     };
+    if super::guild::execution_thread(conversation)
+        && super::guild::organization::owned_thread(db, conversation, session).await?
+    {
+        return Ok(KeyAuthority::workspace(&agent));
+    }
     if let Some(shared) = snapshot.and_then(|a| a.shared()) {
         let mut grants = agent.grants.clone();
         grants.account_read = false;
@@ -521,7 +558,12 @@ pub(crate) async fn allows_implicit_model_transport(
     auth: &AuthUser,
     catalog: Option<ModelCatalogRef<'_>>,
 ) -> AppResult<bool> {
-    if auth.api_key_purpose == ApiKeyPurpose::PublicNyxbot {
+    if auth.api_key_purpose == ApiKeyPurpose::PublicNyxbot
+        || auth
+            .org_agent_access
+            .as_ref()
+            .is_some_and(|a| a.workspace().is_some())
+    {
         return Ok(false);
     }
     let (Some(key_id), Some(catalog)) = (auth.api_key_id.as_deref(), catalog) else {

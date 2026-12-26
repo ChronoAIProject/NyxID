@@ -214,6 +214,7 @@ const COVERAGE_CASES: &[CoverageCase] = &[
 
 #[derive(Default)]
 pub(crate) struct FakeLago {
+    other_plan: bool,
     profile_safe: Option<bool>,
     pdf_test_url: Option<Option<String>>,
     pdf_test_detail_failure: bool,
@@ -241,6 +242,12 @@ pub(crate) struct FakeLago {
 }
 
 impl FakeLago {
+    pub(crate) fn other_plan() -> Self {
+        Self {
+            other_plan: true,
+            ..Default::default()
+        }
+    }
     pub(crate) fn with_wallet_balance(balance: crate::models::credits::Credits) -> Self {
         Self {
             wallet_balance: Some(balance),
@@ -490,7 +497,12 @@ impl LagoApi for FakeLago {
 
     async fn entitlements(&self, _subscription_id: &str) -> AppResult<Vec<Entitlement>> {
         Ok(vec![Entitlement {
-            code: "*".to_string(),
+            code: if self.other_plan {
+                "different-service"
+            } else {
+                "*"
+            }
+            .to_string(),
             raw: serde_json::json!({}),
         }])
     }

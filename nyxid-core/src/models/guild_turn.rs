@@ -7,6 +7,11 @@ pub struct Execution {
     pub worker_epoch: i64,
     pub round: i32,
     pub share_generation: i64,
+    #[serde(
+        default,
+        skip_serializing_if = "super::guild_share::OwnerKind::is_person"
+    )]
+    pub owner_kind: super::guild_share::OwnerKind,
 }
 
 #[derive(Clone, Serialize, Deserialize)]

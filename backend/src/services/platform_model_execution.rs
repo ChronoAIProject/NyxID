@@ -430,6 +430,11 @@ pub(crate) async fn dispatch(
             .with_assistant_provenance(ctx.assistant_chat.is_some(), false, true);
             route_ctx
                 .set_requested_model(request.body.get("model").and_then(|model| model.as_str()));
+            route_ctx.workspace = ctx
+                .assistant_chat
+                .and_then(|c| c.org_agent_access.as_ref())
+                .and_then(|a| a.workspace())
+                .map(|w| w.payer.clone());
             if let Some(chat) = ctx.assistant_chat.filter(|c| c.user_id == ctx.actor) {
                 route_ctx.turn_usage.clone_from(&chat.turn_usage);
             }

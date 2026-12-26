@@ -170,9 +170,14 @@ async fn respond(State(stub): State<Arc<Stub>>, req: Request) -> Json<Value> {
     assert!(req.headers().get("authorization").is_some());
     let result = if path == "/v1/people/workspaces" {
         let places = if active && !stub.worker.organization_lost.load(Ordering::SeqCst) {
+            let owner = if stub.worker.organization_owner.load(Ordering::SeqCst) {
+                json!({"type":"organization","id":stub.owner})
+            } else {
+                json!({"type":"person","id":stub.owner})
+            };
             vec![
                 json!({"id":wsp,"name":"Test","state":state,"role":role,"entered":true,
-                "owner":{"type":"person","id":stub.owner}}),
+                "owner":owner}),
             ]
         } else {
             vec![]
@@ -210,7 +215,9 @@ async fn respond(State(stub): State<Arc<Stub>>, req: Request) -> Json<Value> {
                 .then(|| json!({"at":now,"reason":"Maintenance"}));
             let owner = match stub.worker.workspace_org.lock().unwrap().as_deref() {
                 Some(id) => json!({"type":"organization","id":id}),
-                None if stub.organization.load(Ordering::SeqCst) => {
+                None if stub.organization.load(Ordering::SeqCst)
+                    || stub.worker.organization_owner.load(Ordering::SeqCst) =>
+                {
                     json!({"type":"organization","id":stub.owner})
                 }
                 None => json!({"type":"person","id":stub.owner}),
@@ -433,6 +440,8 @@ async fn organization_binding_uses_only_the_matching_workspace_owner() {
     share.organization = Some(OrganizationConsent {
         mode: Default::default(),
         requires_confirmation: false,
+        grant_digest: None,
+        publication_id: None,
     });
     assert!(!binding.matches(&share));
     share.member_id.clear();

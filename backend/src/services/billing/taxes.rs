@@ -31,6 +31,9 @@ mod ordering;
 mod ordering_tests;
 
 const PROFILE_REQUIRED: &str = "Fresh Lago tax configuration is required for wallet funding";
+pub(super) fn needs_refresh(error: &AppError) -> bool {
+    matches!(error,AppError::BillingNotConfigured(reason) if reason==PROFILE_REQUIRED)
+}
 fn unavailable() -> AppError {
     AppError::BillingNotConfigured(PROFILE_REQUIRED.into())
 }

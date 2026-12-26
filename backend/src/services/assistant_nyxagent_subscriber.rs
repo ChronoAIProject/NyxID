@@ -777,10 +777,17 @@ pub(crate) async fn cancel_background(
                 )
         })
         .map(|binding| binding.response_id.as_str());
-    let path = id.filter(|_| turn.platform_origin.is_none()).map_or_else(
-        || "v1/responses/cancel".into(),
-        |id| format!("v1/responses/{id}/cancel"),
-    );
+    // A stopped workspace window retains its admission key even after
+    // settlement clears the running response.
+    let path = id
+        .filter(|_| {
+            turn.platform_origin.is_none()
+                && turn.guild.as_ref().is_none_or(|g| g.owner_kind.is_person())
+        })
+        .map_or_else(
+            || "v1/responses/cancel".into(),
+            |id| format!("v1/responses/{id}/cancel"),
+        );
     let mut outcome = "cancel_unconfirmed";
     let mut ordered = false;
     let mut stopped_binding = None;

@@ -42,6 +42,17 @@ pub(super) async fn call(
             .await
             .map_err(|_| denied())?
     };
+    if let Some(work) = auth
+        .chat
+        .as_ref()
+        .and_then(|c| c.org_agent_access.as_ref())
+        .and_then(|a| a.workspace())
+        && !work
+            .payer
+            .bound(&watch.conversation_id, &watch.turn_id, &watch.api_key_id)
+    {
+        return Err(denied());
+    }
     // Old watches never borrow a newer foreground turn's enrollment or task.
     if watch.execution_task.is_none() {
         auth.execution_permission = None;
@@ -274,6 +285,160 @@ where
     }
 }
 
+// This worker has no chat credential. It can only stop the submitted
+// operation and verify its status on the same organization's connection.
+async fn workspace_control(
+    state: &AppState,
+    w: &AsyncServiceOperation,
+    cancel: bool,
+) -> crate::errors::AppResult<mcp_service::ToolResponse> {
+    use crate::services::{
+        assistant_service_execution as execution, billing::route_inventory::*, proxy_service,
+    };
+    let denied = || crate::errors::AppError::Forbidden("Operation control unavailable".into());
+    let owner = &w.user_id;
+    let id = w
+        .operation_id
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(denied)?;
+    let mut auth = McpAuthContext::user(owner.clone(), AuthMethod::ApiKey);
+    auth.allow_all_services = false;
+    auth.allowed_service_ids = vec![w.service_id.clone()];
+    auth.allow_all_nodes = false;
+    auth.is_api_key = true;
+    let catalog = mcp_service::load_operation_catalog(
+        &state.db,
+        state.node_ws_manager.as_ref(),
+        owner,
+        mcp_node_scope(&auth),
+        mcp_service_scope(&auth),
+    )
+    .await?;
+    let service = catalog
+        .services
+        .iter()
+        .find(|s| s.service_id == w.service_id)
+        .ok_or_else(denied)?;
+    let mcp_service::McpToolSource::UserManaged {
+        user_service_id,
+        catalog_service_id,
+        effective_owner_id,
+        ..
+    } = &service.source
+    else {
+        return Err(denied());
+    };
+    if effective_owner_id != owner || user_service_id != &w.service_id {
+        return Err(denied());
+    }
+    let submit = service
+        .endpoints
+        .iter()
+        .find(|e| e.endpoint_id == w.submit_endpoint_id)
+        .ok_or_else(denied)?;
+    let contract = execution::async_contract_binding(service, submit)?;
+    if submit.async_operation.as_ref() != Some(&w.contract)
+        || w.contract_binding.as_ref() != Some(&contract)
+    {
+        return Err(denied());
+    }
+    let name = if cancel {
+        w.contract.cancel_operation.as_ref().ok_or_else(denied)?
+    } else {
+        &w.contract.status_operation
+    };
+    let endpoint = service
+        .endpoints
+        .iter()
+        .find(|e| e.name == *name)
+        .ok_or_else(denied)?;
+    if endpoint.async_operation.is_some()
+        || endpoint.endpoint_id == submit.endpoint_id
+        || endpoint.path == submit.path
+    {
+        return Err(denied());
+    }
+    let prepared = mcp_service::prepare_proxy_tool_call(
+        service,
+        endpoint,
+        &serde_json::json!({w.contract.id_parameter.clone():id}),
+    )?;
+    let mut route = proxy_service::resolve_proxy_target_by_user_service_id(
+        &state.db,
+        &state.encryption_keys,
+        owner,
+        user_service_id,
+        Some(&service.service_slug),
+        catalog_service_id.as_deref(),
+        proxy_service::ProxyExecutionContext::new(
+            Some(&state.connection_expiry_notifier),
+            crate::mw::rate_limit::PlatformUserRateLimitPolicy::new(
+                state.config.platform_service_rate_limit_per_second,
+                state.config.platform_service_rate_limit_burst,
+            ),
+        ),
+    )
+    .await?
+    .ok_or_else(denied)?;
+    prepared.resolve_destination(&mut route.target)?;
+    let binding = execution::workspace_control(owner, &route, &route.target)?;
+    let lease = w.lease_id.as_ref().ok_or_else(denied)?;
+    let active = doc! {
+        "_id": &w.id, "state": "cancelling", "lease_id": lease,
+        "lease_until": {"$gt": bson::DateTime::now()}, "cancel_attempted": true,
+        "workspace_owner": owner, "user_id": owner, "workspace_control": binding,
+        "contract_binding": contract, "service_id": &w.service_id,
+        "submit_endpoint_id": &w.submit_endpoint_id, "operation_id": id,
+        "turn_id": &w.turn_id, "conversation_id": &w.conversation_id, "agent_id": &w.agent_id,
+    };
+    if state
+        .db
+        .collection::<bson::Document>(crate::models::async_service_operation::COLLECTION_NAME)
+        .find_one(active)
+        .projection(doc! {"_id": 1})
+        .await?
+        .is_none()
+    {
+        return Err(denied());
+    }
+    let builder =
+        mcp_service::McpBillingRouteContextBuilder::from_user_service_resolution(owner, &route);
+    let permit = enforce_billing_egress_classification(
+        Some(BillingRoutePolicy::Metered(BillingIngress::Mcp)),
+        BillingIngress::Mcp,
+    )?;
+    let mut exec = mcp_exec_context(&auth);
+    exec.response_body_limit = Some(watches::RESULT_BYTES);
+    mcp_service::execute_tool_resolved(
+        &state.http_client,
+        &state.db,
+        &state.encryption_keys,
+        &state.node_ws_manager,
+        &state.billing,
+        owner,
+        owner,
+        service,
+        endpoint,
+        prepared,
+        &state.jwt_keys,
+        &state.config,
+        &state.connection_expiry_notifier,
+        &state.token_exchange_cache,
+        &state.cloud_response_cache,
+        &exec,
+        permit,
+        route.target,
+        None,
+        route.has_server_credential,
+        builder,
+        route.catalog_service_slug.as_deref(),
+        None,
+    )
+    .await?
+    .into_response()
+}
+
 async fn step(state: &AppState, w: &AsyncServiceOperation) -> crate::errors::AppResult<()> {
     if watches::meta_lineage::retire_unavailable(&state.db, w).await? {
         return Ok(());
@@ -295,7 +460,14 @@ async fn step(state: &AppState, w: &AsyncServiceOperation) -> crate::errors::App
         {
             return watches::defer(&state.db, w).await;
         }
-        if w.delivery.invocation_id.is_some() {
+        let workspace = state
+            .db
+            .collection::<bson::Document>(crate::models::async_service_operation::COLLECTION_NAME)
+            .find_one(doc! {"_id":&w.id,"workspace_owner":&w.user_id})
+            .projection(doc! {"_id":1})
+            .await?
+            .is_some();
+        if w.delivery.invocation_id.is_some() || workspace {
             if !watches::begin_tracked_cancellation(&state.db, w).await? {
                 return watches::finish_tracked_cancellation(
                     &state.db,
@@ -315,10 +487,19 @@ async fn step(state: &AppState, w: &AsyncServiceOperation) -> crate::errors::App
                         .cancel_operation
                         .as_deref()
                         .expect("validated operation");
-                    Ok(call(state, w, name).await?.status)
+                    Ok(if workspace {
+                        workspace_control(state, w, true).await?
+                    } else {
+                        call(state, w, name).await?
+                    }
+                    .status)
                 },
                 || async {
-                    let status = call(state, w, &w.contract.status_operation).await?;
+                    let status = if workspace {
+                        workspace_control(state, w, false).await?
+                    } else {
+                        call(state, w, &w.contract.status_operation).await?
+                    };
                     Ok((200..300).contains(&status.status)
                         && status.text.len() <= watches::RESULT_BYTES
                         && terminal_contract_status(&w.contract, &status.text))

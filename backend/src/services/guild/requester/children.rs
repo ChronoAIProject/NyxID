@@ -168,11 +168,18 @@ pub(in crate::services::guild) async fn resume(
             worker_epoch: run.epoch,
             round: run.round + 1,
             share_generation: run.generation,
+            owner_kind: run.owner_kind,
         },
         children: batches,
         directed: vec![],
         guidance: run.delivered.clone(),
         events: run.inputs.clone(),
     };
+    if !run.owner_kind.is_person()
+        && let (Some(thread), Some(turn)) = (&run.conversation_id, &run.turn_id)
+    {
+        crate::services::async_service_operation::cancel_turn(db, &run.user_id, thread, turn)
+            .await?;
+    }
     engine.start(state, run, claim, text).await
 }

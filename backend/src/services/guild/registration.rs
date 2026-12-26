@@ -829,7 +829,7 @@ async fn apply(tx: &mut ClientSession, change: &Change<'_>) -> AppResult<()> {
             "confirmation":"agent_mode", "card_required":"authorization_pause",
             "max_depth":limits::MAX_DEPTH, "max_children":limits::CHILDREN_PER_PARENT,
             "max_descendants":limits::DESCENDANTS_PER_ROOT, "starts_per_root":limits::STARTS_PER_ROOT,
-            "starts_per_hour":limits::STARTS_PER_HOUR, "starts_per_day":limits::STARTS_PER_DAY,
+            "starts_per_hour":limits::allowance(crate::models::guild_share::OwnerKind::Person).work_hour, "starts_per_day":limits::allowance(crate::models::guild_share::OwnerKind::Person).work_day,
             "active_per_owner":slots, "active_per_agent":limits::active_per_agent(),
             "run_minutes":limits::RUN_MINUTES,
         })),

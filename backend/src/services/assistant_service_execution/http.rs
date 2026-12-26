@@ -504,6 +504,26 @@ async fn check_http_projected_inner(
         )
         .err()
     };
+    if let Some(work) = chat.org_agent_access.as_ref().and_then(|a| a.workspace())
+        && (generation || stateless)
+    {
+        // Platform models have their own admission. A raw provider route
+        // cannot switch a confirmed organization connection to a master key
+        // or establish a new connection on behalf of the specialist.
+        let bound = work.agent.owner_model_route.as_deref();
+        if id.is_some() || bound.is_some() {
+            let expected = bound.ok_or(AppError::AssistantModelAuthorityChanged)?;
+            let request = model_route
+                .as_ref()
+                .ok_or(AppError::AssistantModelAuthorityChanged)?;
+            let row = super::guest_model::conversation(&state.db, chat).await?;
+            let actual =
+                super::guest_model::route(&state.db, chat, &row.model, id, target, request).await?;
+            if &actual != expected {
+                return Err(AppError::AssistantModelAuthorityChanged);
+            }
+        }
+    }
     if guest_inference {
         if !chat.turn_live {
             return super::model_diagnostic::refuse(

@@ -435,7 +435,7 @@ async fn answers_ignore_full_work_slots_and_wait_only_for_their_own_hourly_reset
         let work = db.collection::<Document>(crate::models::guild_run::COLLECTION_NAME);
         let agent = c.stub.agent.lock().unwrap().clone();
         let mut rows = vec![];
-        for i in 0..limits::STARTS_PER_HOUR {
+        for i in 0..limits::allowance(crate::models::guild_share::OwnerKind::Person).work_hour {
             rows.push(
                 doc! {"user_id":&c.owner,"active":i<crate::models::assistant_settings::DEFAULT_MAX_CONCURRENT_SUBAGENT_TURNS as u32,
                 "agent_id": if i==0{agent.clone()}else{format!("other-{i}")},
@@ -450,7 +450,7 @@ async fn answers_ignore_full_work_slots_and_wait_only_for_their_own_hourly_reset
         assert_eq!(generated().len(), 1);
         db.collection::<Document>(crate::models::guild_answer::COLLECTION_NAME).insert_one(doc! {
             "user_id":&c.owner,"workspace_id":id("wsp"),"runtime_id":c.runtime(),"ask":"earlier",
-            "phase":"ended","revision":1,"starts":vec![DateTime::now();limits::ANSWERS_PER_HOUR as usize],
+            "phase":"ended","revision":1,"starts":vec![DateTime::now();limits::allowance(crate::models::guild_share::OwnerKind::Person).question_hour as usize],
         }).await.unwrap();
         c.event["revision"] = json!(2);
         c.push(2).await;
@@ -579,7 +579,11 @@ async fn hourly_daily_and_root_limits_include_private_turns_but_not_direct_answe
         let day = DateTime::from_chrono(Utc::now() + chrono::TimeDelta::days(2));
         let rows = db.collection::<Document>(crate::models::guild_answer::COLLECTION_NAME);
         let at = Utc::now() - chrono::TimeDelta::hours(7);
-        let stamps = vec![DateTime::from_chrono(at); limits::ANSWERS_PER_DAY as usize];
+        let stamps = vec![
+            DateTime::from_chrono(at);
+            limits::allowance(crate::models::guild_share::OwnerKind::Person).question_day
+                as usize
+        ];
         rows.insert_one(doc! {
             "runtime_id":c.runtime(), "workspace_id":id("wsp"),"ask":"past",
             "user_id":&c.owner,"root":"full","revision":1,"phase":"ended","starts":stamps,
@@ -991,4 +995,419 @@ async fn stop_on_another_replica_cancels_the_answer_until_resume() {
         c.close().await;
     })
     .await;
+}
+
+#[tokio::test]
+async fn workspace_question_discovery_generation_and_review_require_a_live_job() {
+    use crate::{
+        models::{service_billing::BillingMetric, usage_meter::CredentialClass},
+        services::{
+            billing::{BillingIngress, BillingRouteContext, NodeIntent},
+            guild::organization::Payer,
+        },
+    };
+    registration::TEST_READY
+        .scope(
+            (),
+            Box::pin(async {
+                let (state, owner, stub, server) = worker::tests::organization::fixture().await;
+                let mut c = Case {
+                    state,
+                    owner,
+                    stub,
+                    server,
+                    event: json!({"revision":1,"kind":"routing",
+            "from":{"type":"system"},"to":party(),"state":"open","work_item_id":id("wrk")}),
+                };
+                let db = &c.state.db;
+                let deadline = DateTime::from_chrono(Utc::now() + chrono::TimeDelta::minutes(10));
+                let mut active = Vec::new();
+                for n in 1..=4 {
+                    c.event["id"] = json!(format!("ask_{n:026}"));
+                    c.push(n).await;
+                    let row = c.take().await.unwrap();
+                    assert!(!row.owner_kind.is_person());
+                    match store::admit(db, &row, None, deadline).await.unwrap() {
+                        store::Admission::Admitted(job) if n <= 3 => active.push(job),
+                        store::Admission::Wait(_) if n == 4 => {}
+                        _ => panic!("unexpected answer capacity"),
+                    }
+                }
+                let first = &active[0];
+                let proof = Payer::question(db, first).await.unwrap().unwrap();
+                let turn = &first.turns[0];
+                for id in [
+                    turn.clone(),
+                    format!("models-{turn}"),
+                    format!("retry-models-{turn}"),
+                ] {
+                    let mut ctx = BillingRouteContext::new(
+                        BillingIngress::LlmProvider,
+                        id,
+                        c.owner.clone(),
+                        c.owner.clone(),
+                        None,
+                        None,
+                        Some("service".into()),
+                        Some("utility".into()),
+                        NodeIntent::Direct,
+                        "bearer".into(),
+                        CredentialClass::NyxidManagedMaster,
+                        BillingMetric::Tokens,
+                        None,
+                        false,
+                    );
+                    ctx.workspace = Some(proof.clone());
+                    proof.check_route(db, &ctx).await.unwrap();
+                    ctx.credential_class = CredentialClass::UserOwned;
+                    assert!(proof.check_route(db, &ctx).await.is_err());
+                    ctx.credential_class = CredentialClass::NyxidManagedMaster;
+                    ctx.billing_request_id = active[1].turns[0].clone();
+                    assert!(proof.check_route(db, &ctx).await.is_err());
+                }
+                store::end(db, first).await.unwrap();
+                assert!(proof.validate(db, &c.owner, &c.owner).await.is_err());
+                let fourth = c.take().await.unwrap();
+                assert!(matches!(
+                    store::admit(db, &fourth, None, deadline).await.unwrap(),
+                    store::Admission::Admitted(_)
+                ));
+                let other = &active[1];
+                let prior = Payer::question(db, other).await.unwrap().unwrap();
+                c.expire(other).await;
+                let again = c.take().await.unwrap();
+                let store::Admission::Admitted(again) =
+                    store::admit(db, &again, None, deadline).await.unwrap()
+                else {
+                    panic!()
+                };
+                assert_eq!(again.turns.len(), 2);
+                assert_eq!(again.starts.len(), 1);
+                assert!(prior.validate(db, &c.owner, &c.owner).await.is_err());
+                assert!(Payer::question(db, &again).await.unwrap().is_some());
+                c.close().await;
+            }),
+        )
+        .await;
+}
+
+#[tokio::test]
+async fn workspace_unfunded_question_returns_slot_and_rechecks_a_racing_deposit() {
+    use crate::{
+        models::{credits::Credits, service_billing::BillingMetric, usage_meter::CredentialClass},
+        services::{
+            billing::{self, BillingIngress, BillingRouteContext, NodeIntent},
+            guild::{credit, organization::Payer},
+        },
+    };
+    registration::TEST_READY
+        .scope(
+            (),
+            Box::pin(async {
+                let (state, owner, stub, server) = worker::tests::organization::fixture().await;
+                let c = Case {
+                    state,
+                    owner,
+                    stub,
+                    server,
+                    event: json!({"id":id("ask"),"revision":1,"kind":"routing",
+            "from":{"type":"system"},"to":party(),"state":"open","work_item_id":id("wrk")}),
+                };
+                let db = &c.state.db;
+                let deadline = DateTime::from_chrono(Utc::now() + chrono::TimeDelta::minutes(10));
+                c.push(1).await;
+                let row = c.take().await.unwrap();
+                let store::Admission::Admitted(first) =
+                    store::admit(db, &row, None, deadline).await.unwrap()
+                else {
+                    panic!()
+                };
+                let proof = Payer::question(db, &first).await.unwrap().unwrap();
+                let mut ctx = BillingRouteContext::new(
+                    BillingIngress::LlmProvider,
+                    first.turns[0].clone(),
+                    c.owner.clone(),
+                    c.owner.clone(),
+                    None,
+                    None,
+                    Some("service".into()),
+                    Some("utility".into()),
+                    NodeIntent::Direct,
+                    "bearer".into(),
+                    CredentialClass::NyxidManagedMaster,
+                    BillingMetric::Tokens,
+                    None,
+                    false,
+                );
+                ctx.workspace = Some(proof.clone());
+                let mut ctx = billing::workspace_tariff(db, &c.owner, 0, ctx).await;
+                proof.check_route(db, &ctx).await.unwrap();
+                assert!(matches!(
+                    billing::workspace_reserve(db, &ctx).await,
+                    Err(AppError::InsufficientCredits)
+                ));
+                assert!(proof.check_route(db, &ctx).await.is_err());
+                assert!(
+                    store::wait_for_credit(db, &first, DateTime::now())
+                        .await
+                        .unwrap()
+                        .is_none()
+                );
+                let running = bson::to_document(&first).unwrap();
+                assert!(
+                    crate::services::guild::record::material(
+                        crate::models::guild_answer::COLLECTION_NAME,
+                        &running
+                    )
+                    .unwrap()
+                    .is_none()
+                );
+                let at = store::wait_for_credit(db, &first, deadline)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert!(at > DateTime::now());
+                assert_eq!(
+                    store::jobs(db)
+                        .count_documents(doc! {"phase":store::ORG_ANSWER})
+                        .await
+                        .unwrap(),
+                    0
+                );
+                assert!(c.take().await.is_none());
+                db.collection::<bson::Document>("billing_wallet")
+                    .update_one(
+                        doc! {"owner_id":&c.owner},
+                        doc! {"$set":{"balance_credits":Credits::from_whole(10_000_000)}},
+                    )
+                    .await
+                    .unwrap();
+                assert!(credit::signal(db, Some(&c.owner)).await.unwrap());
+                let waiting = c.take().await.unwrap();
+                assert!(store::funded(&c.state.billing, db, &waiting).await.unwrap());
+                let store::Admission::Admitted(second) =
+                    store::admit(db, &waiting, None, deadline).await.unwrap()
+                else {
+                    panic!()
+                };
+                assert_eq!(second.starts.len(), 2);
+                assert_eq!(second.unfunded_turns, first.turns);
+                // This time a deposit already committed by the time the waiter
+                // was written. No event arrives after registration.
+                let proof = Payer::question(db, &second).await.unwrap().unwrap();
+                ctx.workspace = Some(proof.clone());
+                ctx.billing_request_id = second.turns.last().unwrap().clone();
+                credit::record(
+                    db,
+                    &proof,
+                    &credit::Need::new(&ctx, &[]),
+                    credit::Reason::AddCredits,
+                )
+                .await
+                .unwrap();
+                store::wait_for_credit(db, &second, deadline).await.unwrap();
+                let ready = c.take().await.unwrap();
+                assert!(store::funded(&c.state.billing, db, &ready).await.unwrap());
+                let store::Admission::Admitted(third) =
+                    store::admit(db, &ready, None, deadline).await.unwrap()
+                else {
+                    panic!()
+                };
+                assert_eq!(third.starts.len(), 3);
+                assert_eq!(third.turns.len() - third.unfunded_turns.len(), 1);
+                ctx.workspace = Payer::question(db, &third).await.unwrap();
+                ctx.billing_request_id = third.turns.last().unwrap().clone();
+                assert_eq!(
+                    billing::workspace_reserve(db, &ctx).await.unwrap().owner_id,
+                    c.owner
+                );
+                c.close().await;
+            }),
+        )
+        .await;
+}
+
+#[tokio::test]
+async fn workspace_question_provider_retry_preserves_both_attempts() {
+    use crate::{
+        models::{service_billing::BillingMetric, usage_meter::CredentialClass},
+        services::{
+            billing::{BillingIngress, BillingRouteContext, NodeIntent},
+            guild::{credit, organization::Payer},
+        },
+    };
+    registration::TEST_READY
+        .scope(
+            (),
+            Box::pin(async {
+                let (state, owner, stub, server) = worker::tests::organization::fixture().await;
+                let c = Case {
+                    state,
+                    owner,
+                    stub,
+                    server,
+                    event: json!({"id":id("ask"),"revision":1,"kind":"routing",
+            "from":{"type":"system"},"to":party(),"state":"open","work_item_id":id("wrk")}),
+                };
+                let db = &c.state.db;
+                let deadline = DateTime::from_chrono(Utc::now() + chrono::TimeDelta::minutes(10));
+                c.push(1).await;
+                let row = c.take().await.unwrap();
+                let store::Admission::Admitted(first) =
+                    store::admit(db, &row, None, deadline).await.unwrap()
+                else {
+                    panic!()
+                };
+                let proof = Payer::question(db, &first).await.unwrap().unwrap();
+                let mut ctx = BillingRouteContext::new(
+                    BillingIngress::LlmProvider,
+                    first.turns[0].clone(),
+                    c.owner.clone(),
+                    c.owner.clone(),
+                    None,
+                    None,
+                    Some("service".into()),
+                    Some("utility".into()),
+                    NodeIntent::Direct,
+                    "bearer".into(),
+                    CredentialClass::NyxidManagedMaster,
+                    BillingMetric::Tokens,
+                    None,
+                    false,
+                );
+                ctx.workspace = Some(proof.clone());
+                let mut current = first;
+                for seconds in [5_i64, 10, 20, 40, 60, 60] {
+                    let tick = DateTime::now().timestamp_millis();
+                    credit::refusal(
+                        db,
+                        &ctx,
+                        &AppError::BillingProviderUnavailable("test".into()),
+                        None,
+                    )
+                    .await
+                    .unwrap();
+                    let paused = store::check(db, &current).await.unwrap();
+                    let at = store::wait_for_credit(db, &paused, deadline)
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    assert!(at.timestamp_millis() >= tick + 1000 * seconds);
+                    assert!(
+                        at.timestamp_millis()
+                            <= DateTime::now().timestamp_millis() + 1000 * seconds
+                    );
+                    assert!(c.take().await.is_none());
+                    store::jobs(db)
+                        .update_one(
+                            doc! {"_id":&current.id},
+                            doc! {"$currentDate":{"due_at":true}},
+                        )
+                        .await
+                        .unwrap();
+                    let waiting = c.take().await.unwrap();
+                    let store::Admission::Admitted(next) =
+                        store::admit(db, &waiting, None, deadline).await.unwrap()
+                    else {
+                        panic!()
+                    };
+                    assert_eq!(next.starts.len(), current.starts.len() + 1);
+                    assert_eq!(next.turns.len() - next.unfunded_turns.len(), 1);
+                    ctx.workspace = Payer::question(db, &next).await.unwrap();
+                    ctx.billing_request_id = next.turns.last().unwrap().clone();
+                    current = next;
+                }
+                c.close().await;
+            }),
+        )
+        .await;
+}
+
+#[tokio::test]
+async fn workspace_question_stale_rate_delays_across_cutoff_and_never_passes_for_credit() {
+    use crate::{
+        models::{service_billing::BillingMetric, usage_meter::CredentialClass},
+        services::{
+            billing::{BillingIngress, BillingRouteContext, NodeIntent},
+            guild::organization::Payer,
+        },
+    };
+    registration::TEST_READY
+        .scope(
+            (),
+            Box::pin(async {
+                let (state, owner, stub, server) = worker::tests::organization::fixture().await;
+                let c = Case {
+                    state,
+                    owner,
+                    stub,
+                    server,
+                    event: json!({"id":id("ask"),"revision":1,"kind":"routing",
+            "from":{"type":"system"},"to":party(),"state":"open","work_item_id":id("wrk")}),
+                };
+                let db = &c.state.db;
+                let deadline = DateTime::from_chrono(Utc::now() + chrono::TimeDelta::minutes(10));
+                c.push(1).await;
+                let row = c.take().await.unwrap();
+                let store::Admission::Admitted(first) =
+                    store::admit(db, &row, None, deadline).await.unwrap()
+                else {
+                    panic!()
+                };
+                let proof = Payer::question(db, &first).await.unwrap().unwrap();
+                let mut ctx = BillingRouteContext::new(
+                    BillingIngress::LlmProvider,
+                    first.turns[0].clone(),
+                    c.owner.clone(),
+                    c.owner.clone(),
+                    None,
+                    None,
+                    Some("service".into()),
+                    Some("utility".into()),
+                    NodeIntent::Direct,
+                    "bearer".into(),
+                    CredentialClass::NyxidManagedMaster,
+                    BillingMetric::Tokens,
+                    None,
+                    false,
+                );
+                ctx.workspace = Some(proof.clone());
+
+                let ctx =
+                    crate::services::billing::workspace_tariff(db, &c.owner, 1_000_000, ctx).await;
+                let rates = db.collection::<bson::Document>("billing_rate_cache");
+                rates
+                    .update_many(
+                        doc! {},
+                        doc! {"$set":{"synced_at":DateTime::from_millis(1)}},
+                    )
+                    .await
+                    .unwrap();
+                let error = Box::pin(c.state.billing.open(&ctx)).await.unwrap_err();
+                assert!(
+                    matches!(error, AppError::BillingProviderUnavailable(_)),
+                    "{error:?}"
+                );
+                let paused = store::check(db, &first).await.unwrap();
+                assert_eq!(paused.credit_reason.as_deref(), Some("provider_retry"));
+                let near = DateTime::from_chrono(Utc::now() + chrono::TimeDelta::seconds(2));
+                let at = store::wait_for_credit(db, &paused, near)
+                    .await
+                    .unwrap()
+                    .expect("retry until service deadline");
+                assert_eq!(at, near);
+                c.expire(&paused).await;
+                let wait = c.take().await.unwrap();
+                assert!(!store::funded(&c.state.billing, db, &wait).await.unwrap());
+                assert!(sent(&c).is_empty());
+                rates
+                    .update_many(doc! {}, doc! {"$currentDate":{"synced_at":true}})
+                    .await
+                    .unwrap();
+                assert!(store::funded(&c.state.billing, db, &wait).await.unwrap());
+                assert!(sent(&c).is_empty());
+                c.close().await;
+            }),
+        )
+        .await;
 }

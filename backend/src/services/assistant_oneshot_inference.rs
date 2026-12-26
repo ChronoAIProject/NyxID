@@ -352,6 +352,7 @@ async fn resolve(state: &AppState, actor: &str, service: &DownstreamService) -> 
 // personal service credential. One persisted ID identifies the generation
 // in the owner's meter even after loss of the answering replica.
 struct Generation<'a> {
+    workspace: Option<std::sync::Arc<super::guild::organization::Payer>>,
     id: &'a str,
     no_credit: std::sync::atomic::AtomicBool,
     retry_discovery: std::sync::atomic::AtomicBool,
@@ -359,6 +360,7 @@ struct Generation<'a> {
 }
 pub(crate) async fn workspace_text(
     state: &AppState,
+    workspace: Option<std::sync::Arc<super::guild::organization::Payer>>,
     actor: &str,
     turn: &str,
     prompt: &str,
@@ -366,6 +368,7 @@ pub(crate) async fn workspace_text(
     max_input_chars: usize,
 ) -> AppResult<Option<String>> {
     let mut generation = Generation {
+        workspace,
         id: turn,
         retry_discovery: false.into(),
         second_lookup: false,
@@ -393,6 +396,11 @@ pub(crate) async fn workspace_text(
         .await?;
         use std::sync::atomic::Ordering;
         if generation.no_credit.load(Ordering::Relaxed) {
+            if let Some(payer) = &generation.workspace
+                && !payer.waiting(&state.db).await?
+            {
+                return Ok(None);
+            }
             return Err(crate::errors::AppError::InsufficientCredits);
         }
         // Retry discovery once within the same turn, before generation.
@@ -422,7 +430,11 @@ async fn infer(
     else {
         return Ok(None);
     };
-    if person.user_type != UserType::Person {
+    if let Some(payer) = generation.and_then(|g| g.workspace.as_ref()) {
+        if !person.user_type.is_org() || payer.owner() != actor {
+            return Ok(None);
+        }
+    } else if person.user_type != UserType::Person {
         return Ok(None);
     }
     let utility = super::utility_inference_service::load(&state.db).await?;
@@ -1053,15 +1065,22 @@ async fn request_inner(
         .and_then(|body| serde_json::to_vec(&body).ok())
         .map(bytes::Bytes::from);
     let request_len = body.as_ref().map_or(0, |body| body.len() as i64);
-    // The metadata task belongs to the acting person even for an org agent.
-    // Credential access was separately established above by the shared resolver.
+    // Ordinary metadata still belongs to the acting person. Only a verified
+    // answer receipt can select the organization lane on the utility route.
+    use super::billing::owner_resolver::ExecutionLane;
+    let workspace = generation.and_then(|g| g.workspace.as_ref());
     let owner = state
         .billing
         .owner_resolver()
-        .resolve_for_ordinary_execution(actor, actor, route.class)
+        .resolve_for_execution(
+            actor,
+            actor,
+            route.class,
+            workspace.map_or(ExecutionLane::Ordinary, |w| ExecutionLane::OrgWorkspace(w)),
+        )
         .await
         .map_err(|_| RequestFailure::terminal("dispatch_unavailable"))?;
-    let ctx = billing::BillingRouteContext::new(
+    let mut ctx = billing::BillingRouteContext::new(
         billing::BillingIngress::LlmProvider,
         generation.map_or_else(
             || uuid::Uuid::new_v4().to_string(),
@@ -1097,6 +1116,7 @@ async fn request_inner(
             .or(service.billing.as_ref()),
         state.billing.resale_enabled(),
     );
+    ctx.workspace = workspace.cloned();
     let operation = state
         .billing
         .http_operation(&ctx, if body.is_some() { "POST" } else { "GET" }, path)
@@ -1107,7 +1127,14 @@ async fn request_inner(
         .with_request_body(body.as_deref());
     let metered = Box::pin(state.billing.open(&ctx)).await.map_err(|e| {
         if let Some(g) = generation
-            && matches!(e, crate::errors::AppError::InsufficientCredits)
+            && (matches!(e, crate::errors::AppError::InsufficientCredits)
+                || (g.workspace.is_some()
+                    && matches!(
+                        e,
+                        crate::errors::AppError::WalletSuspended
+                            | crate::errors::AppError::WalletPaymentReview
+                            | crate::errors::AppError::BillingNotConfigured(_)
+                    )))
         {
             g.no_credit
                 .store(true, std::sync::atomic::Ordering::Relaxed);

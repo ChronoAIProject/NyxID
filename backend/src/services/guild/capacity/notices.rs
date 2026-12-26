@@ -39,7 +39,13 @@ fn text(budget: Budget, reason: Reason) -> &'static str {
 
 // A stable ID keeps delivery retries and multiple replicas in the
 // same rolling window, including after the person reads the notice.
-fn id(owner: &str, budget: Budget, reason: Reason, root: Option<(&str, &str)>) -> String {
+fn key(
+    owner: &str,
+    organization: Option<&str>,
+    budget: Budget,
+    reason: Reason,
+    root: Option<(&str, &str)>,
+) -> String {
     let scope = match budget {
         Budget::Work => "starts",
         Budget::Questions => "questions",
@@ -49,25 +55,53 @@ fn id(owner: &str, budget: Budget, reason: Reason, root: Option<(&str, &str)>) -
         "{KIND}:{owner}:{scope}:{}:{workspace}:{item}",
         reason.code()
     );
-    Uuid::new_v5(&Uuid::NAMESPACE_URL, key.as_bytes()).to_string()
+    match organization {
+        Some(org) => format!("{key}:{org}"),
+        None => key,
+    }
 }
 
 pub(super) async fn exists(
     db: &Database,
     tx: &mut ClientSession,
     owner: &str,
+    kind: OwnerKind,
     budget: Budget,
     reason: Reason,
     root: Option<(&str, &str)>,
 ) -> AppResult<bool> {
-    let id = id(owner, budget, reason, root);
-    Ok(db
-        .collection::<Document>(COLLECTION)
-        .find_one(doc! {"_id":id,"expires_at":{"$gt":DateTime::now()}})
-        .projection(doc! {"_id":1})
-        .session(tx)
-        .await?
-        .is_some())
+    let mut ids = Vec::new();
+    let mut add = |id: &str, org: Option<&str>| {
+        ids.push(
+            Uuid::new_v5(
+                &Uuid::NAMESPACE_URL,
+                key(id, org, budget, reason, root).as_bytes(),
+            )
+            .to_string(),
+        )
+    };
+    if kind.is_person() {
+        add(owner, None);
+    } else {
+        let mut admins = db
+            .collection::<Document>(crate::models::org_membership::COLLECTION_NAME)
+            .find(doc! {"org_user_id":owner,"role":"admin","revoked_at":null})
+            .projection(doc! {"member_user_id":1})
+            .session(&mut *tx)
+            .await?;
+        while let Some(admin) = admins.next(&mut *tx).await.transpose()? {
+            if let Ok(id) = admin.get_str("member_user_id") {
+                add(id, Some(owner));
+            }
+        }
+    }
+    Ok(ids.is_empty()
+        || db
+            .collection::<Document>(COLLECTION)
+            .count_documents(doc! {"_id":{"$in":&ids},"expires_at":{"$gt":DateTime::now()}})
+            .session(tx)
+            .await?
+            == ids.len() as u64)
 }
 
 pub(super) async fn enqueue(
@@ -78,21 +112,134 @@ pub(super) async fn enqueue(
     reason: Reason,
     root: Option<(&str, &str)>,
 ) -> AppResult<()> {
+    enqueue_for(db, tx, owner, None, budget, reason, root).await
+}
+
+pub(super) async fn organization(
+    db: &Database,
+    tx: &mut ClientSession,
+    owner: &str,
+    budget: Budget,
+    reason: Reason,
+    root: Option<(&str, &str)>,
+) -> AppResult<()> {
+    let mut admins = db
+        .collection::<Document>(crate::models::org_membership::COLLECTION_NAME)
+        .find(doc! {"org_user_id":owner,"role":"admin","revoked_at":null})
+        .projection(doc! {"member_user_id":1})
+        .session(&mut *tx)
+        .await?;
+    while let Some(admin) = admins.next(&mut *tx).await.transpose()? {
+        if let Ok(id) = admin.get_str("member_user_id") {
+            enqueue_for(db, tx, id, Some(owner), budget, reason, root).await?;
+        }
+    }
+    Ok(())
+}
+
+async fn enqueue_for(
+    db: &Database,
+    tx: &mut ClientSession,
+    owner: &str,
+    organization: Option<&str>,
+    budget: Budget,
+    reason: Reason,
+    root: Option<(&str, &str)>,
+) -> AppResult<()> {
     let duration = match reason {
         Reason::Busy => return Ok(()),
         Reason::Hour => TimeDelta::hours(1),
         Reason::Day | Reason::Root => TimeDelta::days(1),
     };
-    if exists(db, tx, owner, budget, reason, root).await? {
-        return Ok(());
-    }
+    let key = key(owner, organization, budget, reason, root);
+    queue_notice(
+        db,
+        tx,
+        owner,
+        organization,
+        &key,
+        duration,
+        doc! {"questions":matches!(budget,Budget::Questions),"reason":reason.code()},
+    )
+    .await
+}
+
+pub(in crate::services::guild) async fn funding_notice(
+    db: &Database,
+    org: &str,
+    reason: super::super::credit::Reason,
+) -> AppResult<()> {
+    transaction_service::run_db_only(db, &(db, org, reason), |tx, &(db, org, reason)| {
+        Box::pin(async move {
+            let mut admins = db
+                .collection::<Document>(crate::models::org_membership::COLLECTION_NAME)
+                .find(doc! {"org_user_id":org,"role":"admin","revoked_at":null})
+                .projection(doc! {"member_user_id":1})
+                .session(&mut *tx)
+                .await?;
+            while let Some(admin) = admins.next(&mut *tx).await.transpose()? {
+                if let Ok(id) = admin.get_str("member_user_id") {
+                    let key = format!("{KIND}:{id}:funding:{}:{org}", reason.code());
+                    queue_notice(
+                        db,
+                        tx,
+                        id,
+                        Some(org),
+                        &key,
+                        TimeDelta::hours(1),
+                        doc! {"reason":reason.code()},
+                    )
+                    .await?;
+                }
+            }
+            Ok(())
+        })
+    })
+    .await
+}
+
+async fn queue_notice(
+    db: &Database,
+    tx: &mut ClientSession,
+    owner: &str,
+    organization: Option<&str>,
+    key: &str,
+    duration: TimeDelta,
+    mut fields: Document,
+) -> AppResult<()> {
+    let id = Uuid::new_v5(&Uuid::NAMESPACE_URL, key.as_bytes()).to_string();
     let now = Utc::now();
-    let id = id(owner, budget, reason, root);
-    db.collection::<Document>(COLLECTION)
-        .update_one(doc!{"_id":id,"user_id":owner,"kind":KIND}, doc!{"$set":{
-            "pending":true,"questions":matches!(budget,Budget::Questions),"reason":reason.code(),
-            "created_at":DateTime::from_chrono(now),"expires_at":DateTime::from_chrono(now+duration)
-        }}).upsert(true).session(tx).await?;
+    // A stable ID keeps delivery retries and multiple replicas in the
+    // same rolling window, including after the person reads the notice.
+    let queue = db.collection::<Document>(COLLECTION);
+    if queue
+        .find_one(doc! {"_id":&id,"expires_at":{"$gt":DateTime::from_chrono(now)}})
+        .projection(doc! {"_id":1})
+        .session(&mut *tx)
+        .await?
+        .is_none()
+    {
+        fields.extend(
+            doc! {"pending":true,"created_at":DateTime::from_chrono(now),
+            "expires_at":DateTime::from_chrono(now+duration)},
+        );
+        if let Some(org) = organization {
+            // This notice is personal even though its triggering work is not.
+            match erasure_admission::fence_in_session(db, owner, tx).await {
+                Err(AppError::Conflict(_)) => return Ok(()),
+                result => result?,
+            }
+            fields.insert("organization", org);
+        }
+        queue
+            .update_one(
+                doc! {"_id":id,"user_id":owner,"kind":KIND},
+                doc! {"$set":fields},
+            )
+            .upsert(true)
+            .session(tx)
+            .await?;
+    }
     Ok(())
 }
 
@@ -100,18 +247,28 @@ pub(crate) async fn deliver(state: &AppState, notice: &Document) -> AppResult<()
     let owner = notice
         .get_str("user_id")
         .map_err(|_| AppError::AssistantTurnRequired)?;
-    let reason = match notice.get_str("reason") {
-        Ok("hour") => Reason::Hour,
-        Ok("day") => Reason::Day,
-        Ok("root") => Reason::Root,
-        _ => return Err(AppError::AssistantTurnRequired),
-    };
     let budget = if notice.get_bool("questions").unwrap_or(false) {
         Budget::Questions
     } else {
         Budget::Work
     };
     let db = &state.db;
+    let org = notice.get_str("organization").ok();
+    let body = match notice.get_str("reason") {
+        Ok("hour") => text(budget, Reason::Hour),
+        Ok("day") => text(budget, Reason::Day),
+        Ok("root") => text(budget, Reason::Root),
+        Ok(code) if org.is_some() => super::super::credit::Reason::parse(code)
+            .ok_or(AppError::AssistantTurnRequired)?
+            .text(),
+        _ => return Err(AppError::AssistantTurnRequired),
+    };
+    if let Some(org) = org
+        && !crate::services::org_service::is_admin(db, owner, org).await?
+    {
+        db.collection::<Document>(COLLECTION).update_one(doc!{"_id":notice.get_str("_id").map_err(|_|AppError::AssistantTurnRequired)?,"user_id":owner,"organization":org,"created_at":notice.get("created_at").cloned()},doc!{"$set":{"pending":false}}).await?;
+        return Ok(());
+    }
     let agent = team::ensure_nyxbot(db, owner).await?;
     let home = Box::pin(team::home_thread_for(
         db,
@@ -142,8 +299,9 @@ pub(crate) async fn deliver(state: &AppState, notice: &Document) -> AppResult<()
         owner,
         filter,
         claim,
+        org,
         enabled,
-        body: text(budget, reason),
+        body,
     };
     transaction_service::run_db_only(db, &event, |tx, event| Box::pin(event.append(tx))).await
 }
@@ -153,6 +311,7 @@ struct Event<'a> {
     owner: &'a str,
     filter: Document,
     claim: Document,
+    org: Option<&'a str>,
     enabled: bool,
     body: &'static str,
 }
@@ -171,6 +330,17 @@ impl Event<'_> {
         {
             return Ok(());
         }
+        let body = if let Some(org) = self.org {
+            if db.collection::<Document>(crate::models::org_membership::COLLECTION_NAME)
+                .find_one(doc!{"org_user_id":org,"member_user_id":owner,"revoked_at":null,"role":"admin"})
+                .session(&mut *tx).await?.is_none() {
+                return Ok(());
+            }
+            self.body
+                .replacen("Your agents", "Your organization’s agents", 1)
+        } else {
+            self.body.to_owned()
+        };
         let thread = db
             .collection::<assistant_conversation::AssistantConversation>(
                 assistant_conversation::COLLECTION_NAME,
@@ -186,7 +356,7 @@ impl Event<'_> {
         let turn = Uuid::new_v4().to_string();
         db.collection::<Document>(assistant_message::COLLECTION_NAME).insert_one(doc!{
             "_id":&message,"user_id":owner,"conversation_id":&thread.id,"turn_id":&turn,"seq":thread.message_count+1,
-            "role":"event","text":self.body,"status":"completed","origin":"event",
+            "role":"event","text":body,"status":"completed","origin":"event",
             "created_at":DateTime::now(),"activities":[],"attachments":[],"activity_total":0_i64
         }).session(&mut *tx).await?;
         if self.enabled {

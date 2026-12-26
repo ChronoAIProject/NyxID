@@ -3,10 +3,16 @@ pub(crate) mod assignment;
 pub(crate) mod capacity;
 mod card;
 mod config;
+pub(crate) mod credit;
 mod directory;
 pub(crate) mod ingress;
 mod limits;
+pub(crate) mod organization;
 pub(crate) mod owners;
+// Consent support is advertised only by builds with the publication and
+// review handlers. Unknown capabilities fail closed on this reader.
+pub const ORG_CONSENT_READINESS: &str = "assistant:workspace-org-consent-v1";
+pub const ORG_EXECUTION_READINESS: &str = "assistant:workspace-org-execution-v1";
 mod receipts;
 pub(crate) mod record;
 pub(crate) mod registration;

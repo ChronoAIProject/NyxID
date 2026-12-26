@@ -11,6 +11,36 @@ pub(crate) struct AsyncContinuation {
     nodes: std::sync::Arc<crate::services::node_ws_manager::NodeWsManager>,
 }
 
+/// Store only a fingerprint of the submitted connection and its resolved
+/// destination. A rotated chat key must not prevent cancellation.
+pub(crate) fn workspace_control(
+    owner: &str,
+    route: &crate::services::proxy_service::UserServiceResolution,
+    target: &crate::services::proxy_service::ProxyTarget,
+) -> AppResult<String> {
+    if route.org_routing.is_some()
+        || route.pool_selection.is_some()
+        || route.node_id.is_some()
+        || target.service.forward_access_token
+        || target.service.inject_delegation_token
+    {
+        return Err(denied());
+    }
+    Ok(digest(json!([
+        owner,
+        route.user_service_id,
+        route.api_key_id,
+        route.credential_epoch,
+        route.master_credential_revision,
+        route.master_credential,
+        route.credential_source,
+        target.service.id,
+        // The in-memory credential fingerprint is process-local. Persist the
+        // route projection and the credential identity and epoch above.
+        execution_projection_digest(target, false)
+    ])))
+}
+
 fn denied() -> AppError {
     AppError::Forbidden("Async operation authority changed".into())
 }
@@ -468,6 +498,25 @@ impl Admission {
             "shared_execution": bson::to_bson(&shared).map_err(|_| denied())?,
             "contract_binding": self.operation_identity["async_contract"].as_str().ok_or_else(denied)?,
         };
+        if self
+            .chat
+            .org_agent_access
+            .as_ref()
+            .is_some_and(|a| a.workspace().is_some())
+        {
+            let owner = &self.chat.user_id;
+            let current =
+                super::super::proxy_service::read_connection_authority(db, owner, &self.connection)
+                    .await?
+                    .ok_or_else(denied)?;
+            if connection_binding(db, &self.connection, &self.api_key_id).await? != self.binding {
+                return Err(denied());
+            }
+            fields.insert(
+                "workspace_control",
+                workspace_control(owner, &current, target)?,
+            );
+        }
         if is_cma {
             fields.insert("cma.observer_binding", observer_binding);
         }

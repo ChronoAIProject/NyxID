@@ -25,7 +25,7 @@ use crate::{
 mod admission;
 mod async_watch;
 pub(crate) mod cma;
-pub(crate) use async_watch::{AsyncContinuation, async_contract_binding};
+pub(crate) use async_watch::{AsyncContinuation, async_contract_binding, workspace_control};
 mod egress;
 mod lark_managed;
 pub(crate) use egress::{HttpEgressGuard, OwnedHttpEgressGuard};

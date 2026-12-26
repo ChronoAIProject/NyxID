@@ -1125,6 +1125,19 @@ async fn api_key_auth_user_inner(
     } else {
         None
     };
+    if org_agent_access
+        .as_ref()
+        .is_some_and(|a| a.workspace().is_some())
+        && assistant_chat.as_ref().is_none_or(|c| {
+            !c.turn_live
+                || c.turn_stopped
+                || c.org_agent_access
+                    .as_ref()
+                    .is_none_or(|a| a.workspace().is_none())
+        })
+    {
+        return Err(AppError::AssistantTurnRequired);
+    }
     if !shared_resume
         && org_agent_access
             .as_ref()

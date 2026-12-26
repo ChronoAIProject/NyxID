@@ -248,7 +248,7 @@ async fn reservations_rotate_waiting_workspaces_and_keep_owner_budgets() {
             store::end(db, &row, "finished").await.unwrap();
             tokio::time::sleep(Duration::from_millis(2)).await;
         }
-        for i in 0..limits::STARTS_PER_HOUR {
+        for i in 0..limits::allowance(crate::models::guild_share::OwnerKind::Person).work_hour {
             if i == crate::models::assistant_settings::DEFAULT_MAX_CONCURRENT_SUBAGENT_TURNS as u32
             {
                 assert!(take("2").await.is_none());
@@ -411,7 +411,7 @@ async fn an_exhausted_root_and_busy_agents_or_items_cannot_hold_another_offer() 
 async fn a_single_hourly_start_goes_to_the_waiting_workspace_before_a_new_offer() {
     let db = offered(&["a", "b"]).await;
     let queue = db.collection::<Document>(COLLECTION_NAME);
-    for n in 1..limits::STARTS_PER_HOUR {
+    for n in 1..limits::allowance(crate::models::guild_share::OwnerKind::Person).work_hour {
         queue
             .insert_one(
                 doc! {"_id":format!("past-{n}"),"user_id":"owner","workspace_id":"b",
@@ -517,7 +517,12 @@ async fn a_long_line_is_served_once_and_leaves_the_owners_write_row_alone() {
 #[tokio::test]
 async fn only_the_first_offer_past_a_full_hour_needs_the_owners_write_row() {
     let db = offered(&["a", "a", "b"]).await;
-    history(&db, limits::STARTS_PER_HOUR, DateTime::now()).await;
+    history(
+        &db,
+        limits::allowance(crate::models::guild_share::OwnerKind::Person).work_hour,
+        DateTime::now(),
+    )
+    .await;
     let first = next_offer(&db).await;
     assert!(!store::keeps_waiting(&db, &first).await.unwrap());
     assert!(store::reserve(&db, &first).await.unwrap().is_none());
@@ -864,5 +869,55 @@ async fn the_latest_release_wins_between_the_owner_and_goal_windows() {
             .await
             .unwrap();
     }
+    db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn organization_starts_share_one_budget_and_notices_go_only_to_its_admins() {
+    let db = offered(&["a", "b"]).await;
+    let queue = db.collection::<Document>(COLLECTION_NAME);
+    queue
+        .update_many(doc! {}, doc! {"$set":{"owner_kind":"organization"}})
+        .await
+        .unwrap();
+    let at = DateTime::from_chrono(Utc::now() - chrono::TimeDelta::minutes(35));
+    history(&db, 479, at).await;
+    let first = next_offer(&db).await;
+    let active = store::reserve(&db, &first).await.unwrap().unwrap();
+    queue
+        .update_one(doc! {"_id":&active.id}, doc! {"$set":{"admitted_at":at}})
+        .await
+        .unwrap();
+    store::end(&db, &active, "submitted").await.unwrap();
+    let members = db.collection::<Document>(crate::models::org_membership::COLLECTION_NAME);
+    for role in ["admin", "member"] {
+        members.insert_one(doc!{"_id":role,"org_user_id":"owner","member_user_id":role,"role":role,"created_at":DateTime::now()}).await.unwrap();
+    }
+    let other = next_offer(&db).await;
+    assert!(store::reserve(&db, &other).await.unwrap().is_none());
+    let notices =
+        db.collection::<Document>(crate::services::assistant_service_execution::COLLECTION);
+    assert_eq!(
+        notices
+            .count_documents(doc! {"pending":true})
+            .await
+            .unwrap(),
+        1
+    );
+    let notice = notices
+        .find_one(doc! {"user_id":"admin","organization":"owner","reason":"hour"})
+        .await
+        .unwrap()
+        .unwrap();
+    members.delete_one(doc! {"_id":"admin"}).await.unwrap();
+    let state = crate::test_utils::test_app_state(db.clone());
+    guild::capacity::deliver(&state, &notice).await.unwrap();
+    assert_eq!(
+        notices
+            .count_documents(doc! {"pending":true})
+            .await
+            .unwrap(),
+        0
+    );
     db.drop().await.unwrap();
 }

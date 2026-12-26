@@ -309,6 +309,10 @@ pub async fn reserve_with_artifacts(
                 delivery,
                 operation_id:None,execution_binding:None,authority_version:1,contract_binding:None,state:"submitting".into(),reason:None,attempts:0,lease_id:None,lease_until:None,created_at:now,deadline:now+Duration::hours(2),poll_at:now+Duration::seconds(60),expires_at:now+if cma.is_some(){Duration::days(30)}else{Duration::hours(4)},result_encrypted:None};
             watches.insert_one(&watch).session(&mut *session).await?;
+            if chat.org_agent_access.as_ref().is_some_and(|a|a.workspace().is_some()) {
+                db.collection::<bson::Document>(WATCHES).update_one(doc!{"_id":&watch.id},
+                    doc!{"$set":{"workspace_owner":&chat.user_id}}).session(&mut *session).await?;
+            }
             Ok(watch)
         }).await;
         transactions::transaction_result(result)
@@ -817,7 +821,17 @@ pub async fn begin_tracked_cancellation(
 ) -> AppResult<bool> {
     use crate::models::assistant_invocation::COLLECTION_NAME as ROOTS;
     let Some(root) = w.delivery.invocation_id.clone() else {
-        return Ok(false);
+        let mut filter = lease_filter(w);
+        filter.extend(doc! {"workspace_owner":&w.user_id,"cancel_attempted":{"$ne":true}});
+        return Ok(db
+            .collection::<bson::Document>(WATCHES)
+            .update_one(
+                filter,
+                doc! {"$set":{"cancel_attempted":true,"reason":"cancellation_unknown"}},
+            )
+            .await?
+            .matched_count
+            == 1);
     };
     let database = db.clone();
     let watch = w.clone();
@@ -850,21 +864,21 @@ pub async fn finish_tracked_cancellation(
     reason: &str,
 ) -> AppResult<()> {
     use crate::models::assistant_invocation::COLLECTION_NAME as ROOTS;
-    let Some(root) = w.delivery.invocation_id.clone() else {
-        return Ok(());
-    };
+    let root = w.delivery.invocation_id.clone();
     let database = db.clone();
     let watch = w.clone();
     let reason = reason.to_owned();
     let mut session = db.client().start_session().await?;
     session.start_transaction().and_run2(async move |session| {
         let result: AppResult<()> = Box::pin(async {
+            let mut filter=lease_filter(&watch);
+            if root.is_none(){filter.insert("workspace_owner",&watch.user_id);}
             let changed = database.collection::<bson::Document>(WATCHES)
-                .update_one(lease_filter(&watch), doc! {"$set":{
+                .update_one(filter, doc! {"$set":{
                     "state":if confirmed {"cancelled"} else {"cancellation_review"},
                     "reason":&reason,"result_encrypted":null,"lease_id":null,"lease_until":null
                 }}).session(&mut *session).await?.matched_count == 1;
-            if changed && confirmed {
+            if changed && confirmed && let Some(root)=root.as_ref() {
                 database.collection::<bson::Document>(ROOTS)
                     .update_one(doc! {"_id":&root,"user_id":&watch.user_id},
                         doc! {"$pull":{"unconfirmed_async_cancellations":&watch.id},"$inc":{"generation":1_i64}})

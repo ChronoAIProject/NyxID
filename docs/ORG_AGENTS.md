@@ -108,6 +108,14 @@ lane. Guest exposure cannot turn that member’s request into an org-paid guest 
 
 ## Actor, threads and execution
 
+[Workspaces](chat/14-guild.md#organization-execution) uses a separate
+organization execution path. Only an admitted job on an active share can
+authorize a hidden thread or tool-free answer. The specialist’s organization
+owns the session, key and charges. Member access, personal history and
+ordinary organization chat keep their existing actor and payer rules.
+The organization’s `max_concurrent_subagent_turns` sets work concurrency.
+The specialist headcount setting `max_live_subagents` remains independent.
+
 The organization owns the specialist; the acting person owns each conversation,
 credential, approval and action card. There is no shared organization home thread.
 Home-thread lookup and every history query MUST include the acting person.

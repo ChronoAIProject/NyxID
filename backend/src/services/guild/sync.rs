@@ -467,6 +467,9 @@ async fn listen(db: &Database, wake: &Notify) -> AppResult<()> {
 }
 
 pub(crate) fn spawn(state: AppState, engine: Arc<dyn super::worker::Engine>) {
+    if let Some(config) = &state.guild {
+        super::organization::configure(&config.runtime_id);
+    }
     super::worker::spawn(state.clone(), engine);
     let Some(config) = &state.guild else {
         state

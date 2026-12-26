@@ -2,7 +2,6 @@ use super::recovery_batch::{self, Failures};
 mod dead_letters;
 
 use crate::models::credits::Credits;
-use std::collections::BTreeSet;
 
 use chrono::{Duration, Utc};
 use futures::TryStreamExt;
@@ -131,6 +130,15 @@ pub(super) async fn gate_and_reserve_with_wallet(
         None => {
             let Some(wallet) = super::provisioning::get_wallet(db, &ctx.billing_owner_id).await?
             else {
+                if ctx.workspace.is_some() {
+                    let error =
+                        AppError::BillingNotConfigured("Organization wallet is missing".into());
+                    Box::pin(crate::services::guild::credit::wallet_refusal(
+                        db, ctx, &error,
+                    ))
+                    .await?;
+                    return Err(error);
+                }
                 return Ok(None);
             };
             wallet
@@ -138,7 +146,28 @@ pub(super) async fn gate_and_reserve_with_wallet(
     };
 
     if wallet.is_suspended() {
+        if ctx.workspace.is_some() {
+            Box::pin(crate::services::guild::credit::wallet_refusal(
+                db,
+                ctx,
+                &AppError::WalletSuspended,
+            ))
+            .await?;
+        }
         return Err(AppError::WalletSuspended);
+    }
+    if ctx.workspace.is_some()
+        && wallet
+            .lago_subscription_id
+            .as_deref()
+            .is_none_or(str::is_empty)
+    {
+        let error = AppError::BillingNotConfigured("Organization subscription is missing".into());
+        Box::pin(crate::services::guild::credit::wallet_refusal(
+            db, ctx, &error,
+        ))
+        .await?;
+        return Err(error);
     }
     let Some(subscription_id) = wallet.lago_subscription_id.as_deref() else {
         tracing::warn!(
@@ -159,7 +188,13 @@ pub(super) async fn gate_and_reserve_with_wallet(
             error = %error,
             "Billing entitlement lookup failed closed"
         );
-        AppError::PlanEntitlementRequired("billing entitlement could not be verified".to_string())
+        if ctx.workspace.is_some() {
+            AppError::BillingProviderUnavailable("Billing entitlement unavailable".into())
+        } else {
+            AppError::PlanEntitlementRequired(
+                "billing entitlement could not be verified".to_string(),
+            )
+        }
     })?;
     if !is_entitled(ctx, &entitlements) {
         return Err(AppError::PlanEntitlementRequired(
@@ -177,6 +212,10 @@ pub(super) async fn gate_and_reserve_with_wallet(
         let _ = super::purchases::ensure_usage_period(db, lago, &wallet).await;
     }
     let _ = super::taxes::ensure_fresh(db, lago, &wallet, rate_cache_ttl_secs).await;
+    let need = ctx
+        .workspace
+        .as_ref()
+        .map(|_| crate::services::guild::credit::Need::new(ctx, &layers));
     let result = if ctx.managed_admission.is_some() {
         crate::services::managed_execution_service::validate_reserved_rates(ctx, &layers)?;
         super::funding::reserve_and_open_managed(db, ctx, &wallet, layers).await
@@ -187,6 +226,24 @@ pub(super) async fn gate_and_reserve_with_wallet(
     } else {
         super::funding::reserve_and_open_ordinary(db, ctx, &wallet, layers).await
     };
+    let result=match result {
+        Err(e) if ctx.workspace.is_some() && super::taxes::needs_refresh(&e)=>Err(AppError::BillingProviderUnavailable("Tax information unavailable".into())),
+        Err(AppError::BillingProviderUnavailable(_)) if ctx.workspace.is_some() && country_tax_required &&
+            db.collection::<mongodb::bson::Document>(crate::models::billing_profile::COLLECTION_NAME)
+            .find_one(mongodb::bson::doc!{"owner_id":&ctx.billing_owner_id,"address.country":{"$type":"string","$ne":""}}).projection(mongodb::bson::doc!{"_id":1}).await?.is_none()=>
+            Err(AppError::BillingNotConfigured("Billing country is missing".into())),
+        other=>other,
+    };
+    if let (Err(error), Some(need)) = (&result, need.as_ref()) {
+        // The failed transaction has aborted. Never touch a wallet to record a wait.
+        Box::pin(crate::services::guild::credit::refusal(
+            db,
+            ctx,
+            error,
+            Some(need),
+        ))
+        .await?;
+    }
     result.map(Some)
 }
 
@@ -1148,8 +1205,9 @@ pub(crate) async fn estimate_layer_reservations(
                 retired_at: None,
             }
         } else {
-            fresh_rate(
+            checked_rate(
                 db,
+                ctx.workspace.is_some(),
                 code,
                 ctx.public_admission.as_ref().map(|a| a.model_id.as_str()),
                 rate_cache_ttl_secs,
@@ -1210,6 +1268,16 @@ pub(super) async fn fresh_rate(
     model: Option<&str>,
     rate_cache_ttl_secs: u64,
 ) -> AppResult<BillingRateCache> {
+    checked_rate(db, false, lago_metric_code, model, rate_cache_ttl_secs).await
+}
+
+pub(crate) async fn checked_rate(
+    db: &mongodb::Database,
+    workspace: bool,
+    lago_metric_code: &str,
+    model: Option<&str>,
+    rate_cache_ttl_secs: u64,
+) -> AppResult<BillingRateCache> {
     let rate = find_rate(db, lago_metric_code, model)
         .await?
         .ok_or_else(|| {
@@ -1223,7 +1291,14 @@ pub(super) async fn fresh_rate(
         )));
     }
     let max_age_secs = i64::try_from(rate_cache_ttl_secs).unwrap_or(i64::MAX);
-    if rate.synced_at < Utc::now() - Duration::seconds(max_age_secs) {
+    if rate.synced_at < Utc::now() - Duration::seconds(max_age_secs)
+        || (workspace && rate.synced_at > Utc::now() + Duration::seconds(30))
+    {
+        if workspace {
+            return Err(AppError::BillingProviderUnavailable(
+                "Price refresh pending".into(),
+            ));
+        }
         return Err(AppError::BillingNotConfigured(format!(
             "billing rate cache is stale for metric {lago_metric_code}"
         )));
@@ -1388,24 +1463,24 @@ pub(super) async fn suspend_wallet(db: &mongodb::Database, owner_id: &str) -> Ap
 }
 
 pub(super) fn is_entitled(ctx: &BillingRouteContext, entitlements: &[Entitlement]) -> bool {
-    let candidates = entitlement_candidates(ctx);
-    entitlements.iter().any(|entitlement| {
-        entitlement.code == "*"
-            || entitlement.code == "all_services"
-            || candidates.contains(&entitlement.code)
-    })
+    route_entitled(
+        [
+            &ctx.service_slug,
+            &ctx.catalog_service_id,
+            &ctx.user_service_id,
+        ],
+        entitlements,
+    )
 }
 
-fn entitlement_candidates(ctx: &BillingRouteContext) -> BTreeSet<String> {
-    [
-        ctx.service_slug.clone(),
-        ctx.catalog_service_id.clone(),
-        ctx.user_service_id.clone(),
-    ]
-    .into_iter()
-    .flatten()
-    .filter(|value| !value.trim().is_empty())
-    .collect()
+pub(crate) fn route_entitled(ids: [&Option<String>; 3], entitlements: &[Entitlement]) -> bool {
+    entitlements.iter().any(|e| {
+        matches!(e.code.as_str(), "*" | "all_services")
+            || ids
+                .into_iter()
+                .flatten()
+                .any(|s| !s.trim().is_empty() && s == &e.code)
+    })
 }
 
 #[cfg(test)]

@@ -96,7 +96,11 @@ pub(super) async fn transfer(
     {
         return Ok(None);
     }
-    let digest = prior.pending_call.as_deref().ok_or_else(invalid)?;
+    let digest = prior
+        .pending_call
+        .as_deref()
+        .or(prior.approved_call.as_deref())
+        .ok_or_else(invalid)?;
     let plain = open(&state.encryption_keys, prior, &decision.id, digest).await?;
     seal(
         &state.encryption_keys,

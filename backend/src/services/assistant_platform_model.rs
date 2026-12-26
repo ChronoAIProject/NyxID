@@ -335,7 +335,10 @@ pub(crate) async fn live(
     validate_selection(&state.db, &chat.user_id, &agent, &admission.model, false).await?;
     if own::is_own(&admission.model) {
         let b = own::resolve(&state.db, &chat.user_id, &admission.model).await?;
-        if live.org_agent_access.is_some()
+        if live
+            .org_agent_access
+            .as_ref()
+            .is_some_and(|a| a.workspace().is_none())
             || live.user_id.to_string() != chat.user_id
             || incompatible_turn(&row)
             || row

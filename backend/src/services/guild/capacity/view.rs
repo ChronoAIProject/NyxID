@@ -60,7 +60,7 @@ struct Stored {
     until: Option<DateTime>,
 }
 
-fn project(wait: Stored, budget: Budget, own: bool) -> Value {
+fn project(wait: Stored, budget: Budget, kind: OwnerKind, own: bool) -> Value {
     let mut result = json!({"work":match budget {Budget::Work=>"start",Budget::Questions=>"question"},
         "reason":match wait.reason {
             Reason::Busy=>"busy",
@@ -69,7 +69,7 @@ fn project(wait: Stored, budget: Budget, own: bool) -> Value {
         }
     });
     if own && wait.reason != Reason::Busy {
-        result["limit"] = json!(budget.limit(wait.reason));
+        result["limit"] = json!(budget.limit(kind, wait.reason));
         if let Some(t) = wait.until {
             result["resumes_at"] = json!(t.to_chrono());
         }
@@ -94,6 +94,7 @@ pub(crate) async fn annotate(
     }
     let key = surface.key();
     let mut waits = HashMap::new();
+    let mut administration = HashMap::new();
     for (budget, collection, phase) in [
         (Budget::Work, guild_run::COLLECTION_NAME, "offered"),
         (Budget::Questions, guild_answer::COLLECTION_NAME, "pending"),
@@ -106,7 +107,7 @@ pub(crate) async fn annotate(
         let mut cursor=state.db.collection::<Document>(collection).aggregate([
             doc!{"$match":filter},
             doc!{"$sort":{"sequence":-1}},
-            doc!{"$group":{"_id":format!("${key}"),"agent":{"$first":"$remote_id"},"owner":{"$first":"$user_id"},"wait":{"$first":"$local_wait"}}},
+            doc!{"$group":{"_id":format!("${key}"),"agent":{"$first":"$remote_id"},"owner":{"$first":"$user_id"},"owner_kind":{"$first":"$owner_kind"},"wait":{"$first":"$local_wait"}}},
         ]).await?;
         while let Some(row) = cursor.try_next().await? {
             let (Ok(id), Ok(owner), Ok(wait)) = (
@@ -151,7 +152,22 @@ pub(crate) async fn annotate(
             if assigned.is_some() && assigned != agent {
                 continue;
             }
-            let detail = project(wait, budget, viewer == Some(owner));
+            let (kind, own) = if row.get_str("owner_kind").ok() == Some("organization") {
+                let admin = match viewer {
+                    Some(viewer) => match administration.entry(owner.to_owned()) {
+                        std::collections::hash_map::Entry::Occupied(entry) => *entry.get(),
+                        std::collections::hash_map::Entry::Vacant(entry) => *entry.insert(
+                            crate::services::org_service::is_admin(&state.db, viewer, owner)
+                                .await?,
+                        ),
+                    },
+                    None => false,
+                };
+                (OwnerKind::Organization, admin)
+            } else {
+                (OwnerKind::Person, viewer == Some(owner))
+            };
+            let detail = project(wait, budget, kind, own);
             let entry = waits.entry(id.to_owned()).or_insert_with(|| detail.clone());
             if entry["reason"] == "busy" {
                 *entry = detail;

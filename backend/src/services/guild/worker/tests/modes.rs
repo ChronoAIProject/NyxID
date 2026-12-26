@@ -427,18 +427,31 @@ async fn roundtrip(allow: bool, early: bool, expire: bool) {
     assert_eq!(handle.as_deref(), Some(card.id.as_str()));
     // Without its card the approved call is not sent, but the agent learns
     // which card belongs to it. A refused one names none.
-    let unnamed = authorization::dispatch(db, &chat, pending(), None)
-        .await
-        .err()
-        .unwrap()
-        .to_string();
-    assert_eq!(unnamed.contains(&card.id), allow && !expire, "{unnamed}");
-    mode(db, &row.agent_id, "autopilot").await;
-    assert!(
-        authorization::dispatch(db, &chat, pending(), None)
+    if !expire {
+        let unnamed = authorization::dispatch(db, &chat, pending(), None)
             .await
-            .is_err()
-    );
+            .err()
+            .unwrap()
+            .to_string();
+        assert_eq!(unnamed.contains(&card.id), allow, "{unnamed}");
+    }
+    mode(db, &row.agent_id, "autopilot").await;
+    let fresh = authorization::dispatch(db, &chat, pending(), None).await;
+    if expire {
+        authorization::CALL
+            .scope(fresh.unwrap(), async {
+                assert!(!authorization::retrying());
+                assert!(matches!(
+                    acks::confirmation_needed(db, &chat, ActionFacts::of(Change), false)
+                        .await
+                        .unwrap(),
+                    Gate::Ask(_)
+                ));
+            })
+            .await;
+    } else {
+        assert!(fresh.is_err());
+    }
     assert!(
         authorization::dispatch(db, &chat, pending(), Some("another"))
             .await

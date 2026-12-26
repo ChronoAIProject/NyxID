@@ -186,6 +186,7 @@ pub const CAPABILITIES: &[&str] = &[
     super::guild::LIVE_READINESS,
     super::guild::ASSIGNMENT_READINESS,
     super::guild::ORG_STORAGE_READINESS,
+    super::guild::ORG_EXECUTION_READINESS,
     TURN_HANDOFF,
     TEAM_HANDOFF,
     CHAT_HANDOFF,
@@ -1085,7 +1086,10 @@ pub async fn require_flag_enable(db: &Database, key: &str) -> AppResult<()> {
     } else if key == super::feature_flag_service::TURN_HANDOFF_FLAG_KEY {
         &[TURN_HANDOFF][..]
     } else if key == super::feature_flag_service::WORKSPACE_ORG_AGENTS_FLAG_KEY {
-        &[super::guild::ORG_STORAGE_READINESS][..]
+        &[
+            super::guild::ORG_STORAGE_READINESS,
+            super::guild::ORG_EXECUTION_READINESS,
+        ][..]
     } else if key == super::feature_flag_service::WORKSPACE_SETUP_FLAG_KEY {
         &[super::assistant_workspaces::setup::READINESS][..]
     } else if key == super::feature_flag_service::ASSISTANT_GUILD_FLAG_KEY {

@@ -271,6 +271,10 @@ fn reserve_and_open_durable_once<'a>(
         super::contention::transaction_retry(&mut transaction_attempt).await;
         let result: AppResult<super::reservation::BillingReservation> = async {
             let now = Utc::now();
+            if let Some(work)=&ctx.workspace {
+                if work.owner()!=ctx.billing_owner_id || work.owner()!=ctx.actor_user_id {return Err(AppError::AssistantTurnRequired)}
+                work.check_snapshot(&db,session).await?;
+            }
             if let Some(tariff)=&ctx.model_tariff {super::model_tariffs::fence_admission(&db,session,tariff).await?;}
             if let Some(admission) = &ctx.public_admission {
                 use crate::models::platform_public_budget::{CALLS,PublicCallReservation};
@@ -311,6 +315,9 @@ fn reserve_and_open_durable_once<'a>(
             let wallet: crate::models::billing_wallet::BillingWallet = bson::from_document(row)
                 .map_err(|_| AppError::Internal("Invalid billing wallet".into()))?;
             if wallet.is_suspended() { return Err(AppError::WalletSuspended); }
+            if ctx.workspace.is_some() && wallet.lago_subscription_id.as_deref().is_none_or(str::is_empty) {
+                return Err(AppError::BillingNotConfigured("Organization subscription is missing".into()));
+            }
             if wallet.lago_subscription_id != expected_subscription { return Err(AppError::Conflict("Billing subscription changed; retry".into())); }
             let mut layers = layers.clone();
             for (layer, candidates) in layers.iter_mut().zip(&allowance_candidates) {
@@ -2198,6 +2205,7 @@ mod tests {
         let row = UsageMeterRow {
             model_tariff: None,
             org_channel_guest: None,
+            workspace_execution: None,
             stuck_request_exit: None,
             rollup_pending: true,
             id: row_id.to_string(),

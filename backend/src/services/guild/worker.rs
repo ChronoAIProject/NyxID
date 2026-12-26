@@ -35,6 +35,7 @@ use guild_client::{
     },
 };
 pub(crate) use input::ClaimInput;
+pub(super) use input::creator_hash;
 use mongodb::{
     Database,
     bson::{self, DateTime, Document, doc},
@@ -147,6 +148,7 @@ pub(super) fn spawn(state: AppState, engine: Arc<dyn Engine>) {
     let runtime = config.runtime_id.clone();
     let db = transaction_service::durable_database(&state.db);
     let wake = config.wake.clone();
+    super::credit::spawn(&state, db.clone(), wake.clone());
     super::asks::spawn(state.clone(), runtime.clone(), wake.subscribe());
     let listener = wake.clone();
     let capacity = config.capacity.clone();

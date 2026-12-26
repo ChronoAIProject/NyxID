@@ -20,13 +20,17 @@ pub(crate) async fn admit(
     if let Some(prior) = &claim.checkpoint {
         filter.extend(
             doc! {"phase":"held","turn_id":null,"conversation_id":thread,"checkpoint":prior,
-            "round":m.round,"resumed_card":{"$type":"string"}},
+            "round":m.round,"$or":[{"resumed_card":{"$type":"string"}},{"credit_resume":true}]},
         );
         let next = jobs(db)
             .find_one(filter.clone())
             .session(&mut *tx)
             .await?
             .ok_or_else(invalid)?;
+        update
+            .get_document_mut("$set")
+            .map_err(|_| invalid())?
+            .insert("continuation", !next.credit_resume);
         let children =
             authorization::admit(db, tx, &next, conversation, claim.arguments.as_deref()).await?;
         update
@@ -59,25 +63,27 @@ pub(crate) async fn admit(
     } else {
         return Err(invalid());
     }
-    if claim.checkpoint.is_some() {
-        // An older replica can have reserved the offer before takeover.
-        update
-            .get_document_mut("$set")
-            .map_err(|_| invalid())?
-            .insert("continuation", true);
-    }
     erasure_admission::fence_in_session(db, owner, tx).await?;
     let row = jobs(db)
         .find_one_and_update(filter, update)
         .session(&mut *tx)
         .await?
         .ok_or_else(invalid)?;
-    if m.round == 0 && claim.checkpoint.is_none() && row.repeats == 0 {
+    if row.owner_kind != m.owner_kind {
+        return Err(invalid());
+    }
+    if (m.round == 0 && claim.checkpoint.is_none() && row.repeats == 0) || row.credit_resume {
         // Check the committed count, not an earlier estimate that included
         // parallel reservations which could still be refused.
         use super::super::capacity::Budget;
         Budget::Work
-            .windows(db, tx, owner, Some((&row.workspace_id, &row.root)))
+            .windows(
+                db,
+                tx,
+                owner,
+                row.owner_kind,
+                Some((&row.workspace_id, &row.root)),
+            )
             .await?
             .notify(db, tx)
             .await?;
@@ -164,6 +170,9 @@ async fn authorized_share(
         .find_one(execution(m, owner, thread, turn))
         .await?
         .ok_or_else(invalid)?;
+    if row.owner_kind != m.owner_kind {
+        return Err(invalid());
+    }
     let share = store::share(db, &row).await?.ok_or_else(invalid)?;
     if store::revoked(db, &row).await? {
         return Err(invalid());
@@ -222,7 +231,10 @@ pub(crate) async fn watch(
         .find_one(execution(m, &thread.user_id, &thread.id, turn))
         .await?
         .ok_or_else(invalid)?;
-    if store::revoked(db, &row).await? || store::observed(db, &row).await?.is_none() {
+    if row.owner_kind != m.owner_kind
+        || store::revoked(db, &row).await?
+        || store::observed(db, &row).await?.is_none()
+    {
         return Err(invalid());
     }
     db.collection::<AssistantConversation>(assistant_conversation::COLLECTION_NAME)
@@ -324,6 +336,10 @@ async fn stop_and_cleanup(db: &Database, row: &Run, revoke: bool) -> AppResult<(
     {
         Box::pin(engine::request_stop_row_target(db, &current)).await?;
         Box::pin(engine::force_stop(db, &row.user_id, thread, turn)).await?;
+    }
+    if !row.owner_kind.is_person() {
+        crate::services::async_service_operation::cancel_turn(db, &row.user_id, thread, turn)
+            .await?;
     }
     if revoke && !current.credential_api_key_id.is_empty() {
         match key_service::delete_api_key(db, &row.user_id, &current.credential_api_key_id).await {

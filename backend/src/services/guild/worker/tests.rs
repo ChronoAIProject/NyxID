@@ -1,5 +1,6 @@
 use super::*;
 mod modes;
+pub(in crate::services::guild) mod organization;
 mod refresh;
 mod scenarios;
 mod workspaces;
@@ -56,6 +57,7 @@ pub(in crate::services::guild) struct Remote {
     pub paused_target: std::sync::atomic::AtomicBool,
     pub team_throttled: std::sync::atomic::AtomicBool,
     pub open_target: std::sync::atomic::AtomicBool,
+    pub organization_owner: std::sync::atomic::AtomicBool,
     pub organization_target: std::sync::atomic::AtomicBool,
     pub foreign_target: std::sync::atomic::AtomicBool,
     pub work_queries: Mutex<Vec<String>>,
@@ -291,7 +293,9 @@ impl Remote {
             } else {
                 self.shared.load(SeqCst)
             };
-            let owner = if external && self.organization_target.load(SeqCst) {
+            let owner = if (external && self.organization_target.load(SeqCst))
+                || (!external && self.organization_owner.load(SeqCst))
+            {
                 json!({"type":"workspace"})
             } else {
                 json!({"type":"member","id":owner})
@@ -2047,10 +2051,15 @@ async fn stopped_workspace_skips_an_old_offer_but_keeps_a_finished_result() {
 async fn inherited_workspace_access_without_readiness_never_publishes_or_claims() {
     use crate::{models::org_membership::OrgRole, services::feature_flag_service as flags};
     let (state, owner, stub, server) = registration::TEST_READY
-        .scope((), guild::sync::tests::fixture())
+        .scope((), organization::fixture())
         .await;
     let db = &state.db;
     let runtime = &state.guild.as_ref().unwrap().runtime_id;
+    guild::organization::configure(runtime);
+    db.collection::<Document>("feature_flag_overrides")
+        .delete_one(doc! {"_id":flags::WORKSPACE_ORG_AGENTS_FLAG_KEY})
+        .await
+        .unwrap();
     let enabled = flags::resolve_enabled_features(db, &owner, "", OrgRole::Member)
         .await
         .unwrap();
@@ -2070,17 +2079,17 @@ async fn inherited_workspace_access_without_readiness_never_publishes_or_claims(
         .update_one(
             doc! {"user_id":&owner},
             doc! {"$set":{
-                "organization":{"mode":"nyxmode","requires_confirmation":false},"member_id":"",
                 "may_be_live":false,"due_at":DateTime::now()
             }},
         )
         .await
         .unwrap();
     offer(&state).await;
-    if let Some(row) = store::acquire(db, runtime).await.unwrap() {
-        let directory = Directory::connect(&state).await.ok().unwrap();
-        assert!(remote::claim(&state, db, &row, &directory).await.is_err());
-    }
+    let mut row = store::acquire(db, runtime).await.unwrap().unwrap();
+    // Exercise the authorization gate on a current claim, past the replay check.
+    row.sent_at = Some(DateTime::now());
+    let directory = Directory::connect(&state).await.ok().unwrap();
+    assert!(remote::claim(&state, db, &row, &directory).await.is_err());
     assert!(stub.claims.lock().unwrap().is_empty());
     assert!(guild::publish_one(&state).await.unwrap());
     let share = shares

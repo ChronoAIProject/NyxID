@@ -61,6 +61,11 @@ pub struct OrganizationConsent {
     /// Narrowing by an administrator requires fresh consent. Removing a
     /// departing member from a list does not revoke the organization grant.
     pub requires_confirmation: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grant_digest: Option<String>,
+    /// The server issues this receipt only for explicit administrator consent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub publication_id: Option<String>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]

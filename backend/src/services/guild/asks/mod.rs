@@ -35,7 +35,7 @@ use serde::{Deserialize, Serialize};
 use std::time::Duration;
 use tokio::sync::{Notify, broadcast};
 
-pub(super) use store::{ensure_indexes, project};
+pub(super) use store::{ORG_ANSWER, ensure_indexes, project, share};
 
 fn invalid() -> AppError {
     AppError::AssistantTurnRequired
@@ -121,12 +121,7 @@ impl Access {
         else {
             return Ok(None);
         };
-        if !row.owner_kind.is_person()
-            || !registration::enabled(db, &row.user_id).await?
-            || registration::agent(db, &row.user_id, &row.agent_id)
-                .await?
-                .is_none()
-        {
+        if !super::organization::eligible(db, &share).await? {
             return Ok(None);
         }
         let Some(binding) = self
@@ -243,6 +238,13 @@ async fn process(
     };
     let at = match outcome {
         Ok(at) => at?,
+        Err(_) if !row.owner_kind.is_person() => {
+            let attempt = row.provider_attempt.unwrap_or(0).saturating_add(1);
+            let delay = super::credit::delay(Some(attempt));
+            let at = DateTime::from_chrono(Utc::now() + chrono::TimeDelta::from_std(delay).ok()?);
+            store::defer_publication(db, &row, at, attempt).await.ok()?;
+            at
+        }
         Err(_) => {
             tracing::warn!(stage = "answer", "Workspace answer deferred");
             let at = DateTime::from_chrono(Utc::now() + chrono::TimeDelta::seconds(3));
@@ -292,10 +294,28 @@ async fn drive(
     }
     let mut current = row.clone();
     let profile = access.profile(db, row).await?;
+    let retry = row.credit_wait && row.credit_reason.as_deref() == Some("provider_retry");
+    if retry && deadline <= DateTime::now() {
+        // Let the service own escalation. An outage is never an answer or a pass.
+        store::end(db, row).await?;
+        return Ok(None);
+    }
     let plan = match profile {
         None => Err(Reason::Stopped),
+        Some(_) if row.credit_wait && deadline <= DateTime::now() => Err(Reason::NoCredit),
         Some(_) if deadline <= DateTime::now() => Err(Reason::Timeout),
-        Some(_) if row.turns.len() >= limits::ANSWER_ATTEMPTS => Err(Reason::Interrupted),
+        Some(_) if row.credit_wait && !store::funded(&state.billing, db, row).await? => {
+            if let Some(at) = store::wait_for_credit(db, row, deadline).await? {
+                return Ok(Some(at));
+            }
+            Err(Reason::NoCredit)
+        }
+        Some(_)
+            if row.turns.len().saturating_sub(row.unfunded_turns.len())
+                >= limits::ANSWER_ATTEMPTS =>
+        {
+            Err(Reason::Interrupted)
+        }
         Some((profile, workspace)) => {
             context::load(db, row, &access, &ask, &profile, &workspace, deadline).await
         }
@@ -316,17 +336,27 @@ async fn drive(
             match store::admit(db, row, input.root.as_deref(), deadline).await? {
                 store::Admission::Admitted(admitted) => {
                     current = *admitted;
-                    if access.profile(db, &current).await?.is_none() {
+                    let profile = match access.profile(db, &current).await {
+                        Err(_) if !current.owner_kind.is_person() => {
+                            return store::retry_admission(db, &current).await;
+                        }
+                        result => result?,
+                    };
+                    if profile.is_none() {
                         Err(Reason::Stopped)
                     } else {
                         if access.stopped().await? {
                             return store::wait_for_resume(db, &current).await;
                         }
                         store::unchanged(db, &current).await?;
+                        let payer = match super::organization::Payer::question(db, &current).await {
+                            Ok(proof) => proof,
+                            Err(_) => return store::retry_admission(db, &current).await,
+                        };
                         tokio::select! {
                             biased;
                             () = lost.notified() => return store::wait_for_resume(db,&current).await,
-                            result = Box::pin(turn::decide(state, &current, &input)) => result,
+                            result = Box::pin(turn::decide(state, &current, &input,payer)) => result,
                         }
                     }
                 }
@@ -336,6 +366,16 @@ async fn drive(
         }
         Err(reason) => Err(reason),
     };
+    let mut decision = decision;
+    if !current.owner_kind.is_person() && current.phase == store::ORG_ANSWER {
+        current = store::check(db, &current).await?;
+        if current.credit_wait {
+            if let Some(at) = store::wait_for_credit(db, &current, deadline).await? {
+                return Ok(Some(at));
+            }
+            decision = Err(Reason::NoCredit);
+        }
+    }
     let usage = worker::answer_usage(db, &current, ask.spend_reporter.is_some()).await?;
     let stored = store::save(state, db, &current, &Reply { decision, usage }).await?;
     publish(state, db, &stored, &access).await

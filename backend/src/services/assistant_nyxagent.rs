@@ -3496,7 +3496,7 @@ async fn begin_owner_turn_with_handoff(
         row.guest_turn = start.guest;
     }
     // Refuses destroyed agents before any write.
-    let authority = if let Some(claim) = worker.filter(|c| c.prior_run().is_some()) {
+    let mut authority = if let Some(claim) = worker.filter(|c| c.prior_run().is_some()) {
         super::assistant_agent_credential_service::synthesis_authority(db, &row, session, claim)
             .await?
     } else {
@@ -3637,6 +3637,10 @@ async fn begin_owner_turn_with_handoff(
         .await?;
         row.guild_run_id = Some(claim.marker.run_id.clone());
         row.automation_thread = true;
+        if !claim.marker.owner_kind.is_person() {
+            row.learning_epoch = None;
+            authority = authority.into_workspace(user_id)?;
+        }
     }
     let mut automation_work = start.automation_work.clone();
     if let Some(claim) = &start.trigger {
@@ -4163,7 +4167,13 @@ async fn begin_owner_turn_with_handoff(
     // authority from a later message by the same guest in the same room.
     let invocation_changed = (row.invocation_controlled || next_invocation.is_some())
         && row.credential_invocation_id != next_invocation;
-    if (channel_guest.is_some() || invocation_changed) && !row.credential_api_key_id.is_empty() {
+    let workspace_rotation = matches!(
+        authority,
+        super::assistant_agent_credential_service::KeyAuthority::OrgWorkspace(..)
+    );
+    if (channel_guest.is_some() || invocation_changed || workspace_rotation)
+        && !row.credential_api_key_id.is_empty()
+    {
         Box::pin(
             super::assistant_agent_credential_service::require_invocation_boundary_clear(
                 db,
@@ -4228,7 +4238,7 @@ async fn begin_owner_turn_with_handoff(
     }
     row.stopped_window = None;
     let credential_id = credential.api_key_id.as_str();
-    if (returning.is_some() || worker.is_some_and(|c| c.marker.round > 0))
+    if (returning.is_some() || (!workspace_rotation && worker.is_some_and(|c| c.marker.round > 0)))
         && row.credential_api_key_id != credential_id
     {
         return Err(AppError::AssistantTurnRequired);
@@ -5021,6 +5031,7 @@ async fn begin_owner_turn_with_handoff(
         .await?;
     }
     row.updated_at = now;
+    let selected_workspace_model = workspace_rotation.then(|| row.model.clone());
     let automatic_choice = share_model
         && row
             .model_choice
@@ -5030,6 +5041,16 @@ async fn begin_owner_turn_with_handoff(
         db, session, &mut row, start, metadata,
     ))
     .await?;
+    if let Some(selected) = selected_workspace_model {
+        // An explicit choice or continuation cannot move to a different
+        // provider when policy changes or a credential disappears.
+        super::guild::organization::bind_model(
+            &row,
+            agent,
+            &selected,
+            start.conversation_id.is_some(),
+        )?;
+    }
     if share_model && let Some(claim) = worker {
         Box::pin(super::guild::worker::bind_model(
             db,
@@ -5514,7 +5535,10 @@ pub(crate) async fn claim_turn_with_handoff(
     // Every thread belongs to an agent: the requested one for a new thread,
     // otherwise the owner's NyxBot (which also adopts legacy rows).
     let new_agent = match start.agent_id.as_deref() {
-        Some(agent_id) if start.conversation_id.is_none() => {
+        Some(agent_id)
+            if start.conversation_id.is_none()
+                || matches!(&start.guild, Some(super::guild::Start::Worker(_))) =>
+        {
             let agent = super::assistant_team_service::agent(db, user_id, agent_id).await?;
             if agent.destroyed_at.is_some() {
                 return Err(AppError::Conflict(

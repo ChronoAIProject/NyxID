@@ -316,6 +316,13 @@ pub async fn effective_access_mode(
     db: &Database,
     chat: &ChatAuthority,
 ) -> AppResult<crate::models::assistant_settings::AccessMode> {
+    if let Some(access) = chat.org_agent_access.as_ref().and_then(|a| a.workspace()) {
+        Box::pin(access.payer.validate(db, &chat.user_id, &chat.user_id)).await?;
+        return access
+            .agent
+            .access_mode_override
+            .ok_or(AppError::AssistantTurnRequired);
+    }
     if chat
         .org_agent_access
         .as_ref()
@@ -2367,7 +2374,9 @@ async fn chat_with_override(
     {
         return Err(AppError::AssistantTurnRequired);
     }
-    let resolved = if access.is_none() {
+    let resolved = if access.is_none() && super::guild::execution_thread(&conversation) {
+        Box::pin(super::guild::organization::conversation(db, &conversation)).await?
+    } else if access.is_none() {
         match super::org_channel_service::conversation_access(db, &conversation).await? {
             Some(access) => Some(access),
             None if agent.user_id != user => {
@@ -2426,6 +2435,8 @@ async fn chat_with_override(
     let (report_to, with_nyxbot) = live
         .map(|turn| (turn.report_to.clone(), turn.with_nyxbot))
         .unwrap_or((None, false));
+    let workspace = access.and_then(|a| a.workspace());
+    let mode = workspace.map_or(agent.access_mode_override, |w| w.agent.access_mode_override);
     let chat = ChatAuthority {
         guild: if super::guild::requester::report_only(&conversation) {
             Some(super::guild::Authority::Report)
@@ -2492,12 +2503,12 @@ async fn chat_with_override(
         turn_live,
         report_to,
         with_nyxbot,
-        machine_node_ids: if shared || org_guest {
+        machine_node_ids: if shared || org_guest || workspace.is_some() {
             Vec::new()
         } else {
             agent.machine_node_ids.clone()
         },
-        saved_login_ids: if shared || org_guest {
+        saved_login_ids: if shared || org_guest || workspace.is_some() {
             Vec::new()
         } else {
             agent.saved_login_ids.clone()
@@ -2515,7 +2526,7 @@ async fn chat_with_override(
         guest: conversation.guest_turn,
         confirmation_policy,
     };
-    Ok(Some((chat, agent.access_mode_override)))
+    Ok(Some((chat, mode)))
 }
 
 fn not_found() -> AppError {

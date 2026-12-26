@@ -71,7 +71,11 @@ pub(crate) async fn request(
         return Err(invalid());
     };
     let turn = chat.turn_id.as_deref().ok_or_else(invalid)?;
-    if card.decider != "user"
+    if chat
+        .org_agent_access
+        .as_ref()
+        .is_some_and(|a| a.workspace().is_some())
+        || card.decider != "user"
         || card.creation_turn_id.as_deref() != Some(turn)
         || !registration::capability_ready(db, super::super::MODES_READINESS).await?
     {
@@ -92,7 +96,10 @@ pub(crate) async fn request(
         .session(&mut *tx)
         .await?
         .ok_or_else(invalid)?;
-    if store::share(db, &run).await?.is_none() || store::revoked(db, &run).await? {
+    if !run.owner_kind.is_person()
+        || store::share(db, &run).await?.is_none()
+        || store::revoked(db, &run).await?
+    {
         return Err(invalid());
     }
     card.continuation_receipt_id = Some(run.id);
@@ -128,6 +135,21 @@ pub(crate) async fn decide(
 }
 
 pub(super) fn pause(state: &AppState, row: &Run, usage: Option<Usage>) -> AppResult<Pause> {
+    if row.credit_wait && !row.owner_kind.is_person() && row.card.is_none() {
+        return Ok(Pause {
+            until: WaitFor::Authorization {
+                reason: if row.credit_reason.as_deref() == Some("provider_retry") {
+                    super::super::credit::Reason::Retry.text()
+                } else {
+                    super::super::credit::PUBLIC_WAIT
+                }
+                .into(),
+                url: None,
+            },
+            continuation: Some(row.id.clone()),
+            usage,
+        });
+    }
     row.card.as_ref().ok_or_else(invalid)?;
     Ok(Pause {
         until: WaitFor::Authorization {
@@ -144,9 +166,16 @@ pub(super) fn pause(state: &AppState, row: &Run, usage: Option<Usage>) -> AppRes
 pub(super) async fn parked(db: &Database, row: &Run) -> AppResult<()> {
     let mut filter = store::local(row);
     filter.extend(doc! {"phase":"finishing","reason":WAIT,"card":&row.card});
+    let delay = if row.credit_reason.as_deref() == Some("provider_retry") {
+        super::super::credit::delay(row.provider_attempt).as_millis() as i64
+    } else if row.credit_wait {
+        super::super::credit::RETRY.as_millis() as i64
+    } else {
+        limits::RECEIPT_TTL.num_milliseconds()
+    };
     let result=jobs(db).update_one(filter,vec![doc!{"$set":{
         "phase":"waiting","active":false,"lease_until":null,"sealed":null,
-        "due_at":{"$cond":[{"$or":["$answered","$revoked"]},"$$NOW",{"$ifNull":["$arguments_until",{"$add":["$$NOW",limits::RECEIPT_TTL.num_milliseconds()]}]}]}
+        "due_at":{"$cond":[{"$or":["$answered","$revoked","$credit_signal"]},"$$NOW",{"$cond":["$credit_wait",{"$add":["$$NOW",delay]},{"$ifNull":["$arguments_until",{"$add":["$$NOW",delay]}]}]}]}
     }}]).await?;
     if result.matched_count != 1 {
         return Err(invalid());
@@ -166,8 +195,8 @@ fn card_filter(prior: &Run) -> AppResult<Document> {
 
 pub(super) async fn resume(state: &AppState, db: &Database, row: &Run) -> AppResult<()> {
     if row.resume_sent
-        || !row.answered
-        || row.arguments_until.is_some_and(|d| d <= DateTime::now())
+        || (!row.answered && !row.credit_wait)
+        || (!row.credit_wait && row.arguments_until.is_some_and(|d| d <= DateTime::now()))
         || store::revoked(db, row).await?
     {
         return turn::lost(db, row).await;
@@ -181,6 +210,34 @@ pub(super) async fn resume(state: &AppState, db: &Database, row: &Run) -> AppRes
     if !registration::capability_ready(db, super::super::MODES_READINESS).await? {
         return defer(db, row, limits::SYNC_SWEEP).await;
     }
+    if row.credit_wait {
+        if row.owner_kind.is_person() || row.card.is_some() || row.answered {
+            return Err(invalid());
+        }
+        // Clear the hint before reading. A racing commit sets it again.
+        change(db, row, doc! {"credit_signal":false}).await?;
+        if row.credit_reason.as_deref() != Some("publication")
+            && !super::super::credit::ready(
+                &state.billing,
+                db,
+                COLLECTION_NAME,
+                &row.id,
+                &row.user_id,
+            )
+            .await
+            .unwrap_or(false)
+        {
+            if row.credit_reason.as_deref() == Some("provider_retry") {
+                let attempt = row.provider_attempt.unwrap_or(0).saturating_add(1);
+                change(db, row, doc! {"provider_attempt":attempt}).await?;
+                return defer(db, row, super::super::credit::delay(Some(attempt))).await;
+            }
+            jobs(db).update_one(store::local(row),vec![doc!{"$set":{"lease_until":null,
+                "due_at":{"$cond":["$credit_signal","$$NOW",{"$add":["$$NOW",super::super::credit::RETRY.as_millis() as i64]}]}
+            }}]).await?;
+            return Ok(());
+        }
+    }
     let directory = Directory::connect(state).await.map_err(|_| invalid())?;
     match remote::eligible(db, row, &directory).await? {
         remote::Eligibility::Stopped => return defer(db, row, limits::SYNC_SWEEP).await,
@@ -191,7 +248,13 @@ pub(super) async fn resume(state: &AppState, db: &Database, row: &Run) -> AppRes
     let item = WorkItemId::try_from(row.item.clone()).map_err(|_| invalid())?;
     let body = Resume {
         run_id: Some(held.run_id),
-        note: "The owner reviewed the request.".into(),
+        note: if row.credit_reason.as_deref() == Some("provider_retry") {
+            "Retrying after a temporary billing interruption.".into()
+        } else if row.credit_wait {
+            "Organization credit is available.".into()
+        } else {
+            "The request was reviewed.".into()
+        },
     };
     store::owned(db, row).await?;
     match directory
@@ -232,7 +295,12 @@ pub(super) async fn resume(state: &AppState, db: &Database, row: &Run) -> AppRes
 }
 
 pub(super) async fn prepare(db: &Database, row: &Run, prior: &Run) -> AppResult<Run> {
-    let valid = prior.answered
+    let credit = prior.credit_wait
+        && prior.card.is_none()
+        && !prior.answered
+        && !prior.owner_kind.is_person();
+    let valid = (prior.answered || credit)
+        && prior.owner_kind == row.owner_kind
         && !prior.revoked
         && prior.reason.as_deref() == Some(WAIT)
         && prior.user_id == row.user_id
@@ -247,13 +315,12 @@ pub(super) async fn prepare(db: &Database, row: &Run, prior: &Run) -> AppResult<
     if !valid {
         return change(db, row, doc! {"reason":recovery::ACTIONS}).await;
     }
-    change(
-        db,
-        row,
-        doc! {"conversation_id":&prior.conversation_id,"round":prior.round,
-        "resumed_card":&prior.card},
-    )
-    .await
+    let mut fields = doc! {"conversation_id":&prior.conversation_id,"round":prior.round,
+    "resumed_card":&prior.card,"credit_resume":credit};
+    if credit && let Some(attempt) = prior.provider_attempt {
+        fields.insert("provider_attempt", attempt);
+    }
+    change(db, row, fields).await
 }
 
 pub(super) async fn context(
@@ -261,6 +328,51 @@ pub(super) async fn context(
     db: &Database,
     row: &Run,
 ) -> AppResult<(String, Option<bson::Binary>)> {
+    let warning = if !row.owner_kind.is_person()
+        && db
+            .collection::<Document>(crate::models::async_service_operation::COLLECTION_NAME)
+            .find_one(
+                doc! {"workspace_owner":&row.user_id,"conversation_id":&row.conversation_id,
+                "state":{"$in":["cancelling","cancellation_review"]}},
+            )
+            .projection(doc! {"_id":1})
+            .await?
+            .is_some()
+    {
+        " A remote operation may still be running. Check its status before resubmitting. Never start it again while its status is unknown."
+    } else {
+        ""
+    };
+    if row.credit_resume {
+        let mut sealed = None;
+        let mut note = "The organization agent is available again. Continue this task from the last confirmed step. No new permission was granted. Never repeat completed actions.".to_owned();
+        if let Some(prior) = jobs(db)
+            .find_one(doc! {"_id":&row.checkpoint,"credit_wait":true,
+            "conversation_id":&row.conversation_id,"revoked":{"$ne":true}})
+            .await?
+        {
+            if prior.credit_reason.as_deref() == Some("publication") {
+                note.push_str(" The agent’s permissions or settings were reviewed. A withdrawn request has no approval. Check current access before continuing.");
+            }
+            if prior.approved_call.is_some()
+                && let Some(id) = &prior.resumed_card
+                && let Some(card) = db
+                    .collection::<Card>(ACKS)
+                    .find_one(doc! {
+                        "_id":id, "user_id":&row.user_id, "conversation_id":&row.conversation_id,
+                        "kind":"action", "status":"allowed", "decided_by":"user",
+                        "expires_at":{"$gt":DateTime::now()}
+                    })
+                    .await?
+            {
+                note.push(' ');
+                note.push_str(&notice(&card, false));
+                sealed = arguments::transfer(state, &prior, row, &card).await?;
+            }
+        }
+        note.push_str(warning);
+        return Ok((note, sealed));
+    }
     let prior = jobs(db)
         .find_one(doc! {"_id":&row.checkpoint,"reason":WAIT,"answered":true,
         "card":&row.resumed_card,"conversation_id":&row.conversation_id,"revoked":{"$ne":true}})
@@ -275,7 +387,7 @@ pub(super) async fn context(
         decision.status = "expired".into();
     }
     let args = arguments::transfer(state, &prior, row, &decision).await?;
-    Ok((notice(&decision, prior.arguments_too_large), args))
+    Ok((notice(&decision, prior.arguments_too_large) + warning, args))
 }
 
 /// The server's own words about the paused call, its decision and the next
@@ -313,83 +425,114 @@ pub(super) async fn admit(
     arguments: Option<&bson::Binary>,
 ) -> AppResult<bool> {
     let thread = &conversation.id;
-    let prior=jobs(db).find_one_and_update(doc!{
+    let credit = row.credit_resume && !row.owner_kind.is_person() && row.resumed_card.is_none();
+    let mut filter = doc! {
         "_id":&row.checkpoint,"phase":{"$in":["ended","waiting"]},"reason":WAIT,
-        "answered":true,"revoked":{"$ne":true},"card":&row.resumed_card,"user_id":&row.user_id,
+        "revoked":{"$ne":true},"card":&row.resumed_card,"user_id":&row.user_id,
         "generation":row.generation,"workspace_id":&row.workspace_id,"item":&row.item,"runtime_id":&row.runtime_id,
         "remote_id":&row.remote_id,"agent_id":&row.agent_id,"conversation_id":thread,"fence":{"$lt":row.fence}
-    },doc!{"$set":{"reason":"continued","phase":"ended","pending_arguments":null,"lease_until":null,"due_at":null,
+    };
+    if credit {
+        filter.extend(doc!{"credit_wait":true,"owner_kind":"organization","answered":{"$ne":true},"root":&row.root});
+    } else {
+        filter.extend(doc! {"answered":true,"credit_wait":{"$ne":true}});
+    }
+    let prior=jobs(db).find_one_and_update(filter,doc!{"$set":{"reason":"continued","phase":"ended","pending_arguments":null,"lease_until":null,"due_at":null,"credit_wait":false,"credit_need":null,
         "expires_at":DateTime::from_chrono(Utc::now()+limits::RECEIPT_TTL)}}).session(&mut *tx).await?.ok_or_else(invalid)?;
-    let mut filter = card_filter(&prior)?;
-    filter.insert("api_key_id", &conversation.credential_api_key_id);
-    let cards = db.collection::<Card>(ACKS);
-    let decision = cards
-        .find_one(filter.clone())
-        .session(&mut *tx)
-        .await?
-        .ok_or_else(invalid)?;
-    let mut refused = prior.refused_calls;
-    // A new pause supersedes an unused one-turn authorization. Consumed
-    // actions have already cleared both fields and can be requested normally.
-    if let Some(unused) = prior.approved_call {
-        cards.update_one(doc!{
+    let mut fresh = None;
+    let mut until = None;
+    let mut sealed = None;
+    let mut reconfirm = prior.reconfirm_calls.clone();
+    let (refused, pending) = if credit {
+        // A funding wake carries only an unused human decision. It
+        // neither extends the deadline nor creates a refusal.
+        sealed = arguments.cloned();
+        until = prior.arguments_until;
+        (prior.refused_calls, prior.approved_call)
+    } else {
+        let mut filter = card_filter(&prior)?;
+        filter.insert("api_key_id", &conversation.credential_api_key_id);
+        let cards = db.collection::<Card>(ACKS);
+        let decision = cards
+            .find_one(filter.clone())
+            .session(&mut *tx)
+            .await?
+            .ok_or_else(invalid)?;
+        let mut refused = prior.refused_calls;
+        // A new pause supersedes an unused one-turn authorization. Consumed
+        // actions have already cleared both fields and can be requested normally.
+        if let Some(identity) = prior.approved_call {
+            reconfirm.push(identity);
+            cards.update_one(doc!{
             "_id":prior.resumed_card.as_ref().ok_or_else(invalid)?,
             "user_id":&prior.user_id,"conversation_id":thread,"kind":"action","status":"allowed"
         },doc!{"$set":{"status":"expired","expiry_reason":"stale"}}).session(&mut *tx).await?;
-        refused.push(unused);
-    }
-    let now = Utc::now();
-    let mut pending = None;
-    let mut fresh = None;
-    let mut sealed = None;
-    let mut until = None;
-    if decision.status == "allowed" && decision.expires_at > now {
-        if decision.kind == "action" && prior.arguments_too_large {
-            filter.insert("status", "allowed");
-            cards
-                .update_one(
-                    filter,
-                    doc! {"$set":{"status":"expired","expiry_reason":"stale"}},
-                )
-                .session(&mut *tx)
-                .await?;
-            fresh = prior.pending_call;
-        } else if decision.kind == "action" {
-            if prior.pending_arguments.is_some() != arguments.is_some() {
-                return Err(invalid());
-            }
-            sealed = arguments.cloned();
-            filter.extend(doc!{"status":"allowed","kind":"action","expires_at":{"$gt":DateTime::from_chrono(now)}});
-            let expires =
-                DateTime::from_chrono(now + chrono::TimeDelta::seconds(acks::ACTION_SECONDS));
-            if cards
-                .update_one(filter, doc! {"$set":{"expires_at":expires}})
-                .session(&mut *tx)
-                .await?
-                .matched_count
-                != 1
-            {
-                return Err(invalid());
-            }
-            until = Some(expires);
-            pending = prior.pending_call;
         }
-    } else if matches!(decision.status.as_str(), "denied" | "expired" | "allowed") {
-        if let Some(identity) = prior.pending_call {
-            refused.push(identity);
+        let now = Utc::now();
+        let mut pending = None;
+        if decision.status == "allowed" && decision.expires_at > now {
+            if decision.kind == "action" && prior.arguments_too_large {
+                filter.insert("status", "allowed");
+                cards
+                    .update_one(
+                        filter,
+                        doc! {"$set":{"status":"expired","expiry_reason":"stale"}},
+                    )
+                    .session(&mut *tx)
+                    .await?;
+                fresh = prior.pending_call;
+            } else if decision.kind == "action" {
+                if prior.pending_arguments.is_some() != arguments.is_some() {
+                    return Err(invalid());
+                }
+                sealed = arguments.cloned();
+                filter.extend(doc!{"status":"allowed","kind":"action","expires_at":{"$gt":DateTime::from_chrono(now)}});
+                let expires =
+                    DateTime::from_chrono(now + chrono::TimeDelta::seconds(acks::ACTION_SECONDS));
+                if cards
+                    .update_one(filter, doc! {"$set":{"expires_at":expires}})
+                    .session(&mut *tx)
+                    .await?
+                    .matched_count
+                    != 1
+                {
+                    return Err(invalid());
+                }
+                until = Some(expires);
+                pending = prior.pending_call;
+            }
+        } else if matches!(decision.status.as_str(), "denied" | "expired" | "allowed") {
+            if let Some(identity) = prior.pending_call {
+                if decision.status == "denied" {
+                    refused.push(identity);
+                } else if !reconfirm.contains(&identity) {
+                    reconfirm.push(identity);
+                }
+            }
+        } else {
+            return Err(invalid());
         }
-    } else {
-        return Err(invalid());
-    }
+        (refused, pending)
+    };
     let mut child_turns = prior.child_turns;
     if prior.has_children || prior.round > 0 || prior.communication_revision > 0 {
         child_turns.extend(prior.previous_turns);
         child_turns.push(prior.turn_id.ok_or_else(invalid)?);
     }
+    reconfirm.retain(|call| pending.as_ref() != Some(call) && !refused.contains(call));
+    let mut fields = doc! {"refused_calls":&refused,"approved_call":&pending,
+    "reconfirm_calls":reconfirm,"child_turns":child_turns};
+    fields.extend(doc!{"pending_arguments":sealed,"arguments_until":until,"fresh_card_call":fresh,"communication_revision":prior.communication_revision});
+    if credit && pending.is_some() {
+        fields.insert(
+            "resumed_card",
+            prior.resumed_card.as_ref().ok_or_else(invalid)?,
+        );
+    }
     if jobs(db)
         .update_one(
             store::live(&row.id, row.epoch, row.generation),
-            doc! {"$set":{"refused_calls":&refused,"approved_call":pending,"pending_arguments":sealed,"arguments_until":until,"fresh_card_call":fresh,"child_turns":child_turns,"communication_revision":prior.communication_revision}},
+            doc! {"$set":fields},
         )
         .session(&mut *tx)
         .await?
@@ -435,7 +578,10 @@ pub(crate) async fn consume(
         .session(&mut *tx)
         .await?
         .ok_or_else(invalid)?;
-    if store::share(db, &run).await?.is_none() || store::revoked(db, &run).await? {
+    if !run.owner_kind.is_person()
+        || store::share(db, &run).await?.is_none()
+        || store::revoked(db, &run).await?
+    {
         return Err(invalid());
     }
     Ok(())
@@ -548,10 +694,15 @@ pub(crate) async fn dispatch(
     let row = jobs(db)
         .clone_with_type::<Document>()
         .find_one(filter)
-        .projection(doc! {"approved_call":1,"resumed_card":1,"fresh_card_call":1})
+        .projection(
+            doc! {"approved_call":1,"resumed_card":1,"fresh_card_call":1,"reconfirm_calls":1},
+        )
         .await?
         .ok_or_else(refused)?;
-    let retry = row.get_str("approved_call").ok() == Some(identity.as_str());
+    let mut retry = row.get_str("approved_call").ok() == Some(identity.as_str());
+    let mut reconfirm = row
+        .get_array("reconfirm_calls")
+        .is_ok_and(|ids| ids.iter().any(|id| id.as_str() == Some(&identity)));
     if retry {
         let id = row.get_str("resumed_card").map_err(|_| refused())?;
         if card.is_some_and(|card| card != id) {
@@ -568,20 +719,27 @@ pub(crate) async fn dispatch(
             .await?
             .is_none()
         {
+            // A stale handle never authorizes the action. A fresh request
+            // without it must go through a new confirmation, even in Full access.
             arguments::forget(db, &m.run_id, id).await?;
-            return Err(refused());
-        }
-        if card.is_none() {
+            retry = false;
+            reconfirm = true;
+        } else if card.is_none() {
             return Err(AppError::Conflict(format!(
                 "The owner approved this exact call. It was not sent. Repeat it once with the same arguments and acknowledgement_id {id}."
             )));
         }
     }
-    let fresh = row.get_str("fresh_card_call").ok() == Some(identity.as_str());
+    if reconfirm && card.is_some() {
+        return Err(AppError::Conflict(
+            "This approval expired. Request the action again without the old acknowledgement_id."
+                .into(),
+        ));
+    }
     Ok(Call {
         retry,
-        identity,
-        fresh,
+        fresh: reconfirm || row.get_str("fresh_card_call").ok() == Some(identity.as_str()),
         arguments: None,
+        identity,
     })
 }
