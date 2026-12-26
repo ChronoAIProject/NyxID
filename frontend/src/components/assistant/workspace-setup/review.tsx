@@ -105,7 +105,7 @@ export function Review({ owner, card, agent, submit, edit, pending, error }: {
       {t("Skills unavailable in workspaces")} · {agent.organization?.unavailable_skills.join(", ")}
     </p>}
     {agent.sharing && <p className="type-secondary text-muted-foreground">{t("Workspace members will see this description. The model and skill names stay private.")}</p>}
-    {agent.kind === "connected" && agent.ready && <p className="type-secondary">{t("Starts when its runner is connected")}</p>}
+    {agent.kind === "connected" && agent.ready && <p className="type-secondary">{t("Starts when its runner is connected")} {t("Agents on this computer can also give work to this workspace.")}</p>}
     {!agent.ready && <Blocked agent={agent} />}
     {agent.kind === "cma" ? <div className="space-y-3 type-body">
       {agent.cma_preset && <CmaTerms preset={agent.cma_preset} />}

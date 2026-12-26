@@ -27,6 +27,7 @@ use crate::errors::AppError;
 
 mod activity;
 pub(crate) mod cma;
+mod computer;
 mod connection;
 mod invitations;
 mod leave;
@@ -119,6 +120,7 @@ impl Error {
 #[derive(Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum View {
+    Computer,
     Leave,
     Activity,
     Usage,
@@ -172,6 +174,11 @@ pub(crate) struct Change {
 #[derive(Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 enum Action {
+    AddComputer {
+        name: Option<String>,
+        heca_key: Option<Uuid>,
+        proposal: Option<String>,
+    },
     Leave {
         proposal: Option<String>,
         review: String,
@@ -1038,6 +1045,9 @@ pub(crate) async fn read(state: &AppState, person: Person, query: Read) -> Resul
     {
         return Err(Error::Invalid);
     }
+    if matches!(query.view, View::Computer) {
+        return Box::pin(computer::read(state, person, query)).await;
+    }
     if query.proposal.is_some() && !matches!(query.view, View::Leave) {
         return Err(Error::Invalid);
     }
@@ -1072,7 +1082,9 @@ pub(crate) async fn read(state: &AppState, person: Person, query: Read) -> Resul
             }
             return Box::pin(leave::review(state, person, workspace, proposal, None)).await;
         }
-        View::Activity | View::Usage | View::PeriodUse => return Err(Error::Invalid),
+        View::Computer | View::Activity | View::Usage | View::PeriodUse => {
+            return Err(Error::Invalid);
+        }
         View::Invitations => {
             if item.is_some() {
                 return Err(Error::Invalid);
@@ -1149,7 +1161,8 @@ pub(crate) async fn read(state: &AppState, person: Person, query: Read) -> Resul
         _ => None,
     };
     let mut page = match view {
-        View::Activity
+        View::Computer
+        | View::Activity
         | View::Usage
         | View::PeriodUse
         | View::Mine
@@ -1174,6 +1187,17 @@ pub(crate) async fn read(state: &AppState, person: Person, query: Read) -> Resul
                 return Err(Error::Unavailable);
             }
             let mut result = value(&place)?;
+            if place.stopped.is_none()
+                && place.state == Lifecycle::Active
+                && place.spend_unit.as_deref() == Some("credit")
+                && let Ok(Ok(ids)) = tokio::time::timeout(
+                    Duration::from_secs(3),
+                    Box::pin(computer::available(state, person)),
+                )
+                .await
+            {
+                result["computer_runtimes"] = json!(ids);
+            }
             if place.stopped.is_none()
                 && place.state == Lifecycle::Active
                 && let Ok(issues) = Box::pin(crate::services::guild::sharing::board(
@@ -1325,11 +1349,23 @@ pub(crate) async fn change(state: &AppState, person: Person, change: Change) -> 
     } = change;
     let ws = workspace.as_ref();
     let new_workspace = matches!(action, Action::NewWorkspace { .. });
-    if !matches!(action, Action::Leave { .. }) && new_workspace != ws.is_none() {
+    if !matches!(action, Action::Leave { .. } | Action::AddComputer { .. })
+        && new_workspace != ws.is_none()
+    {
         return Err(Error::Invalid);
     }
     let creating = matches!(action, Action::Create { .. });
     let (mut request, body) = match action {
+        Action::AddComputer {
+            name,
+            heca_key,
+            proposal,
+        } => {
+            return Box::pin(computer::add(
+                state, person, workspace, key, name, heca_key, proposal,
+            ))
+            .await;
+        }
         Action::Leave {
             proposal,
             review,

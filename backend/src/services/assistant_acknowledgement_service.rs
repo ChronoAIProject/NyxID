@@ -551,6 +551,9 @@ pub fn known_action_class(tool: &str, args: &Value) -> Option<OwnerActionClass> 
             Sensitive
         });
     }
+    if tool == super::assistant_workspaces::setup::ADD_COMPUTER {
+        return Some(Change);
+    }
     if tool == super::assistant_workspaces::setup::LEAVE {
         return Some(Destructive);
     }
@@ -3322,7 +3325,13 @@ pub(crate) async fn request_in_session(
     Option<super::assistant_activity_decision::ActivityBinding>,
 )> {
     let confirmation = if super::assistant_workspaces::setup::signed_card_tool(request.tool) {
-        let link = request.tool == Some(super::assistant_workspaces::setup::cma::LINK);
+        let link = matches!(
+            request.tool,
+            Some(
+                super::assistant_workspaces::setup::cma::LINK
+                    | super::assistant_workspaces::setup::ADD_COMPUTER
+            )
+        );
         let leave = request.tool == Some(super::assistant_workspaces::setup::LEAVE);
         Some(
             crate::models::assistant_acknowledgement::ActionConfirmation {

@@ -4,6 +4,7 @@ import { Capacity, CapacityVisible } from "@/components/assistant/workspace-capa
 import { WorkspaceCmaAgents } from "@/components/assistant/workspace-cma-agents";
 import { WorkspaceStop } from "@/components/assistant/workspace-stop";
 import { offlineLabel, passReason } from "@/components/assistant/workspace-map/model";
+import { AddComputer, ConnectComputer } from "@/components/assistant/workspace-computer";
 import { PendingSetups } from "@/components/assistant/workspace-setup/progress";
 import { lazy, Suspense, useState, type ReactNode } from "react";
 import { InvitationLanding, InvitationManager } from "@/components/assistant/workspace-invitations";
@@ -321,7 +322,6 @@ function WorkspaceList({ places, organizations }: { places: Membership[]; organi
 }
 
 function Workspace({ board, item }: { board: Board; item?: string }) {
-  const setup = useFeature(FEATURE_FLAG.ASSISTANT_WORKSPACE_SETUP);
   const { map, tree, activity } = useSearch({ from: "/assistantLayout/assistant/workspaces" });
   const directory = useWorkspaceRead({ user: board.user, revision: board.revision, view: "mine" }, schema.directory);
   const info = useWorkspaceRead({ ...board, view: "workspace" }, schema.workspace);
@@ -331,10 +331,6 @@ function Workspace({ board, item }: { board: Board; item?: string }) {
   </>;
   const role = directory.isSuccess ? directory.data.workspaces.find((place) => place.id === board.workspace)?.role : undefined;
   return <>
-    {setup && !info.data.stopped && <details className={secondary}>
-      <summary className="cursor-pointer type-action-link">{translateUi("Connect a personal runner")}</summary>
-      <p className="mt-2">{translateUi("On the device running your agent, sign in with the personal agent key you chose. Select this workspace and start listening for assignments. Keep the key on the device.")}</p>
-    </details>}
     <Feedback query={directory} />
     <CapacityVisible value={!info.data.stopped && info.data.state === "active"}>
     {map ? <Suspense fallback={<p role="status">{translateUi("Loading…")}</p>}>
@@ -359,6 +355,7 @@ function BoardView({ board, work, item, initial, workspace, role, places, activi
   const manage = role === "admin" || role === "owner";
   const participant = (manage || role === "member") && workspace.state === "active";
   const writable = participant && !workspace.stopped;
+  const computers = useFeature(FEATURE_FLAG.ASSISTANT_WORKSPACE_SETUP) && writable ? workspace.computer_runtimes : undefined;
   const live = useWorkspaceStream(board, initial);
   const identity = useWorkspaceRead({ ...board, view: "identity" }, schema.memberId.nullable());
   // Keep the full directory for names and sharing. Only assignment options
@@ -458,6 +455,8 @@ function BoardView({ board, work, item, initial, workspace, role, places, activi
             agents={agents} who={who} owners={labels.lines} />
           <h2 className="mb-2 type-section-heading">{translateUi("Agents")}</h2>
           {!empty && setup(false)}
+          {computers && picker.member && connections.isSuccess &&
+            <AddComputer board={board} admin={manage} runtimes={computers} connections={connections.rows} more={connections.hasNextPage} />}
           <Feedback query={agents} /><Feedback query={connections} />
           {noAgents && <p className={secondary}>{translateUi("No agents in this workspace.")}</p>}
           {agents.rows.map((a) => {
@@ -468,6 +467,9 @@ function BoardView({ board, work, item, initial, workspace, role, places, activi
                 {labels.lines.has(a.id) && <p className={secondary}><bdi>{labels.lines.get(a.id)}</bdi></p>}
                 <AgentSwitch problem={problem} board={board} agent={a} member={picker.member} writable={writable} admin={manage}
                   payingOwner={owner.type === "person" && owner.id === board.user} />
+                {computers?.includes(a.runtime_id) && a.state === "active" && a.owner.type === "member" &&
+                  picker.member && a.owner.id === picker.member &&
+                  <ConnectComputer board={board} agent={a.id} name={a.name} />}
                 <PublicDetails agent={a} />
                 <p className={secondary}>{a.enabled || a.state !== "active" ? label(a.state) : translateUi("Disabled")} · {connection ? label(connection.delivery_state) : translateUi("Connection unknown")}</p>
               </div>

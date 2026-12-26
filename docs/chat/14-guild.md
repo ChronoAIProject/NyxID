@@ -555,6 +555,35 @@ index. Only a hit requires a serving-readiness check and a claim attempt.
 The owner export includes version and decision metadata. Erasure removes
 the entire record set.
 
+### Connect a computer
+
+The [runner client](../ENV.md#workspaces) enables computer setup
+under the existing Workspaces and workspace setup checks. Use a live first-party
+session for every receiver operation. Check current membership before opening
+a workspace from a card. Only the member who owns the agent and its private
+stream runtime and is its principal can read a file. Use the registered
+`external_id` verbatim, never the workspace agent ID or a key. Preserve the
+assignment audience and description. The file contains only public settings
+and agent metadata. The person signs in on the computer.
+
+Adding to an active workspace uses the person's existing private setup runtime
+or creates one. Only an administrator or owner may establish a connection.
+For personal stream connections request `agents_manage`, `work_perform` and
+`work_create` in setup and on addition. Reuse healthy or retrying connections.
+An administrator or owner adds missing scopes without dropping existing ones.
+An unknown scope prevents replacement. A member can reuse a sufficient grant.
+Register a person-owned agent with owner-only assignment. The command line
+uses no key binding. For Heca the owner selects an active personal key whose
+name begins with `heca Guild agent `. Bind its ID only. Check the bound key
+metadata even after Heca renames the agent. Never return a settings file
+for a Heca key or an unverifiable binding. Reconcile by runtime and request
+identity before repeating a write.
+
+In a private chat, `workspace_computer` opens the owner's settings picker.
+`workspace_add_computer` prepares a one-use confirmation in every access mode.
+Only a signed-in owner can read the settings or confirm an addition. No model
+call receives a person token or writes a registration.
+
 ### Planning and invitations
 
 The server forwards assignment, start and answers to the receiver as the

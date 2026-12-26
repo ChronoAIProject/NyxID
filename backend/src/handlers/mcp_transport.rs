@@ -2885,9 +2885,11 @@ fn initialize_response(
 pub(crate) async fn chat_tool_service(
     db: &mongodb::Database,
     chat: &crate::services::assistant_acknowledgement_service::ChatAuthority,
+    computer: bool,
 ) -> mcp_service::McpToolService {
     use crate::services::{assistant_account_tools, guild::requester::goals};
-    let mut service = assistant_account_tools::virtual_service_for(db, chat).await;
+    let mut service =
+        assistant_account_tools::virtual_service_with_computer(db, chat, computer).await;
     service.endpoints.retain(|e| e.name != goals::COORDINATOR);
     service
 }
@@ -2987,7 +2989,14 @@ async fn handle_tools_list(
             return app_error_to_rpc(request.id.clone(), &error);
         }
     } else if let Some(chat) = auth.chat.as_ref() {
-        services.push(chat_tool_service(&state.db, chat).await);
+        services.push(
+            chat_tool_service(
+                &state.db,
+                chat,
+                crate::services::assistant_workspaces::setup::runner_client(state).is_ok(),
+            )
+            .await,
+        );
     }
     // Session-backed clients get meta-tools + activated service tools only.
     // Stateless (API-key) clients with no session get the full tool list up front.
@@ -7980,7 +7989,14 @@ async fn load_all_services_for_meta_tools(
             .await?;
             return Ok(services);
         }
-        services.push(chat_tool_service(&state.db, chat).await);
+        services.push(
+            chat_tool_service(
+                &state.db,
+                chat,
+                crate::services::assistant_workspaces::setup::runner_client(state).is_ok(),
+            )
+            .await,
+        );
         Ok(services)
     } else {
         Ok(filter_services_by_scope(services, auth))

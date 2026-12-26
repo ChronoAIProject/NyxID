@@ -86,15 +86,24 @@ async fn keyed(w: &Work<'_>, ticket: &Ticket, s: &Step, mut request: Call) -> Re
 }
 
 async fn pages(w: &Work<'_>, name: &'static str, ws: Option<&WorkspaceId>) -> Result<Vec<Value>> {
+    person_pages(w.state, w.person, name, ws).await
+}
+
+pub(super) async fn person_pages(
+    state: &AppState,
+    person: Person,
+    name: &'static str,
+    ws: Option<&WorkspaceId>,
+) -> Result<Vec<Value>> {
     let mut rows = Vec::new();
     let mut cursor: Option<String> = None;
     for _ in 0..100 {
-        let mut req = call(w.state, name, ws, None)?;
+        let mut req = call(state, name, ws, None)?;
         req.request = req.request.query(&[("limit", PAGE_SIZE)]);
         if let Some(after) = &cursor {
             req.request = req.request.query(&[("cursor", after)]);
         }
-        let page: Page<Value> = parse(&req.send(w.state, w.person).await?)?;
+        let page: Page<Value> = parse(&req.send(state, person).await?)?;
         if page.items.len() > PAGE_SIZE {
             return Err(Error::Unavailable);
         }
@@ -208,7 +217,7 @@ async fn create(w: &Work<'_>, ticket: &Ticket, s: &Step) -> Result<String> {
     Ok(id::<WorkspaceId>(&v["id"])?.to_string())
 }
 
-fn private(v: &Value, owner: &str) -> bool {
+pub(super) fn private(v: &Value, owner: &str) -> bool {
     v["name"] == RUNTIME_NAME
         && v["principal"] == owner
         && v["owner_subject"] == owner
@@ -223,17 +232,22 @@ async fn runtime(w: &Work<'_>, ticket: &Ticket, s: &Step) -> Result<String> {
         }
     }
     may_write(s)?;
-    let mut req = call(w.state, "createRuntime", None, None)?;
-    req.request = req.request.json(&CreateRuntime {
-        name: RUNTIME_NAME.into(),
-        principal: Some(w.head.user_id.clone()),
-        visibility: Some(RuntimeVisibility::Private),
-        delivery: Delivery::Stream,
-    });
+    let req = create_private(w.state, &w.head.user_id)?;
     let v = keyed(w, ticket, s, req).await?;
     let row = v.get("runtime").unwrap_or(&v);
     require(private(row, &w.head.user_id))?;
     Ok(id::<RuntimeId>(&row["id"])?.to_string())
+}
+
+pub(super) fn create_private(state: &AppState, owner: &str) -> Result<Call> {
+    let mut req = call(state, "createRuntime", None, None)?;
+    req.request = req.request.json(&CreateRuntime {
+        name: RUNTIME_NAME.into(),
+        principal: Some(owner.to_string()),
+        visibility: Some(RuntimeVisibility::Private),
+        delivery: Delivery::Stream,
+    });
+    Ok(req)
 }
 
 async fn checked_runtime(w: &Work<'_>) -> Result<RuntimeId> {
@@ -250,6 +264,51 @@ async fn checked_runtime(w: &Work<'_>) -> Result<RuntimeId> {
     .await?;
     require(v["id"] == runtime.as_str() && private(&v, &w.head.user_id))?;
     Ok(runtime)
+}
+
+pub(super) struct PersonalAgent {
+    pub name: String,
+    pub description: String,
+    pub access: AgentAccess,
+}
+
+pub(super) fn register(
+    state: &AppState,
+    person: Person,
+    ws: &WorkspaceId,
+    runtime: &RuntimeId,
+    external: &Uuid,
+    agent: PersonalAgent,
+) -> Result<Call> {
+    let PersonalAgent {
+        name,
+        description,
+        access,
+    } = agent;
+    let mut req = call(
+        state,
+        "putAgent",
+        Some(ws),
+        Some(Resource::Registration(runtime, external)),
+    )?;
+    req.request = req
+        .request
+        .header("Acting-As", runtime.as_str())
+        .json(&PutAgent {
+            name,
+            description,
+            model: None,
+            owner: NewAgentOwner::Person(person.user.to_string()),
+            access: Some(access),
+            state: Some(AgentState::Active),
+            max_concurrent_runs: Some(1),
+            supports: vec![],
+            capabilities: vec![],
+            skills: vec![],
+            resources: vec![],
+            extensions: Default::default(),
+        });
+    Ok(req)
 }
 
 // Connected-agent setup is intentionally independent of key issuance.
@@ -303,30 +362,19 @@ async fn connected(
             return Ok(check(v)?.to_string());
         }
         may_write(s)?;
-        let mut req = call(
-            w.state,
-            "putAgent",
-            Some(ws),
-            Some(Resource::Registration(&runtime, &external)),
-        )?;
         require(guild_client::contract::common::name_problem(&personal.name).is_none())?;
-        req.request = req
-            .request
-            .header("Acting-As", runtime.as_str())
-            .json(&PutAgent {
+        let req = register(
+            w.state,
+            w.person,
+            ws,
+            &runtime,
+            &external,
+            PersonalAgent {
                 name: personal.name.clone(),
                 description: w.plan.agents[i].job.clone(),
-                model: None,
-                owner: NewAgentOwner::Person(w.head.user_id.clone()),
-                access: Some(crate::services::guild::assignment::remote(access)),
-                state: Some(AgentState::Active),
-                max_concurrent_runs: Some(1),
-                supports: vec![],
-                capabilities: vec![],
-                skills: vec![],
-                resources: vec![],
-                extensions: Default::default(),
-            });
+                access: crate::services::guild::assignment::remote(access),
+            },
+        )?;
         return Ok(check(&write(w, ticket, req).await?)?.to_string());
     }
     let v = known.ok_or(Error::Changed)?;

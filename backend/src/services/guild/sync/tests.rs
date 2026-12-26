@@ -489,7 +489,7 @@ async fn workspace_tool_listing_is_local_and_skips_unavailable_coordinator_quest
                 .unwrap();
             stub.requests.store(0, Ordering::SeqCst);
             let tools = Box::pin(crate::handlers::mcp_transport::chat_tool_service(
-                &state.db, &auth,
+                &state.db, &auth, false,
             ))
             .await;
             assert_eq!(stub.requests.load(Ordering::SeqCst), 0);

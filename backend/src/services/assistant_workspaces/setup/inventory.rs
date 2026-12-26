@@ -136,7 +136,10 @@ fn allow_all() -> bool {
     true
 }
 
-async fn connected(db: &Database, owner: &str) -> Result<BTreeMap<String, PersonalKey>> {
+pub(in crate::services::assistant_workspaces) async fn connected(
+    db: &Database,
+    owner: &str,
+) -> Result<BTreeMap<String, PersonalKey>> {
     let keys:Vec<_>=db.collection::<PersonalKey>(api_key::COLLECTION_NAME)
         .find(doc!{"user_id":owner,"is_active":true,"purpose":{"$in":["general",null]},
             "assistant_group_id":null,"assistant_agent_owner_id":null,"permission_policy_id":null,

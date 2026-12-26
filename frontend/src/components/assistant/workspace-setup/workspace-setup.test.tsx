@@ -649,3 +649,15 @@ it("binds organization publication to the policy shown on the individual card", 
   await u.click(click("Approve publication"));
   await waitFor(() => expect(writes[1]?.data).toMatchObject({ agent_ref: "lead", access: "workspace", publication_version: "approved" }));
 });
+
+it("links each completed connected registration by its workspace agent ID only when configured", async () => {
+  const input = structuredClone(plan);
+  input.agents[1]!.kind = "connected";
+  current = fixture(1, input);
+  current.status = "approved";
+  current.progress = { status: "complete", workspace_id: "wsp_00000000000000000000000000", start_goal: true,
+    steps: [{ kind: "register", index: 1, status: "done", computer_agent: "agt_00000000000000000000000001" }] };
+  mount();
+  expect(await screen.findByRole("button", { name: /Connect your computer.*Pixel/ })).toBeVisible();
+  expect(screen.queryByText(/with the personal agent key/)).toBeNull();
+});

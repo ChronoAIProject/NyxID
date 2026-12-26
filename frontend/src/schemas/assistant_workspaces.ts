@@ -31,6 +31,7 @@ export const workspace = z.object({
   sharing_issues: sharingIssue.array().optional(),
   stopped: z.object({ at: z.string(), reason: z.string() }).nullish(),
   limits,
+  computer_runtimes: id("rtm").array().optional(),
   nyxid_runtime: id("rtm").nullish(), spend_unit: z.string().nullish(),
   id: workspaceId, name: z.string(), owner: actor, state: z.string(), revision: z.number().int().positive(), organization_access: access.or(z.literal("unknown")).nullish(),
   created_at: z.iso.datetime({ offset: true }).nullish(),
@@ -136,6 +137,9 @@ export type Item = z.infer<typeof workItem>;
 export type Question = z.infer<typeof question>;
 export type Action =
   | { kind: "switch_agent"; agent: string; revision: number; enabled: boolean }
+  | { kind: "add_computer"; name: string }
+  | { kind: "add_computer"; proposal: string }
+  | { kind: "add_computer"; heca_key: string; proposal?: string }
   | { kind: "leave"; proposal?: string; review: string; new_owner?: string }
   | { kind: "new_workspace"; name: string; key_prefix: string; organization?: string; access?: Access }
   | { kind: "create_department"; fields: DepartmentFields }

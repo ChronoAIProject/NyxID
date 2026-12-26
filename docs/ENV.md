@@ -239,6 +239,13 @@ Use one object with unique field names and string values.
 | `service_account_secret` | Corresponding client secret (`sas_` and 64 lowercase hex digits) |
 | `signing_secret` | Push signing secret (`whsec_` and standard base64 for 24–64 bytes) |
 | `previous_signing_secret` | Optional previous push signing secret in the same format during rotation |
+| `runner_client_id` | Optional public OAuth client ID for the computer runner (1–128 ASCII letters, digits, dots, underscores or hyphens). Use a separate registered public client, outside the reserved page namespace. |
+
+Add `runner_client_id` only after every serving replica runs a version that
+understands it. Older parsers reject unknown fields and disable the integration.
+Without it, computer setup is hidden on the page and in chat. The runner uses
+the same `url`, which must be reachable from users' computers, and the NyxID
+issuer named in that client's tokens. Neither address may require a secret.
 
 Unset leaves Workspaces unavailable without an error. An unreadable, missing,
 oversized, incomplete or malformed file disables Workspaces for this process.

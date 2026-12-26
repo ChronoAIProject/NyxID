@@ -26,6 +26,7 @@ impl std::fmt::Debug for Secret {
 pub struct Config {
     pub url: Url,
     pub runtime_id: String,
+    pub runner_client_id: Option<String>,
     pub service_account_id: String,
     pub service_account_secret: Secret,
     pub(crate) capacity: tokio::sync::broadcast::Sender<String>,
@@ -48,6 +49,7 @@ impl std::fmt::Debug for Config {
 struct Settings {
     url: Field,
     runtime_id: Field,
+    runner_client_id: Field,
     service_account_id: Field,
     service_account_secret: Field,
     signing_secret: Field,
@@ -141,6 +143,22 @@ impl Config {
         }
         Ok(Self {
             url,
+            runner_client_id: match settings.runner_client_id {
+                Field::Missing => None,
+                client => Some(
+                    client
+                        .required("runner_client_id", |s| {
+                            s.len() <= 128
+                                && !s.is_empty()
+                                && !s.starts_with("nyxid-workspaces-")
+                                && !s.starts_with("sas_")
+                                && !s.starts_with("whsec_")
+                                && s.bytes()
+                                    .all(|b| b.is_ascii_alphanumeric() || b"-._".contains(&b))
+                        })?
+                        .to_string(),
+                ),
+            },
             runtime_id: settings
                 .runtime_id
                 .required("runtime_id", runtime_id)?

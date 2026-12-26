@@ -8,10 +8,10 @@ import { getAssistantIdentityRevision } from "@/lib/assistant/identity";
 import { parseRedirectUris } from "@/lib/oauth";
 import { useAuthStore } from "@/stores/auth-store";
 import { FEATURE_FLAG, userHasFeature } from "@/lib/feature-flags";
-import { agent, memberId, page, position, itemId, workspaceId, type Action, type Agent } from "@/schemas/assistant_workspaces";
+import { agent, id, memberId, page, position, itemId, workspaceId, type Action, type Agent } from "@/schemas/assistant_workspaces";
 
 const path = "/assistant/nyxagent/workspaces";
-type View = "leave" | "activity" | "usage" | "period_use" | "team" | "work_tree" | "waits" | "departments" | "invitations" | "identity" | "mine" | "workspace" | "item" | "work" | "parts" | "runs" | "messages" | "comments" | "questions" | "members" | "agents" | "connections";
+type View = "computer" | "leave" | "activity" | "usage" | "period_use" | "team" | "work_tree" | "waits" | "departments" | "invitations" | "identity" | "mine" | "workspace" | "item" | "work" | "parts" | "runs" | "messages" | "comments" | "questions" | "members" | "agents" | "connections";
 export type Session = { user: string; revision: number };
 export type Board = Session & { workspace: string };
 type Request = Session & { workspace?: string; item?: string; view: View; filters?: Partial<
@@ -169,6 +169,11 @@ export function useWorkspaceChange(board: Session & { workspace?: string }, leav
           authorityGuard, reportErrors: false,
         });
         authorityGuard();
+        if (action.kind === "add_computer") {
+          const added = z.object({ id: id("agt"), workspace: workspaceId }).parse(response);
+          if (board.workspace && board.workspace !== added.workspace) throw new Error("Invalid workspace");
+          return added.id;
+        }
         if (action.kind === "leave") z.object({ ok: z.literal(true) }).parse(response);
       } catch (error) {
         // A lost browser reply needs a read, never a second submission.
@@ -204,6 +209,10 @@ export function useWorkspaceChange(board: Session & { workspace?: string }, leav
       if (action.kind === "leave") {
         // Refresh membership only. A workspace read could enter an open workspace.
         void client.invalidateQueries({ queryKey: [...accountKey(board), undefined, "mine"] });
+        return;
+      }
+      if (action.kind === "add_computer") {
+        if (board.workspace) void client.invalidateQueries({ queryKey: [...accountKey(board), board.workspace] });
         return;
       }
       return refresh();
