@@ -297,12 +297,15 @@ HTTPServer(("127.0.0.1", 18081), Handler).serve_forever()
     def test_09_external_rate_exhaustion_does_not_mask_loopback_readiness(self):
         # Use the container's non-loopback address to exhaust the public bucket
         # without Docker exec latency between requests. Forwarded IP headers
-        # must not let a public caller impersonate a local healthcheck.
+        # must not let a public caller impersonate a local healthcheck. The
+        # bucket regains a place every 100 ms, so any single request, the last
+        # one included, may be admitted again.
         source = """from http.client import HTTPConnection
 import json
 import socket
 address = socket.gethostbyname(socket.gethostname())
 assert not address.startswith('127.'), address
+refused = 0
 for _ in range(100):
  connection = HTTPConnection(address, 8080, timeout=4)
  connection.request('GET', '/frontend/ready', headers={'X-Forwarded-For': '127.0.0.1', 'X-Real-IP': '::1'})
@@ -310,7 +313,8 @@ for _ in range(100):
  status, body = response.status, json.loads(response.read())
  connection.close()
  assert status in (200, 503), (status, body)
-assert (status, body.get('failing')) == (503, ['overloaded']), (status, body)
+ refused += (status, body.get('failing')) == (503, ['overloaded'])
+assert refused, (status, body)
 connection = HTTPConnection('127.0.0.1', 8080, timeout=4)
 connection.request('GET', '/frontend/ready')
 response = connection.getresponse()
