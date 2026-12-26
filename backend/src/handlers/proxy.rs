@@ -15093,14 +15093,12 @@ pub(crate) mod proxy_resolution_integration_tests {
             );
             if let Some(issuer) = expected_issuer {
                 let token = parsed["headers"]
-                    .as_array()
+                    .as_object()
                     .unwrap()
                     .iter()
-                    .find(|p| {
-                        p[0].as_str()
-                            .is_some_and(|name| name.eq_ignore_ascii_case("x-nyxid-identity-token"))
-                    })
-                    .unwrap()[1]
+                    .find(|(name, _)| name.eq_ignore_ascii_case("x-nyxid-identity-token"))
+                    .unwrap()
+                    .1
                     .as_str()
                     .unwrap();
                 crate::test_utils::check_identity_issuer(token, &issuer);
