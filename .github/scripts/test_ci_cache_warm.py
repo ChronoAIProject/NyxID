@@ -227,7 +227,7 @@ class CacheWarmTests(unittest.TestCase):
     def test_backend_archive_has_setup_and_upload_headroom_in_both_modes(self):
         build = self.backend['jobs']['build']
         # One unconditional job budget covers ordinary and instrumented archives.
-        self.assertEqual(build['timeout-minutes'], 120)
+        self.assertEqual(build['timeout-minutes'], 180)
         self.assertEqual(build['runs-on'], 'ubuntu-24.04')
         install = next(s for s in build['steps'] if s.get('name') == 'Install system dependencies')
         self.assertEqual(install['timeout-minutes'], 10)
