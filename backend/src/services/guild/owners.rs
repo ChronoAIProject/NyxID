@@ -74,6 +74,18 @@ impl Names {
         true
     }
 
+    pub async fn own_organization(&mut self, db: &Database, org: &str) {
+        // Only after the workspace owner and the organization share agree.
+        self.organization = db
+            .collection::<mongodb::bson::Document>(crate::models::user::COLLECTION_NAME)
+            .find_one(doc! {"_id":org,"is_active":true,"user_type":"org"})
+            .projection(doc! {"display_name":1})
+            .await
+            .ok()
+            .flatten()
+            .and_then(|r| plain(r.get_str("display_name").ok()?));
+    }
+
     pub fn attach(&self, row: &mut serde_json::Value, viewer: &AgentOwner, owner: &AgentOwner) {
         if self.failed {
             return;
@@ -121,6 +133,14 @@ impl Names {
         };
         text.replace_range(range, &display);
     }
+}
+
+pub(super) async fn visible_organization(db: &Database, viewer: &str, org: &str) -> Option<String> {
+    let mut names = Names::default();
+    names
+        .organization(db, viewer, &Owner::Organization(org.to_owned()))
+        .await;
+    names.organization
 }
 
 pub(super) fn reference(

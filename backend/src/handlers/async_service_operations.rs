@@ -2,7 +2,7 @@
 //! proxy resolution, metering and concurrency admission as foreground calls.
 use super::*;
 use crate::models::async_service_operation::AsyncServiceOperation;
-use crate::services::async_service_operation as watches;
+use crate::services::async_service_operation::{self as watches, ControlStep};
 use crate::services::job_health::mongo::DbJob;
 
 pub(super) async fn call(
@@ -256,9 +256,10 @@ async fn tracked_cancel_outcome<F, Fut, V, Verified>(
     operation_id: Option<&str>,
     cancel_operation: Option<&str>,
     timeout: Duration,
+    step: ControlStep,
     dispatch: F,
     verify: V,
-) -> (bool, &'static str)
+) -> Result<(bool, &'static str), ControlStep>
 where
     F: FnOnce() -> Fut,
     Fut: std::future::Future<Output = crate::errors::AppResult<u16>>,
@@ -266,22 +267,25 @@ where
     Verified: std::future::Future<Output = crate::errors::AppResult<bool>>,
 {
     if operation_id.is_none() {
-        return (false, "cancellation_operation_id_missing");
+        return Ok((false, "cancellation_operation_id_missing"));
     }
     if cancel_operation.is_none() {
-        return (false, "cancellation_unsupported");
+        return Ok((false, "cancellation_unsupported"));
     }
     let outcome = tokio::time::timeout(timeout, async {
-        let status = dispatch().await?;
-        if !(200..300).contains(&status) {
-            return Ok(false);
+        if step == ControlStep::Cancel {
+            let status = dispatch().await.map_err(|e| (e, ControlStep::Cancel))?;
+            if !(200..300).contains(&status) {
+                return Ok(false);
+            }
         }
-        verify().await
+        verify().await.map_err(|e| (e, ControlStep::Verify))
     })
     .await;
     match outcome {
-        Ok(Ok(true)) => (true, "cancelled"),
-        _ => (false, "cancellation_unknown"),
+        Ok(Err((crate::errors::AppError::BillingProviderUnavailable(_), step))) => Err(step),
+        Ok(Ok(true)) => Ok((true, "cancelled")),
+        _ => Ok((false, "cancellation_unknown")),
     }
 }
 
@@ -291,6 +295,7 @@ async fn workspace_control(
     state: &AppState,
     w: &AsyncServiceOperation,
     cancel: bool,
+    funding_deadline: tokio::time::Instant,
 ) -> crate::errors::AppResult<mcp_service::ToolResponse> {
     use crate::services::{
         assistant_service_execution as execution, billing::route_inventory::*, proxy_service,
@@ -383,27 +388,18 @@ async fn workspace_control(
     .ok_or_else(denied)?;
     prepared.resolve_destination(&mut route.target)?;
     let binding = execution::workspace_control(owner, &route, &route.target)?;
-    let lease = w.lease_id.as_ref().ok_or_else(denied)?;
-    let active = doc! {
-        "_id": &w.id, "state": "cancelling", "lease_id": lease,
-        "lease_until": {"$gt": bson::DateTime::now()}, "cancel_attempted": true,
-        "workspace_owner": owner, "user_id": owner, "workspace_control": binding,
-        "contract_binding": contract, "service_id": &w.service_id,
-        "submit_endpoint_id": &w.submit_endpoint_id, "operation_id": id,
-        "turn_id": &w.turn_id, "conversation_id": &w.conversation_id, "agent_id": &w.agent_id,
-    };
-    if state
-        .db
-        .collection::<bson::Document>(crate::models::async_service_operation::COLLECTION_NAME)
-        .find_one(active)
-        .projection(doc! {"_id": 1})
-        .await?
-        .is_none()
-    {
-        return Err(denied());
-    }
-    let builder =
+    let control = watches::WorkspaceCleanup::check(
+        &state.db,
+        w,
+        &binding,
+        &contract,
+        cancel,
+        funding_deadline,
+    )
+    .await?;
+    let mut builder =
         mcp_service::McpBillingRouteContextBuilder::from_user_service_resolution(owner, &route);
+    builder.cleanup = Some(control);
     let permit = enforce_billing_egress_classification(
         Some(BillingRoutePolicy::Metered(BillingIngress::Mcp)),
         BillingIngress::Mcp,
@@ -464,11 +460,28 @@ async fn step(state: &AppState, w: &AsyncServiceOperation) -> crate::errors::App
             .db
             .collection::<bson::Document>(crate::models::async_service_operation::COLLECTION_NAME)
             .find_one(doc! {"_id":&w.id,"workspace_owner":&w.user_id})
-            .projection(doc! {"_id":1})
-            .await?
-            .is_some();
+            .projection(doc! {"workspace_control_retry":1,"workspace_control_attempt":1})
+            .await?;
+        let retry = workspace
+            .as_ref()
+            .and_then(|d| d.get_str("workspace_control_retry").ok());
+        let attempt = workspace
+            .as_ref()
+            .and_then(|d| d.get_i64("workspace_control_attempt").ok())
+            .unwrap_or(0);
+        let workspace = workspace.is_some();
         if w.delivery.invocation_id.is_some() || workspace {
-            if !watches::begin_tracked_cancellation(&state.db, w).await? {
+            let step = if retry == Some("verify") {
+                ControlStep::Verify
+            } else {
+                ControlStep::Cancel
+            };
+            let admitted = if retry.is_some() {
+                step.resume(&state.db, w).await?
+            } else {
+                watches::begin_tracked_cancellation(&state.db, w).await?
+            };
+            if !admitted {
                 return watches::finish_tracked_cancellation(
                     &state.db,
                     w,
@@ -477,10 +490,15 @@ async fn step(state: &AppState, w: &AsyncServiceOperation) -> crate::errors::App
                 )
                 .await;
             }
-            let (confirmed, reason) = tracked_cancel_outcome(
+            // Both steps share one timeout. Leave time to distinguish an
+            // unanswered billing check from an uncertain remote call.
+            let budget = Duration::from_secs(5);
+            let funding_deadline = tokio::time::Instant::now() + budget - Duration::from_secs(1);
+            let outcome = tracked_cancel_outcome(
                 w.operation_id.as_deref(),
                 w.contract.cancel_operation.as_deref(),
-                Duration::from_secs(5),
+                budget,
+                step,
                 || async {
                     let name = w
                         .contract
@@ -488,7 +506,7 @@ async fn step(state: &AppState, w: &AsyncServiceOperation) -> crate::errors::App
                         .as_deref()
                         .expect("validated operation");
                     Ok(if workspace {
-                        workspace_control(state, w, true).await?
+                        workspace_control(state, w, true, funding_deadline).await?
                     } else {
                         call(state, w, name).await?
                     }
@@ -496,7 +514,7 @@ async fn step(state: &AppState, w: &AsyncServiceOperation) -> crate::errors::App
                 },
                 || async {
                     let status = if workspace {
-                        workspace_control(state, w, false).await?
+                        workspace_control(state, w, false, funding_deadline).await?
                     } else {
                         call(state, w, &w.contract.status_operation).await?
                     };
@@ -506,6 +524,11 @@ async fn step(state: &AppState, w: &AsyncServiceOperation) -> crate::errors::App
                 },
             )
             .await;
+            let (confirmed, reason) = match outcome {
+                Ok(result) => result,
+                Err(step) if workspace && step.retry(&state.db, w, attempt).await? => return Ok(()),
+                Err(_) => (false, "cancellation_unknown"),
+            };
             return watches::finish_tracked_cancellation(&state.db, w, confirmed, reason).await;
         }
         if let Some(name) = w.contract.cancel_operation.as_deref()
@@ -752,10 +775,12 @@ mod invocation_cancellation_tests {
                 operation,
                 endpoint,
                 budget,
+                ControlStep::Cancel,
                 || async { panic!("must not dispatch") },
                 || async { panic!("must not verify") },
             )
-            .await;
+            .await
+            .unwrap();
             assert_eq!(result, (false, reason));
         }
         for (status, confirmed) in [
@@ -770,10 +795,12 @@ mod invocation_cancellation_tests {
                     Some("id"),
                     Some("cancel"),
                     budget,
+                    ControlStep::Cancel,
                     || async { Ok(status) },
                     || async { Ok(true) }
                 )
                 .await
+                .unwrap()
                 .0,
                 confirmed
             );
@@ -784,10 +811,12 @@ mod invocation_cancellation_tests {
                     Some("id"),
                     Some("cancel"),
                     budget,
+                    ControlStep::Cancel,
                     || async { Ok(status) },
                     || async { Ok(false) }
                 )
                 .await
+                .unwrap()
                 .0
             );
         }
@@ -796,10 +825,12 @@ mod invocation_cancellation_tests {
                 Some("id"),
                 Some("cancel"),
                 budget,
+                ControlStep::Cancel,
                 std::future::pending,
                 || async { Ok(true) }
             )
             .await
+            .unwrap()
             .0
         );
     }
@@ -852,6 +883,7 @@ mod invocation_cancel_http_tests {
                 Some("fixture"),
                 Some("cancel"),
                 Duration::from_secs(2),
+                ControlStep::Cancel,
                 || async {
                     let response = client.post(&cancel).send().await.map_err(|_| {
                         crate::errors::AppError::Internal("Loopback cancel failed".into())
@@ -868,7 +900,8 @@ mod invocation_cancel_http_tests {
                     Ok(terminal_contract_status(&contract, &text))
                 },
             )
-            .await;
+            .await
+            .unwrap();
             assert_eq!(outcome.0, expected);
             server.verify().await;
         }

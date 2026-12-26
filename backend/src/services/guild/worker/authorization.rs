@@ -1,6 +1,7 @@
 //! An owner decision wakes the paused item. Only a fresh claim can consume it.
 use super::*;
-mod arguments;
+pub(in crate::services::guild) mod arguments;
+pub(crate) mod reviews;
 use crate::models::assistant_acknowledgement::{
     AssistantAcknowledgement as Card, COLLECTION_NAME as ACKS,
 };
@@ -49,6 +50,9 @@ pub(super) async fn claim_refused(db: &Database, row: &Run) -> AppResult<()> {
 
 pub(super) async fn retire(db: &Database, row: &Run) -> AppResult<()> {
     turn::cleanup(db, row).await?;
+    if !row.owner_kind.is_person() {
+        reviews::retire(db, row).await?;
+    }
     db.collection::<Card>(ACKS)
         .update_one(
             doc! {
@@ -71,11 +75,7 @@ pub(crate) async fn request(
         return Err(invalid());
     };
     let turn = chat.turn_id.as_deref().ok_or_else(invalid)?;
-    if chat
-        .org_agent_access
-        .as_ref()
-        .is_some_and(|a| a.workspace().is_some())
-        || card.decider != "user"
+    if card.decider != "user"
         || card.creation_turn_id.as_deref() != Some(turn)
         || !registration::capability_ready(db, super::super::MODES_READINESS).await?
     {
@@ -89,18 +89,22 @@ pub(crate) async fn request(
     // tool calls on this turn and prevents publication of a partial reply.
     let mut filter = turn::execution(m, &chat.user_id, &chat.conversation_id, turn);
     filter.extend(doc! {"agent_id":&chat.agent_id,"card":null});
-    let run = jobs(db)
+    let mut run = jobs(db)
         .find_one_and_update(filter, doc! {"$set":{"card":&card.id,"reason":WAIT,
             "pending_arguments":arguments,"arguments_until":DateTime::from_chrono(card.expires_at),
             "arguments_too_large":too_large,"pending_call":CALL.try_with(|c| c.identity.clone()).ok()},"$currentDate":{"card_at":true}})
         .session(&mut *tx)
         .await?
         .ok_or_else(invalid)?;
-    if !run.owner_kind.is_person()
+    if run.owner_kind != m.owner_kind
         || store::share(db, &run).await?.is_none()
         || store::revoked(db, &run).await?
     {
         return Err(invalid());
+    }
+    if !run.owner_kind.is_person() {
+        run.pending_call = CALL.try_with(|c| c.identity.clone()).ok();
+        Box::pin(reviews::record(db, tx, &run, card)).await?;
     }
     card.continuation_receipt_id = Some(run.id);
     Ok(())
@@ -138,7 +142,9 @@ pub(super) fn pause(state: &AppState, row: &Run, usage: Option<Usage>) -> AppRes
     if row.credit_wait && !row.owner_kind.is_person() && row.card.is_none() {
         return Ok(Pause {
             until: WaitFor::Authorization {
-                reason: if row.credit_reason.as_deref() == Some("provider_retry") {
+                reason: if row.credit_reason.as_deref() == Some("publication") {
+                    "Waiting for the organization agent to be available."
+                } else if row.credit_reason.as_deref() == Some("provider_retry") {
                     super::super::credit::Reason::Retry.text()
                 } else {
                     super::super::credit::PUBLIC_WAIT
@@ -153,7 +159,12 @@ pub(super) fn pause(state: &AppState, row: &Run, usage: Option<Usage>) -> AppRes
     row.card.as_ref().ok_or_else(invalid)?;
     Ok(Pause {
         until: WaitFor::Authorization {
-            reason: "Waiting for you".into(),
+            reason: if row.owner_kind.is_person() {
+                "Waiting for you"
+            } else {
+                "Waiting for approval"
+            }
+            .into(),
             // The workspace may have other readers. The signed-in person's
             // approvals list resolves the private review link locally.
             url: Some(AssistantPage::Approvals.url(&state.config.frontend_url)),
@@ -175,6 +186,7 @@ pub(super) async fn parked(db: &Database, row: &Run) -> AppResult<()> {
     };
     let result=jobs(db).update_one(filter,vec![doc!{"$set":{
         "phase":"waiting","active":false,"lease_until":null,"sealed":null,
+        "wait_signal":{"$cond":[{"$eq":["$owner_kind","organization"]},"$workspace_id","$$REMOVE"]},
         "due_at":{"$cond":[{"$or":["$answered","$revoked","$credit_signal"]},"$$NOW",{"$cond":["$credit_wait",{"$add":["$$NOW",delay]},{"$ifNull":["$arguments_until",{"$add":["$$NOW",delay]}]}]}]}
     }}]).await?;
     if result.matched_count != 1 {
@@ -205,6 +217,11 @@ pub(super) async fn resume(state: &AppState, db: &Database, row: &Run) -> AppRes
         return defer(db, row, limits::SYNC_SWEEP).await;
     }
     if store::share(db, row).await?.is_none() {
+        if store::pending(db, row).await? {
+            let attempt = row.provider_attempt.unwrap_or(0).saturating_add(1);
+            change(db, row, doc! {"provider_attempt":attempt}).await?;
+            return defer(db, row, super::super::credit::delay(Some(attempt))).await;
+        }
         return turn::lost(db, row).await;
     }
     if !registration::capability_ready(db, super::super::MODES_READINESS).await? {
@@ -241,14 +258,21 @@ pub(super) async fn resume(state: &AppState, db: &Database, row: &Run) -> AppRes
     let directory = Directory::connect(state).await.map_err(|_| invalid())?;
     match remote::eligible(db, row, &directory).await? {
         remote::Eligibility::Stopped => return defer(db, row, limits::SYNC_SWEEP).await,
-        remote::Eligibility::Ineligible => return turn::lost(db, row).await,
+        remote::Eligibility::Ineligible => {
+            if store::share(db, row).await?.is_none() && store::pending(db, row).await? {
+                return defer(db, row, limits::SYNC_SWEEP).await;
+            }
+            return turn::lost(db, row).await;
+        }
         remote::Eligibility::Ready => {}
     }
     let held = remote::held(row)?;
     let item = WorkItemId::try_from(row.item.clone()).map_err(|_| invalid())?;
     let body = Resume {
         run_id: Some(held.run_id),
-        note: if row.credit_reason.as_deref() == Some("provider_retry") {
+        note: if row.credit_reason.as_deref() == Some("publication") {
+            "The organization agent is available.".into()
+        } else if row.credit_reason.as_deref() == Some("provider_retry") {
             "Retrying after a temporary billing interruption.".into()
         } else if row.credit_wait {
             "Organization credit is available.".into()
@@ -443,12 +467,25 @@ pub(super) async fn admit(
     let mut until = None;
     let mut sealed = None;
     let mut reconfirm = prior.reconfirm_calls.clone();
+    let mut receipt = None;
     let (refused, pending) = if credit {
         // A funding wake carries only an unused human decision. It
         // neither extends the deadline nor creates a refusal.
-        sealed = arguments.cloned();
-        until = prior.arguments_until;
-        (prior.refused_calls, prior.approved_call)
+        let mut pending = None;
+        if let Some(identity) = &prior.approved_call {
+            receipt = reviews::carry(db, tx, &prior, &row.id, conversation, identity).await?;
+            if receipt.is_some() {
+                if prior.pending_arguments.is_some() != arguments.is_some() {
+                    return Err(invalid());
+                }
+                sealed = arguments.cloned();
+                until = prior.arguments_until;
+                pending = Some(identity.clone());
+            } else {
+                reconfirm.push(identity.clone());
+            }
+        }
+        (prior.refused_calls, pending)
     } else {
         let mut filter = card_filter(&prior)?;
         filter.insert("api_key_id", &conversation.credential_api_key_id);
@@ -489,8 +526,15 @@ pub(super) async fn admit(
                 filter.extend(doc!{"status":"allowed","kind":"action","expires_at":{"$gt":DateTime::from_chrono(now)}});
                 let expires =
                     DateTime::from_chrono(now + chrono::TimeDelta::seconds(acks::ACTION_SECONDS));
+                let mut set = doc! {"expires_at":expires};
+                // Keep only this exact reviewed action through key retirement.
+                // Both updates are inside the admitting transaction.
+                if !row.owner_kind.is_person() {
+                    set.insert("api_key_id", &row.id);
+                    set.insert("status", "binding");
+                }
                 if cards
-                    .update_one(filter, doc! {"$set":{"expires_at":expires}})
+                    .update_one(filter, doc! {"$set":set})
                     .session(&mut *tx)
                     .await?
                     .matched_count
@@ -500,6 +544,9 @@ pub(super) async fn admit(
                 }
                 until = Some(expires);
                 pending = prior.pending_call;
+                if pending.is_some() {
+                    receipt = Some(prior.id.clone());
+                }
             }
         } else if matches!(decision.status.as_str(), "denied" | "expired" | "allowed") {
             if let Some(identity) = prior.pending_call {
@@ -521,7 +568,7 @@ pub(super) async fn admit(
     }
     reconfirm.retain(|call| pending.as_ref() != Some(call) && !refused.contains(call));
     let mut fields = doc! {"refused_calls":&refused,"approved_call":&pending,
-    "reconfirm_calls":reconfirm,"child_turns":child_turns};
+    "approval_receipt":receipt,"reconfirm_calls":reconfirm,"child_turns":child_turns};
     fields.extend(doc!{"pending_arguments":sealed,"arguments_until":until,"fresh_card_call":fresh,"communication_revision":prior.communication_revision});
     if credit && pending.is_some() {
         fields.insert(
@@ -573,16 +620,19 @@ pub(crate) async fn consume(
     let run = jobs(db)
         .find_one_and_update(
             filter,
-            doc! {"$set":{"resumed_card":null,"approved_call":null,"pending_arguments":null}},
+            doc! {"$set":{"resumed_card":null,"approved_call":null,"approval_receipt":null,"pending_arguments":null}},
         )
         .session(&mut *tx)
         .await?
         .ok_or_else(invalid)?;
-    if !run.owner_kind.is_person()
+    if run.owner_kind != m.owner_kind
         || store::share(db, &run).await?.is_none()
         || store::revoked(db, &run).await?
     {
         return Err(invalid());
+    }
+    if !run.owner_kind.is_person() {
+        Box::pin(reviews::consume(db, tx, &run, id)).await?;
     }
     Ok(())
 }
@@ -654,6 +704,8 @@ pub(crate) struct Call {
     retry: bool,
     fresh: bool,
     arguments: Option<Arc<arguments::Arguments>>,
+    request: Option<(AppState, serde_json::Value)>,
+    proof: Option<crate::models::guild_review::Decision>,
 }
 
 tokio::task_local! {
@@ -726,7 +778,7 @@ pub(crate) async fn dispatch(
             reconfirm = true;
         } else if card.is_none() {
             return Err(AppError::Conflict(format!(
-                "The owner approved this exact call. It was not sent. Repeat it once with the same arguments and acknowledgement_id {id}."
+                "A reviewer approved this exact call. It was not sent. Repeat it once with the same arguments and acknowledgement_id {id}."
             )));
         }
     }
@@ -741,5 +793,7 @@ pub(crate) async fn dispatch(
         fresh: reconfirm || row.get_str("fresh_card_call").ok() == Some(identity.as_str()),
         arguments: None,
         identity,
+        request: None,
+        proof: None,
     })
 }

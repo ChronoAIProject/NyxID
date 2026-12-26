@@ -78,8 +78,13 @@ pub(crate) async fn context(
         return Err(registry::unavailable());
     }
     let handle = header(request.headers(), adapter::CONTEXT_HEADER)?;
-    let (admitted, _) = adapter::live(state, auth, handle).await?;
-    let manifest = adapter::selected_manifest(state, &admitted.user_id, &admitted.model).await?;
+    let (admitted, live) = adapter::live(state, auth, handle).await?;
+    let manifest = adapter::manifest_for(
+        state,
+        adapter::subject(&live, &admitted.user_id),
+        &admitted.model,
+    )
+    .await?;
     Ok(Json(manifest).into_response())
 }
 use axum::response::IntoResponse;
@@ -218,9 +223,9 @@ pub(crate) async fn execute(
         ))
         .await;
     }
-    let plan = execution::Plan::load(
+    let plan = execution::Plan::load_for(
         &state.db,
-        &person,
+        adapter::subject(&live, &person),
         &admitted.model,
         None,
         state.config.billing_rate_cache_ttl_secs,
@@ -619,4 +624,4 @@ pub async fn save_own_model(
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

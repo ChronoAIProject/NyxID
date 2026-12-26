@@ -81,6 +81,7 @@ pub mod group;
 pub mod guild_answer;
 pub mod guild_event;
 pub mod guild_link;
+pub mod guild_review;
 pub mod guild_run;
 pub mod guild_share;
 pub mod guild_turn;

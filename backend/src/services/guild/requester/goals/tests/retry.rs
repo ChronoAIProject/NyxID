@@ -384,6 +384,77 @@ async fn enrolled_steered_result_after_allow_keeps_workspace_reads() {
 }
 
 #[tokio::test]
+async fn org_coordinator_result_during_the_allow_reply_keeps_the_owner_card_and_reads_work() {
+    use crate::models::{assistant_acknowledgement as ack, guild_turn::CardOrigin};
+    owner_scenario("Compare the plans", true, async |c| {
+        assert!(c.chat.is_orchestrator());
+        let member = c.chat.user_id.clone();
+        c.organization_coordinator().await;
+        c.team();
+        c.mode("ask_every_time").await;
+        let mut args = c.goal().await;
+        let card = c.pending(CREATE, &args).await;
+        let cards = c
+            .state
+            .db
+            .collection::<ack::AssistantAcknowledgement>(ack::COLLECTION_NAME);
+        let reviewed = cards.find_one(doc! {"_id":&card}).await.unwrap().unwrap();
+        assert_eq!(reviewed.user_id, member);
+        assert!(matches!(
+            reviewed.workspace_origin.as_deref(),
+            Some(CardOrigin::Owner)
+        ));
+        assert!(reviewed.summary.contains("the organization pays"));
+
+        c.resume(&card, true, true).await;
+        let turn = c.chat.turn_id.clone().unwrap();
+        args["acknowledgement_id"] = json!(card);
+        let created = c.ok(CREATE, &args).await;
+        assert_eq!(created["created"], true);
+        c.deliver_result(true).await;
+        assert_eq!(c.chat.turn_id.as_ref(), Some(&turn));
+        assert_eq!(c.chat.user_id, member);
+        assert!(c.chat.org_agent_access.is_none() && c.chat.guild.is_none());
+        let read = json!({"workspace":args["workspace"],"item":created["key"]});
+        assert_eq!(
+            c.ok("guild_get_work", &read).await["items"][0]["result"],
+            "Findings"
+        );
+
+        let used = cards
+            .find_one(doc! {"_id":&card,"status":"used"})
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(used.user_id, member);
+        assert!(matches!(
+            used.workspace_origin.as_deref(),
+            Some(CardOrigin::Owner)
+        ));
+        assert_eq!(used.summary, reviewed.summary);
+        let link = links(&c.state.db)
+            .find_one(doc! {"conversation_id":&c.thread.id,"turn_id":&turn})
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(link.owner_kind.is_person() && link.parent.is_none() && link.follows_id.is_none());
+        assert_eq!(link.user_id, member);
+        assert_eq!(link.target, other());
+        let input = access::cause(&c.thread).unwrap().unwrap();
+        assert_eq!(input.source_id, link.id);
+        assert_eq!(Some(&input.work_item_id), link.item.as_ref());
+        // The used card stays personal. New calls follow the verified result.
+        let current = Box::pin(decision::capture(&c.state.db, &c.chat, &c.thread, None)).await;
+        assert!(matches!(current.as_deref(),
+            Some(CardOrigin::Return { source_id, receipt_id })
+            if source_id == &link.id && receipt_id == &input.receipt_id));
+        assert!(c.call(CREATE, &args).await.1);
+        assert_eq!(c.remote.created.lock().unwrap().len(), 1);
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn retry_after_allow_and_steering_keeps_the_latest_receipt_and_line() {
     owner_scenario("Check the options", true, async |c| {
         c.mode("ask_every_time").await;

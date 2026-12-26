@@ -53,10 +53,24 @@ impl OwnerKind {
     }
 }
 
+/// The public model selection and the exact transport approved at publication.
+/// No provider secrets or request data belong in this binding.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ModelRoute {
+    pub profile: String,
+    pub catalog: String,
+    pub slug: String,
+    pub connection: Option<String>,
+    pub credential: super::usage_meter::CredentialClass,
+    pub binding: String,
+}
+
 /// An administrator confirms this destination independently of direct chat.
 /// The publisher's identity is audit evidence only.
 #[derive(Clone, Serialize, Deserialize)]
 pub struct OrganizationConsent {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_route: Option<ModelRoute>,
     pub mode: super::assistant_settings::AccessMode,
     /// Narrowing by an administrator requires fresh consent. Removing a
     /// departing member from a list does not revoke the organization grant.
@@ -66,6 +80,9 @@ pub struct OrganizationConsent {
     /// The server issues this receipt only for explicit administrator consent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub publication_id: Option<String>,
+    /// Exact public pins confirmed for this particular publication.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub public_skills: Vec<String>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -100,6 +117,9 @@ pub struct Share {
     pub sync_revision: i64,
     #[serde(default)]
     pub observed_generation: Option<i64>,
+    /// A maintainer can narrow settings within the same administrator decision.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observed_publication: Option<String>,
     /// The choice whose registration the workspace itself ended. Only the
     /// owner's next choice may publish this agent again.
     #[serde(default)]

@@ -762,6 +762,9 @@ pub struct ActiveTurn {
     /// Guild execution uses the existing trigger origin without a scheduler run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub guild: Option<Box<super::guild_turn::Execution>>,
+    /// In-flight organization work survives eviction from the visible activity list.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub workspace_actions: Vec<String>,
     /// Specialist threads: the NyxBot thread this turn reports to, decided
     /// once at admission; ambiguity resolves to `None`.
     #[serde(default)]

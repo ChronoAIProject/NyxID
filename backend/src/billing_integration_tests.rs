@@ -214,6 +214,8 @@ const COVERAGE_CASES: &[CoverageCase] = &[
 
 #[derive(Default)]
 pub(crate) struct FakeLago {
+    offline_until: Option<std::time::Instant>,
+    entitlement_reads_left: Option<AtomicUsize>,
     other_plan: bool,
     profile_safe: Option<bool>,
     pdf_test_url: Option<Option<String>>,
@@ -245,6 +247,18 @@ impl FakeLago {
     pub(crate) fn other_plan() -> Self {
         Self {
             other_plan: true,
+            ..Default::default()
+        }
+    }
+    pub(crate) fn silent_after_one_read() -> Self {
+        Self {
+            entitlement_reads_left: Some(AtomicUsize::new(1)),
+            ..Default::default()
+        }
+    }
+    pub(crate) fn offline_for(duration: std::time::Duration) -> Self {
+        Self {
+            offline_until: Some(std::time::Instant::now() + duration),
             ..Default::default()
         }
     }
@@ -496,6 +510,21 @@ impl LagoApi for FakeLago {
     }
 
     async fn entitlements(&self, _subscription_id: &str) -> AppResult<Vec<Entitlement>> {
+        if self
+            .entitlement_reads_left
+            .as_ref()
+            .is_some_and(|n| n.swap(0, std::sync::atomic::Ordering::SeqCst) == 0)
+        {
+            return std::future::pending().await;
+        }
+        if self
+            .offline_until
+            .is_some_and(|until| until > std::time::Instant::now())
+        {
+            return Err(crate::errors::AppError::BillingProviderUnavailable(
+                "offline".into(),
+            ));
+        }
         Ok(vec![Entitlement {
             code: if self.other_plan {
                 "different-service"

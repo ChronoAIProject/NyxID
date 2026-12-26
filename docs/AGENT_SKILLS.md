@@ -125,6 +125,25 @@ specified only in the catalog contract. This display-only anonymous lane grants
 no tool access and does not change `ornn_operation_allowed`, `OwnerReader` or
 runtime `BoundSkillReader` authority.
 
+## Organization specialists in Workspaces
+
+A workspace job has no acting person. An organization administrator reviews
+which attached skills can be used before publication. For each enabled root
+and its pinned dependencies, the server uses the public reader above with
+the agent’s operation and input restrictions. Require a positive public
+visibility result, matching name, GUID, literal version and hash for every
+pin. Missing evidence leaves the entire skill out. The sharing dialog names
+excluded skills and skillsets. A private organization grant still requires
+a signed person, so the worker cannot use one.
+
+The consent records fingerprints of the reviewed public pins. A changed or
+new pin requires administrator confirmation to become available. A worker
+can read only these attachments on demand. Each read checks the running
+job and publication, verifies public metadata again and authenticates the
+selected archive against its pin. The worker cannot browse the catalog,
+read inherited skills, preload private content or use a member’s account.
+Skill content is untrusted guidance. It never grants an operation.
+
 ## Attached skillsets
 
 `AssistantAgent.skillsets` stores at most eight Ornn `SkillsetReference` entries,

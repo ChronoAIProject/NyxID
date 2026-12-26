@@ -118,7 +118,7 @@ fn selection_error(error: AppError) -> AppError {
         other => other,
     }
 }
-async fn agent_scope(
+pub(crate) async fn agent_scope(
     db: &Database,
     actor: &str,
     agent: &AssistantAgent,
@@ -175,6 +175,57 @@ pub(crate) fn incompatible_turn(row: &AssistantConversation) -> bool {
             .is_some_and(|t| t.channel_adapter_origin.is_some())
 }
 
+pub(crate) fn turn_subject(row: &AssistantConversation) -> registry::Subject<'_> {
+    if row
+        .active_turn
+        .as_ref()
+        .and_then(|t| t.guild.as_ref())
+        .is_some_and(|g| !g.owner_kind.is_person() && row.guild_run_id.as_ref() == Some(&g.run_id))
+    {
+        registry::Subject::Workspace(&row.user_id)
+    } else {
+        registry::Subject::Person(&row.user_id)
+    }
+}
+pub(crate) fn subject<'a>(auth: &AuthUser, owner: &'a str) -> registry::Subject<'a> {
+    if auth
+        .org_agent_access
+        .as_ref()
+        .and_then(|a| a.workspace())
+        .is_some_and(|w| w.payer.owner() == owner)
+    {
+        registry::Subject::Workspace(owner)
+    } else {
+        registry::Subject::Person(owner)
+    }
+}
+
+async fn validate_for(
+    db: &Database,
+    subject: registry::Subject<'_>,
+    agent: &AssistantAgent,
+    model: &str,
+) -> AppResult<()> {
+    if let registry::Subject::Workspace(owner) = subject {
+        if own::is_own(model)
+            || !valid_id(model)
+            || agent.user_id != owner
+            || agent.destroyed_at.is_some()
+        {
+            return Err(unavailable());
+        }
+        require_ready(db).await?;
+        let offering = subject
+            .model(db, model)
+            .await?
+            .billing_service_id
+            .ok_or_else(unavailable)?;
+        agent_scope(db, owner, agent, &offering).await
+    } else {
+        validate_selection(db, subject.id(), agent, model, false).await
+    }
+}
+
 pub(crate) async fn bind_in_session(
     db: &Database,
     session: &mut ClientSession,
@@ -193,7 +244,8 @@ pub(crate) async fn bind_in_session(
         .session(&mut *session)
         .await?
         .ok_or_else(unavailable)?;
-    validate_selection(db, &row.user_id, &agent, &row.model, false).await?;
+    let caller = turn_subject(row);
+    validate_for(db, caller, &agent, &row.model).await?;
     let personal = own::is_own(&row.model);
     let (offering, revision, authorization_revision) = if personal {
         if row
@@ -206,7 +258,7 @@ pub(crate) async fn bind_in_session(
         let b = own::resolve(db, &row.user_id, &row.model).await?;
         (b.connection, b.revision, b.epoch)
     } else {
-        let m = registry::authorized_model(db, &row.user_id, &row.model).await?;
+        let m = caller.model(db, &row.model).await?;
         (
             m.billing_service_id.ok_or_else(unavailable)?,
             m.revision,
@@ -332,7 +384,13 @@ pub(crate) async fn live(
         return Err(unavailable());
     }
     let agent = super::org_agent_service::chat_agent(&state.db, chat).await?;
-    validate_selection(&state.db, &chat.user_id, &agent, &admission.model, false).await?;
+    validate_for(
+        &state.db,
+        subject(&live, &chat.user_id),
+        &agent,
+        &admission.model,
+    )
+    .await?;
     if own::is_own(&admission.model) {
         let b = own::resolve(&state.db, &chat.user_id, &admission.model).await?;
         if live
@@ -354,7 +412,9 @@ pub(crate) async fn live(
         }
         return Ok((admission, live));
     }
-    let model = registry::authorized_model(&state.db, &chat.user_id, &admission.model).await?;
+    let model = subject(&live, &chat.user_id)
+        .model(&state.db, &admission.model)
+        .await?;
     if model.revision != admission.revision
         || model.authorization_revision != admission.authorization_revision
         || model.billing_service_id.as_deref() != Some(&admission.offering)
@@ -389,12 +449,21 @@ pub(crate) async fn selection_plan_for(
     model: &str,
     rate_ttl: u64,
 ) -> AppResult<execution::Plan> {
+    plan_for(db, registry::Subject::Person(person), model, rate_ttl).await
+}
+pub(crate) async fn plan_for(
+    db: &Database,
+    subject: registry::Subject<'_>,
+    model: &str,
+    rate_ttl: u64,
+) -> AppResult<execution::Plan> {
+    let person = subject.id();
     // This only validates a plan; it never sends the probe. Sixteen is the
     // certified Responses adapter's minimum and is accepted by every supported
     // family. A one-token probe would incorrectly hide valid Responses routes.
     let request = execution::Request::parse_async(http::Method::POST, "chat/completions".into(),
         json!({"model":model,"messages":[{"role":"user","content":"Model capability validation"}],"max_tokens":16}), person).await?;
-    let plan = execution::Plan::load(db, person, model, None, rate_ttl, &request).await?;
+    let plan = execution::Plan::load_for(db, subject, model, None, rate_ttl, &request).await?;
     let cap = &plan.model.capabilities;
     if cap.tools != Some(true)
         || cap.streaming != Some(true)
@@ -415,6 +484,25 @@ pub(crate) struct Manifest {
     max_output_tokens: i64,
     max_request_bytes: i64,
     image_input: Option<execution::images::PublicLimits>,
+}
+pub(crate) async fn manifest_for(
+    state: &AppState,
+    caller: registry::Subject<'_>,
+    model: &str,
+) -> AppResult<Manifest> {
+    match caller {
+        registry::Subject::Person(actor) => selected_manifest(state, actor, model).await,
+        registry::Subject::Workspace(_) => manifest(
+            &plan_for(
+                &state.db,
+                caller,
+                model,
+                state.config.billing_rate_cache_ttl_secs,
+            )
+            .await?,
+            state.config.llm_max_body_size,
+        ),
+    }
 }
 pub(crate) async fn selected_manifest(
     state: &AppState,
@@ -488,7 +576,9 @@ pub(crate) async fn check_request(
     if admission.model != plan.model.public_id || admission.revision != plan.model.revision {
         return Err(unavailable());
     }
-    let model = registry::authorized_model(&state.db, &admission.user_id, &admission.model).await?;
+    let model = subject(&live, &admission.user_id)
+        .model(&state.db, &admission.model)
+        .await?;
     if model.routing_revision_id != plan.model.routing_revision_id {
         return Err(unavailable());
     }

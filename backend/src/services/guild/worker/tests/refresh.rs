@@ -35,12 +35,25 @@ async fn complete(db: &Database, thread: &AssistantConversation) {
     .unwrap();
 }
 
-async fn during(event: Event, withdraw: bool) {
-    let (state, owner, stub, server) = guild::sync::tests::fixture().await;
+#[tokio::test]
+async fn organization_rename_and_connection_refresh_keep_the_turn_after_a_read() {
+    for event in [Event::Rename, Event::Connection, Event::Replay] {
+        registration::TEST_READY
+            .scope((), Box::pin(exercise(event, false, true)))
+            .await;
+    }
+}
+
+async fn exercise(event: Event, withdraw: bool, org: bool) {
+    let (state, owner, stub, server) = if org {
+        organization::fixture().await
+    } else {
+        guild::sync::tests::fixture().await
+    };
     let db = &state.db;
     let driver = Driver::default();
     let agents = db.collection::<Document>(crate::models::assistant_agent::COLLECTION_NAME);
-    if event == Event::Rename {
+    if !org && event == Event::Rename {
         agents
             .update_one(doc! {}, doc! {"$set":{"kind":"specialist","name":"atlas"}})
             .await
@@ -49,6 +62,9 @@ async fn during(event: Event, withdraw: bool) {
     let (held, session) = ready(&state).await;
     let (row, thread) = start(&state, &driver, &held, &session).await;
     response(db, &thread).await;
+    if org {
+        super::execution::read_action(db, &thread, true).await;
+    }
     let finished = matches!(event, Event::Complete | Event::Replay);
     if finished {
         complete(db, &thread).await;
@@ -136,12 +152,15 @@ async fn during(event: Event, withdraw: bool) {
                 .await
                 .is_err()
             );
-            if !withdraw {
+            if !withdraw && !org {
                 complete(db, &thread).await;
             }
         }
         assert!(stub.finishes.lock().unwrap().is_empty());
         resolve.await;
+        if org {
+            complete(db, &thread).await;
+        }
         signal.send(()).unwrap();
         timeout(Duration::from_secs(10), run)
             .await
@@ -179,7 +198,7 @@ async fn during(event: Event, withdraw: bool) {
 async fn check(event: Event) {
     for withdraw in [false, true] {
         registration::TEST_READY
-            .scope((), Box::pin(during(event, withdraw)))
+            .scope((), Box::pin(exercise(event, withdraw, false)))
             .await;
     }
 }
@@ -283,4 +302,88 @@ async fn refreshing_does_not_hide_an_ended_choice_or_a_run_deadline() {
         db.drop().await.unwrap();
     };
     registration::TEST_READY.scope((), Box::pin(check)).await;
+}
+
+#[tokio::test]
+async fn organization_delivery_renews_without_reset_until_the_submission_makes_progress() {
+    registration::TEST_READY
+        .scope(
+            (),
+            Box::pin(async {
+                let (state, _, stub, server) = organization::fixture().await;
+                let db = &state.db;
+                let driver = Driver::default();
+                let (held, session) = ready(&state).await;
+                let (row, thread) = start(&state, &driver, &held, &session).await;
+                response(db, &thread).await;
+                complete(db, &thread).await;
+                let old = DateTime::from_chrono(Utc::now() - chrono::Duration::hours(23));
+                jobs(db)
+                    .update_one(
+                        store::local(&row),
+                        doc! {"$set":{"sent_at":old,"deadline":old,"delivery_wait_at":old}},
+                    )
+                    .await
+                    .unwrap();
+                stub.finish_unavailable.store(true, SeqCst);
+                remote::settle(&state, db, &store::owned(db, &row).await.unwrap(), None)
+                    .await
+                    .unwrap();
+                let service = async |on: bool| {
+                    db.collection::<Document>("downstream_services")
+                        .update_one(
+                            doc! {"slug":crate::services::assistant_direct::DIRECT_LLM_SLUG},
+                            doc! {"$set":{"is_active":on}},
+                        )
+                        .await
+                        .unwrap();
+                };
+                let retry = async || {
+                    jobs(db)
+                        .update_one(
+                            doc! {"_id":&row.id},
+                            doc! {"$set":{"due_at":DateTime::from_millis(0)}},
+                        )
+                        .await
+                        .unwrap();
+                    let next = acquire(&state).await;
+                    assert_eq!(next.phase, "finishing");
+                    assert_eq!(next.delivery_wait_at, Some(old));
+                    remote::finish(&state, db, &next).await.unwrap();
+                };
+                let before = stub.beats.load(SeqCst);
+                service(false).await;
+                retry().await;
+                service(true).await;
+                stub.finish_unavailable.store(true, SeqCst);
+                retry().await;
+                service(false).await;
+                retry().await;
+                assert!(stub.beats.load(SeqCst) >= before + 2);
+                service(true).await;
+                stub.open_children.store(true, SeqCst);
+                retry().await;
+                let current = acquire(&state).await;
+                assert_eq!(current.finish_attempt, 1);
+                assert!(current.delivery_wait_at.is_none());
+                {
+                    let requests = stub.finishes.lock().unwrap();
+                    assert_eq!(requests.len(), 3);
+                    assert!(requests.iter().all(|r| r == &requests[0]));
+                }
+                let before = database_time(db).await;
+                store::wait_to_deliver(db, &current).await.unwrap();
+                let after = database_time(db).await;
+                let next = jobs(db)
+                    .find_one(doc! {"_id":&row.id})
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert!((before..=after).contains(&next.delivery_wait_at.unwrap()));
+                assert_eq!(driver.starts.load(SeqCst), 1);
+                server.abort();
+                db.drop().await.unwrap();
+            }),
+        )
+        .await;
 }

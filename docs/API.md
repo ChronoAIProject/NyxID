@@ -10154,7 +10154,7 @@ rejected. Every read and preview uses the acting person's live source access.
 | `GET /api/v1/assistant/nyxagent/workspaces/cma-agents/{id}` | Read the signed-in owner's live review for a private CMA approval or action button. The opaque review binds the exact intent and current CMA and workspace details. |
 | `POST /api/v1/assistant/nyxagent/workspaces/cma-agents/{id}` | First-party decision with only `review` (4 KiB request limit). Consumes the matching request once and returns the same observed share and grant as the page. A stale decision cannot dispatch a change. |
 | `POST /api/v1/assistant/nyxagent/workspaces/cma-agents` | Closed JSON up to 4 KiB. Send `workspace`, `agent`, `review`, and `action` (`link`, `renew`, `stop` or `unlink`). Only link and renew also require `preset` (`autonomous` or `guarded`) and `expires_at` within 30 days. Returns `share` and `grant`. Stale review returns 412, unavailable deployment 503 `cma_not_available`, definite refusal 503 `cma_refused`. Refresh on uncertainty. |
-| `GET /api/v1/assistant/nyxagent/workspaces` | [Workspaces](chat/14-guild.md#assistant-workspaces) read by `view` (mine, workspace, identity, work, members, agents, departments, connections, item, parts, runs, messages, comments, questions, invitations, team, work_tree, waits, [activity, usage, period_use](chat/14-guild.md#activity-and-costs)), with `workspace`, `item` and opaque `cursor` as applicable. Lists use pages of 30 except the membership snapshot. For `view=agents`, optional `may_start_for` takes a work item ID or `new`. Each agent then includes `may_start` with `allowed` and `obstacles` for the signed-in person. Agent and team rows can include `last_seen_at` for display only. Team rows project `offline` from the service's explicit obstacle on the existing read. A connection alone says nothing about presence. Item and run failures expose the optional code `cannot_complete` with the public failure message. Other failure codes stay private. The workspace view includes optional `stopped` with timestamp `at` and plain text `reason`. A change refused during an [administrator stop](chat/14-guild.md#administrator-stops) returns 409 `workspace_stopped`. [Map snapshots](chat/14-guild.md#map-reads) use the same cursor and stream positions. Visible rows may include a current [`local_wait`](chat/14-guild.md#waiting-for-an-agent) with owner-only limits and estimated time. |
+| `GET /api/v1/assistant/nyxagent/workspaces` | [Workspaces](chat/14-guild.md#assistant-workspaces) read by `view` (mine, workspace, identity, work, members, agents, departments, connections, item, parts, runs, messages, comments, questions, invitations, team, work_tree, waits, [activity, usage, period_use](chat/14-guild.md#activity-and-costs)), with `workspace`, `item` and opaque `cursor` as applicable. Lists use pages of 30 except the membership snapshot. For `view=agents`, optional `may_start_for` takes a work item ID or `new`. Each agent then includes `may_start` with `allowed` and `obstacles` for the signed-in person. Agent and team rows can include `last_seen_at` for display only. Team rows project `offline` from the service's explicit obstacle on the existing read. A connection alone says nothing about presence. Item and run failures expose the optional code `cannot_complete` with the public failure message. Other failure codes stay private. The workspace view includes optional `stopped` with timestamp `at` and plain text `reason`. A change refused during an [administrator stop](chat/14-guild.md#administrator-stops) returns 409 `workspace_stopped`. [Map snapshots](chat/14-guild.md#map-reads) use the same cursor and stream positions. Visible rows may include a current [`local_wait`](chat/14-guild.md#waiting-for-an-agent) with owner-only limits and estimated time. Organization waits can indicate `provider_retry` or `needs_confirmation`. A funding wait may include the organization's name. Only organization administrators and maintainers of the agent receive the specific `funding` reason (`add_credits`, `wallet_suspended`, `payment_review`, `billing_setup`). Amounts are excluded. |
 | `POST /api/v1/assistant/nyxagent/workspaces` | JSON with UUID `key`, `workspace` (except new workspace) and `action` (kind new_workspace, settings, create_department, edit_department, archive_department, create, comment, answer, review, decide, route, assign, start, resume, cancel, connect_nyxid, create_invitation, revoke_invitation, preview_invitation or accept_invitation). Resume takes `item` and the exact `run` from the item detail’s optional `resume_run` field. Preview and acceptance take an invitation ID and token in the request body. See [planning and invitations](chat/14-guild.md#planning-and-invitations). Each user action keeps its idempotency key across retries. Settings require the workspace revision. [Department edits and archives](chat/14-guild.md#departments) require the department revision. Each becomes the upstream `If-Match`. Body limit 96 KiB, upstream replies 2 MiB and 10 seconds. |
 | `GET` and `POST /api/v1/assistant/nyxagent/workspaces/proposals…` | [Workspace setup proposals](#workspace-setup-proposals) in a private owner chat. |
 | `GET /api/v1/assistant/nyxagent/workspaces/events` | Workspaces SSE with `workspace` and optional 19-digit `after`. The page receives live, changed, gap, capacity, refused and retry signals. Their data is a sequence, or `none` without one. A capacity signal refreshes the board without moving the cursor. Resume after the last sequence. |
@@ -10581,8 +10581,8 @@ authorization or OAuth scope go to the product.
 ### Personal agent choice
 
 `/api/v1/assistant/nyxagent/agents/{id}/guild` requires a first-party
-human credential for the person who owns the live agent. A foreign,
-organization-owned or retired agent returns 404. The
+human credential for the person who owns the live agent or an authorized
+[organization reviewer](#organization-agent-choice). A foreign or retired agent returns 404. The
 [sharing contract](chat/14-guild.md#personal-sharing-and-consent) describes
 directory disclosure, authority, billing and the standing child-work approval.
 
@@ -10606,6 +10606,36 @@ failure, a conflicting change or an additional workspace before fleet support re
 409. Status is `pending`, `active`, `disabled` (workspace switch), `paused` (local
 gate), `blocked` (workspace or member), `retrying`, `archiving` or `archived`
 (including never shared). No status grants authority on its own.
+
+### Organization agent choice
+
+On the same endpoint, an administrator or maintainer receives an
+`organization` object with id, can_publish, available, restricted_chat, unavailable_skills and version.
+The unavailable list names attachments excluded from workspace execution.
+The additional boolean `model_unavailable` explains when publication is
+unavailable because no approved model transport can run. The version
+binds the [default choice or exact explicit model route](chat/14-guild.md#organization-execution)
+without exposing credentials.
+The entry includes mode and requires_confirmation. A new choice uses workspace
+access. The owner choice restricts assignment to workspace administrators.
+A PUT includes the generation and an organization object with that exact
+version, mode (nyxmode, ask_every_time or autopilot), confirm_publication
+and confirm_restricted_chat. Confirm publication when publishing, widening
+or renewing a suspended share. Restricted direct chat requires separate
+confirmation. Only administrators can confirm publication. DELETE always
+specifies the workspace and generation. Administrators retain withdrawal
+when disconnected. See [organization ownership](chat/14-guild.md#organization-ownership).
+
+Under `/api/v1/assistant/nyxagent/workspaces/reviews`, GET lists up to 20 pending
+reviews for the current first-party person. Follow next with after, including
+for empty pages. Each checked entry includes `workspace_name` and `item_title`.
+An unavailable check omits that entry and sets `partial` on the page.
+GET /{id} returns the exact operation, summary and version
+for an eligible reviewer without caching. The request field contains JSON
+text so that the browser can display even large integer identifiers exactly.
+POST /{id} with version and a
+boolean allow records one decision (204). A lost race or changed version
+requires refreshing. A withdrawn or invisible request returns 404.
 
 ## Assistant agent avatars
 

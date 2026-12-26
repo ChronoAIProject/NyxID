@@ -145,7 +145,7 @@ pub(super) async fn gate_and_reserve_with_wallet(
         }
     };
 
-    if wallet.is_suspended() {
+    if wallet.is_suspended() && ctx.cleanup.is_none() {
         if ctx.workspace.is_some() {
             Box::pin(crate::services::guild::credit::wallet_refusal(
                 db,
@@ -188,7 +188,7 @@ pub(super) async fn gate_and_reserve_with_wallet(
             error = %error,
             "Billing entitlement lookup failed closed"
         );
-        if ctx.workspace.is_some() {
+        if ctx.workspace.is_some() || ctx.cleanup.is_some() {
             AppError::BillingProviderUnavailable("Billing entitlement unavailable".into())
         } else {
             AppError::PlanEntitlementRequired(
@@ -227,7 +227,7 @@ pub(super) async fn gate_and_reserve_with_wallet(
         super::funding::reserve_and_open_ordinary(db, ctx, &wallet, layers).await
     };
     let result=match result {
-        Err(e) if ctx.workspace.is_some() && super::taxes::needs_refresh(&e)=>Err(AppError::BillingProviderUnavailable("Tax information unavailable".into())),
+        Err(e) if (ctx.workspace.is_some() || ctx.cleanup.is_some()) && super::taxes::needs_refresh(&e)=>Err(AppError::BillingProviderUnavailable("Tax information unavailable".into())),
         Err(AppError::BillingProviderUnavailable(_)) if ctx.workspace.is_some() && country_tax_required &&
             db.collection::<mongodb::bson::Document>(crate::models::billing_profile::COLLECTION_NAME)
             .find_one(mongodb::bson::doc!{"owner_id":&ctx.billing_owner_id,"address.country":{"$type":"string","$ne":""}}).projection(mongodb::bson::doc!{"_id":1}).await?.is_none()=>
@@ -1207,7 +1207,7 @@ pub(crate) async fn estimate_layer_reservations(
         } else {
             checked_rate(
                 db,
-                ctx.workspace.is_some(),
+                ctx.workspace.is_some() || ctx.cleanup.is_some(),
                 code,
                 ctx.public_admission.as_ref().map(|a| a.model_id.as_str()),
                 rate_cache_ttl_secs,

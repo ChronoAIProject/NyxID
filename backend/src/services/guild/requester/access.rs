@@ -74,9 +74,11 @@ pub(super) async fn destination(
 }
 
 pub(super) fn share_filter(row: &Link) -> Document {
-    doc! {"organization":null,"user_id":&row.user_id,"agent_id":&row.agent_id,"generation":row.generation,"remote_id":&row.remote_id,
+    let mut filter = doc! {"user_id":&row.user_id,"agent_id":&row.agent_id,"generation":row.generation,"remote_id":&row.remote_id,
     "member_id":&row.member_id,"workspace_id":&row.workspace_id,"runtime_id":&row.runtime_id,
-    "desired":true,"status":"active","observed_generation":row.generation,"tools":"read_and_create"}
+    "desired":true,"status":"active","observed_generation":row.generation,"tools":"read_and_create"};
+    super::super::organization::select(row.owner_kind, &mut filter);
+    filter
 }
 
 /// Execution threads are private even while the parent is between turns.
@@ -96,18 +98,21 @@ pub(super) async fn local(
     thread: &AssistantConversation,
 ) -> AppResult<()> {
     ready(db).await?;
-    if !row.owner_kind.is_person()
-        || !matches(row, thread)
-        || !registration::enabled(db, &row.user_id).await?
-        || registration::agent(db, &row.user_id, &row.agent_id)
-            .await?
-            .is_none()
-        || db
-            .collection::<Share>(guild_share::COLLECTION_NAME)
-            .find_one(share_filter(row))
-            .await?
-            .is_none()
+    if !matches(row, thread)
+        || (!row.owner_kind.is_person()
+            && (row.parent.is_none()
+                || row.destination.is_some()
+                // Child work inherits an originator. A message uses its held edge.
+                || (row.communication.is_none() && row.originator.is_none())))
     {
+        return Err(invalid());
+    }
+    let share = db
+        .collection::<Share>(guild_share::COLLECTION_NAME)
+        .find_one(share_filter(row))
+        .await?
+        .ok_or_else(invalid)?;
+    if !super::super::organization::eligible(db, &share).await? {
         return Err(invalid());
     }
     let key = doc! {"_id":&row.credential_id,"user_id":&row.user_id,"is_active":true,
@@ -155,7 +160,11 @@ pub(super) async fn fence(
 ) -> AppResult<()> {
     local(db, row, thread).await?;
     erasure_admission::fence_in_session(db, &row.user_id, tx).await?;
-    crate::services::org_membership_authority::fence_live_member(db, &row.user_id, tx).await?;
+    if row.owner_kind.is_person() {
+        crate::services::org_membership_authority::fence_live_member(db, &row.user_id, tx).await?;
+    } else {
+        crate::services::org_membership_authority::fence_org(db, &row.user_id, tx).await?;
+    }
     let live_agent = doc! {"_id":&row.agent_id,"user_id":&row.user_id,"destroyed_at":null,
     "kind":{"$in":["nyxbot","specialist"]}};
     if db
@@ -188,6 +197,9 @@ pub(super) async fn parent(db: &Database, row: &Link) -> AppResult<Run> {
         "agent_id":&row.agent_id,"generation":row.generation,"active":true,"reason":null,"revoked":{"$ne":true},
         "conversation_id":&row.conversation_id,"$expr":{"$and":[{"$gt":["$lease_until","$$NOW"]},
         {"$gt":["$remote_until","$$NOW"]},{"$gt":["$deadline","$$NOW"]}]}}).await?.ok_or_else(deferred)?;
+    if run.owner_kind != row.owner_kind {
+        return Err(invalid());
+    }
     if run.turn_id.as_ref() != Some(&row.turn_id)
         && !run.previous_turns.contains(&row.turn_id)
         && !run.child_turns.contains(&row.turn_id)
@@ -240,6 +252,7 @@ pub(super) struct Access {
     pub shared_targets: bool,
     pub names: super::super::owners::Names,
     pub profiles: std::sync::Mutex<std::collections::HashMap<String, contacts::Label>>,
+    mode: Option<crate::models::assistant_settings::AccessMode>,
     pub info: guild_client::contract::org::Workspace,
 }
 impl Access {
@@ -261,7 +274,9 @@ impl Access {
     }
 
     pub async fn resolve(state: &AppState, share: &Share, labels: bool) -> AppResult<Self> {
-        if share.organization.is_some() {
+        if share.organization.is_some()
+            && !super::super::organization::eligible(&state.db, share).await?
+        {
             return Err(invalid());
         }
         let owner = &share.user_id;
@@ -288,7 +303,11 @@ impl Access {
             .filter(|b| b.publish && b.matches(share))
             .ok_or_else(invalid)?;
         if labels {
-            b.names.organization(&state.db, owner, &b.info.owner).await;
+            if share.organization.is_some() {
+                b.names.own_organization(&state.db, owner).await;
+            } else {
+                b.names.organization(&state.db, owner, &b.info.owner).await;
+            }
         }
         let access = Self {
             share: share.clone(),
@@ -301,6 +320,7 @@ impl Access {
             info: b.info,
             giver: b.owner.clone(),
             shared_targets,
+            mode: share.organization.as_ref().map(|consent| consent.mode),
         };
         let a = access
             .directory
@@ -319,6 +339,24 @@ impl Access {
             return Err(invalid());
         }
         Ok(access)
+    }
+
+    pub async fn mode(
+        &self,
+        db: &Database,
+        row: &Link,
+    ) -> AppResult<crate::models::assistant_settings::AccessMode> {
+        match self.mode {
+            Some(mode) => Ok(mode),
+            None => {
+                crate::services::assistant_acknowledgement_service::effective_mode_for_agent(
+                    db,
+                    &row.user_id,
+                    &row.agent_id,
+                )
+                .await
+            }
+        }
     }
 
     pub fn error(&self, e: guild_client::Error) -> AppError {
@@ -509,9 +547,6 @@ pub(super) async fn creator(
 ) -> AppResult<Share> {
     ready(db).await?;
     let id = thread.agent_id.as_deref().ok_or_else(invalid)?;
-    let agent = registration::agent(db, &thread.user_id, id)
-        .await?
-        .ok_or_else(invalid)?;
     let share = if super::super::execution_thread(thread) {
         // Bind before directory or target reads, even for a caller with a
         // second valid consent and identical remote identifiers.
@@ -520,7 +555,8 @@ pub(super) async fn creator(
         if super::super::requires_authority(thread) && cause(thread)?.is_none() {
             return Err(invalid());
         }
-        let mut filter = doc! {"user_id":&thread.user_id,"agent_id":id,"desired":true};
+        let mut filter =
+            doc! {"user_id":&thread.user_id,"agent_id":id,"desired":true,"organization":null};
         if let Some(ws) = requested {
             filter.insert("workspace_id", ws.as_str());
         }
@@ -538,7 +574,16 @@ pub(super) async fn creator(
         }
         selected
     };
-    if agent.kind == AgentKind::Specialist && share.tools != Tools::ReadAndCreate {
+    let specialist = if share.organization.is_some() {
+        true
+    } else {
+        registration::agent(db, &thread.user_id, id)
+            .await?
+            .ok_or_else(invalid)?
+            .kind
+            == AgentKind::Specialist
+    };
+    if specialist && share.tools != Tools::ReadAndCreate {
         return Err(invalid());
     }
     Ok(share)

@@ -17,6 +17,9 @@ pub struct Run {
     pub owner_kind: super::guild_share::OwnerKind,
     pub agent_id: String,
     pub generation: i64,
+    /// The immutable record context when an organization renews its publication.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub record_generation: Option<i64>,
     /// Frozen at first admission only if the share permits disclosure.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_label: Option<String>,
@@ -43,6 +46,8 @@ pub struct Run {
     pub provider_attempt: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub credit_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery_wait_at: Option<DateTime>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub credit_resume: bool,
     pub created_at: DateTime,
@@ -54,6 +59,8 @@ pub struct Run {
     pub revoked: bool,
     #[serde(default)]
     pub sent_at: Option<DateTime>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deadline: Option<DateTime>,
     #[serde(default)]
     pub admitted_at: Option<DateTime>,
     #[serde(default)]
@@ -81,6 +88,8 @@ pub struct Run {
     /// Only a definite open_children refusal advances the finish key.
     #[serde(default)]
     pub finish_attempt: u32,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub restart_pause: bool,
     #[serde(default)]
     pub open_children: Option<Vec<String>>,
     #[serde(default)]
@@ -115,6 +124,9 @@ pub struct Run {
     pub arguments_too_large: bool,
     #[serde(default)]
     pub approved_call: Option<String>,
+    /// An intervening funding wait changes the checkpoint, never the decision receipt.
+    #[serde(default)]
+    pub approval_receipt: Option<String>,
     /// Expired decisions need a fresh prompt even if the mode now allows the action.
     #[serde(default)]
     pub reconfirm_calls: Vec<String>,

@@ -102,14 +102,41 @@ async fn machine_retests_service_rereads_and_separate_result_queries_do_not_writ
     })).await;
 }
 
-async fn ask(state: &AppState, thread: &AssistantConversation) -> AssistantAcknowledgement {
+pub(super) async fn ask(
+    state: &AppState,
+    thread: &AssistantConversation,
+) -> AssistantAcknowledgement {
     ask_for(state, thread, "fixture").await
 }
 
-async fn ask_for(
+pub(super) async fn ask_for(
     state: &AppState,
     thread: &AssistantConversation,
     service: &str,
+) -> AssistantAcknowledgement {
+    request_review(state, thread, service, None).await
+}
+
+pub(super) async fn ask_connection(
+    state: &AppState,
+    thread: &AssistantConversation,
+) -> AssistantAcknowledgement {
+    let binding = crate::services::assistant_service_execution::workspace_connection(
+        &state.db,
+        &thread.user_id,
+        "first",
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    request_review(state, thread, "first", Some(binding)).await
+}
+
+async fn request_review(
+    state: &AppState,
+    thread: &AssistantConversation,
+    service: &str,
+    binding: Option<String>,
 ) -> AssistantAcknowledgement {
     let db = &state.db;
     let chat = acks::chat_for_conversation(db, thread)
@@ -127,17 +154,58 @@ async fn ask_for(
         .await
         .unwrap();
     let call = call.with_arguments(state, json!({"name":TOOL,"arguments":args}));
+    let call = if chat
+        .org_agent_access
+        .as_ref()
+        .is_some_and(|a| a.workspace().is_some())
+    {
+        authorization::reviews::bind(
+            state,
+            &chat,
+            call,
+            json!({"name":TOOL,"arguments":args}),
+            None,
+        )
+        .await
+        .unwrap()
+    } else {
+        call
+    };
     let result = authorization::CALL
         .scope(
             call,
-            Box::pin(acks::confirm_action(
-                db,
-                &chat,
-                TOOL,
-                &args,
-                &need,
-                "Disable service",
-            )),
+            Box::pin(async {
+                if let Some(binding) = binding {
+                    let details = json!({
+                        "connection_id":service, "execution_binding":binding,
+                        "operation":{"method":"POST","path":"/settings","endpoint_id":"set"}
+                    });
+                    authorization::reviews::service_card(
+                        &chat,
+                        &details,
+                        Some((br#"{"enabled":false}"#, Some("application/json"))),
+                        Box::pin(acks::confirm_action(
+                            db,
+                            &chat,
+                            "nyxid.service_execution",
+                            &details,
+                            &need,
+                            "Disable service",
+                        )),
+                    )
+                    .await
+                } else {
+                    Box::pin(acks::confirm_action(
+                        db,
+                        &chat,
+                        TOOL,
+                        &args,
+                        &need,
+                        "Disable service",
+                    ))
+                    .await
+                }
+            }),
         )
         .await
         .unwrap();
@@ -876,74 +944,439 @@ async fn a_blocked_model_result_fails_the_item_instead_of_submitting_it() {
 
 #[tokio::test]
 async fn approved_workspace_child_uses_the_resumed_lease_once() {
-    registration::TEST_READY.scope((), async {
-        use crate::handlers::assistant_team::execute_tool;
-        const CREATE:&str="nyxid__guild_create_work";
-        let (state,_,stub,server)=guild::sync::tests::fixture().await;
-        let db=&state.db;
-        let (held,session)=ready(&state).await;
-        mode(db,&held.agent_id,"ask_every_time").await;
-        let driver=Driver::default();
-        let (row,thread)=start(&state,&driver,&held,&session).await;
-        response(db,&thread).await;
-        let chat=acks::chat_for_conversation(db,&thread).await.unwrap().unwrap();
-        let (data,error)=Box::pin(execute_tool(&state,&chat,"nyxid__guild_list_workspaces",&json!({}))).await;
-        assert!(!error,"{}",data["error"]);
-        let args=json!({"workspace":data["workspaces"][0]["workspace"],"agent_id":format!("agt_{:026}",2),
+    registration::TEST_READY
+        .scope((), Box::pin(child_decision(None)))
+        .await
+}
+
+#[tokio::test]
+async fn organization_child_decision_keeps_the_held_workspace_and_execution_user() {
+    for reviewer in [("admin", true), ("member", true), ("member", false)] {
+        registration::TEST_READY
+            .scope((), Box::pin(child_decision(Some(reviewer))))
+            .await;
+    }
+}
+
+async fn child_decision(reviewer: Option<(&str, bool)>) {
+    use crate::handlers::assistant_team::execute_tool;
+    use authorization::reviews;
+    use requester::goals;
+    const CREATE: &str = "nyxid__guild_create_work";
+    let (state, owner, stub, server) = if reviewer.is_some() {
+        organization::fixture().await
+    } else {
+        guild::sync::tests::fixture().await
+    };
+    let db = &state.db;
+    let actor = if let Some((role, _)) = reviewer {
+        let requester = format!("agt_{:026}", 3);
+        *stub.creator.lock().unwrap() = Some(json!({"type":"agent","id":requester}));
+        // An unavailable profile still leaves the held requester contact usable.
+        stub.ask_data.lock().unwrap().insert(
+            format!("/v1/workspaces/{}/agents/{requester}", id("wsp")),
+            json!({}),
+        );
+        stub.open_target.store(true, SeqCst);
+        stub.organization_target.store(true, SeqCst);
+        Some(crate::test_utils::test_auth_user(
+            &guild::sync::tests::reviewer(db, &stub, &owner, role).await,
+        ))
+    } else {
+        None
+    };
+    let (held, session) = ready(&state).await;
+    if actor.is_none() {
+        mode(db, &held.agent_id, "ask_every_time").await;
+    }
+    let driver = Driver::default();
+    let (row, thread) = start(&state, &driver, &held, &session).await;
+    response(db, &thread).await;
+    let chat = acks::chat_for_conversation(db, &thread)
+        .await
+        .unwrap()
+        .unwrap();
+    let (data, error) = Box::pin(execute_tool(
+        &state,
+        &chat,
+        "nyxid__guild_list_workspaces",
+        &json!({}),
+    ))
+    .await;
+    assert!(!error, "{}", data["error"]);
+    if actor.is_some() {
+        Box::pin(questions_before_review(
+            &state,
+            &chat,
+            &stub,
+            &row,
+            &data["workspaces"][0]["workspace"],
+        ))
+        .await;
+    }
+    let args = json!({"workspace":data["workspaces"][0]["workspace"],"agent_id":format!("agt_{:026}",2),
             "title":"Compare","goal":"Compare \"both\" options\n再比較一次。"});
-        let (identity,_,payload)=workspace_call(&json!({"name":"nyx__call_tool","arguments":{"tool_name":CREATE,"arguments_json":args.to_string()}})).unwrap();
-        let call=authorization::dispatch(db,&chat,identity,None).await.unwrap().with_arguments(&state,payload);
-        let (reply,error)=authorization::CALL.scope(call,Box::pin(execute_tool(&state,&chat,CREATE,&args))).await;
-        assert!(error);
-        assert_eq!(reply["error"],"acknowledgement_required");
-        let card=db.collection::<AssistantAcknowledgement>(ACKS)
-            .find_one(doc!{"conversation_id":&thread.id,"status":"pending"}).await.unwrap().unwrap();
+    let (identity, _, payload) = workspace_call(&json!({
+        "name":"nyx__call_tool","arguments":{"tool_name":CREATE,"arguments_json":args.to_string()}
+    }))
+    .unwrap();
+    let call = authorization::dispatch(db, &chat, identity.clone(), None)
+        .await
+        .unwrap()
+        .with_arguments(&state, payload.clone());
+    let call = if actor.is_some() {
+        Box::pin(reviews::bind(&state, &chat, call, payload, None))
+            .await
+            .unwrap()
+    } else {
+        call
+    };
+    let (reply, error) = authorization::CALL
+        .scope(call, Box::pin(execute_tool(&state, &chat, CREATE, &args)))
+        .await;
+    assert!(error);
+    assert_eq!(reply["error"], "acknowledgement_required");
+    let card = db
+        .collection::<AssistantAcknowledgement>(ACKS)
+        .find_one(doc! {"conversation_id":&thread.id,"status":"pending"})
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(stub.created.lock().unwrap().is_empty());
+    Box::pin(finish_model(db, &thread, "Waiting")).await;
+    let row = store::owned(db, &row).await.unwrap();
+    Box::pin(remote::settle(&state, db, &row, Some(authorization::WAIT)))
+        .await
+        .unwrap();
+    assert_eq!(card.user_id, owner);
+    assert_eq!(
+        card.continuation_receipt_id.as_deref(),
+        Some(row.id.as_str())
+    );
+    assert!(card.workspace_origin.is_none());
+    let allow = reviewer.is_none_or(|(_, allow)| allow);
+    if let Some(actor) = &actor {
+        assert_ne!(actor.user_id.to_string(), owner);
+        // A second publication for this same specialist must stay out of scope.
+        let mut second = registration::current(db, &owner, &row.agent_id, &row.workspace_id)
+            .await
+            .unwrap()
+            .unwrap();
+        second.id = Uuid::new_v4().to_string();
+        second.workspace_id = format!("wsp_{:026}", 2);
+        second.organization.as_mut().unwrap().publication_id = Some(Uuid::new_v4().to_string());
+        db.collection::<Share>(guild_share::COLLECTION_NAME)
+            .insert_one(second)
+            .await
+            .unwrap();
+        let details = Box::pin(reviews::details(&state, actor, &card.id))
+            .await
+            .unwrap();
+        Box::pin(reviews::decide(
+            &state,
+            actor,
+            &card.id,
+            reviews::Answer {
+                version: details.version,
+                allow,
+            },
+        ))
+        .await
+        .unwrap();
+        let decided = db
+            .collection::<AssistantAcknowledgement>(ACKS)
+            .find_one(doc! {"_id":&card.id})
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(decided.decided_by.as_deref(), Some("user"));
+        assert_eq!(decided.user_id, owner);
+        assert!(decided.workspace_origin.is_none());
+    } else {
+        Box::pin(acks::decide(
+            db,
+            &thread.user_id,
+            &thread.id,
+            &card.id,
+            true,
+        ))
+        .await
+        .unwrap();
+    }
+    drop(args);
+    drop(driver);
+    let driver = Driver::default();
+    Box::pin(authorization::resume(&state, db, &acquire(&state).await))
+        .await
+        .unwrap();
+    scenarios::reoffer(&state, &stub, 3, 2).await;
+    let row = store::reserve(db, &acquire(&state).await)
+        .await
+        .unwrap()
+        .unwrap();
+    let directory = Directory::connect(&state).await.ok().unwrap();
+    let next = remote::claim(&state, db, &row, &directory)
+        .await
+        .unwrap()
+        .unwrap();
+    let next = recovery::prepare(db, &next).await.unwrap();
+    let session = remote::Session::resume(&state, db, &next)
+        .await
+        .unwrap()
+        .unwrap();
+    let (next, thread) = start(&state, &driver, &next, &session).await;
+    response(db, &thread).await;
+    assert!(Box::pin(goals::visible(db, &chat)).await.is_err());
+    let mut parent = work();
+    parent["run_id"] = json!(next.run_id);
+    parent["fence"] = json!(next.fence);
+    if let Some(creator) = stub.creator.lock().unwrap().clone() {
+        parent["created_by"] = creator;
+    }
+    *stub.returned.lock().unwrap() = Some(parent);
+    let chat = acks::chat_for_conversation(db, &thread)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        thread
+            .active_turn
+            .as_ref()
+            .unwrap()
+            .restart_admission
+            .is_none()
+    );
+    assert!(
+        !thread
+            .active_turn
+            .as_ref()
+            .unwrap()
+            .note
+            .as_ref()
+            .unwrap()
+            .contains("再比較")
+    );
+    assert!(!driver.reports.lock().unwrap()[0].contains("再比較"));
+    assert!(
+        !stub.finishes.lock().unwrap()[0]
+            .1
+            .to_string()
+            .contains("再比較")
+    );
+    if actor.is_some() {
+        assert_eq!(chat.user_id, owner);
+        assert_ne!(chat.api_key_id, card.api_key_id);
+        assert!(
+            matches!(&chat.guild, Some(guild::Authority::Worker(m)) if m.run_id==next.id && !m.owner_kind.is_person())
+        );
+        let exact = goals::decision::Action {
+            id: &card.id,
+            tool: card.tool_name.as_deref().unwrap(),
+            digest: card.arguments_digest.as_deref().unwrap(),
+        };
+        for action in [None, Some(exact)] {
+            assert!(
+                Box::pin(goals::decision::capture(db, &chat, &thread, action))
+                    .await
+                    .is_none()
+            );
+        }
+        Box::pin(answers_after_review(&state, &stub, &next, &driver)).await;
+        Box::pin(resumed_tools(
+            &state,
+            &chat,
+            &stub,
+            &next,
+            &data["workspaces"][0]["workspace"],
+        ))
+        .await;
+    }
+    if !allow {
+        assert!(
+            authorization::dispatch(db, &chat, identity, None)
+                .await
+                .is_err()
+        );
         assert!(stub.created.lock().unwrap().is_empty());
-        let result=engine::TurnResult{text:"Waiting".into(),session_id:Some("test-session".into()),response_id:Some("test-response".into()),error:None};
-        Box::pin(engine::finish_turn(db,&thread,&thread.credential_api_key_id,&Uuid::new_v4().to_string(),&result)).await.unwrap();
-        let row=store::owned(db,&row).await.unwrap();
-        Box::pin(remote::settle(&state,db,&row,Some(authorization::WAIT))).await.unwrap();
-        Box::pin(acks::decide(db,&thread.user_id,&thread.id,&card.id,true)).await.unwrap();
-        drop(args);
-        drop(driver);
-        let driver=Driver::default();
-        Box::pin(authorization::resume(&state,db,&acquire(&state).await)).await.unwrap();
-        scenarios::reoffer(&state,&stub,3,2).await;
-        let row=store::reserve(db,&acquire(&state).await).await.unwrap().unwrap();
-        let directory=Directory::connect(&state).await.ok().unwrap();
-        let next=remote::claim(&state,db,&row,&directory).await.unwrap().unwrap();
-        let next=recovery::prepare(db,&next).await.unwrap();
-        let session=remote::Session::resume(&state,db,&next).await.unwrap().unwrap();
-        let (next,thread)=start(&state,&driver,&next,&session).await;
-        let mut parent=work();
-        parent["run_id"]=json!(next.run_id);
-        parent["fence"]=json!(next.fence);
-        *stub.returned.lock().unwrap()=Some(parent);
-        let chat=acks::chat_for_conversation(db,&thread).await.unwrap().unwrap();
-        assert!(thread.active_turn.as_ref().unwrap().restart_admission.is_none());
-        assert!(!thread.active_turn.as_ref().unwrap().note.as_ref().unwrap().contains("再比較"));
-        assert!(!driver.reports.lock().unwrap()[0].contains("再比較"));
-        assert!(!stub.finishes.lock().unwrap()[0].1.to_string().contains("再比較"));
-        let restored=Box::pin(fresh_model(&state,&thread)).await;
-        let (identity,handle,_)=workspace_call(&restored).unwrap();
-        let args=restored["arguments"].clone();
-        assert_eq!(restored["name"],CREATE);
-        assert_eq!(handle.as_deref(),Some(card.id.as_str()));
-        assert_eq!(args["goal"],"Compare \"both\" options\n再比較一次。");
-        let call=authorization::dispatch(db,&chat,identity,Some(&card.id)).await.unwrap();
-        let (reply,error)=authorization::CALL.scope(call,Box::pin(execute_tool(&state,&chat,CREATE,&args))).await;
-        assert!(!error,"{} {}",reply["error"],reply["message"]);
-        assert_eq!(reply["created"],true);
-        let link=db.collection::<crate::models::guild_link::Link>(crate::models::guild_link::COLLECTION_NAME)
-            .find_one(doc!{"child_card":true}).await.unwrap().unwrap();
-        assert_eq!(link.parent.unwrap().run,next.id);
-        assert_eq!(stub.created.lock().unwrap().len(),1);
-        assert_eq!(jobs(db).count_documents(doc!{"pending_arguments":{"$type":"binData"}}).await.unwrap(),0);
-        assert!(authorization::model_note(&state,&thread).await.unwrap().is_empty());
-        assert!(!Box::pin(acks::consume_action(db,&chat,&card.id,CREATE,&args)).await.unwrap());
         server.abort();
         db.drop().await.unwrap();
-    }).await
+        return;
+    }
+    let restored = Box::pin(fresh_model(&state, &thread)).await;
+    let (identity, handle, payload) = workspace_call(&restored).unwrap();
+    let args = restored["arguments"].clone();
+    assert_eq!(restored["name"], CREATE);
+    assert_eq!(handle.as_deref(), Some(card.id.as_str()));
+    assert_eq!(args["goal"], "Compare \"both\" options\n再比較一次。");
+    let call = authorization::dispatch(db, &chat, identity, Some(&card.id))
+        .await
+        .unwrap()
+        .with_arguments(&state, payload.clone());
+    let call = if actor.is_some() {
+        Box::pin(reviews::bind(&state, &chat, call, payload, Some(&card.id)))
+            .await
+            .unwrap()
+    } else {
+        call
+    };
+    let (reply, error) = authorization::CALL
+        .scope(call, Box::pin(execute_tool(&state, &chat, CREATE, &args)))
+        .await;
+    assert!(!error, "{} {}", reply["error"], reply["message"]);
+    assert_eq!(reply["created"], true);
+    let link = db
+        .collection::<crate::models::guild_link::Link>(crate::models::guild_link::COLLECTION_NAME)
+        .find_one(doc! {"child_card":true})
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(link.owner_kind, next.owner_kind);
+    assert!(link.follows_id.is_none());
+    let parent = link.parent.unwrap();
+    assert_eq!(parent.run, next.id);
+    assert_eq!(parent.item, next.item);
+    assert_eq!(stub.created.lock().unwrap().len(), 1);
+    assert_eq!(
+        jobs(db)
+            .count_documents(doc! {"pending_arguments":{"$type":"binData"}})
+            .await
+            .unwrap(),
+        0
+    );
+    assert!(
+        authorization::model_note(&state, &thread)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        !Box::pin(acks::consume_action(db, &chat, &card.id, CREATE, &args))
+            .await
+            .unwrap()
+    );
+    server.abort();
+    db.drop().await.unwrap();
+}
+
+async fn questions_before_review(
+    state: &AppState,
+    chat: &acks::ChatAuthority,
+    stub: &Remote,
+    row: &Run,
+    workspace: &Value,
+) {
+    use requester::goals;
+    // Seed a previously issued question at the dispatch boundary. Its answer
+    // is still outstanding when the separate child request needs a decision.
+    for (status, text) in [(0, "Which report?"), (503, "Which section?")] {
+        stub.refused.store(status, SeqCst);
+        let question = json!({"workspace":workspace,
+                "agent_id":format!("agt_{:026}",2),"text":text,"wait":false});
+        let prepared = Box::pin(goals::prepare(state, chat, goals::ASK, &question))
+            .await
+            .unwrap();
+        let (sent, error) = Box::pin(prepared.execute(state, chat, goals::ASK, &question, false))
+            .await
+            .unwrap();
+        assert!(!error, "{sent}");
+        if status == 0 {
+            assert_eq!(sent["asked"], true);
+        } else {
+            assert_eq!(sent["status"], "pending");
+        }
+    }
+    assert_eq!(
+        stub.messages.lock().unwrap()[0].1["held"],
+        json!(row.run_id)
+    );
+}
+
+async fn answers_after_review(state: &AppState, stub: &Remote, next: &Run, driver: &Driver) {
+    let db = &state.db;
+    assert!(!next.has_children);
+    let path = format!("/v1/workspaces/{}/asks/{}", id("wsp"), id("ask"));
+    {
+        let mut asks = stub.ask_data.lock().unwrap();
+        let answer = asks.get_mut(&path).unwrap();
+        answer["revision"] = json!(2);
+        answer["state"] = json!("answered");
+        answer["answered_by"] = answer["to"].clone();
+        answer["answer"] = json!({"kind":"question","text":"The latest one."});
+    }
+    let links = db.collection::<Document>(crate::models::guild_link::COLLECTION_NAME);
+    let pending = doc! {"parent.run":&next.id,"phase":"sending"};
+    assert_eq!(
+        links
+            .update_one(pending.clone(), doc! {"$currentDate":{"due_at":true}})
+            .await
+            .unwrap()
+            .matched_count,
+        1
+    );
+    for _ in 0..4 {
+        let Some(job) = requester::acquire(db, &next.runtime_id).await.unwrap() else {
+            break;
+        };
+        Box::pin(requester::drive(state, db, job, driver)).await;
+    }
+    assert_eq!(links.count_documents(pending).await.unwrap(), 0);
+    assert_eq!(stub.messages.lock().unwrap().len(), 2);
+    assert_eq!(driver.steers.load(SeqCst), 1);
+    assert_eq!(driver.starts.load(SeqCst), 1);
+    assert!(driver.guidance.lock().unwrap()[0].contains("The latest one."));
+}
+
+async fn resumed_tools(
+    state: &AppState,
+    chat: &acks::ChatAuthority,
+    stub: &Remote,
+    next: &Run,
+    workspace: &Value,
+) {
+    use crate::handlers::assistant_team::execute_tool;
+    use requester::goals;
+    let db = &state.db;
+    let mut invalid = chat.clone();
+    invalid.org_agent_access = None;
+    assert!(Box::pin(goals::visible(db, &invalid)).await.is_err());
+    let mut invalid = chat.clone();
+    invalid.guild = Some(guild::Authority::Report);
+    assert!(Box::pin(goals::visible(db, &invalid)).await.is_err());
+    let (list, error) = Box::pin(execute_tool(
+        state,
+        chat,
+        "nyxid__guild_list_workspaces",
+        &json!({}),
+    ))
+    .await;
+    assert!(!error, "{}", list["error"]);
+    assert_eq!(list["workspaces"].as_array().unwrap().len(), 1);
+    assert_eq!(&list["workspaces"][0]["workspace"], workspace);
+    assert_eq!(list["workspaces"][0]["can_start_goal"], false);
+    let selection = json!({"workspace":list["workspaces"][0]["workspace"]});
+    let (contacts, error) = Box::pin(execute_tool(
+        state,
+        chat,
+        "nyxid__guild_list_contacts",
+        &selection,
+    ))
+    .await;
+    assert!(!error, "{contacts}");
+    assert_eq!(contacts["contacts"][0]["relationship"], "requester");
+    let message = json!({"workspace":selection["workspace"],
+            "contact":contacts["contacts"][0]["contact"],"text":"Checking the report"});
+    let (reply, error) = Box::pin(execute_tool(
+        state,
+        chat,
+        "nyxid__guild_send_message",
+        &message,
+    ))
+    .await;
+    assert!(!error && reply["sent"] == true, "{reply}");
+    assert_eq!(
+        stub.messages.lock().unwrap()[2].1["held"],
+        json!(next.run_id)
+    );
 }
 
 #[tokio::test]
@@ -1106,4 +1539,392 @@ async fn nonblocking_answer_racing_its_first_read_steers_only_the_asking_run() {
         server.abort();
         db.drop().await.unwrap();
     })).await;
+}
+
+#[tokio::test]
+async fn workspace_review_is_private_first_decision_wins_and_one_allow_survives_key_rotation() {
+    registration::TEST_READY
+        .scope((), Box::pin(reviewer_roundtrip(false, None)))
+        .await;
+}
+#[tokio::test]
+async fn workspace_approval_cannot_be_used_after_a_reviewers_membership_changes() {
+    registration::TEST_READY
+        .scope((), Box::pin(reviewer_roundtrip(true, None)))
+        .await;
+}
+
+#[tokio::test]
+async fn workspace_credit_wait_keeps_an_unused_approval_once_without_extending_it() {
+    registration::TEST_READY
+        .scope((), Box::pin(reviewer_roundtrip(false, Some(false))))
+        .await;
+}
+
+#[tokio::test]
+async fn workspace_expired_allow_after_credit_wait_asks_again_instead_of_refusing() {
+    registration::TEST_READY
+        .scope((), Box::pin(reviewer_roundtrip(false, Some(true))))
+        .await;
+}
+
+#[tokio::test]
+async fn workspace_funding_refusal_before_dispatch_keeps_the_review() {
+    registration::TEST_READY
+        .scope((), Box::pin(review_flow(false, None, true, false)))
+        .await;
+}
+async fn reviewer_roundtrip(revoke: bool, funding_pause: Option<bool>) {
+    Box::pin(review_flow(revoke, funding_pause, false, false)).await;
+}
+#[tokio::test]
+async fn workspace_confirmation_during_credit_wait_keeps_the_original_one_use_receipt() {
+    registration::TEST_READY
+        .scope((), Box::pin(review_flow(false, Some(false), false, true)))
+        .await;
+}
+async fn review_flow(revoke: bool, funding_pause: Option<bool>, before_send: bool, renew: bool) {
+    use crate::test_utils::test_auth_user;
+    use authorization::reviews;
+    use guild::sync::tests::reviewer;
+    let (state, org, stub, server) = organization::fixture().await;
+    let db = &state.db;
+    let admin = test_auth_user(&reviewer(db, &stub, &org, "admin").await);
+    let editor = test_auth_user(&reviewer(db, &stub, &org, "member").await);
+    let outside = test_auth_user(&reviewer(db, &stub, &org, "viewer").await);
+    let (held, session) = ready(&state).await;
+    let driver = Driver::default();
+    let (row, thread) = start(&state, &driver, &held, &session).await;
+    response(db, &thread).await;
+    let card = Box::pin(ask(&state, &thread)).await;
+    let id = &card.id;
+    assert!(
+        Box::pin(reviews::details(&state, &outside, id))
+            .await
+            .is_err()
+    );
+    let view = Box::pin(reviews::details(&state, &admin, id))
+        .await
+        .unwrap();
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&view.request).unwrap(),
+        json!({"name":TOOL,"arguments":{"service_id":"fixture","enabled":false}})
+    );
+    let page = Box::pin(reviews::list(&state, &editor, None))
+        .await
+        .unwrap();
+    let page = serde_json::to_value(page).unwrap();
+    assert_eq!(page["items"][0]["id"], *id);
+    assert!(!page.to_string().contains("fixture"));
+    let second = Box::pin(reviews::details(&state, &editor, id))
+        .await
+        .unwrap();
+    let stale = reviews::Answer {
+        version: view.version.clone(),
+        allow: true,
+    };
+    assert!(
+        Box::pin(reviews::decide(&state, &editor, id, stale))
+            .await
+            .is_err()
+    );
+    let result = engine::TurnResult {
+        text: "Review".into(),
+        session_id: Some("fixture".into()),
+        response_id: Some("fixture".into()),
+        error: None,
+    };
+    Box::pin(engine::finish_turn(
+        db,
+        &thread,
+        &thread.credential_api_key_id,
+        &Uuid::new_v4().to_string(),
+        &result,
+    ))
+    .await
+    .unwrap();
+    let row = store::owned(db, &row).await.unwrap();
+    Box::pin(remote::settle(&state, db, &row, Some(authorization::WAIT)))
+        .await
+        .unwrap();
+    assert_eq!(
+        stub.finishes.lock().unwrap()[0].1["until"]["reason"],
+        "Waiting for approval"
+    );
+    for (viewer, reason) in [(&editor, "review"), (&outside, "approval")] {
+        use guild::capacity::{Surface, annotate};
+        let mut page = json!({"items":[{"id":&row.item,"status":"waiting"}]});
+        Box::pin(annotate(
+            &state,
+            &row.workspace_id,
+            Some(&viewer.user_id.to_string()),
+            Surface::Items,
+            &mut page,
+        ))
+        .await
+        .unwrap();
+        assert_eq!(
+            page["items"][0]["local_wait"],
+            json!({"work":"start","reason":reason})
+        );
+    }
+    let (one, two) = tokio::join!(
+        Box::pin(reviews::decide(
+            &state,
+            &admin,
+            id,
+            reviews::Answer {
+                version: view.version,
+                allow: true
+            }
+        )),
+        Box::pin(reviews::decide(
+            &state,
+            &editor,
+            id,
+            reviews::Answer {
+                version: second.version,
+                allow: true
+            }
+        ))
+    );
+    assert_ne!(one.is_ok(), two.is_ok(), "{one:?} {two:?}");
+    let decided = db
+        .collection::<Document>(crate::models::guild_review::COLLECTION_NAME)
+        .find_one(doc! {"_id":id})
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(decided.get("sealed"), Some(bson::Bson::Null)));
+    assert!(
+        Box::pin(reviews::details(&state, &editor, id))
+            .await
+            .is_err()
+    );
+    Box::pin(authorization::resume(&state, db, &acquire(&state).await))
+        .await
+        .unwrap();
+    scenarios::reoffer(&state, &stub, 2, 2).await;
+    let next = store::reserve(db, &acquire(&state).await)
+        .await
+        .unwrap()
+        .unwrap();
+    let directory = Directory::connect(&state).await.ok().unwrap();
+    let next = remote::claim(&state, db, &next, &directory)
+        .await
+        .unwrap()
+        .unwrap();
+    let next = recovery::prepare(db, &next).await.unwrap();
+    let lease = remote::Session::resume(&state, db, &next)
+        .await
+        .unwrap()
+        .unwrap();
+    let (admitted, continued) = start(&state, &driver, &next, &lease).await;
+    assert_ne!(
+        thread.credential_api_key_id,
+        continued.credential_api_key_id
+    );
+    let continued = if let Some(expire) = funding_pause {
+        use crate::{models::credits::Credits, services::billing};
+        response(db, &continued).await;
+        let cards = db.collection::<AssistantAcknowledgement>(ACKS);
+        let expiry = cards
+            .find_one(doc! {"_id":id})
+            .await
+            .unwrap()
+            .unwrap()
+            .expires_at;
+        let ctx = organization::priced(db, &continued, 0).await;
+        assert!(matches!(
+            Box::pin(billing::workspace_reserve(db, &ctx)).await,
+            Err(AppError::InsufficientCredits)
+        ));
+        let held = store::owned(db, &admitted).await.unwrap();
+        assert_eq!(held.approved_call, Some(pending()));
+        Box::pin(remote::settle(&state, db, &held, Some(authorization::WAIT)))
+            .await
+            .unwrap();
+        if renew {
+            db.collection::<Document>("assistant_agents").update_one(
+                doc!{"_id":&row.agent_id},
+                doc!{"$set":{"model":"nyxagent/research"},"$addToSet":{"grants.service_ids":"fixture"}},
+            ).await.unwrap();
+            Box::pin(execution::publish(
+                &state,
+                &admin.user_id.to_string(),
+                &row.agent_id,
+            ))
+            .await
+            .unwrap();
+        }
+        if expire {
+            cards
+                .update_one(
+                    doc! {"_id":id},
+                    doc! {"$set":{"expires_at":DateTime::from_millis(0)}},
+                )
+                .await
+                .unwrap();
+        }
+        db.collection::<Document>("billing_wallet")
+            .update_one(
+                doc! {"owner_id":&org},
+                doc! {"$set":{"balance_credits":Credits::from_whole(10_000_000)}},
+            )
+            .await
+            .unwrap();
+        assert!(guild::credit::signal(db, Some(&org)).await.unwrap());
+        Box::pin(authorization::resume(&state, db, &acquire(&state).await))
+            .await
+            .unwrap();
+        scenarios::reoffer(&state, &stub, 3, 3).await;
+        let fresh = store::reserve(db, &acquire(&state).await)
+            .await
+            .unwrap()
+            .unwrap();
+        let fresh = remote::claim(&state, db, &fresh, &directory)
+            .await
+            .unwrap()
+            .unwrap();
+        let fresh = recovery::prepare(db, &fresh).await.unwrap();
+        let lease = remote::Session::resume(&state, db, &fresh)
+            .await
+            .unwrap()
+            .unwrap();
+        let (resumed, thread) = Box::pin(start(&state, &driver, &fresh, &lease)).await;
+        assert!(resumed.credit_resume && resumed.refused_calls.is_empty());
+        assert_ne!(
+            continued.credential_api_key_id,
+            thread.credential_api_key_id
+        );
+        if expire {
+            assert!(resumed.approved_call.is_none());
+            assert_eq!(resumed.reconfirm_calls, vec![pending()]);
+            let chat = acks::chat_for_conversation(db, &thread)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(
+                authorization::dispatch(db, &chat, pending(), Some(id))
+                    .await
+                    .is_err()
+            );
+            response(db, &thread).await;
+            let replacement = Box::pin(ask(&state, &thread)).await;
+            assert_ne!(replacement.id, *id);
+            server.abort();
+            db.drop().await.unwrap();
+            return;
+        }
+        let rebound = cards.find_one(doc! {"_id":id}).await.unwrap().unwrap();
+        assert_eq!(rebound.expires_at, expiry);
+        assert_eq!(rebound.api_key_id, thread.credential_api_key_id);
+        assert_eq!(resumed.approval_receipt, Some(row.id.clone()));
+        thread
+    } else {
+        continued
+    };
+    let chat = acks::chat_for_conversation(db, &continued)
+        .await
+        .unwrap()
+        .unwrap();
+    let call = authorization::dispatch(db, &chat, pending(), Some(id))
+        .await
+        .unwrap();
+    let request = json!({"name":TOOL,"arguments":{"service_id":"fixture","enabled":false}});
+    let bound = reviews::bind(&state, &chat, call, request, Some(id))
+        .await
+        .unwrap();
+    if revoke {
+        db.collection::<Document>("org_memberships")
+            .update_many(
+                doc! {"org_user_id":&org},
+                doc! {"$inc":{"eligibility_revision":1_i64}},
+            )
+            .await
+            .unwrap();
+    }
+    let args = json!({"acknowledgement_id":id,"service_id":"fixture","enabled":false});
+    let attempt = authorization::CALL
+        .scope(
+            bound,
+            Box::pin(async {
+                let need = acks::confirmation_needed(db, &chat, ActionFacts::of(Change), false)
+                    .await?
+                    .ask()
+                    .unwrap();
+                let (decision, action) = acks::FundedAction::prepare(
+                    &chat,
+                    Box::pin(acks::confirm_action(
+                        db,
+                        &chat,
+                        TOOL,
+                        &args,
+                        &need,
+                        "Disable service",
+                    )),
+                )
+                .await?;
+                let action = action.unwrap();
+                if before_send {
+                    let ctx = organization::priced(db, &continued, 0).await;
+                    assert!(matches!(
+                        Box::pin(crate::services::mcp_service::fund_action(
+                            db,
+                            &state.billing,
+                            &ctx,
+                            Some(&chat),
+                            Some(action)
+                        ))
+                        .await,
+                        Err(AppError::InsufficientCredits)
+                    ));
+                } else {
+                    Box::pin(action.consume(db, &chat)).await?;
+                }
+                Ok::<_, AppError>(decision)
+            }),
+        )
+        .await;
+    if before_send {
+        assert!(attempt.unwrap().is_none());
+        let fresh = jobs(db)
+            .find_one(doc! {"_id":continued.guild_run_id.as_ref()})
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(fresh.credit_wait);
+        assert_eq!(fresh.approved_call, Some(pending()));
+        assert_eq!(
+            db.collection::<Document>(ACKS)
+                .count_documents(doc! {"_id":id,"status":"allowed"})
+                .await
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            db.collection::<Document>(crate::models::guild_review::COLLECTION_NAME)
+                .count_documents(doc! {"_id":id,"phase":"decided"})
+                .await
+                .unwrap(),
+            1
+        );
+        server.abort();
+        db.drop().await.unwrap();
+        return;
+    }
+    if revoke {
+        assert!(attempt.is_err())
+    } else {
+        assert!(attempt.unwrap().is_none())
+    }
+    assert_eq!(
+        db.collection::<Document>(ACKS)
+            .count_documents(doc! {"_id":id,"status":"used"})
+            .await
+            .unwrap(),
+        u64::from(!revoke)
+    );
+    server.abort();
+    db.drop().await.unwrap();
 }

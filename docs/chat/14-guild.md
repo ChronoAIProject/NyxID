@@ -217,7 +217,21 @@ assistant notice sweep appends fixed text to the owner's private NyxBot
 thread and records an
 [agent update](12-notifications.md) when enabled. Commit delivery and
 the pending marker together. No model turn, workspace event, work content
-or other owner's identity is involved.
+or other owner's identity is involved. A failed delivery in the shared
+notice queue, including guest model setup, moves that occurrence to a
+later attempt. Continue delivering other due notices in the same sweep.
+
+The Map, Activity, item and question views show organization credit waits on
+visible jobs. Show the organization name when available. Only an organization
+administrator or a maintainer of the affected agent sees the specific
+funding reason. Other readers see that organization credit or billing setup
+needs attention. Show **Waiting for
+you** with directions to Approvals only to a current eligible reviewer and
+**Waiting for approval** to other readers. The approvals list carries no
+request body. Load the full request on demand. A funding wait has no decision.
+Show the workspace name and work title for checked requests. A page uses
+one directory connection and one shared deadline. Skip inaccessible requests,
+mark an incomplete read and allow paging past it. Hide an empty list.
 
 ### Administrator stops
 
@@ -888,9 +902,35 @@ Apply the same masking as on personal cards. Refuse an action whose request
 cannot be shown. The first valid decision wins. Auto is the default.
 The initial audience is **Everyone in this workspace**. The dialog and
 NyxBot explain before confirmation when that exceeds direct chat access.
+When a workspace archives an organization agent, mark its publication for
+confirmation and notify administrators. Compare the publication ID observed
+at registration, so a maintainer narrowing access cannot undo the archive.
+Only a fresh administrator decision changes that ID. Clear the observation
+before archiving from NyxID itself. A changed workspace owner requires
+confirmation even during an administrator stop. Restoring the previous
+owner does not restore publication.
 Narrowing the direct use list by policy suspends sharing until an admin
 confirms again. Pruning a departing member revokes that person's authority
 without suspending organization work.
+
+The review endpoint requires a live first-party person, active organization
+administrator or specialist maintainer authority and an active workspace
+membership of Member or higher. Check the workspace owner and stop state
+again before returning a request. A changed maintenance list, lost membership
+or changed eligibility invalidates a pending approval. Use the same normalized
+operation and complete arguments as the dispatch check. Never send a secret,
+transcript or execution key for review. Reject requests that cannot be shown
+in full. Store the request in a contextual envelope in `guild_reviews` and
+clear the envelope on decision. Queue a private notice by reference for each
+current administrator and specialist maintainer once per card. Check their
+eligibility again before delivery. The first decision and wake commit together.
+An Allow follows just that action across a matching claim and key rotation.
+A funding pause never renews its deadline.
+Validate its reviewer again at use and consume once. Store personal attribution
+in the security audit. Expire review receipts after 90 days. Organization
+deletion cancels shares before removing credentials. Disabled administrators
+and departed publishers have no ongoing authority. An active administrator
+can withdraw a specific generation even while disconnected.
 
 Each part uses its own agent's connections, mode and payer. When an
 organization agent hands work to a member's personal agent open to the
@@ -913,11 +953,84 @@ change that would displace an explicit selection or switch accounts on
 continuation fails closed. Organization questions use the tool-free utility
 route with a separate admission for the exact revision.
 
+An organization administrator confirms Default model as a choice. The
+next admission validates the new default and records both profiles in
+the audit when it changes the stored route. An existing turn keeps its
+original route and still needs the same live grants. Preserve the
+publication, payer, permission mode and limits. An explicit choice binds the exact profile,
+catalog service or platform offering, credential class and connection.
+Resolve these from the organization's live configuration before publication.
+A missing or ambiguous route blocks publication. Reject unsupported
+profiles, including a messaging channel profile selected directly or by
+policy. Bind direct connections to their owner, service, destination and
+authentication method. A platform model binds the model and offering IDs.
+Both bind the payer class. Route changes, same-payer key rotation, catalog
+descriptions and prices preserve consent. A disabled model, offering or
+route credential, an unavailable provider, stale price, incomplete sync
+or uncertain authority delays the check. Losing a grant or entitlement
+requires confirmation. Allow 30 seconds of forward clock skew for price synchronization.
+Only stateless generation and Responses compaction on the confirmed
+transport can use the implicit model exception. Verify
+the same binding at admission, HTTP execution and funding. A platform model
+requires its own offering grant and organization entitlement. The outer
+NyxAgent request carries the same live organization payer as the inner
+model request. Neither the approver nor the publisher lends an identity.
+
 Use only the approved organization connections and platform services of
 the active specialist. Exclude machines, saved logins, personal accounts,
 unpublished memory, automatic learning and skills that could depend on
-personal authority. Never create a personal approval for organization work.
-Until organization review is available a request requiring a card is refused.
+personal authority. Only [confirmed public skill pins](../AGENT_SKILLS.md#organization-specialists-in-workspaces)
+are available on demand. The sharing dialog lists unavailable names before
+publication. Optional disclosure to the workspace covers usable names only. Never create a personal approval for organization work.
+A funding pause keeps an unused action bound to its original review receipt.
+A fresh matching claim transfers it to the new key without extending its
+expiry. Verify the reviewer and exact action again at consumption. Expiry
+requires a new request even in Full access. For a priced service, check the
+exact approval first and consume it only after funding succeeds, before
+dispatch. Release the reservation if the final authorization fails.
+
+Request cancellation of open asynchronous operations when work pauses
+or ends. A synthesis round keeps the parent's watches on their original
+turn and pauses polling. Tell the agent when a remote operation remains
+parked, that its result will not be collected and that the worker requests
+cancellation when the work ends. Rotate the key without transferring any watch
+authority. Outstanding cancellations and unrelated watches still block
+rotation. The stopped engine window
+permits only cancellation and lookup on its original destination. A leased
+remote operation retains only its declared cancel and status calls with its
+stored ID, original connection and organization payer. [Meter this
+cleanup](../BILLING_EXACT_ACCOUNTING.md) even during a funding wait.
+Verify terminal status. Record an unsupported, refused or uncertain stop as
+`cancellation_review` and tell the continuation to check the remote job
+before starting it again. Delay a new turn while cancellation settles.
+
+Losing readiness or failing to read authority defers execution. An explicit
+workspace feature disablement or inactive organization withdraws execution and archives
+the registration. After an ownership transfer the old runtime may only
+archive its exact external agent, never publish under the new owner.
+Keep a settled result for delivery without another model turn. A changed
+grant or a changed binding for the same model suspends publication. Read confirmation status from
+the current share, including for work and questions arriving later. Group
+pending notices for the same administrator and organization, naming the
+agents and workspaces. Use a neutral description when a workspace is
+missing, refuses the name read or belongs to a different organization.
+Recheck the generation and administrator before
+delivery. An administrator outside the workspace can ask one with access
+to confirm. Distinguish a settings review from a lost connection. Questions back off from five seconds to a minute. Republishing
+or reconnecting the same organization agent in the same workspace moves
+live checkpoints, outstanding questions and pending decisions to the new
+generation in the publication transaction. Fence previous leases, keep the
+original encryption context and wake the work. Seal a generated organization
+answer before reading usage. Retry the sealed decision on a meter error.
+For a publication pause, require human resume only for an action still
+without a known outcome. Check before settlement converts unfinished
+activity to an error. Keep the in-flight action IDs on the active turn
+independently of the display history. A completed action or an earlier continuation can
+resume at the last confirmed step under a fresh matching claim. Keep an
+admitted turn running during a refresh of the same choice. Recheck the
+exact operation, connection and arguments. Withdraw an invalid request
+and tell the agent, retaining any human refusal. Withdrawal, disablement,
+deletion or a different owner, member, runtime or workspace ends old work.
 
 The [organization payer](../BILLING_EXACT_ACCOUNTING.md#organization-execution-in-workspaces)
 records the failed funding requirement on the job. Pause the run with
@@ -933,6 +1046,9 @@ optional tool lacks a price or entitlement, return its unavailability to
 the agent and continue the turn. Release the answer slot while waiting.
 An unfunded generation preserves the question’s one replacement. Pass with `no_credit`
 when the remaining time reaches the answer budget and safety margin.
+A temporary billing interruption releases the slot without consuming an
+attempt. Retry after five seconds, doubling up to a minute. At the deadline,
+leave escalation to the workspace service without passing the question on.
 The existing personal running index remains. A separate partial unique
 index on owner and answer slot enforces the organization limit. Only
 current organization administrators receive its private limit notices.
@@ -1179,8 +1295,20 @@ rules](#worker-leases-and-input) to the goal and requester corrections.
 Treat other remote content as data. Keep the lease alive while waiting
 for children. Stop on loss of the run or authority. Under W8 honor
 `run_ended` on refusals except from `appendRunLog`. A limit name alone
-cannot end a run. Bound the whole run to 30 minutes and allow two
-additional synthesis rounds. Reject cycles and reserve tree and owner
+cannot end a run. Allow two additional synthesis rounds. The
+30-minute deadline covers the whole personal run and all execution and
+child waits for an organization. Only delivery of an already completed
+organization result can outlive it. A temporary publication or confirmation
+wait releases the local worker between heartbeats. Show that wait on the
+item and end the wait after 24 hours. Renew the remote lease even for
+an unanswered submission, preserving its exact key and result. A new
+window requires progress under the active share, such as a confirmed
+submission refusal for open children. A heartbeat or a brief return of
+the active status alone cannot extend it. A sealed submission that still
+has no answer at expiry ends locally as unknown. Never replace it with
+a different remote operation. Keep both leases, the
+generation, epoch and revocation fences for submission. Never start another
+turn on this exception. Reject cycles and reserve tree and owner
 budgets before creating work. Report `spend_micros` by rounding up the
 cumulative charge once.
 
@@ -1236,6 +1364,19 @@ under W19 and W20. A decision never resets the line. Consume a workspace
 approval once for its exact operation, arguments and selection, including
 after a change of mode. Explain changed access without exposing private
 identifiers or suggesting a different destination.
+
+An administrator or maintainer decides an organization specialist's card
+as a person. The acknowledgement records `decided_by: user` and keeps the
+organization as execution user. It has a run receipt and no private
+`workspace_origin`. After either decision, recheck the claim and publication
+for the same held work. Only an Allow can authorize the exact action once.
+Child results steer that work or resume its synthesis under the same claim.
+Neither a decision nor a result gives the specialist a private report turn
+or authority to start a root goal.
+
+When a member asks their own NyxBot to give a goal to an organization
+coordinator, the request and return belong to the member's personal share.
+The coordinator's ownership determines who pays for its work.
 
 Agent and contact rows can include `belongs_to` for the signed-in viewer.
 Use `you`, the member's display name, the visible organization name or
@@ -1378,8 +1519,9 @@ Use the existing steering path for an authorized running response in the
 exact conversation. Otherwise keep a pending receipt for its next eligible
 input boundary. Deduplicate steering against queued consumption. No polling
 or synthetic owner messages. On an approval pause, keep already issued
-questions with the continued run. Never retry an unsent message or question
-under a different run's authority.
+questions with the continued run. Bind outstanding answers to the new
+organization key even when no child work is pending. Never retry an unsent
+message or question under a different run's authority.
 
 Bind a contact to turn, generation and worker epoch. Only a consumed
 one-use card for the same workspace, contact and text can carry a chat

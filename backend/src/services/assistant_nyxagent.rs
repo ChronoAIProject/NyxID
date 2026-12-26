@@ -3640,6 +3640,23 @@ async fn begin_owner_turn_with_handoff(
         if !claim.marker.owner_kind.is_person() {
             row.learning_epoch = None;
             authority = authority.into_workspace(user_id)?;
+            // A resumed claim uses the specialist confirmed for this share.
+            // Never inherit a previous generation's provider session.
+            if claim.prior_run().is_some() {
+                row.model = Box::pin(super::guild::organization::model::profile(db, agent)).await?;
+                let choice = super::assistant_model_policy::preference(
+                    &agent.model,
+                    agent.model_choice.as_deref(),
+                    true,
+                    true,
+                );
+                row.model_choice = Some(choice.to_owned());
+                row.reasoning_effort.clone_from(&agent.reasoning_effort);
+                row.owner_model_route.clone_from(&agent.owner_model_route);
+                row.nyxagent_session_id = None;
+                row.nyxagent_instruction_binding = None;
+                row.nyxagent_last_response_id = None;
+            }
         }
     }
     let mut automation_work = start.automation_work.clone();
@@ -4179,6 +4196,9 @@ async fn begin_owner_turn_with_handoff(
                 db,
                 user_id,
                 &row.id,
+                worker
+                    .filter(|c| workspace_rotation && c.checkpoint.is_none() && c.marker.round > 0)
+                    .map(|c| c.marker.run_id.as_str()),
                 &mut *session,
             ),
         )
@@ -4203,6 +4223,19 @@ async fn begin_owner_turn_with_handoff(
         ),
     )
     .await?;
+    if workspace_rotation
+        && let Some(claim) = worker
+        && claim.checkpoint.is_some()
+    {
+        super::guild::worker::authorization::reviews::rebind(
+            db,
+            session,
+            claim,
+            &row,
+            &credential.api_key_id,
+        )
+        .await?;
+    }
     if credential.newly_provisioned
         && let Some(org) = super::org_agent_service::ordinary_member_org(&row)
     {
@@ -4623,6 +4656,7 @@ async fn begin_owner_turn_with_handoff(
         )
     };
     row.active_turn = Some(ActiveTurn {
+        workspace_actions: Vec::new(),
         connect_links: Vec::new(),
         supervisor_source: None,
         supervisor_sends: Vec::new(),
@@ -5044,12 +5078,26 @@ async fn begin_owner_turn_with_handoff(
     if let Some(selected) = selected_workspace_model {
         // An explicit choice or continuation cannot move to a different
         // provider when policy changes or a credential disappears.
+        let route = Box::pin(super::guild::organization::model::resolve(db, agent))
+            .await?
+            .ok_or(AppError::AssistantModelUnavailable)?;
+        if row.model != route.profile {
+            return Err(AppError::AssistantModelAuthorityChanged);
+        }
         super::guild::organization::bind_model(
             &row,
             agent,
             &selected,
             start.conversation_id.is_some(),
         )?;
+        Box::pin(super::guild::worker::bind_organization_route(
+            db,
+            session,
+            worker.ok_or_else(not_found)?,
+            agent,
+            &route,
+        ))
+        .await?;
     }
     if share_model && let Some(claim) = worker {
         Box::pin(super::guild::worker::bind_model(
@@ -8354,7 +8402,12 @@ pub const MAX_ACTIVITY_LABEL_CHARS: usize = 120;
 pub(crate) fn append_activity(entry: bson::Document) -> Vec<bson::Document> {
     let external =
         super::assistant_checking_notice::requires_check(entry.get_str("label").unwrap_or("tool"));
-    vec![doc! {"$set": {
+    let started = entry
+        .get_str("id")
+        .ok()
+        .filter(|_| entry.get_str("status") == Ok("running"))
+        .map(str::to_owned);
+    let mut fields = doc! {
         "active_turn.external_check_started": {"$or": [
             {"$ifNull": ["$active_turn.external_check_started", false]}, external,
         ]},
@@ -8372,7 +8425,18 @@ pub(crate) fn append_activity(entry: bson::Document) -> Vec<bson::Document> {
             {"$add": ["$active_turn.activity_count", 1]},
             bson::Bson::Null,
         ]},
-    }}]
+    };
+    if let Some(id) = started {
+        fields.insert(
+            "active_turn.workspace_actions",
+            doc! {"$cond":[
+                {"$eq":["$active_turn.guild.owner_kind","organization"]},
+                {"$setUnion":[{"$ifNull":["$active_turn.workspace_actions",[]]},[id]]},
+                "$$REMOVE"
+            ]},
+        );
+    }
+    vec![doc! {"$set":fields}]
 }
 
 /// Record a tool call started with the chat's key during the live turn. The
@@ -9205,9 +9269,14 @@ pub async fn activity_finished_for_turn_with_outcome(
                 "_id": conversation_id,
                 "user_id": user_id,
                 "active_turn.turn_id": turn_id,
-                "active_turn.activities.id": activity_id,
+                "$or":[{"active_turn.activities.id": activity_id},{"active_turn.workspace_actions":activity_id}],
             },
             vec![doc! {"$set": {
+                "active_turn.workspace_actions":{"$cond":[
+                    {"$isArray":"$active_turn.workspace_actions"},
+                    {"$setDifference":["$active_turn.workspace_actions",[{"$literal":activity_id}]]},
+                    "$$REMOVE"
+                ]},
                 "active_turn.timing.tool_ms": {"$add":[{"$ifNull":["$active_turn.timing.tool_ms",0]},
                     {"$sum":{"$map":{"input":{"$filter":{"input":{"$ifNull":["$active_turn.activities",[]]},"as":"a","cond":{"$and":[{"$eq":["$$a.id",activity_id]},{"$eq":["$$a.status","running"]}]}}},"as":"a",
                         "in":{"$max":[0,{"$subtract":["$$NOW","$$a.started_at"]}]}}}}]},

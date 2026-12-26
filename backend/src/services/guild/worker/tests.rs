@@ -1,4 +1,5 @@
 use super::*;
+pub(in crate::services::guild) mod execution;
 mod modes;
 pub(in crate::services::guild) mod organization;
 mod refresh;
@@ -40,6 +41,7 @@ pub(in crate::services::guild) struct Remote {
     pub disconnected_target: std::sync::atomic::AtomicBool,
     pub offline_target: std::sync::atomic::AtomicBool,
     pub stopped_target: std::sync::atomic::AtomicBool,
+    pub workspace_read_status: AtomicUsize,
     pub fail_read: Mutex<Option<(String, u16)>>,
     pub create_status: AtomicUsize,
     pub stored: Mutex<std::collections::HashMap<String, Value>>,
@@ -57,6 +59,7 @@ pub(in crate::services::guild) struct Remote {
     pub paused_target: std::sync::atomic::AtomicBool,
     pub team_throttled: std::sync::atomic::AtomicBool,
     pub open_target: std::sync::atomic::AtomicBool,
+    pub reviewers: Mutex<Vec<String>>,
     pub organization_owner: std::sync::atomic::AtomicBool,
     pub organization_target: std::sync::atomic::AtomicBool,
     pub foreign_target: std::sync::atomic::AtomicBool,
@@ -704,6 +707,16 @@ async fn guidance(state: &AppState) {
     )
     .await;
 }
+
+// Bracket writes using the clock that supplies MongoDB's $$NOW.
+async fn database_time(db: &Database) -> DateTime {
+    *db.run_command(doc! {"hello":1})
+        .await
+        .unwrap()
+        .get_datetime("localTime")
+        .unwrap()
+}
+
 async fn acquire(state: &AppState) -> Run {
     store::acquire(&state.db, &state.guild.as_ref().unwrap().runtime_id)
         .await

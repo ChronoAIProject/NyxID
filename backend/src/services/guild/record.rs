@@ -22,6 +22,12 @@ pub(crate) fn material<'a>(collection: &str, row: &'a Document) -> AppResult<Opt
             return Ok(None);
         }
         (crate::models::workspace_proposal::COLLECTION_NAME, "proposal") => "proposal",
+        (crate::models::guild_review::COLLECTION_NAME, "pending") => "review",
+        (crate::models::guild_review::COLLECTION_NAME, "decided")
+            if matches!(row.get("sealed"), None | Some(Bson::Null)) =>
+        {
+            return Ok(None);
+        }
         (guild_answer::COLLECTION_NAME, "sending") => "answer",
         (
             guild_answer::COLLECTION_NAME,
@@ -51,10 +57,14 @@ pub(crate) fn material<'a>(collection: &str, row: &'a Document) -> AppResult<Opt
         path: [
             "sealed".into(),
             purpose.into(),
-            row.get_i64("generation")
-                .map_err(|_| invalid())?
-                .to_string()
-                .into(),
+            row.get_i64(if row.contains_key("record_generation") {
+                "record_generation"
+            } else {
+                "generation"
+            })
+            .map_err(|_| invalid())?
+            .to_string()
+            .into(),
         ],
         bytes: row.get_binary_generic("sealed").map_err(|_| invalid())?,
     }))

@@ -48,6 +48,7 @@ pub enum NodeIntent {
 
 #[derive(Clone, Debug)]
 pub struct BillingRouteContext {
+    pub(crate) cleanup: Option<crate::services::async_service_operation::WorkspaceCleanup>,
     pub(crate) workspace: Option<std::sync::Arc<crate::services::guild::organization::Payer>>,
     pub(crate) model_tariff: Option<Box<super::model_tariffs::SelectedTariff>>,
     pub(crate) org_channel_guest: Option<crate::services::org_channel_service::GuestPayer>,
@@ -278,6 +279,7 @@ impl BillingRouteContext {
             requested_model_label: None,
             direct_model_execution: false,
             org_channel_guest: None,
+            cleanup: None,
             workspace: None,
             user_service_id,
             catalog_service_id,

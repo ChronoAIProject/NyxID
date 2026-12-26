@@ -187,6 +187,7 @@ pub const CAPABILITIES: &[&str] = &[
     super::guild::ASSIGNMENT_READINESS,
     super::guild::ORG_STORAGE_READINESS,
     super::guild::ORG_EXECUTION_READINESS,
+    super::guild::ORG_CONSENT_READINESS,
     TURN_HANDOFF,
     TEAM_HANDOFF,
     CHAT_HANDOFF,
@@ -1089,6 +1090,7 @@ pub async fn require_flag_enable(db: &Database, key: &str) -> AppResult<()> {
         &[
             super::guild::ORG_STORAGE_READINESS,
             super::guild::ORG_EXECUTION_READINESS,
+            super::guild::ORG_CONSENT_READINESS,
         ][..]
     } else if key == super::feature_flag_service::WORKSPACE_SETUP_FLAG_KEY {
         &[super::assistant_workspaces::setup::READINESS][..]

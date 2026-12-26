@@ -426,7 +426,10 @@ pub async fn submitted(
             vec![doc! {"$set":{
                 "operation_id":{"$literal":operation_id},"cma":cma_value,
                 "state":{"$cond":[{"$eq":["$state","cancelling"]},"cancelling","waiting"]},
-                "poll_at":bson::DateTime::from_chrono(Utc::now()+Duration::seconds(5)),
+                // The parent can settle while a streaming submission is in flight.
+                "poll_at":{"$cond":[{"$and":[{"$eq":["$state","submitting"]},
+                    {"$eq":[{"$type":"$workspace_parent"},"string"]}]},"$deadline",
+                    bson::DateTime::from_chrono(Utc::now()+Duration::seconds(5))]},
             }}],
         )
         .await;
@@ -787,6 +790,101 @@ pub async fn enqueue(db: &Database, w: &AsyncServiceOperation) -> AppResult<bool
     }).await.map_err(transactions::map_transaction_error)
 }
 
+/// Only the leased cancel and its terminal status check can finish a
+/// submitted organization operation without a fresh prepaid hold.
+#[derive(Clone)]
+pub(crate) struct WorkspaceCleanup {
+    pub(crate) funding_deadline: tokio::time::Instant,
+    active: bson::Document,
+    meter: &'static str,
+}
+
+impl std::fmt::Debug for WorkspaceCleanup {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("WorkspaceCleanup")
+    }
+}
+
+impl WorkspaceCleanup {
+    pub(crate) async fn check(
+        db: &Database,
+        w: &AsyncServiceOperation,
+        binding: &str,
+        contract: &str,
+        cancel: bool,
+        funding_deadline: tokio::time::Instant,
+    ) -> AppResult<Self> {
+        let denied = || AppError::AssistantTurnRequired;
+        let lease = w.lease_id.as_ref().ok_or_else(denied)?;
+        let id = w
+            .operation_id
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .ok_or_else(denied)?;
+        let active = doc! {
+            "_id": &w.id, "state": "cancelling", "lease_id": lease,
+            "lease_until": {"$gt": bson::DateTime::now()}, "cancel_attempted": true,
+            "workspace_owner": &w.user_id, "user_id": &w.user_id, "workspace_control": binding,
+            "contract_binding": contract, "service_id": &w.service_id,
+            "submit_endpoint_id": &w.submit_endpoint_id, "operation_id": id,
+            "turn_id": &w.turn_id, "conversation_id": &w.conversation_id, "agent_id": &w.agent_id,
+        };
+        if db
+            .collection::<bson::Document>(WATCHES)
+            .find_one(active.clone())
+            .projection(doc! {"_id":1})
+            .await?
+            .is_none()
+        {
+            return Err(AppError::AssistantTurnRequired);
+        }
+        Ok(Self {
+            funding_deadline,
+            active,
+            meter: if cancel {
+                "cancel_meter"
+            } else {
+                "verification_meter"
+            },
+        })
+    }
+
+    pub(crate) async fn claim(
+        &self,
+        db: &Database,
+        tx: &mut mongodb::ClientSession,
+        ctx: &super::billing::BillingRouteContext,
+    ) -> AppResult<()> {
+        use super::billing::{BillingIngress, NodeIntent};
+        if ctx.ingress != BillingIngress::Mcp
+            || ctx.node_intent != NodeIntent::Direct
+            || ctx.workspace.is_some()
+            || ctx.managed_admission.is_some()
+            || ctx.public_admission.is_some()
+            || ctx.pool_attempt.is_some()
+            || ctx.model_tariff.is_some()
+            || self.active.get_str("workspace_owner") != Ok(ctx.billing_owner_id.as_str())
+            || ctx.actor_user_id != ctx.billing_owner_id
+            || self.active.get_str("service_id").ok() != ctx.user_service_id.as_deref()
+        {
+            return Err(AppError::AssistantTurnRequired);
+        }
+        let mut filter = self.active.clone();
+        filter.extend(doc! {"lease_until":{"$gt":bson::DateTime::now()},self.meter:null});
+        if db
+            .collection::<bson::Document>(WATCHES)
+            .update_one(filter, doc! {"$set":{self.meter:&ctx.billing_request_id}})
+            .session(tx)
+            .await?
+            .matched_count
+            != 1
+        {
+            return Err(AppError::AssistantTurnRequired);
+        }
+        Ok(())
+    }
+}
+
 /// Retained Stop cannot select watches or queued events belonging to a successor.
 pub(crate) async fn cancel_turn(db: &Database, user: &str, id: &str, turn: &str) -> AppResult<()> {
     db.collection::<bson::Document>(WATCHES).update_many(
@@ -811,6 +909,66 @@ pub async fn cancel(db: &Database, user: &str, id: &str) -> AppResult<()> {
             Ok(())
         }).await;transactions::transaction_result(result)
     }).await.map_err(transactions::map_transaction_error)
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(crate) enum ControlStep {
+    Cancel,
+    Verify,
+}
+
+impl ControlStep {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Cancel => "cancel",
+            Self::Verify => "verify",
+        }
+    }
+
+    // Only a pre-dispatch billing failure can release this step. A committed
+    // meter, even after an uncertain response, is never reusable. Keep the
+    // attempt marker so older readers cannot send a second cancellation.
+    fn unmetered(self, w: &AsyncServiceOperation) -> bson::Document {
+        let mut filter = lease_filter(w);
+        let meter = match self {
+            Self::Cancel => "cancel_meter",
+            Self::Verify => "verification_meter",
+        };
+        filter.extend(
+            doc! {"workspace_owner":&w.user_id,"cancel_attempted":true,meter:null,
+            "lease_until":{"$gt":bson::DateTime::now()},"deadline":{"$gt":bson::DateTime::now()}},
+        );
+        filter
+    }
+
+    pub(crate) async fn retry(
+        self,
+        db: &Database,
+        w: &AsyncServiceOperation,
+        prior: i64,
+    ) -> AppResult<bool> {
+        let delay = (5_i64 << prior.clamp(0, 4)).min(60) * 1000;
+        let set = doc! {"workspace_control_retry":self.name(),
+        "workspace_control_attempt":prior.saturating_add(1),"lease_until":null,"lease_id":null,
+        "poll_at":{"$min":["$deadline",{"$add":["$$NOW",delay]}]}};
+        Ok(db
+            .collection::<bson::Document>(WATCHES)
+            .update_one(self.unmetered(w), vec![doc! {"$set":set}])
+            .await?
+            .matched_count
+            == 1)
+    }
+
+    pub(crate) async fn resume(self, db: &Database, w: &AsyncServiceOperation) -> AppResult<bool> {
+        let mut filter = self.unmetered(w);
+        filter.insert("workspace_control_retry", self.name());
+        Ok(db
+            .collection::<bson::Document>(WATCHES)
+            .update_one(filter, doc! {"$unset":{"workspace_control_retry":1}})
+            .await?
+            .matched_count
+            == 1)
+    }
 }
 
 /// Record the attempt before dispatch. A crash leaves a durable unknown outcome
@@ -1387,7 +1545,7 @@ pub async fn claim_cancel(
 ) -> AppResult<Option<AsyncServiceOperation>> {
     let now = Utc::now();
     Ok(db.collection::<AsyncServiceOperation>(WATCHES).find_one_and_update(
-        doc!{"user_id":user,"conversation_id":id,"state":"cancelling","$and":[{"$or":[{"operation_id":{"$type":"string"}},{"cma.kind":"cma_agent","cma.agent_id":{"$type":"string"}}]},{"$or":[{"lease_until":null},{"lease_until":{"$lte":bson::DateTime::from_chrono(now)}}]}]},
+        doc!{"user_id":user,"conversation_id":id,"state":"cancelling","$or":[{"workspace_control_retry":null},{"poll_at":{"$lte":bson::DateTime::from_chrono(now)}}],"$and":[{"$or":[{"operation_id":{"$type":"string"}},{"cma.kind":"cma_agent","cma.agent_id":{"$type":"string"}}]},{"$or":[{"lease_until":null},{"lease_until":{"$lte":bson::DateTime::from_chrono(now)}}]}]},
         doc!{"$set":{"lease_id":Uuid::new_v4().to_string(),"lease_until":bson::DateTime::from_chrono(now+Duration::seconds(60))}}).return_document(ReturnDocument::After).await?)
 }
 
@@ -1721,6 +1879,33 @@ mod result_storage_tests {
             "delivery":{"origin":"user"},"state":"waiting","attempts":0,"lease_id":"captured-lease",
             "lease_until":null,"created_at":now,"deadline":now,"poll_at":now,"expires_at":now,
         }).unwrap()
+    }
+
+    #[tokio::test]
+    async fn workspace_control_retry_stops_at_deadline_or_committed_meter() {
+        let db =
+            crate::test_utils::connect_transaction_test_database("workspace_cancel_retry").await;
+        let mut w = watch("organization");
+        w.state = "cancelling".into();
+        let rows = db.collection::<bson::Document>(WATCHES);
+        let mut raw = bson::to_document(&w).unwrap();
+        let later = bson::DateTime::from_chrono(Utc::now() + Duration::minutes(1));
+        raw.extend(doc! {"workspace_owner":&w.user_id,"lease_until":later,"cancel_attempted":true});
+        rows.insert_one(raw).await.unwrap();
+        assert!(!ControlStep::Cancel.retry(&db, &w, 0).await.unwrap());
+        rows.update_one(
+            doc! {"_id":&w.id},
+            doc! {"$set":{"deadline":later,"cancel_meter":"committed"}},
+        )
+        .await
+        .unwrap();
+        assert!(!ControlStep::Cancel.retry(&db, &w, 0).await.unwrap());
+        assert!(ControlStep::Verify.retry(&db, &w, 20).await.unwrap());
+        let saved = rows.find_one(doc! {"_id":&w.id}).await.unwrap().unwrap();
+        assert_eq!(saved.get_datetime("poll_at").unwrap(), &later);
+        rows.update_one(doc!{"_id":&w.id},doc!{"$set":{"lease_id":&w.lease_id,"lease_until":later,"verification_meter":"charged"}}).await.unwrap();
+        assert!(!ControlStep::Verify.resume(&db, &w).await.unwrap());
+        db.drop().await.unwrap();
     }
 
     #[tokio::test]

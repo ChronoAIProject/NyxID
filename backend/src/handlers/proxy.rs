@@ -18712,18 +18712,26 @@ pub(crate) mod nyxbot_readiness_tests {
         auth: &AuthUser,
         body: String,
     ) -> AppResult<Response> {
+        model_post(state, auth, body, "responses").await
+    }
+
+    pub(crate) async fn model_post(
+        state: &AppState,
+        auth: &AuthUser,
+        body: String,
+        path: &str,
+    ) -> AppResult<Response> {
+        let uri = format!("/api/v1/proxy/s/chrono-llm-public/{path}");
         let mut request = Request::builder()
             .method(Method::POST)
-            .uri("/api/v1/proxy/s/chrono-llm-public/responses")
+            .uri(uri.as_str())
             .header("content-type", "application/json")
             .header("user-agent", "codex_cli_rs/0.1")
             .body(Body::from(body))
             .unwrap();
-        request.extensions_mut().insert(axum::extract::OriginalUri(
-            "/api/v1/proxy/s/chrono-llm-public/responses"
-                .parse()
-                .unwrap(),
-        ));
+        request
+            .extensions_mut()
+            .insert(axum::extract::OriginalUri(uri.as_str().parse().unwrap()));
         request.extensions_mut().insert(
             crate::services::billing::route_inventory::BillingRoutePolicy::Metered(
                 crate::services::billing::BillingIngress::Proxy,
@@ -18734,7 +18742,7 @@ pub(crate) mod nyxbot_readiness_tests {
             state,
             auth,
             "chrono-llm-public",
-            "responses",
+            path,
             request,
             &mut resolved_slug,
         ))

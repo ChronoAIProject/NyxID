@@ -400,20 +400,49 @@ async fn check_http_projected_inner(
     let method_override = mcp_service::http_carries_method_override(method, headers, query, body);
     let generation = !method_override
         && super::request_identity::legacy_model_generation(target, method, path, body);
+    // Compaction has the Responses input contract without server-side storage.
+    // Use that projection only for the workspace model check. Keep the actual
+    // endpoint and body on the operation, the meter and the outbound request.
+    let compact = (chat
+        .org_agent_access
+        .as_ref()
+        .and_then(|a| a.workspace())
+        .is_some()
+        && matches!(
+            path.trim_matches('/'),
+            "responses/compact" | "v1/responses/compact"
+        ))
+    .then(|| serde_json::from_slice::<Value>(body).ok())
+    .flatten()
+    .and_then(|mut input| {
+        input
+            .as_object_mut()?
+            .entry("store")
+            .or_insert(Value::Bool(false));
+        serde_json::to_vec(&input).ok()
+    });
+    let (model_path, model_body) = compact
+        .as_deref()
+        .map_or((path, body), |bytes| ("responses", bytes));
     // Model transport uses the same closed shape for owner admission and guest binding.
     let model_route = super::request_identity::assistant_model_transport(
         auth,
         &target.service,
         method,
-        path,
+        model_path,
         query,
         headers,
-        body,
+        model_body,
         pool,
     )
-    .then(|| super::request_identity::model_route_operation(target, method, path, query, body))
+    .then(|| {
+        super::request_identity::model_route_operation(
+            target, method, model_path, query, model_body,
+        )
+    })
     .flatten()
     .map(|mut route| {
+        route["path"] = json!(path);
         bind_headers(&mut route, &projection.headers(target, headers));
         route
     });
@@ -489,7 +518,8 @@ async fn check_http_projected_inner(
             ));
         }
     }
-    let stateless = operation["kind"] == "inference";
+    let stateless =
+        operation["kind"] == "inference" || (compact.is_some() && model_route.is_some());
     let guest_inference = chat.guest && target.service.inference.is_some();
     let shape_failure = if method_override {
         Some(super::model_diagnostic::Reason::MethodOverride.into())
@@ -499,31 +529,34 @@ async fn check_http_projected_inner(
         Some(super::model_diagnostic::Reason::RequestShape.into())
     } else {
         super::request_identity::model_shape(
-            path,
-            &serde_json::from_slice(body).unwrap_or(Value::Null),
+            model_path,
+            &serde_json::from_slice(model_body).unwrap_or(Value::Null),
         )
         .err()
     };
-    if let Some(work) = chat.org_agent_access.as_ref().and_then(|a| a.workspace())
-        && (generation || stateless)
+    let workspace_model = if let Some(work) =
+        chat.org_agent_access.as_ref().and_then(|a| a.workspace())
+        && target.service.inference.is_some()
     {
-        // Platform models have their own admission. A raw provider route
-        // cannot switch a confirmed organization connection to a master key
-        // or establish a new connection on behalf of the specialist.
-        let bound = work.agent.owner_model_route.as_deref();
-        if id.is_some() || bound.is_some() {
-            let expected = bound.ok_or(AppError::AssistantModelAuthorityChanged)?;
-            let request = model_route
-                .as_ref()
-                .ok_or(AppError::AssistantModelAuthorityChanged)?;
-            let row = super::guest_model::conversation(&state.db, chat).await?;
-            let actual =
-                super::guest_model::route(&state.db, chat, &row.model, id, target, request).await?;
-            if &actual != expected {
-                return Err(AppError::AssistantModelAuthorityChanged);
-            }
+        // Never extend implicit model scope to other HTTP operations, pools
+        // or a service that replaced the approved binding under the same slug.
+        if work.route.profile.starts_with("nyxid/")
+            || work.route.catalog != target.service.id
+            || work.route.connection.as_deref() != id
+            || model_route.is_none()
+            || !generation
+            || !stateless
+            || shape_failure.is_some()
+        {
+            return Err(AppError::AssistantModelAuthorityChanged);
         }
-    }
+        work.payer
+            .validate(&state.db, &chat.user_id, &chat.user_id)
+            .await?;
+        true
+    } else {
+        false
+    };
     if guest_inference {
         if !chat.turn_live {
             return super::model_diagnostic::refuse(
@@ -605,7 +638,9 @@ async fn check_http_projected_inner(
         operation["kind"] = json!("legacy_inference");
     }
     let raw_inference = chat.turn_live && stateless && !chat.guest && !method_override;
-    let mut model_consent = false;
+    // An organization administrator already confirmed this exact route.
+    // Never create a private connection-selection card for the organization.
+    let mut model_consent = workspace_model && raw_inference;
     let mut consent_binding = None;
     if raw_inference {
         operation["kind"] = json!("raw_inference");

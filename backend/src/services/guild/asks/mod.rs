@@ -119,9 +119,19 @@ impl Access {
             .find_one(store::share(row))
             .await?
         else {
+            if !row.owner_kind.is_person()
+                && super::organization::pending(db, store::share(row)).await?
+            {
+                return Err(invalid());
+            }
             return Ok(None);
         };
         if !super::organization::eligible(db, &share).await? {
+            if !row.owner_kind.is_person()
+                && super::organization::pending(db, store::share(row)).await?
+            {
+                return Err(invalid());
+            }
             return Ok(None);
         }
         let Some(binding) = self
@@ -290,7 +300,7 @@ async fn drive(
     let deadline =
         DateTime::from_millis(at.0.as_millisecond() - limits::SAFETY_SECONDS as i64 * 1000);
     if row.phase == "sending" {
-        return publish(state, db, row, &access).await;
+        return publish(state, db, row, &access, ask.spend_reporter.is_some()).await;
     }
     let mut current = row.clone();
     let profile = access.profile(db, row).await?;
@@ -367,7 +377,7 @@ async fn drive(
         Err(reason) => Err(reason),
     };
     let mut decision = decision;
-    if !current.owner_kind.is_person() && current.phase == store::ORG_ANSWER {
+    if current.phase == store::ORG_ANSWER && decision.is_err() {
         current = store::check(db, &current).await?;
         if current.credit_wait {
             if let Some(at) = store::wait_for_credit(db, &current, deadline).await? {
@@ -376,9 +386,30 @@ async fn drive(
             decision = Err(Reason::NoCredit);
         }
     }
-    let usage = worker::answer_usage(db, &current, ask.spend_reporter.is_some()).await?;
-    let stored = store::save(state, db, &current, &Reply { decision, usage }).await?;
-    publish(state, db, &stored, &access).await
+    // Persist the generated decision before collecting usage. A meter
+    // outage must retry publication without starting another model call.
+    let external = ask.spend_reporter.is_some();
+    let stored = if current.phase == store::ORG_ANSWER {
+        let reply = Reply {
+            decision,
+            usage: None,
+        };
+        let mut retries = 0;
+        loop {
+            match store::seal(state, db, &current, &reply, true).await {
+                Ok(row) => break row,
+                Err(_) if retries < 2 => {
+                    retries += 1;
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    } else {
+        let usage = worker::answer_usage(db, &current, external).await?;
+        store::save(state, db, &current, &Reply { decision, usage }).await?
+    };
+    publish(state, db, &stored, &access, external).await
 }
 
 async fn publish(
@@ -386,8 +417,13 @@ async fn publish(
     db: &Database,
     row: &Job,
     access: &Access,
+    external: bool,
 ) -> AppResult<Option<DateTime>> {
     let mut reply = store::open(state, row).await?;
+    if row.pending_meter {
+        reply.usage = worker::answer_usage(db, row, external).await?;
+        store::save(state, db, row, &reply).await?;
+    }
     // A pass has its own key. Commit it before dispatch, so losing access or
     // a definitive refusal can never revive the old answer on recovery.
     loop {

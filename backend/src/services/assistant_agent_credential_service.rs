@@ -558,17 +558,29 @@ pub(crate) async fn allows_implicit_model_transport(
     auth: &AuthUser,
     catalog: Option<ModelCatalogRef<'_>>,
 ) -> AppResult<bool> {
-    if auth.api_key_purpose == ApiKeyPurpose::PublicNyxbot
-        || auth
-            .org_agent_access
-            .as_ref()
-            .is_some_and(|a| a.workspace().is_some())
-    {
+    if auth.api_key_purpose == ApiKeyPurpose::PublicNyxbot {
         return Ok(false);
     }
     let (Some(key_id), Some(catalog)) = (auth.api_key_id.as_deref(), catalog) else {
         return Ok(false);
     };
+    if let Some(work) = auth.org_agent_access.as_ref().and_then(|a| a.workspace()) {
+        if work.route.profile.starts_with("nyxid/")
+            || !match catalog {
+                ModelCatalogRef::Id(id) => {
+                    work.route.catalog == id && work.route.connection.is_none()
+                }
+                ModelCatalogRef::Slug(slug) => {
+                    work.route.slug == slug && work.route.connection.is_some()
+                }
+            }
+        {
+            return Ok(false);
+        }
+        work.payer
+            .validate(db, work.payer.owner(), &auth.user_id.to_string())
+            .await?;
+    }
     let mut filter = match catalog {
         ModelCatalogRef::Id(id) => doc! {"_id": id},
         ModelCatalogRef::Slug(slug) => doc! {"slug": slug},
@@ -791,13 +803,23 @@ pub async fn exists(db: &Database, user_id: &str) -> AppResult<bool> {
 }
 
 /// A generation boundary must not invalidate another family's pending work.
-/// Called only for invocation-controlled transitions, within admission's txn.
+/// Checked inside admission. Only a child synthesis for the same admitted
+/// organization run can proceed with watches parked by its earlier turns.
 pub(crate) async fn require_invocation_boundary_clear(
     db: &Database,
     owner: &str,
     conversation: &str,
+    synthesis: Option<&str>,
     session: &mut ClientSession,
 ) -> AppResult<()> {
+    let mut watches = doc! {"user_id":owner,"conversation_id":conversation,
+    "state":{"$in":["submitting","waiting","cancelling","ready","queued"]}};
+    if let Some(run) = synthesis {
+        watches.extend(
+            doc! {"$nor":[{"workspace_owner":owner,"workspace_parent":run,
+            "state":{"$in":["waiting","ready","queued"]}}]},
+        );
+    }
     let checks = [
         (
             crate::models::assistant_acknowledgement::COLLECTION_NAME,
@@ -809,7 +831,7 @@ pub(crate) async fn require_invocation_boundary_clear(
         ),
         (
             crate::models::async_service_operation::COLLECTION_NAME,
-            doc! {"user_id":owner,"conversation_id":conversation,"state":{"$in":["submitting","waiting","cancelling","ready","queued"]}},
+            watches,
         ),
         (
             crate::models::nyxbot_channel::WATCHES_COLLECTION_NAME,

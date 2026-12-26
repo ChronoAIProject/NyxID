@@ -1324,6 +1324,74 @@ async fn workspace_question_provider_retry_preserves_both_attempts() {
 }
 
 #[tokio::test]
+async fn workspace_question_backs_off_then_continues_once_after_confirmation() {
+    registration::TEST_READY
+        .scope(
+            (),
+            Box::pin(async {
+                let (state, owner, stub, server) = worker::tests::organization::fixture().await;
+                let c = Case {
+                    state,
+                    owner,
+                    stub,
+                    server,
+                    event: json!({"id":id("ask"),"revision":1,"kind":"routing",
+            "from":{"type":"system"},"to":party(),"state":"open","work_item_id":id("wrk")}),
+                };
+                let db = &c.state.db;
+                let admin = sync::tests::reviewer(db, &c.stub, &c.owner, "admin").await;
+                c.routing(1, false);
+                c.push(1).await;
+                let row = c.take().await.unwrap();
+                db.collection::<Document>("assistant_agents")
+                    .update_one(
+                        doc! {"_id":&row.agent_id},
+                        doc! {"$set":{"model":"nyxagent/research"}},
+                    )
+                    .await
+                    .unwrap();
+                let (_tx, rx) = broadcast::channel(1);
+                let mut current = row.clone();
+                for seconds in [5, 10, 20] {
+                    let begin = Instant::now();
+                    let next = Box::pin(process(&c.state, db, current, rx.resubscribe()))
+                        .await
+                        .unwrap();
+                    assert!(next >= begin + std::time::Duration::from_secs(seconds - 1));
+                    assert!(sent(&c).is_empty());
+                    if seconds < 20 {
+                        c.expire(&row).await;
+                    }
+                    if seconds == 20 {
+                        break;
+                    }
+                    current = c.take().await.unwrap();
+                }
+                Box::pin(worker::tests::execution::publish(
+                    &c.state,
+                    &admin,
+                    &row.agent_id,
+                ))
+                .await
+                .unwrap();
+                let next = c
+                    .take()
+                    .await
+                    .expect("confirmation wakes the same question");
+                assert_eq!(next.id, row.id);
+                assert_eq!(next.generation, row.generation + 1);
+                Box::pin(drive(&c.state, db, &next, &Notify::new()))
+                    .await
+                    .unwrap();
+                assert_eq!(sent(&c).len(), 1);
+                assert!(c.take().await.is_none());
+                c.close().await;
+            }),
+        )
+        .await
+}
+
+#[tokio::test]
 async fn workspace_question_stale_rate_delays_across_cutoff_and_never_passes_for_credit() {
     use crate::{
         models::{service_billing::BillingMetric, usage_meter::CredentialClass},
@@ -1409,5 +1477,62 @@ async fn workspace_question_stale_rate_delays_across_cutoff_and_never_passes_for
                 c.close().await;
             }),
         )
+        .await;
+}
+
+#[tokio::test]
+async fn workspace_question_discovery_generation_reuses_decision_after_meter_read_failure() {
+    let model = Model {
+        input: Default::default(),
+        response: Mutex::new(Ok(json!({"kind":"routing","index":0}).to_string())),
+    };
+    let check = async {
+        let (state, owner, stub, server) = worker::tests::organization::fixture().await;
+        let c = Case {
+            state,
+            owner,
+            stub,
+            server,
+            event: json!({"id":id("ask"),"revision":1,"kind":"routing",
+            "from":{"type":"system"},"to":party(),"state":"open","work_item_id":id("wrk")}),
+        };
+        let db = &c.state.db;
+        c.routing(2, false);
+        c.push(1).await;
+        let row = c.take().await.unwrap();
+        let hold = Arc::new((Notify::new(), Notify::new()));
+        let (_tx, receiver) = broadcast::channel(1);
+        let meter = db.collection::<Document>(crate::models::usage_meter::COLLECTION_NAME);
+        let damage = async {
+            hold.0.notified().await;
+            let job = store::check(db, &row).await.unwrap();
+            meter
+                .insert_one(doc! {"_id":"broken","billing_owner_id":&c.owner,
+                "billing_request_id":job.turns.last().unwrap()})
+                .await
+                .unwrap();
+            hold.1.notify_one();
+        };
+        let call = HOLD.scope(
+            hold.clone(),
+            Box::pin(process(&c.state, db, row.clone(), receiver)),
+        );
+        tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(call, damage)
+        })
+        .await
+        .unwrap();
+        assert_eq!(generated().len(), 1);
+        assert!(sent(&c).is_empty());
+        meter.delete_one(doc! {"_id":"broken"}).await.unwrap();
+        c.expire(&row).await;
+        c.run().await;
+        assert_eq!(generated().len(), 1);
+        assert_eq!(sent(&c).len(), 1);
+        assert!(sent(&c)[0].get("answer").is_some());
+        c.close().await;
+    };
+    registration::TEST_READY
+        .scope((), MODEL.scope(model, Box::pin(check)))
         .await;
 }

@@ -1,7 +1,7 @@
 //! Per-owner workspace limits. Count only actual starts and keep pending
 //! reservations separate so a refused claim never consumes a start.
 mod notices;
-pub(super) use notices::funding_notice;
+pub(super) use notices::{confirmation_notice, funding_notice, review_notice};
 mod view;
 pub(crate) use notices::{KIND, deliver};
 pub(crate) use view::{Surface, annotate};

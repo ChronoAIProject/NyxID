@@ -677,12 +677,18 @@ pub(crate) async fn bind_turn(
         }
         let routed = automatic(&choice) || result.model != choice;
         if routed {
-            let ttl = snapshot.and_then(|s| s.platform_rate_ttl);
+            let subject = platform::turn_subject(row);
+            let ttl = match subject {
+                super::platform_model_service::Subject::Workspace(_) => {
+                    Some(super::guild::organization::model::rate_ttl())
+                }
+                _ => snapshot.and_then(|s| s.platform_rate_ttl),
+            };
             if platform::incompatible_turn(row) || ttl.is_none() {
                 unusable.insert(result.model.into());
                 continue;
             }
-            if platform::selection_plan_for(db, &row.user_id, result.model, ttl.unwrap_or_default())
+            if platform::plan_for(db, subject, result.model, ttl.unwrap_or_default())
                 .await
                 .is_err()
             {

@@ -456,8 +456,10 @@ pub async fn reserve_gross_in_session(
     wallet: &BillingWallet,
     layer: &mut LayerReservation,
     base: Credits,
+    cleanup: bool,
 ) -> AppResult<Credits> {
-    if let Some(enrollment) = &wallet.stripe_enrollment
+    if !cleanup
+        && let Some(enrollment) = &wallet.stripe_enrollment
         && !enrollment.reversal_holds.is_empty()
     {
         return Err(AppError::WalletPaymentReview);

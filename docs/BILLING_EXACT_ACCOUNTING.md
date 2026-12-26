@@ -1119,6 +1119,19 @@ is hashed. Reject a replay that changes this binding. Ordinary settlement,
 release, reconciliation and external spend reporting use existing evidence,
 including when the execution has ended.
 
+An already submitted remote job can still be stopped during suspension,
+payment review or a credit shortfall. A leased cancellation and one status
+verification use the original organization and connection. Claim each meter
+once on that exact operation in the funding transaction. Apply the usual
+prices and taxes and settle actual usage without a new wallet hold. This
+exception grants no submission, result retrieval or general polling.
+A billing outage before a meter commits leaves that step due with
+increasing delays up to the remote job deadline. Give funding a shorter
+timeout than cancellation so the worker can retry a stalled billing check
+before dispatch. After a successful cancel request, retry verification
+alone. A committed meter prevents another attempt even after an
+ambiguous outcome.
+
 Insufficient credit, suspension, payment review, missing billing country,
 wallet or subscription and unavailable billing configuration cause a funding
 wait. An unavailable tool price or missing tool entitlement lets the

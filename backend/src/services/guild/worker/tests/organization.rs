@@ -69,6 +69,11 @@ pub(in crate::services::guild) async fn fixture()
         .unwrap();
     }
     let specialist = team::agent(db, &org, &agent).await.unwrap();
+    guild::organization::model::default_service(&state).await;
+    let model_route = guild::organization::model::resolve(db, &specialist)
+        .await
+        .unwrap()
+        .unwrap();
     let digest = guild::organization::grant_digest(&specialist).unwrap();
     let share = db
         .collection::<Share>(guild_share::COLLECTION_NAME)
@@ -76,7 +81,7 @@ pub(in crate::services::guild) async fn fixture()
             doc! {"agent_id":agent},
             doc! {"$set":{
                 "member_id":"","access":"workspace","organization":{
-                    "mode":"ask_every_time","requires_confirmation":false,"grant_digest":digest,"publication_id":Uuid::new_v4().to_string()
+                    "model_route":bson::to_document(&model_route).unwrap(),"mode":"ask_every_time","requires_confirmation":false,"grant_digest":digest,"publication_id":Uuid::new_v4().to_string()
                 }
             }},
         )
@@ -673,6 +678,94 @@ async fn workspace_deposit_after_failed_reservation_before_waiter_needs_no_secon
             }),
         )
         .await;
+}
+
+#[tokio::test]
+async fn workspace_public_skill_requires_reviewed_pins_public_dependencies_and_the_live_job() {
+    use crate::models::downstream_service;
+    use crate::services::agent_skill_service::source_fixture;
+    use guild::organization::skills;
+    use sha2::{Digest, Sha256};
+    use wiremock::{
+        Mock, MockServer, ResponseTemplate,
+        matchers::{method, path},
+    };
+    registration::TEST_READY.scope((), Box::pin(async {
+        let (state,org,stub,server) = fixture().await;
+        let db=&state.db;
+        let id = stub.agent.lock().unwrap().clone();
+        let api = MockServer::start().await;
+        let mut service=crate::test_utils::test_auto_connected_catalog_service();
+        service.slug="ornn-api".into();
+        service.base_url=api.uri();
+        let catalog=service.id.clone();
+        db.collection::<downstream_service::DownstreamService>(downstream_service::COLLECTION_NAME)
+            .insert_one(service).await.unwrap();
+        let bytes = source_fixture::archive();
+        let hash=hex::encode(Sha256::digest(&bytes));
+        let root=Uuid::new_v4().to_string();
+        let restricted=Uuid::new_v4().to_string();
+        let leaf=Uuid::new_v4().to_string();
+        let pin=|guid:&str,name:&str| json!({"source":"ornn","skill_id":guid,"version":"1.0","name":name,"sha256":hash});
+        let mut public=pin(&root,"public-guide");
+        let private=pin(&restricted,"restricted-guide");
+        let dep=pin(&leaf,"leaf");
+        public["dependencies"]=json!([dep]);
+        let agents=db.collection::<Document>(assistant_agent::COLLECTION_NAME);
+        agents.update_one(doc!{"_id":&id},doc!{"$set":{"skills":bson::to_bson(&json!([public,private])).unwrap()}}).await.unwrap();
+        let profile=team::agent(db,&org,&id).await.unwrap();
+        for (guid,name,private) in [(&root,"public-guide",false),(&restricted,"restricted-guide",true),(&leaf,"leaf",false)] {
+            Mock::given(method("GET")).and(path(format!("/api/v1/skills/{guid}")))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({"data":{"guid":guid,"version":"1.0",
+                    "skillHash":hash,"name":name,"isPrivate":private}}))).mount(&api).await;
+        }
+        Mock::given(method("GET")).and(path(format!("/api/v1/skills/{root}/versions/1.0/download")))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(bytes)).mount(&api).await;
+        let approved=skills::selection(db,&profile).await;
+        assert_eq!(approved.len(),1);
+        assert_eq!(skills::excluded(&profile,&approved),vec!["restricted-guide"]);
+        let mut scoped=profile.clone();
+        scoped.operation_scopes.insert(catalog,crate::models::agent_operation_scope::AgentOperationScope{
+            revision:1,catalog_service_id:None,operations:vec![]
+        });
+        assert!(skills::selection(db,&scoped).await.is_empty());
+        let shares=db.collection::<Share>(guild_share::COLLECTION_NAME);
+        let mut share=shares.find_one(doc!{"agent_id":&id}).await.unwrap().unwrap();
+        assert!(guild::organization::specialist(db,&share).await.unwrap().unwrap().skills.is_empty());
+        share.show_skills=true;
+        share.organization.as_mut().unwrap().public_skills.clone_from(&approved);
+        let card=guild::card::load(db,&share,profile.name.clone()).await.unwrap().unwrap();
+        assert_eq!(card.skills,vec!["public-guide"]);
+        shares.update_one(doc!{"_id":&share.id},doc!{"$set":{"organization.public_skills":&approved}}).await.unwrap();
+        let (held,session)=ready(&state).await;
+        let (row,thread)=start(&state,&Driver::default(),&held,&session).await;
+        let chat=acks::chat_for_conversation(db,&thread).await.unwrap().unwrap();
+        let read=|skill:String| {
+            let (state,chat)=(&state,&chat);
+            async move { Box::pin(crate::handlers::agent_skills::dispatch(state,chat,"skill_read",&json!({"skill":skill}))).await }
+        };
+        assert!(read(restricted).await.is_err());
+        let (data,error)=read(root.clone()).await.unwrap();
+        assert!(!error);
+        assert_eq!(data["archive_sha256"],hash);
+        assert!(api.received_requests().await.unwrap().iter().all(|r|
+            !r.headers.contains_key("authorization") && !r.headers.contains_key("cookie")));
+        let hidden=Mock::given(method("GET")).and(path(format!("/api/v1/skills/{leaf}")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"data":{"guid":leaf,
+                "name":"leaf","version":"1.0","skillHash":hash,"isPrivate":true}})))
+            .with_priority(1).mount_as_scoped(&api).await;
+        assert!(read(root.clone()).await.is_err());
+        assert!(skills::selection(db,&profile).await.is_empty());
+        drop(hidden);
+        let mut changed=profile.clone();
+        changed.skills[0].version="1.1".into();
+        skills::restrict(&mut changed,&approved);
+        assert!(changed.skills.is_empty());
+        jobs(db).update_one(doc!{"_id":&row.id},doc!{"$inc":{"epoch":1}}).await.unwrap();
+        assert!(read(root).await.is_err());
+        server.abort();
+        db.drop().await.unwrap();
+    })).await;
 }
 
 #[tokio::test]

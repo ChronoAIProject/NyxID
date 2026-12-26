@@ -71,12 +71,30 @@ impl Plan {
         ttl: u64,
         request: &Request,
     ) -> AppResult<Self> {
+        Self::load_for(
+            db,
+            registry::Subject::Person(person),
+            public_id,
+            scope,
+            ttl,
+            request,
+        )
+        .await
+    }
+    pub(crate) async fn load_for(
+        db: &mongodb::Database,
+        subject: registry::Subject<'_>,
+        public_id: &str,
+        scope: Option<&std::collections::HashSet<String>>,
+        ttl: u64,
+        request: &Request,
+    ) -> AppResult<Self> {
         registry::require_execution_ready(db).await?;
         if request.has_images() {
             crate::services::security_readiness_service::require_serving(db, images::READINESS)
                 .await?;
         }
-        let metadata = registry::resolve_route_metadata(db, person, public_id, scope).await?;
+        let metadata = registry::resolve_for(db, subject, public_id, scope).await?;
         let (model, routing) = metadata.into_execution_parts();
         let offering = db
             .collection::<DownstreamService>("downstream_services")

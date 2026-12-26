@@ -196,6 +196,7 @@ async fn intent(
         "operation":&hash,"digest":&hash,"target":&share.agent_id,"epoch":1_i64,
         "conversation_id":&thread.id,"turn_id":&turn.turn_id,"credential_id":&thread.credential_api_key_id,
         "created_at":DateTime::now(),"phase":"sending"}).map_err(|_|invalid())?;
+    row.owner_kind = share.owner_kind();
     row.communication = Some(edge);
     row.source_event = turn.origin == TurnOrigin::Event;
     if let Some(run) = run {

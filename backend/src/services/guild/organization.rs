@@ -1,5 +1,7 @@
 //! Organization authority exists only for an admitted workspace execution.
 //! No membership, channel identity or ordinary API key can construct a payer.
+pub(crate) mod model;
+pub(crate) mod skills;
 use super::{asks, registration, worker};
 use crate::{
     errors::{AppError, AppResult},
@@ -74,11 +76,21 @@ pub(super) fn grant_digest(agent: &AssistantAgent) -> AppResult<String> {
     Ok(super::routing::digest(&approved))
 }
 
-pub(super) async fn enabled(db: &Database, owner: &str, runtime: &str) -> AppResult<bool> {
-    if !ready(db,runtime).await? || db.collection::<Document>("users")
+pub(super) fn runtime() -> Option<&'static str> {
+    RUNTIME.get().map(String::as_str)
+}
+
+pub(crate) async fn enabled(db: &Database, owner: &str, runtime: &str) -> AppResult<bool> {
+    Ok(ready(db, runtime).await? && features(db, owner).await?.is_some())
+}
+
+// None withdraws this organization. A missing model feature only delays
+// specialists using it, without withdrawing their publication.
+async fn features(db: &Database, owner: &str) -> AppResult<Option<Vec<String>>> {
+    if db.collection::<Document>("users")
         .find_one(doc!{"_id":owner,"user_type":"org","is_active":true,"credit_funding_deleting":{"$ne":true}})
         .projection(doc!{"_id":1}).await?.is_none() {
-        return Ok(false);
+        return Ok(None);
     }
     let features = flags::resolve_enabled_features(
         db,
@@ -93,32 +105,66 @@ pub(super) async fn enabled(db: &Database, owner: &str, runtime: &str) -> AppRes
         flags::NYXAGENT_ENGINE_FLAG_KEY,
     ]
     .iter()
-    .all(|k| features.iter().any(|f| f == k)))
+    .all(|k| features.iter().any(|f| f == k))
+    .then_some(features))
 }
 
-pub(super) async fn specialist(db: &Database, share: &Share) -> AppResult<Option<AssistantAgent>> {
-    let Some(choice) = share
-        .organization
-        .as_ref()
-        .filter(|c| !c.requires_confirmation)
-    else {
-        return Ok(None);
+pub(super) enum Publication {
+    Available(Box<AssistantAgent>),
+    Withdrawn,
+    Deferred,
+    Confirmation,
+}
+
+pub(super) async fn publication(db: &Database, share: &Share) -> AppResult<Publication> {
+    use Publication::*;
+    let Some(choice) = share.organization.as_ref() else {
+        return Ok(Withdrawn);
     };
-    if !share.member_id.is_empty()
-        || !share.desired
+    if !share.desired
+        || !share.member_id.is_empty()
         || share.generation <= 0
         || choice
             .publication_id
             .as_deref()
             .is_none_or(|id| uuid::Uuid::parse_str(id).is_err())
-        || !enabled(db, &share.user_id, &share.runtime_id).await?
     {
-        return Ok(None);
+        return Ok(Withdrawn);
+    }
+    let Some(features) = features(db, &share.user_id).await? else {
+        return Ok(Withdrawn);
+    };
+    if !ready(db, &share.runtime_id).await? {
+        return Ok(Deferred);
     }
     let Some(mut agent)=db.collection::<AssistantAgent>(assistant_agent::COLLECTION_NAME)
-        .find_one(doc!{"_id":&share.agent_id,"user_id":&share.user_id,"kind":"specialist","destroyed_at":null}).await? else {return Ok(None)};
-    if choice.grant_digest.as_deref() != Some(&grant_digest(&agent)?) {
-        return Ok(None);
+        .find_one(doc!{"_id":&share.agent_id,"user_id":&share.user_id,"kind":"specialist","destroyed_at":null}).await? else {return Ok(Withdrawn)};
+    if choice.requires_confirmation
+        || choice.grant_digest.as_deref() != Some(&grant_digest(&agent)?)
+        || choice.model_route.is_none()
+    {
+        return Ok(Confirmation);
+    }
+    let Ok(profile) = model::profile(db, &agent).await else {
+        return Ok(Deferred);
+    };
+    if profile.starts_with("nyxid/")
+        && !features
+            .iter()
+            .any(|f| f == crate::services::platform_model_service::FLAG)
+    {
+        return Ok(Deferred);
+    }
+    let automatic = model::automatic(&agent);
+    let approved = choice.model_route.as_ref();
+    match Box::pin(model::resolve_profile(db, &agent, profile.clone())).await {
+        Ok(current) if model::matches_choice(automatic, approved, current.as_ref()) => {}
+        // A policy change can temporarily point at an unavailable default.
+        Ok(None) if automatic && approved.is_some_and(|r| r.profile != profile) => {
+            return Ok(Deferred);
+        }
+        Ok(_) => return Ok(Confirmation),
+        Err(_) => return Ok(Deferred),
     }
     agent.memory.clear();
     agent.grants.account_read = false;
@@ -128,11 +174,60 @@ pub(super) async fn specialist(db: &Database, share: &Share) -> AppResult<Option
     agent.guest_access.clear();
     agent.home_conversation_id = None;
     agent.access_mode_override = Some(choice.mode);
-    agent.skills.clear();
+    skills::restrict(&mut agent, &choice.public_skills);
     agent.skillsets.clear();
     agent.skill_metadata.clear();
     agent.skillset_metadata.clear();
-    Ok(Some(agent))
+    Ok(Available(Box::new(agent)))
+}
+
+pub(super) async fn specialist(db: &Database, share: &Share) -> AppResult<Option<AssistantAgent>> {
+    Ok(match Box::pin(publication(db, share)).await? {
+        Publication::Available(agent) => Some(*agent),
+        _ => None,
+    })
+}
+
+// Re-read the same generation without the active-only predicates before
+// deciding that an execution has permanently lost authority.
+pub(super) async fn pending(db: &Database, mut filter: Document) -> AppResult<bool> {
+    filter.remove("status");
+    filter.remove("observed_generation");
+    filter.remove("organization.requires_confirmation");
+    let Some(share) = db
+        .collection::<Share>(guild_share::COLLECTION_NAME)
+        .find_one(filter)
+        .await?
+    else {
+        return Ok(false);
+    };
+    match Box::pin(publication(db, &share)).await? {
+        Publication::Withdrawn => Ok(false),
+        Publication::Confirmation => {
+            confirmation(db, &share).await?;
+            Ok(true)
+        }
+        Publication::Deferred => Ok(true),
+        // Authority returned between the two reads. Retry the whole gate.
+        Publication::Available(_) => Ok(matches!(
+            share.status,
+            guild_share::Status::Pending
+                | guild_share::Status::Active
+                | guild_share::Status::Retrying
+                | guild_share::Status::Paused
+        )),
+    }
+}
+
+pub(super) async fn confirmation(db: &Database, share: &Share) -> AppResult<()> {
+    if share
+        .organization
+        .as_ref()
+        .is_some_and(|c| c.requires_confirmation)
+    {
+        return Ok(());
+    }
+    super::capacity::confirmation_notice(db, share).await
 }
 
 pub(crate) fn bind_model(
@@ -189,6 +284,7 @@ impl std::fmt::Debug for Payer {
 pub(crate) struct Access {
     pub(crate) payer: Arc<Payer>,
     pub(crate) agent: AssistantAgent,
+    pub(crate) route: guild_share::ModelRoute,
 }
 impl std::fmt::Debug for Access {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -254,6 +350,23 @@ async fn run(db: &Database, row: &AssistantConversation) -> AppResult<Option<Acc
         return Err(denied());
     }
     let agent = specialist(db, &share).await?.ok_or_else(denied)?;
+    let route = share
+        .organization
+        .as_ref()
+        .and_then(|c| c.model_route.clone())
+        .filter(|r| r.profile == row.model)
+        .ok_or_else(denied)?;
+    // A new default takes effect on the next admission. A turn in flight
+    // still needs the original exact route and current grants.
+    if model::automatic(&agent)
+        && model::profile(db, &agent).await? != route.profile
+        && Box::pin(model::resolve_profile(db, &agent, route.profile.clone()))
+            .await?
+            .as_ref()
+            != Some(&route)
+    {
+        return Err(denied());
+    }
     let turn = row.active_turn.as_ref().ok_or_else(denied)?;
     let marker = turn.guild.as_ref().ok_or_else(denied)?;
     let mut filter = worker::live(&marker.run_id, marker.worker_epoch, marker.share_generation);
@@ -291,6 +404,7 @@ async fn run(db: &Database, row: &AssistantConversation) -> AppResult<Option<Acc
     };
     Ok(Some(Access {
         payer: Arc::new(payer),
+        route,
         agent,
     }))
 }
@@ -522,6 +636,33 @@ impl Payer {
                 Err(denied())
             };
         };
+        let approved = &access.route;
+        if ctx.assistant_source.as_deref() == Some("model")
+            || ctx.catalog_service_id.as_ref() == Some(&approved.catalog)
+        {
+            let platform = approved.profile.starts_with("nyxid/");
+            if ctx.catalog_service_id.as_ref() != Some(&approved.catalog)
+                || ctx.user_service_id != approved.connection
+                || ctx.credential_class != approved.credential
+                || ctx.pool_attempt.is_some()
+                || if platform {
+                    ctx.ingress != BillingIngress::LlmGateway
+                        || ctx.model_tariff.as_ref().is_none_or(|t| {
+                            approved
+                                .binding
+                                .split_once(':')
+                                .is_none_or(|(id, _)| id != t.tariff().model_id)
+                                || t.tariff().public_model != approved.profile
+                        })
+                } else {
+                    ctx.ingress != BillingIngress::Proxy
+                        || ctx.service_slug.as_ref() != Some(&approved.slug)
+                }
+            {
+                return Err(denied());
+            }
+            return Ok(());
+        }
         if let Some(id) = &ctx.user_service_id {
             let service = db
                 .collection::<UserService>(crate::models::user_service::COLLECTION_NAME)
@@ -554,4 +695,26 @@ impl Payer {
         }
         Ok(())
     }
+}
+
+/// The deletion marker, share withdrawal and revocation of every live lease
+/// commit together. Retain the accounting receipts without runnable inputs.
+pub(crate) async fn retire_in_session(
+    db: &Database,
+    tx: &mut mongodb::ClientSession,
+    org: &str,
+) -> AppResult<()> {
+    let filter = doc! {"user_id":org,"owner_kind":"organization","phase":{"$ne":"ended"}};
+    let mut fields = doc! {"phase":"ended","credit_wait":false,"credit_need":null,"local_wait":null,"due_at":null,"lease_until":null,
+    "sealed":null,"expires_at":bson::DateTime::from_chrono(chrono::Utc::now()+super::limits::RECEIPT_TTL)};
+    db.collection::<Document>(guild_answer::COLLECTION_NAME)
+        .update_many(filter.clone(), doc! {"$set":&fields})
+        .session(&mut *tx)
+        .await?;
+    fields.extend(doc! {"active":false,"revoked":true,"pending_arguments":null,"reason":"lost"});
+    db.collection::<Document>(guild_run::COLLECTION_NAME)
+        .update_many(filter, doc! {"$set":fields})
+        .session(tx)
+        .await?;
+    Ok(())
 }

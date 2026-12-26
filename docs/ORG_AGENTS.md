@@ -116,7 +116,7 @@ ordinary organization chat keep their existing actor and payer rules.
 The organization’s `max_concurrent_subagent_turns` sets work concurrency.
 The specialist headcount setting `max_live_subagents` remains independent.
 
-The organization owns the specialist; the acting person owns each conversation,
+In direct chat the organization owns the specialist. The acting person owns each conversation,
 credential, approval and action card. There is no shared organization home thread.
 Home-thread lookup and every history query MUST include the acting person.
 Organization membership MUST NOT confer access to another person's transcript,
@@ -165,8 +165,10 @@ name). They resolve ownership and recheck the maintaining person's authority;
 specialists cannot maintain other agents or self-escalate. Widening operation
 scopes and adding/re-pinning skills retain one-use cards decided by the requesting
 maintainer, bound to the exact agent and change. Destruction retains confirmation.
-Ornn search and pinning use the managing person's own visibility. Attached
-previews and runtime reads keep the acting person as Ornn's signed principal,
+Ornn search and pinning use the managing person's own visibility.
+[Organization work in Workspaces](AGENT_SKILLS.md#organization-specialists-in-workspaces)
+can use reviewed public pins without a member identity. In direct chat,
+attached previews and runtime reads keep the acting person as Ornn's signed principal,
 but use only the owning organization's accessible Ornn connection. Ornn decides
 content visibility for that person, including creator and direct-user access;
 NyxID does not require an additional org grant. Ornn's private org grants receive

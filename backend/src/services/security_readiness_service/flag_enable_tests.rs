@@ -60,6 +60,7 @@ async fn recorded_flags_enable_globally_for_users_and_orgs_under_overlap_but_ref
             vec![
                 crate::services::guild::ORG_STORAGE_READINESS,
                 crate::services::guild::ORG_EXECUTION_READINESS,
+                crate::services::guild::ORG_CONSENT_READINESS,
             ],
         ),
         (
@@ -170,6 +171,10 @@ async fn recorded_clear_that_enables_preserves_cohort_prerequisites_and_disable_
         (
             flags::WORKSPACE_ORG_AGENTS_FLAG_KEY,
             crate::services::guild::ORG_EXECUTION_READINESS,
+        ),
+        (
+            flags::WORKSPACE_ORG_AGENTS_FLAG_KEY,
+            crate::services::guild::ORG_CONSENT_READINESS,
         ),
         (
             crate::services::org_service_approvers::FLAG,

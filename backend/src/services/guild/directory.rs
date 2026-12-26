@@ -199,6 +199,34 @@ impl Directory {
         kind: OwnerKind,
         labels: bool,
     ) -> Result<Option<Binding>, DirectoryError> {
+        self.scan(workspace, subject, kind, labels, false).await
+    }
+
+    // Only sync can see a changed owner for cleanup. Normal reads and
+    // publication continue to require the workspace's exact organization.
+    pub(super) async fn reconcile_binding(
+        &self,
+        workspace: WorkspaceId,
+        row: &Share,
+    ) -> Result<Option<Binding>, DirectoryError> {
+        self.scan(
+            workspace,
+            &row.user_id,
+            row.owner_kind(),
+            false,
+            row.may_be_live,
+        )
+        .await
+    }
+
+    async fn scan(
+        &self,
+        workspace: WorkspaceId,
+        subject: &str,
+        kind: OwnerKind,
+        labels: bool,
+        cleanup: bool,
+    ) -> Result<Option<Binding>, DirectoryError> {
         let mut query = PageQuery {
             limit: Some(200),
             cursor: None,
@@ -228,9 +256,9 @@ impl Directory {
             return Err(Unavailable);
         }
         let organization = kind == OwnerKind::Organization;
-        if organization
-            && !matches!(&info.owner, Owner::Organization(id) if id == subject && !id.is_empty())
-        {
+        let changed = organization
+            && !matches!(&info.owner, Owner::Organization(id) if id == subject && !id.is_empty());
+        if changed && !cleanup {
             return Err(Unavailable);
         }
         query.cursor = None;
@@ -275,7 +303,7 @@ impl Directory {
             }
         }
         let (owner, may_publish) = if organization {
-            (AgentOwner::Workspace, true)
+            (AgentOwner::Workspace, !changed)
         } else if let Some((member, role)) = member {
             (
                 AgentOwner::Member(member),
@@ -297,7 +325,11 @@ impl Directory {
             && info.spend_unit == "credit";
         Ok(Some(Binding {
             workspace,
-            subject: subject.to_owned(),
+            subject: if changed {
+                String::new()
+            } else {
+                subject.to_owned()
+            },
             owner,
             names,
             stopped: info.stopped.is_some(),
@@ -305,6 +337,40 @@ impl Directory {
             manage,
             publish,
         }))
+    }
+
+    /// Bind the review to this exact active membership and revision.
+    pub async fn participant(
+        &self,
+        workspace: &WorkspaceId,
+        actor: &str,
+    ) -> Result<Option<String>, DirectoryError> {
+        let mut query = PageQuery {
+            limit: Some(200),
+            cursor: None,
+        };
+        loop {
+            let page = self
+                .client
+                .list_members(workspace, &query)
+                .await
+                .map_err(|e| self.rejected(&e))?;
+            if let Some(row) = page
+                .items
+                .into_iter()
+                .find(|m| m.subject == actor && m.active)
+            {
+                if row.role == guild_client::contract::org::Role::Viewer {
+                    return Ok(None);
+                }
+                let key = serde_json::to_string(&(workspace, &row.id, row.revision))
+                    .map_err(|_| Unavailable)?;
+                return Ok(Some(super::routing::digest(&key)));
+            }
+            if !advance(&mut query, page.next_cursor)? {
+                return Ok(None);
+            }
+        }
     }
 
     pub async fn stopped(&self, workspace: &WorkspaceId) -> Result<bool, DirectoryError> {
@@ -326,11 +392,16 @@ impl Directory {
         row: &Share,
         workspace: &WorkspaceId,
     ) -> Result<bool, DirectoryError> {
-        let Some(id) = row
-            .remote_id
-            .clone()
-            .filter(|_| row.may_be_live && row.observed_generation == Some(row.generation))
-        else {
+        let Some(id) = row.remote_id.clone().filter(|_| {
+            row.may_be_live
+                && match &row.organization {
+                    Some(consent) => {
+                        consent.publication_id.is_some()
+                            && row.observed_publication == consent.publication_id
+                    }
+                    None => row.observed_generation == Some(row.generation),
+                }
+        }) else {
             return Ok(false);
         };
         let id = AgentId::try_from(id).map_err(|_| Unavailable)?;
@@ -356,9 +427,14 @@ impl Directory {
             && matches!(binding.owner, AgentOwner::Member(_))
             && binding.workspace.as_str() == row.workspace_id
             && binding.subject == row.user_id;
+        let transferred = row.organization.is_some()
+            && row.may_be_live
+            && binding.workspace.as_str() == row.workspace_id
+            && binding.subject.is_empty()
+            && matches!(binding.owner, AgentOwner::Workspace);
         if !binding.manage
             || self.runtime.as_str() != row.runtime_id
-            || !(binding.matches(row) || departed)
+            || !(binding.matches(row) || departed || transferred)
         {
             return Err(Unavailable);
         }

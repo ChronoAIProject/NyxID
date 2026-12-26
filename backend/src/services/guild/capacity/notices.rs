@@ -198,6 +198,102 @@ pub(in crate::services::guild) async fn funding_notice(
     .await
 }
 
+pub(in crate::services::guild) async fn confirmation_notice(
+    db: &Database,
+    share: &crate::models::guild_share::Share,
+) -> AppResult<()> {
+    use crate::models::{guild_answer, guild_run, guild_share};
+    transaction_service::run_db_only(
+        db,
+        &(db, share),
+        |tx, &(db, share)| {
+            Box::pin(async move {
+                let org = &share.user_id;
+                let generation = share.generation;
+                let id = &share.id;
+                // Pin the suspension to this publication. Restoring a previous
+                // grant set cannot silently undo the need for a new review.
+                let changed = db.collection::<Document>(guild_share::COLLECTION_NAME)
+                    .update_one(doc!{"_id":id,"generation":generation,"desired":true,"organization.requires_confirmation":false},
+                    doc!{"$set":{"organization.requires_confirmation":true}})
+                    .session(&mut *tx).await?;
+                if changed.matched_count == 0 {
+                    return Ok(());
+                }
+                let filter = doc! {"user_id":org,"workspace_id":&share.workspace_id,"agent_id":&share.agent_id,
+                    "generation":generation,"owner_kind":"organization","phase":{"$ne":"ended"}};
+                for name in [guild_run::COLLECTION_NAME, guild_answer::COLLECTION_NAME] {
+                    db.collection::<Document>(name)
+                        .update_many(filter.clone(),doc! {"$set":{"needs_confirmation":true,"wait_signal":&share.workspace_id}})
+                        .session(&mut *tx).await?;
+                }
+                let mut admins = db
+                    .collection::<Document>(crate::models::org_membership::COLLECTION_NAME)
+                    .find(doc! {"org_user_id":org,"role":"admin","revoked_at":null})
+                    .projection(doc! {"member_user_id":1})
+                    .session(&mut *tx)
+                    .await?;
+                while let Some(row) = admins.next(&mut *tx).await.transpose()? {
+                    if let Ok(person) = row.get_str("member_user_id") {
+                        let key = format!("{KIND}:{person}:confirmation:{id}:{generation}");
+                        queue_notice(
+                            db,
+                            tx,
+                            person,
+                            Some(org),
+                            &key,
+                            limits::RECEIPT_TTL,
+                            doc! {"reason":"needs_confirmation","share":id,"generation":generation},
+                        )
+                        .await?;
+                    }
+                }
+                Ok(())
+            })
+        },
+    )
+    .await
+}
+
+pub(in crate::services::guild) async fn review_notice(
+    db: &Database,
+    tx: &mut ClientSession,
+    run: &crate::models::guild_run::Run,
+    card: &str,
+) -> AppResult<()> {
+    use crate::models::{assistant_agent, org_membership};
+    let org = &run.user_id;
+    let agent = db
+        .collection::<assistant_agent::AssistantAgent>(assistant_agent::COLLECTION_NAME)
+        .find_one(doc! {"_id":&run.agent_id,"user_id":org,"destroyed_at":null})
+        .session(&mut *tx)
+        .await?
+        .ok_or(AppError::AssistantTurnRequired)?;
+    let mut members = db
+        .collection::<org_membership::OrgMembership>(org_membership::COLLECTION_NAME)
+        .find(doc! {"org_user_id":org,"role":{"$in":["admin","member"]},"revoked_at":null})
+        .session(&mut *tx)
+        .await?;
+    while let Some(member) = members.next(&mut *tx).await.transpose()? {
+        let person = &member.member_user_id;
+        let rights = crate::services::org_agent_service::member_rights(person, &agent, member.role);
+        if rights.can_govern || rights.can_maintain {
+            let key = format!("{KIND}:{person}:review:{card}");
+            queue_notice(
+                db,
+                tx,
+                person,
+                Some(org),
+                &key,
+                limits::RECEIPT_TTL,
+                doc! {"reason":"workspace_review","review":card},
+            )
+            .await?;
+        }
+    }
+    Ok(())
+}
+
 async fn queue_notice(
     db: &Database,
     tx: &mut ClientSession,
@@ -234,13 +330,112 @@ async fn queue_notice(
         queue
             .update_one(
                 doc! {"_id":id,"user_id":owner,"kind":KIND},
-                doc! {"$set":fields},
+                doc! {"$set":fields, "$unset":{"notice_due_at":1}},
             )
             .upsert(true)
             .session(tx)
             .await?;
     }
     Ok(())
+}
+
+// Collect a bounded page before the transaction. Only confirmed labels from
+// the same organization can be shown, and each receipt is claimed in append.
+struct Confirmation {
+    claim: Document,
+    share: Document,
+    label: String,
+}
+
+fn label(value: &str) -> String {
+    if team::looks_secret(value) {
+        return "…".into();
+    }
+    value
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(100)
+        .collect()
+}
+
+async fn confirmations(state: &AppState, owner: &str, org: &str) -> AppResult<Vec<Confirmation>> {
+    use crate::models::{assistant_agent, guild_share};
+    use futures::TryStreamExt;
+    use guild_client::contract::{ids::WorkspaceId, org::Owner};
+    let db = &state.db;
+    let invalid = || AppError::AssistantTurnRequired;
+    let filter = doc! {"kind":KIND,"organization":org,"user_id":owner,"reason":"needs_confirmation",
+    "pending":true,"expires_at":{"$gt":DateTime::now()},
+    "$or":[{"notice_due_at":null},{"notice_due_at":{"$lte":DateTime::now()}}]};
+    let mut rows = db
+        .collection::<Document>(COLLECTION)
+        .find(filter.clone())
+        .sort(doc! {"_id":1})
+        .limit(24)
+        .await?;
+    let mut batch = Vec::new();
+    let mut names = std::collections::HashMap::new();
+    let directory = tokio::sync::OnceCell::new();
+    while let Some(row) = rows.try_next().await? {
+        let mut claim = filter.clone();
+        claim.insert("_id", row.get_str("_id").map_err(|_| invalid())?);
+        claim.insert(
+            "created_at",
+            *row.get_datetime("created_at").map_err(|_| invalid())?,
+        );
+        let share = doc! {"_id":row.get_str("share").map_err(|_|invalid())?,"user_id":org,
+        "generation":row.get_i64("generation").map_err(|_|invalid())?,
+        "desired":true,"organization.requires_confirmation":true};
+        let mut entry = Confirmation {
+            claim,
+            share,
+            label: String::new(),
+        };
+        let Some(current) = db
+            .collection::<guild_share::Share>(guild_share::COLLECTION_NAME)
+            .find_one(entry.share.clone())
+            .await?
+        else {
+            batch.push(entry);
+            continue;
+        };
+        let agent = db
+            .collection::<Document>(assistant_agent::COLLECTION_NAME)
+            .find_one(doc! {"_id":&current.agent_id,"user_id":org,"destroyed_at":null})
+            .projection(doc! {"name":1})
+            .await?;
+        if let Some(name) = agent.as_ref().and_then(|a| a.get_str("name").ok()) {
+            let place = match names.entry(current.workspace_id.clone()) {
+                std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+                std::collections::hash_map::Entry::Vacant(e) => {
+                    let directory = directory
+                        .get_or_try_init(|| super::super::directory::Directory::connect(state))
+                        .await
+                        .map_err(|_| invalid())?;
+                    let ws = WorkspaceId::try_from(current.workspace_id.clone())
+                        .map_err(|_| invalid())?;
+                    let disconnected = "a workspace that is no longer connected";
+                    e.insert(match directory.client.get_workspace(&ws).await {
+                        Ok(info)
+                            if info.id == ws
+                                && matches!(&info.owner,Owner::Organization(id) if id==org)
+                                && !info.name.trim().is_empty() =>
+                        {
+                            label(&info.name)
+                        }
+                        Ok(_) => disconnected.into(),
+                        Err(e) => match directory.rejected(&e) {
+                            super::super::directory::DirectoryError::Refused => disconnected.into(),
+                            _ => return Err(invalid()),
+                        },
+                    })
+                }
+            };
+            entry.label = format!("{} ({place})", label(name));
+        }
+        batch.push(entry);
+    }
+    Ok(batch)
 }
 
 pub(crate) async fn deliver(state: &AppState, notice: &Document) -> AppResult<()> {
@@ -258,14 +453,30 @@ pub(crate) async fn deliver(state: &AppState, notice: &Document) -> AppResult<()
         Ok("hour") => text(budget, Reason::Hour),
         Ok("day") => text(budget, Reason::Day),
         Ok("root") => text(budget, Reason::Root),
+        Ok("needs_confirmation") if org.is_some() => {
+            "Review these agent settings in Workspaces. If you don’t have access, ask an organization administrator who is a member of the workspace to confirm."
+        }
+        Ok("workspace_review") if org.is_some() => {
+            "A workspace agent needs approval. Open Approvals to review the request."
+        }
         Ok(code) if org.is_some() => super::super::credit::Reason::parse(code)
             .ok_or(AppError::AssistantTurnRequired)?
             .text(),
         _ => return Err(AppError::AssistantTurnRequired),
     };
-    if let Some(org) = org
-        && !crate::services::org_service::is_admin(db, owner, org).await?
-    {
+    let review = notice.get_str("review").ok();
+    let permitted = if let Some(card) = review {
+        match super::super::worker::authorization::reviews::recipient(state, owner, card).await {
+            Ok(()) => true,
+            Err(AppError::NotFound(_) | AppError::Forbidden(_)) => false,
+            Err(e) => return Err(e),
+        }
+    } else if let Some(org) = org {
+        crate::services::org_service::is_admin(db, owner, org).await?
+    } else {
+        true
+    };
+    if !permitted {
         db.collection::<Document>(COLLECTION).update_one(doc!{"_id":notice.get_str("_id").map_err(|_|AppError::AssistantTurnRequired)?,"user_id":owner,"organization":org,"created_at":notice.get("created_at").cloned()},doc!{"$set":{"pending":false}}).await?;
         return Ok(());
     }
@@ -293,13 +504,21 @@ pub(crate) async fn deliver(state: &AppState, notice: &Document) -> AppResult<()
                 .clone(),
         );
     }
+    let batch = match org {
+        Some(org) if notice.get_str("reason") == Ok("needs_confirmation") => {
+            Some(Box::pin(confirmations(state, owner, org)).await?)
+        }
+        _ => None,
+    };
     let enabled = feed::enabled(db, owner).await?;
     let event = Event {
         db,
         owner,
         filter,
         claim,
+        batch,
         org,
+        review,
         enabled,
         body,
     };
@@ -311,7 +530,9 @@ struct Event<'a> {
     owner: &'a str,
     filter: Document,
     claim: Document,
+    batch: Option<Vec<Confirmation>>,
     org: Option<&'a str>,
+    review: Option<&'a str>,
     enabled: bool,
     body: &'static str,
 }
@@ -320,7 +541,32 @@ impl Event<'_> {
     async fn append(&self, tx: &mut ClientSession) -> AppResult<()> {
         let (db, owner) = (self.db, self.owner);
         erasure_admission::fence_in_session(db, owner, tx).await?;
-        if db
+        let mut labels = Vec::new();
+        if let Some(batch) = &self.batch {
+            for entry in batch {
+                if db
+                    .collection::<Document>(COLLECTION)
+                    .update_one(entry.claim.clone(), doc! {"$set":{"pending":false}})
+                    .session(&mut *tx)
+                    .await?
+                    .modified_count
+                    == 1
+                    && !entry.label.is_empty()
+                    && db
+                        .collection::<Document>(crate::models::guild_share::COLLECTION_NAME)
+                        .find_one(entry.share.clone())
+                        .projection(doc! {"_id":1})
+                        .session(&mut *tx)
+                        .await?
+                        .is_some()
+                {
+                    labels.push(entry.label.as_str());
+                }
+            }
+            if labels.is_empty() {
+                return Ok(());
+            }
+        } else if db
             .collection::<Document>(COLLECTION)
             .update_one(self.claim.clone(), doc! {"$set":{"pending":false}})
             .session(&mut *tx)
@@ -331,13 +577,27 @@ impl Event<'_> {
             return Ok(());
         }
         let body = if let Some(org) = self.org {
-            if db.collection::<Document>(crate::models::org_membership::COLLECTION_NAME)
+            if let Some(card)=self.review {
+                use crate::models::{org_membership,assistant_agent,guild_review};
+                let Some(r)=db.collection::<Document>(guild_review::COLLECTION_NAME)
+                    .find_one(doc!{"_id":card,"user_id":org,"phase":"pending","expires_at":{"$gt":DateTime::now()}}).session(&mut *tx).await? else{return Ok(())};
+                let Some(member)=db.collection::<org_membership::OrgMembership>(org_membership::COLLECTION_NAME)
+                    .find_one(doc!{"org_user_id":org,"member_user_id":owner,"revoked_at":null}).session(&mut *tx).await? else{return Ok(())};
+                let Some(agent)=db.collection::<assistant_agent::AssistantAgent>(assistant_agent::COLLECTION_NAME)
+                    .find_one(doc!{"_id":r.get_str("agent_id").map_err(|_|AppError::AssistantTurnRequired)?,"user_id":org,"destroyed_at":null}).session(&mut *tx).await? else{return Ok(())};
+                let rights=crate::services::org_agent_service::member_rights(owner,&agent,member.role);
+                if !rights.can_govern && !rights.can_maintain{return Ok(())}
+            } else if db.collection::<Document>(crate::models::org_membership::COLLECTION_NAME)
                 .find_one(doc!{"org_user_id":org,"member_user_id":owner,"revoked_at":null,"role":"admin"})
                 .session(&mut *tx).await?.is_none() {
                 return Ok(());
             }
-            self.body
-                .replacen("Your agents", "Your organization’s agents", 1)
+            if labels.is_empty() {
+                self.body
+                    .replacen("Your agents", "Your organization’s agents", 1)
+            } else {
+                format!("{}\n{}", self.body, labels.join("\n"))
+            }
         } else {
             self.body.to_owned()
         };

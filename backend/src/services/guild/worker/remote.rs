@@ -387,8 +387,11 @@ enum Finish {
 
 fn failure(code: &str, usage: Option<Usage>) -> Finish {
     let message = match code {
-        "confirmation_required" => "This work needed your confirmation. The action was not taken.",
+        "confirmation_required" => "This work needed confirmation. The action was not taken.",
         "timeout" => "This work reached its time limit.",
+        "delivery_timeout" => {
+            "The organization agent could not deliver its result within 24 hours. Check the agent’s settings before starting again."
+        }
         _ => "This work could not be completed safely.",
     };
     Finish::Fail(Fail {
@@ -460,6 +463,18 @@ pub(super) async fn settle(
     let stop = match reason {
         Some("turn_lost" | "shutdown") if row.admitted_at.is_some() => {
             recovery::guarded(db, row).await?
+        }
+        Some(authorization::WAIT) if row.credit_reason.as_deref() == Some("publication") => {
+            let mut filter = store::local(row);
+            filter.insert(
+                "actions_settled_for",
+                row.turn_id.as_deref().ok_or_else(invalid)?,
+            );
+            if jobs(db).find_one(filter).await?.is_some() {
+                None
+            } else {
+                recovery::guarded(db, row).await?
+            }
         }
         Some(recovery::ACTIONS) => Some(recovery::ACTIONS),
         Some(recovery::LIMIT) => Some(recovery::LIMIT),
@@ -538,7 +553,7 @@ pub(super) async fn settle(
     filter.insert("revoked", doc! {"$ne":true});
     filter.insert("phase", &row.phase);
     if reason.is_none() {
-        filter.extend(store::live(&row.id, row.epoch, row.generation));
+        filter.extend(store::delivery(row));
     }
     let stored = jobs(db)
         .find_one_and_update(
@@ -548,10 +563,14 @@ pub(super) async fn settle(
         .return_document(mongodb::options::ReturnDocument::After)
         .await?
         .ok_or_else(invalid)?;
-    finish(state, db, &stored).await
+    send_finish(state, db, &stored, true).await
 }
 
 pub(super) async fn finish(state: &AppState, db: &Database, row: &Run) -> AppResult<()> {
+    send_finish(state, db, row, false).await
+}
+
+async fn send_finish(state: &AppState, db: &Database, row: &Run, first: bool) -> AppResult<()> {
     if too_old(row) {
         return end(db, row, "finish_unknown").await;
     }
@@ -572,19 +591,34 @@ pub(super) async fn finish(state: &AppState, db: &Database, row: &Run) -> AppRes
     }
     let result = match &mut action {
         Finish::Submit(submit) => {
-            let Some(share) = store::observed(db, row).await? else {
+            let share = store::observed(db, row).await?;
+            if share.is_none() && !store::pending(db, row).await? {
                 return end(db, row, "authority_lost").await;
-            };
-            if share.status != guild_share::Status::Active {
-                // A sealed retry has no background heartbeat. Retain the
-                // exact key and result while the registration catches up.
-                if row.sent_at.is_none_or(|at| {
-                    Utc::now() - at.to_chrono()
-                        >= chrono::TimeDelta::minutes(limits::RUN_MINUTES.into())
-                }) {
+            }
+            let organization = !row.owner_kind.is_person() && !row.has_children;
+            if organization && delivery_expired(row) {
+                return end(db, row, "finish_unknown").await;
+            }
+            let Some(share) = share.filter(|s| s.status == guild_share::Status::Active) else {
+                if organization && first {
+                    // Nothing was sent. Return the result to normal delivery.
+                    let waiting = change(db, row, doc! {"phase":"settled","sealed":null}).await?;
+                    return store::wait_to_deliver(db, &waiting).await;
+                }
+                // No background heartbeat on a sealed retry. Preserve the
+                // original key and result across an uncertain submission.
+                if !organization
+                    && row.sent_at.is_none_or(|at| {
+                        Utc::now() - at.to_chrono()
+                            >= chrono::TimeDelta::minutes(limits::RUN_MINUTES.into())
+                    })
+                {
                     return end(db, row, "finish_unknown").await;
                 }
                 if let Some(session) = Session::resume(state, db, row).await? {
+                    if organization {
+                        return store::wait_to_deliver(db, row).await;
+                    }
                     return defer(
                         db,
                         row,
@@ -594,7 +628,7 @@ pub(super) async fn finish(state: &AppState, db: &Database, row: &Run) -> AppRes
                     .await;
                 }
                 return Ok(());
-            }
+            };
             submit.model = report_model(db, row, Some(&share)).await;
             client.submit_run(&held, submit, &key).await
         }
@@ -607,7 +641,9 @@ pub(super) async fn finish(state: &AppState, db: &Database, row: &Run) -> AppRes
             let reason = match &action {
                 Finish::Submit(_) => "submitted",
                 Finish::Release(_) => "released",
-                Finish::Pause(_) if row.reason.as_deref() == Some(authorization::WAIT) => {
+                Finish::Pause(_)
+                    if !row.restart_pause && row.reason.as_deref() == Some(authorization::WAIT) =>
+                {
                     if !matches!(work.waiting_for, Some(WaitFor::Authorization { .. })) {
                         return turn::lost(db, row).await;
                     }
@@ -637,7 +673,7 @@ pub(super) async fn finish(state: &AppState, db: &Database, row: &Run) -> AppRes
                     db,
                     row,
                     doc! {"phase":"settled","sealed":null,
-                    "open_children":null,"finish_attempt":i64::from(row.finish_attempt)+1},
+                    "open_children":null,"delivery_wait_at":null,"finish_attempt":i64::from(row.finish_attempt)+1},
                 )
                 .await?;
                 return defer(db, &refused, Duration::ZERO).await;
@@ -708,5 +744,20 @@ pub(super) async fn children_closed(
             "route.status":{"$in":["completed","failed","canceled","rejected"]}},
         )
         .await?;
+    if !row.owner_kind.is_person() && !closed.is_empty() {
+        // Persist the remaining set so the same receipt cannot restart the clock.
+        let remaining: Vec<_> = ids
+            .iter()
+            .filter(|id| !closed.iter().any(|v| v.as_str() == Some(id.as_str())))
+            .collect();
+        if remaining.len() < ids.len() {
+            change(
+                db,
+                row,
+                doc! {"open_children":remaining,"delivery_wait_at":null},
+            )
+            .await?;
+        }
+    }
     Ok(closed.len() == ids.len())
 }

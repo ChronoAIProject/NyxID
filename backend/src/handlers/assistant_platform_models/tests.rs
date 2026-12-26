@@ -30,7 +30,7 @@ async fn cleanup(state: &AppState) {
     crate::services::security_readiness_service::stop_test_replica(&state.db).await;
     test_utils::drop_test_database(&state.db).await;
 }
-fn capabilities() -> Value {
+pub(crate) fn capabilities() -> Value {
     json!({"platform_models":{"protocol":adapter::PROTOCOL,"version":1,"text":true,
         "function_tools":true,"image_input":true,"streaming":true,"compaction":true}})
 }
@@ -101,7 +101,7 @@ async fn set_person_approvals(state: &AppState, person: &str, required: bool) {
         .unwrap();
 }
 
-fn router(state: AppState, runtime: Arc<execution::Runtime>) -> Router {
+pub(crate) fn router(state: AppState, runtime: Arc<execution::Runtime>) -> Router {
     Router::new()
         .route(
             "/api/v1/llm/gateway/v1/chat/completions",
@@ -136,7 +136,7 @@ fn router(state: AppState, runtime: Arc<execution::Runtime>) -> Router {
         )
         .with_state(state)
 }
-fn request(
+pub(crate) fn request(
     credential: &credentials::AssistantCredential,
     row: &AssistantConversation,
     model: &str,
@@ -164,7 +164,7 @@ fn request(
         ))
         .unwrap()
 }
-async fn provider(expected: u64) -> MockServer {
+pub(crate) async fn provider(expected: u64) -> MockServer {
     let server = MockServer::start().await;
     Mock::given(method("POST"))
         .and(path("/v1/responses"))

@@ -66,7 +66,7 @@ fn registered_paths_match_stored_material_and_the_documented_inventory() {
     assert!(!unique.contains(&("nyxbot_events", "event_ref_ciphertext")));
     assert!(!unique.contains(&("auth_device_codes_v2", "delivery_credential_encrypted")));
 
-    assert_eq!((REGISTRY.len(), collections.len()), (56, 54));
+    assert_eq!((REGISTRY.len(), collections.len()), (57, 55));
 }
 
 #[test]
@@ -99,11 +99,12 @@ async fn status_selects_the_generations_labels_and_keeps_the_live_digest_fence()
     let live = registry_digest();
     assert_eq!(
         live,
-        "8cc61850ad26587694563b6293e8d9ed05a502ba8b4908d587fca75bb3f73a2a"
+        "dcc2a75436d424c622aadd30d202e8dfeb5df1186f98e89d04f5d7f4bf63927d"
     );
     // Checkpoints read from earlier draft registries. Keep these input bytes
     // independent of the production lookup so a mistyped digest fails here.
     let before_arguments = "354c526c20c231aef4c64c2047ad3e6ba8a53f4b4e01039b135e63c261e050d2";
+    let before_reviews = "8cc61850ad26587694563b6293e8d9ed05a502ba8b4908d587fca75bb3f73a2a";
     let before_answers = "c44c16ce7179ec2113b60aad1c9fa5021e2fff4913688fcf60253c8fe69a90c7";
     let before_proposals = "3741fce98ee0a2fda7230ad9f58c6a07dbed17194f2494ec533eec1eb1ea645b";
     let before_links = "2358ebeae5a12eed7d75d48ee763e779c2e0157a52674c3f331584e7085b91e7";
@@ -137,6 +138,7 @@ async fn status_selects_the_generations_labels_and_keeps_the_live_digest_fence()
     let before_client_signing = "1df363937ded7ca109215e65e91c148cec0bafc8778f65b4b5c0d2f82821f1bd";
     for digest in [
         Some(before_arguments),
+        Some(before_reviews),
         Some(before_answers),
         Some(before_proposals),
         Some(before_links),
@@ -205,6 +207,7 @@ async fn status_selects_the_generations_labels_and_keeps_the_live_digest_fence()
         let includes_meta = digest.is_some_and(|v| {
             v == live
                 || v == before_arguments
+                || v == before_reviews
                 || v == before_answers
                 || v == before_proposals
                 || v == before_links
@@ -239,6 +242,7 @@ async fn status_selects_the_generations_labels_and_keeps_the_live_digest_fence()
                     && field.authenticated_current == 11),
             digest == Some(live.as_str())
                 || digest == Some(before_arguments)
+                || digest == Some(before_reviews)
                 || digest == Some(before_answers)
                 || digest == Some(before_proposals)
                 || digest == Some(before_links)
@@ -262,6 +266,7 @@ async fn status_selects_the_generations_labels_and_keeps_the_live_digest_fence()
             }),
             digest == Some(live.as_str())
                 || digest == Some(before_arguments)
+                || digest == Some(before_reviews)
                 || digest == Some(before_answers)
                 || digest == Some(before_proposals)
                 || digest == Some(before_links)
@@ -276,6 +281,7 @@ async fn status_selects_the_generations_labels_and_keeps_the_live_digest_fence()
             }),
             digest == Some(live.as_str())
                 || digest == Some(before_arguments)
+                || digest == Some(before_reviews)
                 || digest == Some(before_answers)
                 || digest == Some(before_proposals)
                 || digest == Some(before_links)
@@ -291,6 +297,7 @@ async fn status_selects_the_generations_labels_and_keeps_the_live_digest_fence()
             }),
             digest == Some(live.as_str())
                 || digest == Some(before_arguments)
+                || digest == Some(before_reviews)
                 || digest == Some(before_answers)
                 || digest == Some(before_proposals)
                 || digest == Some(before_links)
@@ -303,6 +310,7 @@ async fn status_selects_the_generations_labels_and_keeps_the_live_digest_fence()
                 .any(|field| { field.collection == "guild_runs" && field.field == "sealed" }),
             digest == Some(live.as_str())
                 || digest == Some(before_arguments)
+                || digest == Some(before_reviews)
                 || digest == Some(before_answers)
                 || digest == Some(before_proposals)
                 || digest == Some(before_links),
@@ -314,6 +322,7 @@ async fn status_selects_the_generations_labels_and_keeps_the_live_digest_fence()
                 .any(|f| f.collection == "guild_links" && f.field == "sealed"),
             digest == Some(live.as_str())
                 || digest == Some(before_arguments)
+                || digest == Some(before_reviews)
                 || digest == Some(before_answers)
                 || digest == Some(before_proposals),
         );
@@ -324,6 +333,7 @@ async fn status_selects_the_generations_labels_and_keeps_the_live_digest_fence()
                 .any(|f| f.collection == "workspace_proposals" && f.field == "sealed"),
             digest == Some(live.as_str())
                 || digest == Some(before_arguments)
+                || digest == Some(before_reviews)
                 || digest == Some(before_answers)
         );
         assert_eq!(
@@ -331,13 +341,22 @@ async fn status_selects_the_generations_labels_and_keeps_the_live_digest_fence()
                 .field_outcomes
                 .iter()
                 .any(|f| f.collection == "guild_answers" && f.field == "sealed"),
-            digest == Some(live.as_str()) || digest == Some(before_arguments)
+            digest == Some(live.as_str())
+                || digest == Some(before_arguments)
+                || digest == Some(before_reviews)
         );
         assert_eq!(
             report
                 .field_outcomes
                 .iter()
                 .any(|f| f.collection == "guild_runs" && f.field == "pending_arguments"),
+            digest == Some(live.as_str()) || digest == Some(before_reviews)
+        );
+        assert_eq!(
+            report
+                .field_outcomes
+                .iter()
+                .any(|f| f.collection == "guild_reviews" && f.field == "sealed"),
             digest == Some(live.as_str())
         );
         let expected = match digest {

@@ -271,9 +271,11 @@ pub(super) async fn defer_publication(
     at: DateTime,
     attempt: i64,
 ) -> AppResult<()> {
+    let mut filter = owned(row);
+    filter.insert("phase", doc! {"$in":["pending","sending"]});
     jobs(db)
         .update_one(
-            owned(row),
+            filter,
             doc! {"$set":{"lease_until":null,"due_at":at,"provider_attempt":attempt}},
         )
         .await?;
@@ -505,7 +507,17 @@ pub(super) async fn save(
     row: &Job,
     reply: &Reply,
 ) -> AppResult<Job> {
-    let generation = row.generation.to_string();
+    seal(state, db, row, reply, false).await
+}
+
+pub(super) async fn seal(
+    state: &AppState,
+    db: &Database,
+    row: &Job,
+    reply: &Reply,
+    pending_meter: bool,
+) -> AppResult<Job> {
+    let generation = row.record_generation.unwrap_or(row.generation).to_string();
     let path = super::super::record::path("answer", &generation);
     let context =
         crate::crypto::aes::RecordContext::new(COLLECTION_NAME, &row.id, &row.user_id, &path)?;
@@ -522,7 +534,7 @@ pub(super) async fn save(
     let saved = jobs(db)
         .find_one_and_update(
             filter,
-            vec![doc! {"$set":{"phase":"sending","credit_wait":false,"credit_need":null,"local_wait":null,"wait_signal":Wait::clear_signal(),"sealed":sealed}}],
+            vec![doc! {"$set":{"phase":"sending","pending_meter":pending_meter,"credit_wait":false,"credit_need":null,"local_wait":null,"wait_signal":Wait::clear_signal(),"sealed":sealed}}],
         )
         .return_document(ReturnDocument::After)
         .await?
@@ -534,7 +546,7 @@ pub(super) async fn save(
 }
 
 pub(super) async fn open(state: &AppState, row: &Job) -> AppResult<Reply> {
-    let generation = row.generation.to_string();
+    let generation = row.record_generation.unwrap_or(row.generation).to_string();
     let path = super::super::record::path("answer", &generation);
     let context =
         crate::crypto::aes::RecordContext::new(COLLECTION_NAME, &row.id, &row.user_id, &path)?;

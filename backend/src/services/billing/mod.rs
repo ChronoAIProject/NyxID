@@ -992,7 +992,15 @@ impl BillingService {
     ) -> AppResult<MeteredProxyContext> {
         use crate::errors::AppError;
         let Some(payer) = ctx.workspace.as_ref() else {
-            return Box::pin(self.try_open(ctx, required)).await;
+            let open = Box::pin(self.try_open(ctx, required));
+            if let Some(cleanup) = &ctx.cleanup {
+                return tokio::time::timeout_at(cleanup.funding_deadline, open)
+                    .await
+                    .map_err(|_| {
+                        AppError::BillingProviderUnavailable("Operation funding timed out".into())
+                    })?;
+            }
+            return open.await;
         };
         Box::pin(payer.check_route(&self.db, ctx)).await?;
         let result = if !self.config.billing_enabled || self.lago.is_none() {
@@ -1061,7 +1069,8 @@ impl BillingService {
                 "Runtime allocation pricing requires dedicated prepaid window admission".into(),
             ));
         }
-        let organization_paid = ctx.org_channel_guest.is_some() || ctx.workspace.is_some();
+        let organization_paid =
+            ctx.org_channel_guest.is_some() || ctx.workspace.is_some() || ctx.cleanup.is_some();
         if let Some(workspace) = &ctx.workspace {
             if !self.config.billing_enabled
                 || self.lago.is_none()

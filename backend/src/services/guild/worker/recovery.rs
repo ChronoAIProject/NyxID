@@ -130,6 +130,7 @@ pub(super) async fn prepare(db: &Database, row: &Run) -> AppResult<Run> {
                 | "cannot_complete"
                 | "confirmation_required"
                 | "timeout"
+                | "delivery_timeout"
                 | "access_lost"
                 | "input_unavailable"
                 | "child_unavailable"

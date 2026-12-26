@@ -46,7 +46,10 @@ pub(crate) use store::ensure_indexes;
 pub(super) use store::live;
 use store::{change, defer, end, jobs};
 use tokio::sync::broadcast;
-pub(crate) use turn::{admit, authorize, bind_model, check_turn, response_started, settled, watch};
+pub(crate) use turn::{
+    admit, authorize, bind_model, bind_organization_route, check_turn, response_started, settled,
+    watch,
+};
 pub(super) use turn::{execution_share, lost};
 pub(super) use usage::answer_usage;
 
@@ -309,6 +312,9 @@ async fn drive(
         if !state.encryption_keys.contextual_record_writes()
             || store::share(db, &row).await?.is_none()
         {
+            if store::pending(db, &row).await? {
+                return defer(db, &row, limits::SYNC_SWEEP).await;
+            }
             return end(db, &row, "ineligible").await;
         }
         if !registration::capability_ready(db, super::MODES_READINESS).await? {
@@ -323,6 +329,9 @@ async fn drive(
             remote::eligible(db, &row, &directory).await?,
             remote::Eligibility::Ready
         ) {
+            if store::share(db, &row).await?.is_none() && store::pending(db, &row).await? {
+                return defer(db, &row, limits::SYNC_SWEEP).await;
+            }
             return end(db, &row, "ineligible").await;
         }
         if row.phase == "offered" {
@@ -358,6 +367,27 @@ async fn drive(
         result=Box::pin(remote::Session::maintain(state,db,&row,renew))=>result,
         result=Box::pin(execute(state,db,row.clone(),engine,wake,session))=>result,
     }
+}
+
+fn completed_organization_turn(row: &Run) -> bool {
+    !row.owner_kind.is_person() && row.phase == "settled" && !row.has_children
+}
+
+fn delivery_expired(row: &Run) -> bool {
+    row.delivery_wait_at
+        .is_some_and(|at| Utc::now() - at.to_chrono() >= chrono::TimeDelta::hours(24))
+}
+
+fn expired(row: &Run) -> Option<&'static str> {
+    if completed_organization_turn(row) {
+        return delivery_expired(row).then_some("delivery_timeout");
+    }
+    let limit = chrono::TimeDelta::minutes(limits::RUN_MINUTES.into());
+    (row.deadline.is_some_and(|at| at <= DateTime::now())
+        || row
+            .sent_at
+            .is_some_and(|at| Utc::now() - at.to_chrono() >= limit))
+    .then_some("timeout")
 }
 
 async fn execute(
@@ -400,7 +430,8 @@ async fn execute(
                     && row.finish_attempt == 0
                     && !recovery::lost_reply(db, &row).await?
                 {
-                    return remote::settle(state, db, &row, None).await;
+                    let reason = expired(&row);
+                    return remote::settle(state, db, &row, reason).await;
                 }
                 if stopped.is_err() {
                     return turn::freeze(db, &row).await;
@@ -442,8 +473,8 @@ async fn execute(
         let mut revision = None;
         let reason = if row.reason.is_some() {
             row.reason.as_deref()
-        } else if elapsed >= chrono::TimeDelta::minutes(limits::RUN_MINUTES.into()) {
-            Some("timeout")
+        } else if let Some(reason) = expired(&row) {
+            Some(reason)
         } else if (state.shutdown.is_draining() && row.phase == "held")
             || (cutoff && row.phase == "running")
         {
@@ -454,6 +485,9 @@ async fn execute(
             Some("capacity")
         } else if let Some(share) = store::observed(db, &row).await? {
             if share.status != guild_share::Status::Active {
+                if completed_organization_turn(&row) {
+                    return store::wait_to_deliver(db, &row).await;
+                }
                 // Keep the same worker epoch and independent heartbeat.
                 if row.phase == "settled" && state.shutdown.is_draining() {
                     return defer(db, &row, Duration::ZERO).await;
@@ -472,6 +506,18 @@ async fn execute(
             } else {
                 None
             }
+        } else if store::pending(db, &row).await? {
+            if completed_organization_turn(&row) {
+                return store::wait_to_deliver(db, &row).await;
+            }
+            if row.phase == "settled" {
+                return defer(db, &row, limits::SYNC_SWEEP).await;
+            }
+            if row.phase == "running" {
+                turn::pause_publication(db, &row).await?;
+                continue;
+            }
+            Some("capacity")
         } else {
             Some("access_lost")
         };
@@ -509,6 +555,10 @@ async fn execute(
                 && (row.finish_attempt == 0 || remote::children_closed(db, &row, &session).await?))
         {
             return remote::settle(state, db, &row, reason).await;
+        } else if completed_organization_turn(&row) {
+            // A refused submission can expose children created elsewhere.
+            // The result is complete, but delivery is still waiting.
+            return store::wait_to_deliver(db, &row).await;
         }
         let step = async {
             if row.phase == "held" {

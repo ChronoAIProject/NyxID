@@ -7,6 +7,7 @@ use mongodb::{
 };
 
 pub(crate) async fn ensure_indexes(db: &Database) -> mongodb::error::Result<()> {
+    authorization::reviews::ensure_indexes(db).await?;
     let index = |keys| IndexModel::builder().keys(keys).build();
     let unique = |keys, partial| {
         IndexModel::builder()
@@ -22,6 +23,16 @@ pub(crate) async fn ensure_indexes(db: &Database) -> mongodb::error::Result<()> 
     jobs(db)
         .create_indexes([
             capacity::wait_index(),
+            IndexModel::builder()
+                .keys(doc! {"workspace_id":1,"runtime_id":1,"remote_id":1,"item":1})
+                .options(
+                    IndexOptions::builder()
+                        .partial_filter_expression(
+                            doc! {"phase":"waiting","owner_kind":"organization"},
+                        )
+                        .build(),
+                )
+                .build(),
             super::super::credit::index(),
             index(doc! {"user_id":1,"_id":1}),
             index(doc! {"runtime_id":1,"due_at":1}),
@@ -77,9 +88,59 @@ pub(super) fn local(row: &Run) -> Document {
 }
 
 pub(in crate::services::guild) fn live(id: &str, epoch: i64, generation: i64) -> Document {
+    leased(id, epoch, generation, true)
+}
+
+fn leased(id: &str, epoch: i64, generation: i64, timed: bool) -> Document {
+    let mut fences = vec![
+        doc! {"$gt":["$lease_until","$$NOW"]},
+        doc! {"$gt":["$remote_until","$$NOW"]},
+    ];
+    if timed {
+        fences.push(doc! {"$gt":["$deadline","$$NOW"]});
+    }
     doc! {"_id":id,"epoch":epoch,"generation":generation,"active":true,"revoked":{"$ne":true},"reason":null,
-    "$expr":{"$and":[{"$gt":["$lease_until","$$NOW"]},{"$gt":["$remote_until","$$NOW"]},
-        {"$gt":["$deadline","$$NOW"]}]}}
+    "$expr":{"$and":fences}}
+}
+
+// This fence only seals a finished result. It never admits another turn or tool.
+pub(super) fn delivery(row: &Run) -> Document {
+    if completed_organization_turn(row) {
+        let mut filter = leased(&row.id, row.epoch, row.generation, false);
+        filter.extend(
+            doc! {"owner_kind":"organization","has_children":{"$ne":true},"phase":"settled"},
+        );
+        filter
+    } else {
+        live(&row.id, row.epoch, row.generation)
+    }
+}
+
+// Give back the replica worker. Reacquisition heartbeats this same claim.
+pub(super) async fn wait_to_deliver(db: &Database, row: &Run) -> AppResult<()> {
+    let mut filter = delivery(row);
+    if row.phase == "finishing" {
+        filter = leased(&row.id, row.epoch, row.generation, false);
+        filter.extend(
+            doc! {"owner_kind":"organization","has_children":{"$ne":true},"phase":"finishing"},
+        );
+    }
+    let delay = limits::HEARTBEAT_SECONDS as i64 * 1000;
+    let half_lease = doc! {"$divide":[{"$subtract":["$remote_until","$$NOW"]},2]};
+    let update = doc! {"$set":{
+        "delivery_wait_at":{"$ifNull":["$delivery_wait_at","$$NOW"]},
+        "wait_signal":"$workspace_id","lease_until":null,
+        "due_at":{"$add":["$$NOW",{"$min":[delay,half_lease]}]}
+    }};
+    if jobs(db)
+        .update_one(filter, vec![update])
+        .await?
+        .matched_count
+        != 1
+    {
+        return Err(invalid());
+    }
+    Ok(())
 }
 
 pub(super) async fn change(db: &Database, row: &Run, set: Document) -> AppResult<Run> {
@@ -167,6 +228,10 @@ async fn finish(db: &Database, row: &Run, reason: &str) -> AppResult<()> {
             Ok(())
         })
     }).await
+}
+
+pub(super) async fn pending(db: &Database, row: &Run) -> AppResult<bool> {
+    Ok(!row.owner_kind.is_person() && super::super::organization::pending(db, choice(row)).await?)
 }
 
 pub(super) async fn share(db: &Database, row: &Run) -> AppResult<Option<Share>> {
@@ -693,7 +758,7 @@ pub(super) async fn seal(
     body: &impl serde::Serialize,
 ) -> AppResult<bson::Binary> {
     let bytes = zeroize::Zeroizing::new(serde_json::to_vec(body).map_err(|_| invalid())?);
-    let generation = row.generation.to_string();
+    let generation = row.record_generation.unwrap_or(row.generation).to_string();
     let parts = super::super::record::path(purpose, &generation);
     let context =
         crate::crypto::aes::RecordContext::new(COLLECTION_NAME, &row.id, &row.user_id, &parts)?;
@@ -711,7 +776,7 @@ pub(super) async fn open<T: serde::de::DeserializeOwned>(
     row: &Run,
     purpose: &str,
 ) -> AppResult<T> {
-    let generation = row.generation.to_string();
+    let generation = row.record_generation.unwrap_or(row.generation).to_string();
     let parts = super::super::record::path(purpose, &generation);
     let context =
         crate::crypto::aes::RecordContext::new(COLLECTION_NAME, &row.id, &row.user_id, &parts)?;

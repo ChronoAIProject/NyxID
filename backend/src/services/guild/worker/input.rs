@@ -582,7 +582,10 @@ pub(super) async fn acknowledge(
                 return Err(invalid());
             }
             jobs(db)
-                .update_one(store::local(row), doc! {"$addToSet":{"taken":id}})
+                .update_one(
+                    store::local(row),
+                    doc! {"$addToSet":{"taken":id},"$unset":{"delivery_wait_at":1}},
+                )
                 .await?;
         }
     }
@@ -604,7 +607,10 @@ pub(super) async fn acknowledge(
                     && g.taken_by.as_ref() == Some(&session.held.run_id) =>
             {
                 jobs(db)
-                    .update_one(store::local(row), doc! {"$addToSet":{"taken":id}})
+                    .update_one(
+                        store::local(row),
+                        doc! {"$addToSet":{"taken":id},"$unset":{"delivery_wait_at":1}},
+                    )
                     .await?;
             }
             Err(e) => {

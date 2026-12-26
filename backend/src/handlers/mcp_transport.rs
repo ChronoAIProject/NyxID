@@ -3615,7 +3615,28 @@ async fn handle_tools_call_inner(
         ))
         .await
         {
-            Ok(value) => Some(value.with_arguments(state, args)),
+            Ok(value) => {
+                if chat
+                    .org_agent_access
+                    .as_ref()
+                    .is_some_and(|a| a.workspace().is_some())
+                {
+                    match Box::pin(authorization::reviews::bind(
+                        state,
+                        chat,
+                        value.with_arguments(state, args.clone()),
+                        args,
+                        card.as_deref(),
+                    ))
+                    .await
+                    {
+                        Ok(call) => Some(call),
+                        Err(error) => return app_error_to_rpc(request.id.clone(), &error),
+                    }
+                } else {
+                    Some(value.with_arguments(state, args))
+                }
+            }
             // The agent has to read why, and which card an approved call needs.
             Err(crate::errors::AppError::Conflict(text)) => {
                 return tool_result(request.id.clone(), &text, true);

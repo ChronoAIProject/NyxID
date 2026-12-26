@@ -1915,6 +1915,14 @@ pub static ENTRIES: &[Entry] = &[
         why: "groups is shared or coordination record and has no person-owned erasure path, so account deletion leaves it unchanged.",
     },
     Entry {
+        collection: "guild_reviews",
+        owner: OwnerSelector::NotPersonal,
+        erasure: Erasure::NotPersonal("organization workspace reviews"),
+        export: Export::Excluded(ExclusionReason::NotPersonal),
+        export_selector: ExportSelector::None,
+        why: "guild_reviews holds an organization’s encrypted action and temporary membership proof. A decision clears the request. Membership deletion invalidates the proof. Personal audit evidence follows the audit retention policy.",
+    },
+    Entry {
         collection: "guild_events",
         owner: OwnerSelector::NotPersonal,
         erasure: Erasure::NotPersonal("shared runtime event receipts"),

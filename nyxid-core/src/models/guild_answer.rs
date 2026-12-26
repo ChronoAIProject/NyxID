@@ -21,11 +21,16 @@ pub struct Job {
     pub workspace_id: String,
     pub remote_id: String,
     pub generation: i64,
+    /// The immutable record context when an organization renews its publication.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub record_generation: Option<i64>,
     pub ask: String,
     pub revision: i64,
     pub sequence: i64,
     pub created_at: DateTime,
     pub phase: String,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub pending_meter: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     pub credit_wait: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
