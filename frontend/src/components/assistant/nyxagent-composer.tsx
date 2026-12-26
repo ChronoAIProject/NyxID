@@ -1,3 +1,4 @@
+import { scheduleDeadline } from "@/lib/schedule-deadline";
 import { useFeature } from "@/hooks/use-feature-flag";
 import { FEATURE_FLAG } from "@/lib/feature-flags";
 import { useUiTranslation } from "@/i18n/use-ui-translation";
@@ -110,13 +111,11 @@ export function NyxAgentComposer({ emptyChat, conversation, agentModel, agentRea
     setConnectionPickerOpen(false);
   }, [cancelHeldConnection]);
   useEffect(() => {
-    const current = Date.now();
     const next = Math.min(...(connections.data ?? [])
       .map((key) => Date.parse(key.expires_at ?? ""))
       .filter((expiry) => Number.isFinite(expiry) && expiry > now));
     if (!Number.isFinite(next)) return;
-    const timer = setTimeout(() => setNow(Date.now()), Math.min(Math.max(0, next - current), 2 ** 31 - 1));
-    return () => clearTimeout(timer);
+    return scheduleDeadline(next, setNow);
   }, [connections.data, now]);
   const connection = connections.data?.find((key) => key.id === connectionId);
   const unavailableReason = connection && composerConnectionUnavailableReason(connection, now);

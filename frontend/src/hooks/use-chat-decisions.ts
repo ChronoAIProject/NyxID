@@ -1,3 +1,4 @@
+import { scheduleDeadline } from "@/lib/schedule-deadline";
 import { useEffect, useState } from "react";
 import { useQueries } from "@tanstack/react-query";
 import { pendingChatDecisions } from "@/lib/assistant/pending-decisions";
@@ -29,13 +30,11 @@ export function useChatDecisions({ acknowledgements, approvals, accessMode, shar
   useEffect(() => {
     // Expire a card even when its history poll is idle or the tab was asleep.
     const refresh = () => setNow(Date.now());
-    const timer = Number.isFinite(nextExpiry)
-      ? setTimeout(refresh, Math.min(2_147_483_647, Math.max(1, nextExpiry - Date.now())))
-      : undefined;
+    const cancel = Number.isFinite(nextExpiry) ? scheduleDeadline(nextExpiry, setNow) : undefined;
     window.addEventListener("focus", refresh);
     document.addEventListener("visibilitychange", refresh);
     return () => {
-      clearTimeout(timer);
+      cancel?.();
       window.removeEventListener("focus", refresh);
       document.removeEventListener("visibilitychange", refresh);
     };

@@ -112,6 +112,18 @@ describe("automatic update safety", () => {
     unmount();
   });
 
+  it("ends the reminder delay after an early wakeup", () => {
+    const { result, unmount } = mount();
+    const build = { buildId: "next", commit: null, assets: ["assets/next.js"] };
+    act(() => mocks.start.mock.calls[0]![0].onReady(build));
+    vi.setSystemTime(Date.now() - 1);
+    act(() => vi.advanceTimersByTime(UPDATE_REMINDER_DELAY));
+    expect(result.current.available).toBe(false);
+    act(() => vi.advanceTimersByTime(1));
+    expect(result.current.available).toBe(true);
+    unmount();
+  });
+
   it("keeps the original reminder deadline through repeated confirmations", () => {
     const { result, unmount } = mount();
     const build = { buildId: "next", commit: null, assets: ["assets/next.js"] };

@@ -1,3 +1,4 @@
+import { scheduleDeadline } from "@/lib/schedule-deadline";
 import { useCardTranslation } from "@/components/assistant/card-language";
 import type { translateUi as translate } from "@/i18n/use-ui-translation";
 import { AssistantLinkModal } from "./assistant-link-modals";
@@ -98,18 +99,8 @@ export function NyxAgentAcknowledgementCard({
     if (!["pending", "allowed"].includes(acknowledgement.status)) return;
     // A pending card shows the time left, so it ticks every 30 s; an allowed
     // action only needs to wake at its deadline.
-    const step = acknowledgement.status === "pending" ? 30_000 : Number.POSITIVE_INFINITY;
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const schedule = () => {
-      const delay = Math.min(step, deadline - Date.now());
-      if (!(delay > 0) || delay > 2_147_483_647) return;
-      timer = setTimeout(() => {
-        setNow(Date.now());
-        schedule();
-      }, delay);
-    };
-    schedule();
-    return () => clearTimeout(timer);
+    if (!Number.isFinite(deadline)) return;
+    return scheduleDeadline(deadline, setNow, acknowledgement.status === "pending" ? 30_000 : undefined);
   }, [acknowledgement.expires_at, acknowledgement.status]);
   const expired = acknowledgement.decided_by !== "access_mode" &&
     (acknowledgement.status === "pending" || (acknowledgement.status === "allowed" && acknowledgement.kind === "action")) &&
