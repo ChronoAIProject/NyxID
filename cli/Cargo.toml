@@ -47,7 +47,7 @@ hex = "0.4"
 # ed25519-dalek 2 accepts the rand_core 0.6 traits.
 rand_core = { version = "0.6", features = ["getrandom"] }
 ed25519-dalek = { version = "2", features = ["alloc", "rand_core"] }
-comfy-table = "7"
+comfy-table = "8"
 url = "2"
 plist = "1"
 shlex = "1"
