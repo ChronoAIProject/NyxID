@@ -113,6 +113,118 @@ async fn named_lease_is_exclusive_and_release_is_fenced() {
 }
 
 #[tokio::test]
+async fn live_lease_renews_in_its_acquisition_millisecond() {
+    let db = connect_test_database("lease_unchanged").await.unwrap();
+    let ttl = Duration::from_secs(30);
+    let token = LeaseStore::acquire(&db, "work", &holder("a", "first"), ttl)
+        .await
+        .unwrap()
+        .unwrap();
+    let leases = db.collection::<mongodb::bson::Document>(LEASE_COLLECTION_NAME);
+    let before = leases.find_one(doc! {}).await.unwrap().unwrap();
+    let at = *before.get_datetime("updated_at").unwrap();
+    let renewed = coordination_service::TEST_LEASE_WRITE_AT
+        .scope(at, LeaseStore::renew(&db, &token, ttl))
+        .await
+        .unwrap();
+    assert_eq!(leases.find_one(doc! {}).await.unwrap().unwrap(), before);
+    assert!(renewed);
+}
+
+#[tokio::test]
+async fn expired_lease_cannot_renew_before_takeover() {
+    let db = connect_test_database("lease_expired").await.unwrap();
+    let ttl = Duration::from_secs(30);
+    let token = LeaseStore::acquire(&db, "work", &holder("a", "first"), ttl)
+        .await
+        .unwrap()
+        .unwrap();
+    let leases = db.collection::<mongodb::bson::Document>(LEASE_COLLECTION_NAME);
+    let expired = mongodb::bson::DateTime::from_millis(0);
+    leases
+        .update_one(doc! {"_id": "work"}, doc! {"$set": {"expires_at": expired}})
+        .await
+        .unwrap();
+    assert!(!LeaseStore::renew(&db, &token, ttl).await.unwrap());
+    let saved = leases.find_one(doc! {}).await.unwrap().unwrap();
+    assert_eq!(saved.get_datetime("expires_at").unwrap(), &expired);
+}
+
+#[tokio::test]
+async fn replaced_holder_cannot_renew_a_successors_lease() {
+    let db = connect_test_database("lease_replaced").await.unwrap();
+    let ttl = Duration::from_secs(30);
+    let old = LeaseStore::acquire(&db, "work", &holder("a", "first"), ttl)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(LeaseStore::release(&db, &old).await.unwrap());
+    let new = LeaseStore::acquire(&db, "work", &holder("a", "second"), ttl)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!LeaseStore::renew(&db, &old, ttl).await.unwrap());
+    let mut wrong_generation = new.clone();
+    wrong_generation.holder = old.holder;
+    assert!(
+        !LeaseStore::renew(&db, &wrong_generation, ttl)
+            .await
+            .unwrap()
+    );
+    assert!(LeaseStore::renew(&db, &new, ttl).await.unwrap());
+}
+
+#[tokio::test]
+async fn duplicate_checkpoint_still_confirms_live_ownership() {
+    let db = connect_test_database("lease_checkpoint_repeat")
+        .await
+        .unwrap();
+    let token = LeaseStore::acquire(&db, "work", &holder("a", "first"), Duration::from_secs(30))
+        .await
+        .unwrap()
+        .unwrap();
+    coordination_service::TEST_LEASE_WRITE_AT
+        .scope(mongodb::bson::DateTime::now(), async {
+            for _ in 0..2 {
+                assert!(
+                    LeaseStore::store_checkpoint(&db, &token, 42_i64.into())
+                        .await
+                        .unwrap()
+                );
+            }
+        })
+        .await;
+    assert_eq!(
+        LeaseStore::load_checkpoint(&db, &token).await.unwrap(),
+        Some(42_i64.into())
+    );
+}
+
+#[tokio::test]
+async fn live_event_claim_renews_in_its_claim_millisecond() {
+    let db = connect_test_database("claim_unchanged").await.unwrap();
+    let ttl = Duration::from_secs(30);
+    let EventDedupClaimResult::Claimed(claim) =
+        EventDedupStore::claim(&db, "channel", "chat", "event", ttl)
+            .await
+            .unwrap()
+    else {
+        panic!("fresh event");
+    };
+    let events = db.collection::<mongodb::bson::Document>(EVENT_DEDUP_COLLECTION_NAME);
+    let before = events.find_one(doc! {}).await.unwrap().unwrap();
+    let at = *before.get_datetime("updated_at").unwrap();
+    let renewed = coordination_service::TEST_LEASE_WRITE_AT
+        .scope(at, EventDedupStore::renew(&db, &claim, ttl))
+        .await
+        .unwrap();
+    assert_eq!(events.find_one(doc! {}).await.unwrap().unwrap(), before);
+    assert!(renewed);
+    assert!(EventDedupStore::commit(&db, &claim, ttl).await.unwrap());
+    assert!(!EventDedupStore::renew(&db, &claim, ttl).await.unwrap());
+}
+
+#[tokio::test]
 async fn expired_named_lease_can_be_taken_over() {
     let Some(db) = connect_test_database("coordination_lease_expiry").await else {
         return;

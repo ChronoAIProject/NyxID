@@ -131,6 +131,10 @@ The cluster module owns four small algorithms:
   enforces WebSocket passthrough and per-user SSH concurrency. Loss of renewal
   cancels the associated session.
 
+Renewal and checkpoint writes succeed when the exact, unexpired lease matches.
+An immediate renewal can write the same millisecond timestamps, and a checkpoint
+can repeat its previous value. Both writes still confirm ownership.
+
 The shared lease runtime keeps polling leased work while a renewal is in flight.
 It measures the last confirmed validity from the monotonic start of acquisition
 or the latest successful renewal request, using the TTL less a safety margin.
@@ -153,8 +157,9 @@ both protections; complete the rollout before relying on fleet exclusion. See
 Event dedup is a separate state machine because delivery failures must remain
 retryable. A unique-key claim has a short lease, success commits the full dedup
 TTL, and a transient forwarding failure conditionally releases the caller's
-claim. Concurrent replicas therefore cannot both forward the same event, while
-a failed attempt does not suppress a provider retry.
+claim. Renewal requires a matching, unexpired claim in the claimed state, even
+when its timestamps remain unchanged. Concurrent replicas therefore cannot both
+forward the same event, while a failed attempt does not suppress a provider retry.
 
 OAuth sweep and proxy-time refresh acquire the same credential-specific lease
 before contacting a provider. A loser waits briefly and rereads the credential
