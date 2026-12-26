@@ -1047,8 +1047,7 @@ fn execution_projection_digest(
     target: &super::proxy_service::ProxyTarget,
     credential: bool,
 ) -> String {
-    digest(
-        json!({"url": target.base_url, "target": target.target_id, "auth_method": target.auth_method,
+    let mut projection = json!({"url": target.base_url, "target": target.target_id, "auth_method": target.auth_method,
         "auth_key_name": target.auth_key_name, "auth_scheme": target.service.auth_scheme,
         "custom_user_agent": target.service.custom_user_agent, "category": target.service.service_category,
         "requires_user_credential": target.service.requires_user_credential, "credential": credential.then(|| held_credential_fingerprint(target.credential.as_bytes())),
@@ -1057,8 +1056,11 @@ fn execution_projection_digest(
         "identity_fields": [target.service.identity_include_user_id, target.service.identity_include_email, target.service.identity_include_name,
             target.service.forward_access_token, target.service.inject_delegation_token],
         "audience": target.service.identity_jwt_audience, "policy": target.service.proxy_operation_policy,
-        "exchange": target.service.token_exchange_config, "ws": target.ws_frame_injections}),
-    )
+        "exchange": target.service.token_exchange_config, "ws": target.ws_frame_injections});
+    if let Some(issuer) = &target.service.identity_token_issuer {
+        projection["identity_token_issuer"] = json!(issuer);
+    }
+    digest(projection)
 }
 
 #[cfg(test)]

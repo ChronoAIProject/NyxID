@@ -192,6 +192,7 @@ pub(crate) fn checkpoint(ok: bool) {
 }
 
 pub(crate) struct Jobs {
+    pub(crate) discovery: requests::Discovery,
     pub(crate) requests: Arc<requests::Requests>,
     pub(crate) capacity: capacity::Capacity,
     pub(crate) turn_sweep: Job,
@@ -205,6 +206,7 @@ impl Jobs {
     pub(crate) fn new(config: &AppConfig) -> Self {
         Self {
             requests: Default::default(),
+            discovery: Default::default(),
             capacity: Default::default(),
             turn_sweep: Job::new(true),
             schedules: Job::new(true),

@@ -39,7 +39,7 @@ how to configure NyxID as an OIDC provider and integrate it with relying parties
 
 ## Issuer URL
 
-The OIDC issuer is the configured `JWT_ISSUER`. Example issuer URLs include
+The default OIDC issuer is the configured `JWT_ISSUER`. Example issuer URLs include
 
 ```
 # Development
@@ -52,15 +52,34 @@ https://auth.example.com
 The issuer appears in:
 
 - The `issuer` field of `/.well-known/openid-configuration`
-- The `iss` claim of all tokens (access, refresh, ID)
+- The `iss` claim of tokens issued for this issuer
 - The discovery URL pattern: `{issuer}/.well-known/openid-configuration`
 
 By default, `JWT_ISSUER` is set to `BASE_URL`. You can override it via the
 `JWT_ISSUER` environment variable, but this is usually unnecessary.
 
-When configuring a relying party, set the **issuer** to the deployment's
-`JWT_ISSUER`. The relying party will auto-discover all endpoints via
-the standard discovery document.
+Set the relying party's **issuer** to the issuer selected for its client.
+NyxID accepts `JWT_ISSUER`, `BASE_URL` and API aliases. A client can select
+one of them with `token_issuer`. Clearing it restores the default. On each
+issuance the access and ID tokens use the selection. An access audience
+equal to the default issuer follows the selection. A distinct audience,
+the ID token's client ID audience and internal refresh tokens stay unchanged.
+Before switching, configure the app and every service that checks its tokens
+to accept both issuers (`iss`) and both applicable access audiences (`aud`).
+Keep the old values until outstanding tokens expire. People stay signed in.
+See [Domain migration](DOMAIN_MIGRATION.md#4-verify-and-release-clients-gradually)
+for rollout and rollback order.
+
+By default both discovery documents publish the default issuer. With the
+global `oauth:issuer-by-host` flag enabled, discovery and dynamic registration
+follow the matching configured API origin. Unknown hosts receive default
+discovery. New apps, including admin and service OIDC clients, and dynamic
+registrations at an unknown host receive `BASE_URL`. With the flag off all
+new clients use the default. Existing registrations keep their own setting.
+Copy **Issuer** after creation or from the app's details. Only **Edit** offers
+a choice, with `BASE_URL` marked recommended. Selecting the default clears
+the override. JWT introspection reports the signed issuer. Agent-key
+introspection reports the calling client's issuer.
 
 ---
 
@@ -308,7 +327,7 @@ for field and availability details.
 
 OAuth requests can carry repeated `resource` parameters. A connected user service
 uses `{BASE_URL}/api/v1/proxy/s/{slug}`. The MCP transport uses `{BASE_URL}/mcp`
-(a trailing slash is accepted). Access JWTs retain the fixed NyxID audience and
+(a trailing slash is accepted). Access JWTs use the applicable NyxID audience and
 carry the effective URIs in `resources`, with `allowed_service_ids` and
 `allow_all_services` enforcing the service grant.
 
@@ -343,11 +362,11 @@ All tokens are RS256-signed JWTs.
 
 | Token | Default TTL | Audience (`aud`) | Key Claims |
 |-------|-------------|-------------------|------------|
-| Access Token | 15 min | `BASE_URL` | `scope`, `token_type: "access"`, optional RBAC |
-| Refresh Token | 7 days | `BASE_URL` | `token_type: "refresh"` |
+| Access Token | 15 min | Selected access audience | `scope`, `token_type: "access"`, optional RBAC |
+| Refresh Token | 7 days | Default audience | `token_type: "refresh"` |
 | ID Token | 1 hour | `client_id` | `email`, `name`, `picture`, `nonce`, `at_hash` |
-| Service Account Token | 1 hour | `BASE_URL` | `sa: true` |
-| Delegated Token | 5 min | `BASE_URL` | `act.sub`, `delegated: true` |
+| Service Account Token | 1 hour | Default audience | `sa: true` |
+| Delegated Token | 5 min | Selected access audience | `act.sub`, `delegated: true` |
 
 ### Access Token Claims
 
@@ -580,7 +599,7 @@ Use these values to configure any OIDC-compatible library or service:
 
 | Setting | Value |
 |---------|-------|
-| Issuer / Provider URL | `https://auth.example.com` (your `BASE_URL`) |
+| Issuer / Provider URL | The app's **Issuer**, e.g. `https://auth.example.com` |
 | Authorization Endpoint | `https://auth.example.com/oauth/authorize` |
 | Token Endpoint | `https://auth.example.com/oauth/token` |
 | UserInfo Endpoint | `https://auth.example.com/oauth/userinfo` |
@@ -725,7 +744,7 @@ uses for discovery.
 - Verify you're using the correct JWKS endpoint to get the signing key
 - Check that the token hasn't expired (`exp` claim)
 - Confirm the `aud` claim matches what your resource server expects
-  - Access/refresh tokens use `BASE_URL` as audience
+  - Access tokens use the selected audience above. Refresh tokens use the default audience.
   - ID tokens use `client_id` as audience
 
 ### PKCE errors

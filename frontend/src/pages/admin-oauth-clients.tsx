@@ -1,3 +1,5 @@
+import { tokenIssuerHint } from "@/lib/token-issuer";
+import { TokenIssuerSelect } from "@/components/shared/token-issuer-select";
 import { useUiTranslation } from "@/i18n/use-ui-translation";
 import { translateUi } from "@/i18n/use-ui-translation";
 import { translateErrorMessage } from "@/lib/error-messages";
@@ -655,6 +657,21 @@ export function AdminOAuthClientsPage() {
             >
               {client.id}
             </p>
+            {canWrite && (
+              <TokenIssuerSelect
+                issuers={client.available_issuers}
+                recommended={client.recommended_issuer}
+                value={client.token_issuer}
+                disabled={isFetching || updateClient.isPending}
+                onChange={(issuer) => setPendingClientAction({
+                  client,
+                  data: { token_issuer: issuer },
+                  title: translateUi("Issuer in tokens"),
+                  description: `${issuer ?? client.available_issuers?.[0] ?? ""} ${tokenIssuerHint()}`,
+                  confirmLabel: translateUi("Save"),
+                })}
+              />
+            )}
           </div>
         );
       case "client_type":

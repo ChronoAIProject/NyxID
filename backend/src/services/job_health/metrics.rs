@@ -69,6 +69,7 @@ pub(crate) fn render(jobs: &Jobs, draining: bool) -> String {
         .expect("format metrics into String");
     jobs.capacity.render(&mut text);
     jobs.requests.render(&mut text);
+    jobs.discovery.render(&mut text);
     text
 }
 

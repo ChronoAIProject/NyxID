@@ -37,9 +37,9 @@ jobs:
   build:
     name: Build test archive
     runs-on: ubuntu-24.04
-    # Both modes can approach 90 minutes under swap I/O pressure. Include
+    # Both modes take 60 to 120 minutes under swap I/O pressure. Include
     # headroom for runner setup, compilation, inventory and archive uploads.
-    timeout-minutes: 120
+    timeout-minutes: 180
     env:
       # Bound competing compiler/codegen work on 16 GiB runners. Scheduling
       # does not change artifacts; ci-rust-cache already hashes this as 2.

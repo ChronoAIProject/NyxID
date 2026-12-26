@@ -1888,6 +1888,11 @@ pub struct CreateOAuthClientRequest {
 
 #[derive(Debug, Deserialize)]
 pub struct UpdateOAuthClientRequest {
+    #[serde(
+        default,
+        deserialize_with = "crate::models::nullable_field::deserialize"
+    )]
+    pub token_issuer: Option<Option<String>>,
     pub first_party_management: Option<bool>,
     pub broker_capability_enabled: Option<bool>,
     pub is_active: Option<bool>,
@@ -1935,6 +1940,9 @@ impl OAuthClientListQuery {
 
 #[derive(Serialize)]
 pub struct OAuthClientResponse {
+    pub token_issuer: Option<String>,
+    pub available_issuers: Vec<String>,
+    pub recommended_issuer: String,
     pub first_party_management: bool,
     pub id: String,
     pub client_name: String,
@@ -2076,6 +2084,7 @@ pub struct UpdateBrokerSettingsRequest {
 }
 
 fn oauth_client_response(
+    config: &crate::config::AppConfig,
     client: crate::models::oauth_client::OauthClient,
     client_secret: Option<String>,
     broker_require_admin_capability: bool,
@@ -2086,6 +2095,9 @@ fn oauth_client_response(
         !matches!(broker_capability_source, BrokerCapabilitySource::None);
 
     OAuthClientResponse {
+        token_issuer: client.token_issuer,
+        available_issuers: config.available_issuers(),
+        recommended_issuer: config.base_url.clone(),
         id: client.id,
         client_name: client.client_name,
         client_type: client.client_type,
@@ -2323,8 +2335,9 @@ pub async fn create_oauth_client(
         normalize_optional_nonempty(body.revocation_webhook_secret.as_deref())
             .map(|secret| (state.encryption_keys.as_ref(), secret));
 
-    let (client, raw_secret) = oauth_client_service::create_client(
+    let (client, raw_secret) = oauth_client_service::create_client_with_id(
         &state.db,
+        &uuid::Uuid::new_v4().to_string(),
         &body.name,
         &redirect_uris,
         client_type,
@@ -2336,6 +2349,7 @@ pub async fn create_oauth_client(
         revocation_webhook_url,
         revocation_webhook_secret,
         &[],
+        state.issuer_for_new_client(None).await,
     )
     .await?;
 
@@ -2356,6 +2370,7 @@ pub async fn create_oauth_client(
     .await;
 
     Ok(Json(oauth_client_response(
+        &state.config,
         client,
         raw_secret,
         state.broker_policy().broker_require_admin_capability,
@@ -2378,7 +2393,12 @@ pub async fn list_oauth_clients(
         let items = clients
             .into_iter()
             .map(|client| {
-                oauth_client_response(client, None, broker_policy.broker_require_admin_capability)
+                oauth_client_response(
+                    &state.config,
+                    client,
+                    None,
+                    broker_policy.broker_require_admin_capability,
+                )
             })
             .collect();
         return Ok(Json(OAuthClientListResponse::Legacy(
@@ -2414,7 +2434,12 @@ pub async fn list_oauth_clients(
     let items: Vec<OAuthClientResponse> = clients
         .into_iter()
         .map(|client| {
-            oauth_client_response(client, None, broker_policy.broker_require_admin_capability)
+            oauth_client_response(
+                &state.config,
+                client,
+                None,
+                broker_policy.broker_require_admin_capability,
+            )
         })
         .collect();
 
@@ -2459,6 +2484,9 @@ pub async fn update_oauth_client(
         .map(oauth_client_service::validate_allowed_scopes_list)
         .transpose()?;
 
+    state
+        .config
+        .validate_token_issuer(body.token_issuer.as_ref().and_then(Option::as_deref))?;
     let changed_fields = oauth_client_update_changed_fields(&body);
     let management_designation = if let Some(enabled) = body.first_party_management {
         super::login_client_context::require_first_party_human(&auth_user)?;
@@ -2482,6 +2510,7 @@ pub async fn update_oauth_client(
         &client_id,
         oauth_client_service::AdminUpdateClient {
             management_designation,
+            token_issuer: body.token_issuer,
             client_name,
             redirect_uris: redirect_uris.as_deref(),
             allowed_scopes: allowed_scopes.as_deref(),
@@ -2505,6 +2534,7 @@ pub async fn update_oauth_client(
     }
 
     Ok(Json(oauth_client_response(
+        &state.config,
         updated,
         None,
         state.broker_policy().broker_require_admin_capability,
@@ -2513,6 +2543,9 @@ pub async fn update_oauth_client(
 
 fn oauth_client_update_changed_fields(body: &UpdateOAuthClientRequest) -> Vec<&'static str> {
     let mut changed = Vec::new();
+    if body.token_issuer.is_some() {
+        changed.push("token_issuer");
+    }
     if body.first_party_management.is_some() {
         changed.push("first_party_management");
     }
@@ -3958,6 +3991,7 @@ mod operator_route_tests {
     fn test_oauth_client(id: &str) -> OauthClient {
         let now = chrono::Utc::now();
         OauthClient {
+            token_issuer: None,
             id: id.to_string(),
             client_name: "Aevatar DCR".to_string(),
             client_secret_hash: "NONE".to_string(),
@@ -3993,14 +4027,20 @@ mod operator_route_tests {
         );
         client.broker_capability_enabled = false;
 
-        let legacy_policy_response = oauth_client_response(client.clone(), None, false);
+        let legacy_policy_response = oauth_client_response(
+            &crate::test_utils::test_app_config(),
+            client.clone(),
+            None,
+            false,
+        );
         assert!(legacy_policy_response.broker_capability_effective);
         assert_eq!(
             legacy_policy_response.broker_capability_source,
             BrokerCapabilitySource::Scope
         );
 
-        let admin_policy_response = oauth_client_response(client, None, true);
+        let admin_policy_response =
+            oauth_client_response(&crate::test_utils::test_app_config(), client, None, true);
         assert!(!admin_policy_response.broker_capability_effective);
         assert_eq!(
             admin_policy_response.broker_capability_source,
@@ -4160,10 +4200,11 @@ mod operator_route_tests {
             audit_service::notify_on_audit_write_for_user("admin_oauth_client_updated", &admin_id);
 
         let response = update_oauth_client(
-            State(state),
+            State(state.clone()),
             test_auth_user(&admin_id),
             Path(client_id.to_string()),
             Json(UpdateOAuthClientRequest {
+                token_issuer: Some(Some(state.config.base_url.clone())),
                 first_party_management: None,
                 broker_capability_enabled: Some(true),
                 is_active: Some(false),
@@ -4182,6 +4223,14 @@ mod operator_route_tests {
         .expect("admin can patch DCR client");
 
         assert_eq!(response.0.id, client_id);
+        assert_eq!(
+            response.0.token_issuer.as_deref(),
+            Some(state.config.base_url.as_str())
+        );
+        assert_eq!(
+            response.0.available_issuers,
+            state.config.available_issuers()
+        );
         assert_eq!(
             response.0.created_by.as_deref(),
             Some("dynamic_registration")
@@ -4231,6 +4280,7 @@ mod operator_route_tests {
                 test_auth_user(&actor_id),
                 Path(client_id.to_string()),
                 Json(UpdateOAuthClientRequest {
+                    token_issuer: Some(Some(state.config.base_url.clone())),
                     first_party_management: None,
                     broker_capability_enabled: Some(true),
                     is_active: None,
@@ -4267,6 +4317,7 @@ mod operator_route_tests {
             test_auth_user(&admin_id),
             Path(client_id.to_string()),
             Json(UpdateOAuthClientRequest {
+                token_issuer: None,
                 first_party_management: None,
                 broker_capability_enabled: None,
                 is_active: None,
@@ -4284,6 +4335,7 @@ mod operator_route_tests {
             test_auth_user(&admin_id),
             Path(client_id.to_string()),
             Json(UpdateOAuthClientRequest {
+                token_issuer: None,
                 first_party_management: None,
                 broker_capability_enabled: None,
                 is_active: None,
@@ -4466,6 +4518,7 @@ mod operator_route_tests {
 
         let response = crate::handlers::oauth::register_client(
             State(state.clone()),
+            None,
             Ok(Json(crate::handlers::oauth::RegisterClientRequest {
                 client_name: Some("Allowed Before Override".to_string()),
                 redirect_uris: Some(vec!["http://localhost:8080/callback".to_string()]),
@@ -4492,6 +4545,7 @@ mod operator_route_tests {
 
         let response = crate::handlers::oauth::register_client(
             State(state),
+            None,
             Ok(Json(crate::handlers::oauth::RegisterClientRequest {
                 client_name: Some("Rejected After Override".to_string()),
                 redirect_uris: Some(vec!["http://localhost:8081/callback".to_string()]),

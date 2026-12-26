@@ -6,6 +6,7 @@ use futures::TryStreamExt;
 use mongodb::bson::{self, Binary, Bson, Document, doc, spec::BinarySubtype};
 use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
+#[cfg(test)]
 use uuid::Uuid;
 
 use crate::crypto::token::{generate_random_token, hash_token};
@@ -255,6 +256,7 @@ pub async fn seed_default_clients(db: &mongodb::Database) -> AppResult<()> {
 
     let now = Utc::now();
     let client = OauthClient {
+        token_issuer: None,
         id: MCP_CLIENT_ID.to_string(),
         client_name: "NyxID MCP Client".to_string(),
         client_secret_hash: "NONE".to_string(),
@@ -418,6 +420,7 @@ pub async fn migrate_dynamic_clients_grant_default_mcp_scopes(
 ///
 /// `allowed_scopes` must contain only known OIDC scopes (validated by the
 /// caller). Pass [`DEFAULT_ALLOWED_SCOPES`] for the standard set.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub async fn create_client(
     db: &mongodb::Database,
@@ -448,6 +451,7 @@ pub async fn create_client(
         revocation_webhook_url,
         revocation_webhook_secret,
         default_service_catalog_slugs,
+        None,
     )
     .await
 }
@@ -468,6 +472,7 @@ pub async fn create_client_with_id(
     revocation_webhook_url: Option<&str>,
     revocation_webhook_secret: Option<(&EncryptionKeys, &str)>,
     default_service_catalog_slugs: &[String],
+    token_issuer: Option<String>,
 ) -> AppResult<(OauthClient, Option<String>)> {
     let now = Utc::now();
 
@@ -502,6 +507,7 @@ pub async fn create_client_with_id(
         };
 
     let client = OauthClient {
+        token_issuer,
         id: client_id.to_string(),
         client_name: name.to_string(),
         client_secret_hash: secret_hash,
@@ -1372,6 +1378,18 @@ pub async fn update_redirect_uris(
     Ok(())
 }
 
+fn patch_token_issuer(set: &mut Document, unset: &mut Document, value: Option<Option<String>>) {
+    match value {
+        Some(Some(issuer)) => {
+            set.insert("token_issuer", issuer);
+        }
+        Some(None) => {
+            unset.insert("token_issuer", "");
+        }
+        None => {}
+    }
+}
+
 /// Update mutable fields on an OAuth client owned by a specific user.
 #[allow(clippy::too_many_arguments)]
 pub async fn update_client_for_creator(
@@ -1386,6 +1404,7 @@ pub async fn update_client_for_creator(
     revocation_webhook_url: Option<&str>,
     revocation_webhook_secret: Option<(&EncryptionKeys, &str)>,
     default_service_catalog_slugs: Option<&[String]>,
+    token_issuer: Option<Option<String>>,
 ) -> AppResult<OauthClient> {
     let mut set_doc = doc! {
         "updated_at": bson::DateTime::from_chrono(Utc::now()),
@@ -1422,6 +1441,7 @@ pub async fn update_client_for_creator(
     }
 
     let mut unset = Document::new();
+    patch_token_issuer(&mut set_doc, &mut unset, token_issuer);
     if let Some((keys, value)) = revocation_webhook_secret {
         let secret = webhook_record::encrypt(
             keys,
@@ -1478,6 +1498,7 @@ pub async fn update_client_for_creator(
 
 #[derive(Default)]
 pub struct AdminUpdateClient<'a> {
+    pub token_issuer: Option<Option<String>>,
     pub management_designation: Option<(bool, SecurityEffectIntent)>,
     pub client_name: Option<&'a str>,
     pub redirect_uris: Option<&'a [String]>,
@@ -1530,10 +1551,12 @@ pub async fn admin_update_client(
         set_doc.insert("is_active", active);
     }
 
+    let mut unset = Document::new();
+    patch_token_issuer(&mut set_doc, &mut unset, update.token_issuer);
     let result = apply_client_update(
         db,
         doc! { "_id": client_id },
-        doc! { "$set": set_doc },
+        doc! { "$set": set_doc, "$unset": unset },
         update.redirect_uris.is_some()
             || update.allowed_scopes.is_some()
             || update.broker_capability_enabled.is_some()
@@ -2668,6 +2691,7 @@ mod tests {
             created_at: chrono::DateTime<Utc>,
         ) -> OauthClient {
             OauthClient {
+                token_issuer: None,
                 id: id.to_string(),
                 client_name: name.to_string(),
                 client_secret_hash: "NONE".to_string(),
@@ -2741,6 +2765,7 @@ mod tests {
         ) -> OauthClient {
             let now = Utc::now();
             let client = OauthClient {
+                token_issuer: None,
                 id: id.to_string(),
                 client_name: "DCR Test Client".to_string(),
                 client_secret_hash: "NONE".to_string(),
@@ -3273,6 +3298,7 @@ mod tests {
             let now = Utc::now();
             db.collection::<OauthClient>(OAUTH_CLIENTS)
                 .insert_one(&OauthClient {
+                    token_issuer: None,
                     id: client_id.to_string(),
                     client_name: "Cascade Test Client".to_string(),
                     client_secret_hash: "NONE".to_string(),
@@ -3533,6 +3559,7 @@ mod tests {
             let now = Utc::now();
             db.collection::<OauthClient>(OAUTH_CLIENTS)
                 .insert_one(&OauthClient {
+                    token_issuer: None,
                     id: MCP_CLIENT_ID.to_string(),
                     client_name: "NyxID MCP Client".to_string(),
                     client_secret_hash: "NONE".to_string(),

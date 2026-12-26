@@ -207,6 +207,17 @@ pub async fn commit_update(
     commit_update_with_intents(db, observed, authority, fields, filter, audit_key, &[]).await
 }
 
+/// A cleared issuer returns to the omitted legacy representation on either
+/// catalog update path, including updates that also revise skill metadata.
+pub(crate) fn catalog_update(mut fields: Document) -> Document {
+    let mut unset = doc! {"api_spec_url": ""};
+    if matches!(fields.get("identity_token_issuer"), Some(bson::Bson::Null)) {
+        fields.remove("identity_token_issuer");
+        unset.insert("identity_token_issuer", "");
+    }
+    doc! {"$set": fields, "$unset": unset}
+}
+
 pub async fn commit_update_with_intents(
     db: &Database,
     observed: &DownstreamService,
@@ -254,7 +265,7 @@ pub async fn commit_update_with_intents(
                 super::service_endpoint_service::demote_tool_in_session(db, session, &live.id, None, Some((&authority.actor, key))).await?;
             }
             let updated = db.collection::<DownstreamService>(COLLECTION_NAME).find_one_and_update(
-                filter.clone(), doc! {"$set": &fields, "$unset": {"api_spec_url": ""}}
+                filter.clone(), catalog_update(fields.clone())
             ).return_document(mongodb::options::ReturnDocument::After).session(&mut *session).await?
                 .ok_or_else(|| AppError::Conflict("Service changed or identity reconciliation is pending".into()))?;
             if tool {

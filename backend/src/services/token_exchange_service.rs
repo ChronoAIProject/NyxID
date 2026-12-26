@@ -210,7 +210,7 @@ pub async fn exchange_token_with_authority(
     let (delegated_token, _) = if catalog_scope {
         jwt::generate_delegated_access_token_for_client(
             jwt_keys,
-            config,
+            jwt::TokenIssuer::for_client(config, &client),
             &user_uuid,
             &scope,
             actor_client_id.expect("catalog source client checked above"),
@@ -221,7 +221,7 @@ pub async fn exchange_token_with_authority(
     } else {
         jwt::generate_delegated_access_token_for_client(
             jwt_keys,
-            config,
+            jwt::TokenIssuer::for_client(config, &client),
             &user_uuid,
             &scope,
             client_id,
@@ -421,7 +421,7 @@ pub async fn refresh_delegation_token(
 
     let (new_token, _) = jwt::generate_delegated_access_token_for_client(
         jwt_keys,
-        config,
+        jwt::TokenIssuer::for_client(config, &scope_client),
         &user_uuid,
         &validated_scope,
         acting_client_id,
@@ -927,6 +927,7 @@ mod tests {
             .expect("insert user");
         db.collection::<OauthClient>(OAUTH_CLIENTS)
             .insert_one(OauthClient {
+                token_issuer: None,
                 id: client_id.to_string(),
                 client_name: "Catalog resource-neutral client".to_string(),
                 client_secret_hash: crate::crypto::token::hash_token(client_secret),
@@ -1152,6 +1153,7 @@ mod tests {
             .expect("insert user");
         db.collection::<OauthClient>(OAUTH_CLIENTS)
             .insert_one(OauthClient {
+                token_issuer: None,
                 id: client_id.to_string(),
                 client_name: "Legacy account-read client".to_string(),
                 client_secret_hash: crate::crypto::token::hash_token(client_secret),
@@ -1275,6 +1277,7 @@ mod tests {
             .expect("insert user");
         db.collection::<OauthClient>(OAUTH_CLIENTS)
             .insert_one(OauthClient {
+                token_issuer: None,
                 id: client_id.to_string(),
                 client_name: "Restricted Token Exchange".to_string(),
                 client_secret_hash: crate::crypto::token::hash_token(client_secret),
