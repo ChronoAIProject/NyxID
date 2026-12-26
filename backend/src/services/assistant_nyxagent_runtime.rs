@@ -1916,7 +1916,11 @@ tokio::task_local! {
     pub(crate) static WATCHER_GATE: std::sync::Arc<tokio::sync::Semaphore>;
 }
 
-async fn watch_stop(state: &AppState, row: &AssistantConversation, turn_id: &str) -> TurnError {
+pub(super) async fn watch_stop(
+    state: &AppState,
+    row: &AssistantConversation,
+    turn_id: &str,
+) -> TurnError {
     // Collaboration turns recheck live authority in a snapshot transaction;
     // do that every 5 s (20 polls) and only the stored stop flag in between.
     let mut polls: u32 = 0;
@@ -1952,7 +1956,13 @@ async fn watch_stop(state: &AppState, row: &AssistantConversation, turn_id: &str
                     .await
             }
         } else {
-            let read = engine::get(&state.db, &row.user_id, &row.id);
+            let read = async {
+                if super::guild::execution_thread(row) {
+                    Box::pin(super::guild::worker::watch(&state.db, row, turn_id)).await
+                } else {
+                    engine::get(&state.db, &row.user_id, &row.id).await
+                }
+            };
             #[cfg(test)]
             let read = engine::STOP_POLL.scope((), read);
             match read.await {

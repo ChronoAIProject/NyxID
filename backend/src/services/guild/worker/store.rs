@@ -169,9 +169,20 @@ async fn finish(db: &Database, row: &Run, reason: &str) -> AppResult<()> {
 }
 
 pub(super) async fn share(db: &Database, row: &Run) -> AppResult<Option<Share>> {
+    Ok(observed(db, row)
+        .await?
+        .filter(|s| s.status == guild_share::Status::Active))
+}
+
+// A single read distinguishes a refresh from withdrawal even if sync
+// completes during the check. Only share() grants authority for new work.
+pub(super) async fn observed(db: &Database, row: &Run) -> AppResult<Option<Share>> {
+    let mut filter = share_filter(row);
+    filter.insert("status", doc! {"$in":["active","pending","retrying"]});
+    filter.insert("ended_generation", doc! {"$ne":row.generation});
     let binding = db
         .collection::<Share>(guild_share::COLLECTION_NAME)
-        .find_one(share_filter(row))
+        .find_one(filter)
         .await?;
     if binding.is_none()
         || !registration::enabled(db, &row.user_id).await?

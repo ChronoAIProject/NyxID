@@ -206,6 +206,32 @@ pub(in crate::services::guild) async fn execution_share(
     Ok(share)
 }
 
+// The stop watcher may observe only the already admitted turn. Keep every
+// credential, steering and tool lookup on the active-only path.
+pub(crate) async fn watch(
+    db: &Database,
+    thread: &AssistantConversation,
+    turn: &str,
+) -> AppResult<AssistantConversation> {
+    let m = thread
+        .active_turn
+        .as_ref()
+        .and_then(|t| t.guild.as_ref())
+        .ok_or_else(invalid)?;
+    let row = jobs(db)
+        .find_one(execution(m, &thread.user_id, &thread.id, turn))
+        .await?
+        .ok_or_else(invalid)?;
+    if store::revoked(db, &row).await? || store::observed(db, &row).await?.is_none() {
+        return Err(invalid());
+    }
+    db.collection::<AssistantConversation>(assistant_conversation::COLLECTION_NAME)
+        .find_one(doc!{"_id":&thread.id,"user_id":&row.user_id,"agent_id":&row.agent_id,"guild_run_id":&row.id,
+            "active_turn.turn_id":turn,"active_turn.guild.worker_epoch":row.epoch,"active_turn.guild.run_id":&row.id,
+            "active_turn.guild.share_generation":row.generation})
+        .await?.ok_or_else(invalid)
+}
+
 pub(crate) async fn check_turn(db: &Database, row: &AssistantConversation) -> AppResult<()> {
     if super::super::execution_thread(row) {
         return execution_share(db, row, None).await.map(|_| ());
@@ -250,7 +276,7 @@ pub(crate) async fn settled(
         .session(&mut *tx)
         .await?;
     let Some(row) = current else { return Ok(false) };
-    Ok(store::share(db, &row).await?.is_some() && !store::revoked(db, &row).await?)
+    Ok(store::observed(db, &row).await?.is_some() && !store::revoked(db, &row).await?)
 }
 
 pub(in crate::services::guild) async fn latch(

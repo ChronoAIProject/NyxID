@@ -819,6 +819,9 @@ Withdrawal invalidates one workspace in the consent transaction.
 Transfer, destruction, account disable and erasure revoke every affected
 choice. A rename updates all desired registrations. A private edit republishes
 only if it changes what the owner has chosen to show in that workspace.
+Refreshing the same observed generation (`pending` or `retrying`) keeps
+an admitted turn and its local result. A new generation, withdrawal,
+disablement, lost access, deletion, block or archive ends that protection.
 A transferred agent starts with no choice. Lost feature access pauses sharing and requires archive. Mark every
 attempt before sending. Serialize archive behind an in-flight PUT and
 compensate stale activation without adopting it. Archive needs no agent
@@ -899,6 +902,11 @@ Otherwise stop the turn and heartbeat with the available cumulative usage.
 The receiver revokes the lease and can reoffer work on resume. The normal
 safety checks for repeating interrupted work still apply. A non-active heartbeat, an ended run or withdrawal of
 access to the run stops execution. A local lapse fences the old worker.
+During a share refresh keep both leases and the normal run limit. The
+stop watcher and local settlement may still observe the exact live turn.
+Admission, tools, steering and submission require an active share. Retry
+a sealed submission under the same key and renew its remote lease while
+waiting for the share.
 A busy model pool has 60 seconds to admit the held work before a release
 without an attempt.
 
