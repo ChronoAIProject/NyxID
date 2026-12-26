@@ -452,6 +452,35 @@ it("discards a successful recovery result that arrives after its deadline", asyn
   vi.restoreAllMocks();
 });
 
+it("checks the remaining time when the recovery timer wakes early", async () => {
+  vi.useFakeTimers();
+  try {
+    vi.spyOn(window, "open").mockReturnValue(null);
+    const deadline = Date.now() + 1000;
+    const saved = { ...recoverable, expires_at: new Date(deadline).toISOString() };
+    mockGet.mockResolvedValue(configuration(saved));
+    mockPost.mockResolvedValue({ request: saved, creation_url: creationUrl });
+    const view = setup();
+    await act(() => vi.advanceTimersByTimeAsync(10));
+    fireEvent.click(screen.getByRole("button", { name: "Open creation form" }));
+    await act(() => vi.advanceTimersByTimeAsync(10));
+    const link = screen.getByRole("link", { name: "Open Telegram creation form" });
+
+    // The timer queue reaches its wakeup before the wall clock reaches expiry.
+    vi.setSystemTime(Date.now() - 10);
+    act(() => { vi.advanceTimersByTime(deadline - Date.now() - 9); });
+    expect(Date.now()).toBe(deadline - 9);
+    expect(link).toBeInTheDocument();
+    act(() => { vi.advanceTimersByTime(9); });
+    expect(link).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Open creation form" })).not.toBeInTheDocument();
+    view.unmount();
+    view.client.clear();
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
 it("removes the cached recovery anchor when its deadline passes with stale polling data", async () => {
   vi.spyOn(window, "open").mockReturnValue(null);
   const saved = { ...recoverable, expires_at: new Date(Date.now() + 1000).toISOString() };

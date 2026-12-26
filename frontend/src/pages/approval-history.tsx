@@ -1,3 +1,4 @@
+import { scheduleDeadline } from "@/lib/schedule-deadline";
 import { useUiTranslation } from "@/i18n/use-ui-translation";
 import { translateUi } from "@/i18n/use-ui-translation";
 import { translateErrorMessage } from "@/lib/error-messages";
@@ -103,8 +104,7 @@ export function ApprovalHistoryPage() {
     .filter((deadline) => Number.isFinite(deadline) && deadline > now));
   useEffect(() => {
     if (!Number.isFinite(nextExpiry)) return;
-    const timer = setTimeout(() => setNow(Date.now()), Math.min(2_147_483_647, Math.max(0, nextExpiry - Date.now())));
-    return () => clearTimeout(timer);
+    return scheduleDeadline(nextExpiry, setNow);
   }, [nextExpiry, now]);
   const hasActions = requests.some(
     (request) => approvalStatus(request, now) === "pending" ||
