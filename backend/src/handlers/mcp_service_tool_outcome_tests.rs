@@ -577,6 +577,51 @@ async fn distinguishes_transport_unreachable_from_transport_unknown() {
 }
 
 #[tokio::test]
+async fn a_refused_connection_after_a_post_redirect_is_not_a_pre_dispatch_failure() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let f = Box::pin(orchestrator_fixture("outcome_redirect_connect")).await;
+    connect_generic_proxy(&f.state, &f.owner, "orders", &url).await;
+    let auth = chat_auth(&f).await;
+    let first_hop = tokio::spawn(async move {
+        let (socket, _) = listener.accept().await.unwrap();
+        drop(listener);
+        let mut request = tokio::io::BufReader::new(socket);
+        let mut line = String::new();
+        use tokio::io::AsyncBufReadExt;
+        request.read_line(&mut line).await.unwrap();
+        assert!(line.starts_with("POST /orders "));
+        loop {
+            line.clear();
+            assert!(request.read_line(&mut line).await.unwrap() > 0);
+            if line == "\r\n" {
+                break;
+            }
+        }
+        request.get_mut().write_all(
+            b"HTTP/1.1 303 See Other\r\nLocation: /receipt\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        ).await.unwrap();
+    });
+
+    let (_, body) = invoke_via_call_tool(
+        &f,
+        &auth,
+        "orders__request",
+        json!({"method":"POST","path":"/orders"}),
+    )
+    .await;
+    let outcome = &body["result"]["structuredContent"]["nyxid_service_outcome"];
+    assert_eq!(outcome["stage"], "transport_unknown", "{body}");
+    assert!(outcome.get("downstream_status").is_none());
+    first_hop.await.unwrap();
+    assert_eq!(
+        last_active_activity_json(&f).await["service_outcome"],
+        *outcome
+    );
+    f.state.db.drop().await.unwrap();
+}
+
+#[tokio::test]
 async fn distinguishes_response_body_read_failure_after_status_with_preserved_status() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();

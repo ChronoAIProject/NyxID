@@ -25,7 +25,7 @@ export function knownLink({ share, grant }: z.infer<typeof result>) {
   if (!grant) return true;
   if (grant.access !== "owner") return false;
   return grant.state === "active" ? share?.state === "active" && !grant.end
-    : grant.state === "ended" && !!grant.end && grant.end.phase !== "unknown" && grant.end.reason !== "unknown";
+    : grant.state === "ended" && !!grant.end && grant.end.phase !== "unknown";
 }
 
 export function ending({ grant }: z.infer<typeof result>) {

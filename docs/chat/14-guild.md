@@ -135,10 +135,13 @@ mappings. A prior agent in a mapping's `agent_lineage` is replaced. Display that
  `cma_replaced`. Read the newest launch grant per matching share. A partial share
 inventory cannot establish absence. Check registration separately using the
 workspace's `may_start_for=new` answer for the member and external share ID.
-Require owner-only access to report readiness. An unfamiliar share state,
-grant status, access, phase or end reason leaves that entry visible without
-authorizing a start, a renewal or a card claim. A completed
-`removed_from_workspace` ending permits sharing again.
+Require owner-only access to report readiness. Unknown share state, grant
+status, access or phase prevents granting, renewing and using permission.
+An active share can always be unlinked. A reported active grant can always
+be revoked, including when its access is unfamiliar. These withdrawal rules
+also apply before claiming an ending card. An unfamiliar end reason alone
+never blocks renewal of an ended owner-only grant with phase `done`.
+A completed `removed_from_workspace` ending permits sharing again.
 Display the registered name next to the current CMA name when they differ.
 Zero or multiple matches mean waiting for CMA. A paused registration, missing
 limits or a waiting obstacle cannot establish that a start is possible.
@@ -1078,10 +1081,15 @@ without a known outcome. Check before settlement converts unfinished
 activity to an error. Track unresolved changes on the active turn independently
 of the display history. Use the same classification as action cards. A known
 read never holds the work, even while running or after an error. Treat an
-unknown call as a change until its operation is resolved. Clear a change on
+unknown call as a change until its operation is resolved. A native team
+tool rejected at schema validation or a native call rejected while decoding
+its arguments releases only its own entry before execution. Clear a change on
 confirmed success, refusal before dispatch or a complete downstream 4xx
-response other than 408. A timeout, 5xx, lost body, unknown transport
-outcome, stop or failure without outcome metadata keeps it open.
+response other than 408 from the original request. After following a
+redirect for a change, only a successful final response confirms it.
+A refusal on a later hop, missing provider status without an explicit
+policy refusal, timeout, 5xx, lost body, unknown transport outcome,
+stop or failure without outcome metadata keeps it open.
 A completed action or an earlier continuation can resume
 at the last confirmed step under a fresh matching claim. Keep an
 admitted turn running during a refresh of the same choice. Recheck the

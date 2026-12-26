@@ -8898,6 +8898,11 @@ async fn execute_resolved_proxy_inner<'a>(
             }
 
             let mut response_builder = Response::builder().status(status);
+            if let Some(failure) =
+                proxy_service::RedirectedFailure::from_response(&downstream_response)
+            {
+                response_builder = response_builder.extension(failure);
+            }
 
             // Forward only allowlisted response headers.
             // Skip content-length for SSE (length unknown). Keep it for other

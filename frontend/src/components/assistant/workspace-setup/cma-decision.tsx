@@ -19,7 +19,7 @@ const preview = z.object({
   preset: z.enum(["guarded", "autonomous"]).nullable(),
   action: z.enum(["link", "renew", "stop", "unlink"]),
   expires_at: z.string().datetime({ offset: true }).nullable(),
-  closed: z.boolean().optional(), stopping: z.boolean().optional(),
+  closed: z.boolean().optional(), stopping: z.boolean().optional(), unavailable: z.boolean().optional(),
   active_until: z.string().datetime({ offset: true }).nullable(),
   review: z.string().length(64), button: z.boolean(), can_confirm: z.boolean(),
 });
@@ -72,11 +72,11 @@ export function CmaDecision({ id, conversation, deny, disabled }: Props) {
   }}>{t("Deny")}</Button>;
   if (submit.isError) return <p role="alert" className="type-body">{feedback(submit.error)}</p>;
   if (submit.isSuccess) return <p role="status" className="type-body">
-    {ending(submit.data) ?? (!knownLink(submit.data) ? t("Unavailable")
-      : submit.data.grant?.end?.phase === "stopping" ? t("Being stopped")
-      : submit.data.share?.state === "cancelled" ? t("Not linked")
-      : submit.data.grant?.state === "active" ? t("Permission ends {{date}}.", { date: when(submit.data.grant.expires_at) })
-      : t("Stopped taking work"))}
+    {submit.data.share?.state === "cancelled" ? t("Not linked")
+      : submit.data.grant?.state === "ended" && submit.data.grant.end?.phase === "stopping" ? t("Being stopped")
+      : submit.data.grant?.state === "ended" && submit.data.grant.end?.phase === "done" ? ending(submit.data) ?? t("Stopped taking work")
+      : knownLink(submit.data) && submit.data.grant?.state === "active" ? t("Permission ends {{date}}.", { date: when(submit.data.grant.expires_at) })
+      : t("Unavailable")}
   </p>;
   if (review.isError || failed) return <div role="alert" className="space-y-2 type-body">
     <p>{feedback(review.error)}</p>{declineButton}
@@ -96,7 +96,7 @@ export function CmaDecision({ id, conversation, deny, disabled }: Props) {
       <p>{t("Permission ends {{date}}.", { date: when(row.expires_at) })}</p>
     </> : !giving && deny && <p>{row.action === "unlink" ? t("Unlinking stops current work and removes this agent from the workspace.")
         : t("This stops current work. The agent stays linked until you unlink it.")}</p>}
-    {!row.can_confirm && <p>{row.stopping ? t("Being stopped")
+    {row.unavailable ? <p>{t("Unavailable")}</p> : !row.can_confirm && <p>{row.stopping ? t("Being stopped")
       : row.closed ? t("This agent can’t be linked to this workspace again. Choose another agent.")
       : giving && row.active_until
       ? t("Permission ends {{date}}. You can renew after it ends or after you choose Stop taking work. Stopping interrupts ongoing work.", { date: when(row.active_until) })

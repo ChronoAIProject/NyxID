@@ -7152,6 +7152,7 @@ async fn execute_tool_resolved_inner(
     let mut assistant_admission = None;
     let mut funded_action = None;
     let mut assistant_auto = None;
+    let facts = prepared.action_facts();
     let deferred = prepared.service_approval.take();
     let approval_deferred = deferred.is_some();
     if let Some(chat) = assistant_chat.as_ref()
@@ -7206,7 +7207,6 @@ async fn execute_tool_resolved_inner(
                 super::assistant_service_execution::async_contract_binding(service, endpoint)?
             );
         }
-        let facts = prepared.action_facts();
         let summary = super::cma_operation::control_confirmation(
             catalog_service_slug,
             prepared.method.as_str(),
@@ -8305,6 +8305,10 @@ async fn execute_tool_resolved_inner(
         }
         let catalog_route = super::lark_attachment_tool::routing::for_call(db, &target, service, endpoint, &path).await?;
         super::assistant_everyday::checks::dispatching();
+        let redirects = match redirects {
+            proxy_service::Redirects::SameOrigin if !facts.read_only => proxy_service::Redirects::SameOriginChange,
+            policy => policy,
+        };
         let response = match proxy_service::forward_request_with_resource_proof(
             redirects,
             &target,
@@ -8398,6 +8402,8 @@ async fn execute_tool_resolved_inner(
         };
 
         super::llm_usage_service::warn_http_usage_encoding(&target.service.id, &response);
+        let unconfirmed_change = redirects == proxy_service::Redirects::SameOriginChange
+            && proxy_service::RedirectedFailure::from_response(&response).is_some();
         let status = response.status().as_u16();
         if let (Some(chat), Some(admission)) = (assistant_chat.as_ref(), assistant_admission.as_ref()) {
             admission.response(db, chat, status).await?;
@@ -8606,6 +8612,10 @@ async fn execute_tool_resolved_inner(
                 });
             }
         };
+        // A later hop's refusal is not a receipt for the original change.
+        if unconfirmed_change && response.body_error.is_none() {
+            response.receipt_body_error_code.get_or_insert("response_validation_failed");
+        }
         response.html_error_page = html_error_page(status, Some(&response_mime));
         if response.product_error_code.is_none()
             && response.body_error.is_none()

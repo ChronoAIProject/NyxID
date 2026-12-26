@@ -35,10 +35,10 @@ function renewalNotice(grant: NonNullable<Agent["grant"]>) {
 
 function status(agent: Agent) {
   const { grant, share, registration, replaced } = agent;
-  const reason = ending(agent);
-  if (reason) return reason;
   if (!knownLink(agent)) return t("Unavailable");
   if (grant?.end?.phase === "stopping") return t("Being stopped");
+  const reason = ending(agent);
+  if (reason) return reason;
   if (replaced) return t("Replaced by another agent in this workspace.");
   if (share?.state === "closed") return t("This agent can’t be linked to this workspace again. Choose another agent.");
   if (share?.state !== "active") return t("Not linked");
@@ -154,12 +154,13 @@ function Inventory({ board, stopped }: Props) {
     {query.data?.pages.map(({ items, now }) => items.map(agent => {
       const { share, grant } = agent;
       const known = knownLink(agent);
-      const linked = known && share?.state === "active";
-      const active = linked && grant?.state === "active";
+      const linked = share?.state === "active";
+      const active = known && grant?.state === "active";
       const controls: Action[] = [];
-      if (known && !agent.replaced && share?.state !== "closed" && grant?.end?.phase !== "stopping") {
-        if (!stopped && (!grant || (grant.state === "ended" && agent.renewable))) controls.push(linked && grant ? "renew" : "link");
-        if (active) controls.push("stop");
+      if (!agent.replaced) {
+        if (known && !stopped && share?.state !== "closed" &&
+          (!grant || (grant.end?.phase === "done" && agent.renewable))) controls.push(linked && grant ? "renew" : "link");
+        if (grant?.state === "active") controls.push("stop");
         if (linked) controls.push("unlink");
       }
       return <section className="space-y-2 border-b border-hairline pb-4" key={agent.agent}>
