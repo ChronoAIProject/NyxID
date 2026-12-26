@@ -116,10 +116,10 @@ Clippy/KMS; its small lanes exposed the disk-budget defect corrected here.
 See the [lane budgets](#restore-disk-budget-and-graph-pruning) and
 [complete graph measurements](#branch-graph-validation-after-round-nine).
 
-The reusable backend archive build job has a **120-minute** wall-clock budget
+The reusable backend archive build job has a **180-minute** wall-clock budget
 for both ordinary and instrumented builds. The budget includes runner setup,
-compilation, inventory generation and artifact uploads. Both modes need
-headroom under swap and I/O pressure. Dependency-install step deadlines,
+compilation, inventory generation and artifact uploads. Both modes take 60 to
+120 minutes under swap and I/O pressure. Dependency-install step deadlines,
 test execution timeouts, shard completeness and coverage thresholds remain
 independent gates.
 
