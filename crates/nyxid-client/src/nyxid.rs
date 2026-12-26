@@ -42,6 +42,19 @@ impl Settings {
     }
 }
 
+/// More names of the same NyxID, beside those in [`Settings`]. A NyxID that moves to another address
+/// uses both for a while, so an app that has moved sends tokens with other names than one that has not.
+///
+/// The same keys sign all of them. Never list another NyxID here, because its people and agents have
+/// ids of their own.
+#[derive(Clone, Debug, Default)]
+pub struct Aliases {
+    /// Each is an `iss` that counts too.
+    pub issuers: Vec<String>,
+    /// Each is an `aud` of access tokens that counts too, whichever issuer the token names.
+    pub audiences: Vec<String>,
+}
+
 /// An OAuth client of your server in NyxID.
 #[derive(Clone, Debug)]
 pub struct Client {
@@ -97,6 +110,7 @@ pub struct NyxId(pub(crate) Arc<Inner>);
 
 pub(crate) struct Inner {
     pub settings: Settings,
+    pub aliases: Aliases,
     pub url: Url,
     pub keys: Keys,
     http: reqwest::Client,
@@ -120,6 +134,7 @@ impl std::fmt::Debug for NyxId {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("NyxId")
             .field("settings", &self.0.settings)
+            .field("aliases", &self.0.aliases)
             .finish_non_exhaustive()
     }
 }
@@ -127,6 +142,11 @@ impl std::fmt::Debug for NyxId {
 impl NyxId {
     /// Checks the settings. It asks NyxID nothing.
     pub fn new(settings: Settings) -> Result<Self, SettingsError> {
+        Self::with_aliases(settings, Aliases::default())
+    }
+
+    /// The same for a NyxID that has more than one name.
+    pub fn with_aliases(settings: Settings, aliases: Aliases) -> Result<Self, SettingsError> {
         let url =
             Url::parse(settings.url.trim_end_matches('/')).map_err(|_| SettingsError::Address)?;
         let here = matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"));
@@ -140,7 +160,12 @@ impl NyxId {
         {
             return Err(SettingsError::Address);
         }
-        if settings.issuer.is_empty() || settings.audience.is_empty() {
+        let empty = [&settings.issuer, &settings.audience]
+            .into_iter()
+            .chain(&aliases.issuers)
+            .chain(&aliases.audiences)
+            .any(String::is_empty);
+        if empty {
             return Err(SettingsError::Empty);
         }
         // An answer from anywhere else, by a redirect or a proxy in the environment, is not NyxID's.
@@ -154,6 +179,7 @@ impl NyxId {
         let room = || Semaphore::new(QUESTIONS_AT_ONCE);
         Ok(Self(Arc::new(Inner {
             settings,
+            aliases,
             url,
             keys: Keys::default(),
             http,

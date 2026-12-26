@@ -85,7 +85,7 @@ pub enum SettingsError {
     #[error("the address of NyxID must be https, or http on this computer")]
     Address,
     /// A value that must be there is empty.
-    #[error("the issuer and the audience must not be empty")]
+    #[error("an issuer and an audience must not be empty")]
     Empty,
     /// The HTTP client cannot start.
     #[error("the HTTP client cannot start")]
