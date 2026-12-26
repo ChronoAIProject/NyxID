@@ -1,12 +1,15 @@
-use std::{sync::Arc, time::Duration};
+use std::{collections::HashMap, sync::Arc, time::Duration};
 
-use reqwest::{RequestBuilder, StatusCode, redirect::Policy};
+use http::{Request, StatusCode, header};
 use serde::{Deserialize, Deserializer};
 use serde_json::Value;
 use tokio::{sync::Semaphore, time::Instant};
 use url::Url;
 
-use crate::{Error, Secret, SettingsError, keys::Keys};
+use crate::{
+    Error, Secret, SettingsError, Transport, TransportError, keys::Keys,
+    transport::default_transport,
+};
 
 /// How long one question to NyxID may take in all.
 const QUESTION: Duration = Duration::from_secs(5);
@@ -103,6 +106,127 @@ pub struct Service {
     pub audience: String,
 }
 
+/// An address that can differ from its usual path under [`Settings::url`].
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Endpoint {
+    /// Where to send the browser.
+    Authorization,
+    /// Sign-in and refresh.
+    Token,
+    /// The signing keys (JWKS).
+    PublicKeys,
+    /// End a refresh token.
+    Revocation,
+    /// Ask about access tokens and agent keys.
+    Introspection,
+    /// Check client credentials, memberships and accounts.
+    Memberships,
+    /// Read the profile of a signed-in person.
+    UserInfo,
+}
+
+impl Endpoint {
+    fn path(self) -> &'static str {
+        match self {
+            Self::Authorization => "/oauth/authorize",
+            Self::Token => "/oauth/token",
+            Self::PublicKeys => "/.well-known/jwks.json",
+            Self::Revocation => "/oauth/revoke",
+            Self::Introspection => "/oauth/introspect",
+            Self::Memberships => "/oauth/organization-memberships",
+            Self::UserInfo => "/oauth/userinfo",
+        }
+    }
+}
+
+/// Optional settings for [`NyxId::builder`].
+pub struct Builder {
+    settings: Settings,
+    aliases: Aliases,
+    endpoints: HashMap<Endpoint, String>,
+    transport: Option<Box<dyn Transport>>,
+    grant_timeout: Option<Duration>,
+}
+
+impl Builder {
+    /// Accept other names of the same NyxID.
+    pub fn aliases(mut self, aliases: Aliases) -> Self {
+        self.aliases = aliases;
+        self
+    }
+
+    /// Set a full address from trusted configuration. The same rules apply as to [`Settings::url`].
+    pub fn endpoint(mut self, endpoint: Endpoint, address: impl Into<String>) -> Self {
+        self.endpoints.insert(endpoint, address.into());
+        self
+    }
+
+    /// Send all requests through this transport. Required without the `reqwest` feature.
+    pub fn transport(mut self, transport: impl Transport + 'static) -> Self {
+        self.transport = Some(Box::new(transport));
+        self
+    }
+
+    /// Time allowed for each sign-in or refresh token exchange, including the wait for room.
+    /// The default is five seconds. Use `None` to leave the deadline to the transport.
+    /// The two-second queue limit and the separate deadline for public keys stay in effect.
+    pub fn grant_timeout(mut self, timeout: Option<Duration>) -> Self {
+        self.grant_timeout = timeout;
+        self
+    }
+
+    /// Check all settings without contacting NyxID.
+    pub fn build(self) -> Result<NyxId, SettingsError> {
+        let Self {
+            settings,
+            aliases,
+            mut endpoints,
+            transport,
+            grant_timeout,
+        } = self;
+        let url = address(settings.url.trim_end_matches('/'))?;
+        for value in endpoints.values_mut() {
+            *value = address(value)?.into();
+        }
+        let empty = [&settings.issuer, &settings.audience]
+            .into_iter()
+            .chain(&aliases.issuers)
+            .chain(&aliases.audiences)
+            .any(String::is_empty);
+        if empty {
+            return Err(SettingsError::Empty);
+        }
+        let room = || Semaphore::new(QUESTIONS_AT_ONCE);
+        Ok(NyxId(Arc::new(Inner {
+            settings,
+            aliases,
+            url,
+            endpoints,
+            keys: Keys::default(),
+            transport: match transport {
+                Some(transport) => transport,
+                None => default_transport()?,
+            },
+            grant_timeout,
+            agent_keys: room(),
+            sign_ins: room(),
+            others: room(),
+        })))
+    }
+}
+
+fn address(text: &str) -> Result<Url, SettingsError> {
+    let url = Url::parse(text).map_err(|_| SettingsError::Address)?;
+    let here = matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"));
+    let safe = url.scheme() == "https" || (url.scheme() == "http" && here);
+    let bare = url.username().is_empty() && url.password().is_none();
+    if !safe || !bare || url.query().is_some() || url.fragment().is_some() || url.host().is_none() {
+        return Err(SettingsError::Address);
+    }
+    Ok(url)
+}
+
 /// The way to one NyxID. Make one when the server starts and share it. A clone is cheap and shares
 /// everything.
 #[derive(Clone)]
@@ -111,9 +235,11 @@ pub struct NyxId(pub(crate) Arc<Inner>);
 pub(crate) struct Inner {
     pub settings: Settings,
     pub aliases: Aliases,
-    pub url: Url,
+    url: Url,
+    endpoints: HashMap<Endpoint, String>,
     pub keys: Keys,
-    http: reqwest::Client,
+    transport: Box<dyn Transport>,
+    grant_timeout: Option<Duration>,
     agent_keys: Semaphore,
     sign_ins: Semaphore,
     others: Semaphore,
@@ -127,6 +253,7 @@ pub(crate) enum About {
     PublicKeys,
     AgentKey,
     SignIn,
+    Refresh,
     Other,
 }
 
@@ -147,46 +274,18 @@ impl NyxId {
 
     /// The same for a NyxID that has more than one name.
     pub fn with_aliases(settings: Settings, aliases: Aliases) -> Result<Self, SettingsError> {
-        let url =
-            Url::parse(settings.url.trim_end_matches('/')).map_err(|_| SettingsError::Address)?;
-        let here = matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"));
-        let safe = url.scheme() == "https" || (url.scheme() == "http" && here);
-        let bare = url.username().is_empty() && url.password().is_none();
-        if !safe
-            || !bare
-            || url.query().is_some()
-            || url.fragment().is_some()
-            || url.host().is_none()
-        {
-            return Err(SettingsError::Address);
-        }
-        let empty = [&settings.issuer, &settings.audience]
-            .into_iter()
-            .chain(&aliases.issuers)
-            .chain(&aliases.audiences)
-            .any(String::is_empty);
-        if empty {
-            return Err(SettingsError::Empty);
-        }
-        // An answer from anywhere else, by a redirect or a proxy in the environment, is not NyxID's.
-        let http = reqwest::Client::builder()
-            .timeout(QUESTION)
-            .redirect(Policy::none())
-            .no_proxy()
-            .user_agent(concat!("nyxid-client/", env!("CARGO_PKG_VERSION")))
-            .build()
-            .map_err(|_| SettingsError::Http)?;
-        let room = || Semaphore::new(QUESTIONS_AT_ONCE);
-        Ok(Self(Arc::new(Inner {
+        Self::builder(settings).aliases(aliases).build()
+    }
+
+    /// Choose a transport, endpoint addresses or additional names for this NyxID.
+    pub fn builder(settings: Settings) -> Builder {
+        Builder {
             settings,
-            aliases,
-            url,
-            keys: Keys::default(),
-            http,
-            agent_keys: room(),
-            sign_ins: room(),
-            others: room(),
-        })))
+            aliases: Aliases::default(),
+            endpoints: HashMap::new(),
+            transport: None,
+            grant_timeout: Some(QUESTION),
+        }
     }
 
     /// The settings that it was made with.
@@ -202,25 +301,26 @@ impl NyxId {
 }
 
 impl Inner {
-    /// An address at NyxID. `path` starts with a slash.
-    pub fn address(&self, path: &str) -> String {
-        format!("{}{path}", self.url.as_str().trim_end_matches('/'))
+    pub fn address(&self, endpoint: Endpoint) -> String {
+        self.endpoints.get(&endpoint).cloned().unwrap_or_else(|| {
+            format!(
+                "{}{}",
+                self.url.as_str().trim_end_matches('/'),
+                endpoint.path()
+            )
+        })
     }
 
-    pub fn get(&self, path: &str) -> RequestBuilder {
-        self.http.get(self.address(path))
-    }
-
-    pub fn post(&self, path: &str) -> RequestBuilder {
-        self.http.post(self.address(path))
-    }
-
-    pub fn post_form(&self, path: &str, fields: &[(&str, &str)]) -> Result<RequestBuilder, Error> {
+    pub fn post_form(
+        &self,
+        endpoint: Endpoint,
+        fields: &[(&str, &str)],
+    ) -> Result<Request<Vec<u8>>, Error> {
         let body = serde_urlencoded::to_string(fields).map_err(|_| Error::Misconfigured)?;
-        Ok(self
-            .post(path)
-            .header("content-type", "application/x-www-form-urlencoded")
-            .body(body))
+        Request::post(self.address(endpoint))
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(body.into_bytes())
+            .map_err(|_| Error::Misconfigured)
     }
 
     /// Sends one question and reads the answer. It never asks twice, because some questions count only
@@ -228,38 +328,50 @@ impl Inner {
     pub async fn ask(
         &self,
         about: About,
-        request: RequestBuilder,
+        request: Request<Vec<u8>>,
     ) -> Result<(StatusCode, Vec<u8>), Error> {
         let room = match about {
             About::PublicKeys => None,
             About::AgentKey => Some(&self.agent_keys),
             About::SignIn => Some(&self.sign_ins),
-            About::Other => Some(&self.others),
+            About::Refresh | About::Other => Some(&self.others),
         };
-        let end = Instant::now() + QUESTION;
+        let timeout = match about {
+            About::SignIn | About::Refresh => self.grant_timeout,
+            _ => Some(QUESTION),
+        };
+        let start = Instant::now();
         let _room = match room {
-            Some(room) => match tokio::time::timeout(WAIT, room.acquire()).await {
-                Ok(Ok(room)) => Some(room),
-                // Nobody closes it, so only the wait can end without room.
-                _ => return Err(Error::Busy),
-            },
+            Some(room) => {
+                let wait = timeout.unwrap_or(WAIT).min(WAIT);
+                Some(
+                    tokio::time::timeout(wait, room.acquire())
+                        .await
+                        .map_err(|_| Error::Busy)?
+                        .map_err(|_| Error::Busy)?,
+                )
+            }
             None => None,
         };
-        let question = async {
-            let mut response = request.send().await.map_err(|_| Error::Unavailable)?;
-            let mut body = Vec::new();
-            while let Some(part) = response.chunk().await.map_err(|_| Error::Unavailable)? {
-                if body.len() + part.len() > LONGEST_ANSWER {
-                    return Err(Error::Unavailable);
-                }
-                body.extend_from_slice(&part);
-            }
-            Ok((response.status(), body))
-        };
-        // The wait for room counts too.
-        tokio::time::timeout_at(end, question)
-            .await
-            .unwrap_or(Err(Error::Unavailable))
+        let send = self.transport.send(request, LONGEST_ANSWER);
+        let response = match timeout {
+            Some(limit) => tokio::time::timeout(limit.saturating_sub(start.elapsed()), send)
+                .await
+                .map_err(|_| Error::Unavailable)?,
+            None => send.await,
+        }
+        .map_err(|error| match error {
+            TransportError::NotSent => Error::NotSent,
+            TransportError::Unknown => Error::Unavailable,
+        })?;
+        let status = response.status();
+        if response.body().len() > LONGEST_ANSWER
+            || status.is_redirection()
+            || matches!(status.as_u16(), 408 | 425 | 429 | 500..)
+        {
+            return Err(Error::Unavailable);
+        }
+        Ok((status, response.into_body()))
     }
 }
 

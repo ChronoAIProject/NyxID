@@ -1,14 +1,17 @@
 use std::time::Duration;
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use reqwest::StatusCode;
+use http::StatusCode;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use url::Url;
 
 use crate::{
-    Client, Error, NyxId, Refusal, Secret,
+    Client, Endpoint, Error, Jwks, NyxId, Refusal, Secret,
     nyxid::{About, name, read},
+    once::now,
+    rules,
+    tokens::key_id,
 };
 
 /// What a sign-in asks for.
@@ -43,6 +46,9 @@ impl std::fmt::Debug for SignIn {
 /// `__Host-` and an age of ten minutes. Or store it on the server under a random cookie, with an end,
 /// because anyone can begin sign-ins that never finish. It is what proves that the browser which comes
 /// back is the one that left, so do not store it under `state`.
+///
+/// The stored string fields `state`, `nonce`, `verifier` and `redirect_uri` keep their names from
+/// 0.1. Any new fields must have serde defaults so a pending sign-in survives an update.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SignInMemory {
     state: Secret,
@@ -62,10 +68,31 @@ pub struct Callback {
 /// Somebody who has just signed in.
 #[derive(Clone, Debug)]
 pub struct SignedIn {
+    /// The issuer in the signed ID token.
+    pub issuer: String,
     /// Who they are.
     pub person: Person,
     /// What your server may do for them.
     pub tokens: Tokens,
+}
+
+/// The issuer and person in a verified ID token.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VerifiedId {
+    /// The issuer as signed, which can be one of the configured aliases.
+    pub issuer: String,
+    /// The person named by this issuer.
+    pub person: Person,
+}
+
+/// A successful refresh. Save the new refresh token before acting on the ID token check.
+#[derive(Clone, Debug)]
+#[must_use = "save the new refresh token and check the ID token result"]
+pub struct Refreshed {
+    /// The new tokens, even if the ID token check failed.
+    pub tokens: Tokens,
+    /// `Ok(None)` if NyxID sent no ID token. An error here never undoes rotation.
+    pub id_token: Result<Option<VerifiedId>, Error>,
 }
 
 /// The person that an ID token names.
@@ -100,6 +127,8 @@ pub struct Tokens {
 
 #[derive(Deserialize)]
 struct IdClaims {
+    iss: String,
+    iat: i64,
     sub: String,
     nonce: Option<String>,
     at_hash: Option<String>,
@@ -112,11 +141,21 @@ struct IdClaims {
 
 #[derive(Deserialize)]
 struct Granted {
+    #[serde(default)]
+    token_type: serde_json::Value,
     access_token: Secret,
     refresh_token: Option<Secret>,
-    id_token: Option<Secret>,
+    id_token: Option<IdToken>,
     expires_in: u64,
     scope: Option<String>,
+}
+
+// Even a non-string ID token must not hide the rotated refresh token.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum IdToken {
+    Text(Secret),
+    Invalid(serde::de::IgnoredAny),
 }
 
 impl Granted {
@@ -130,6 +169,57 @@ impl Granted {
                 .map(|scopes| scopes.split_whitespace().map(str::to_owned).collect()),
         }
     }
+}
+
+fn id_key(token: &str) -> Result<String, Error> {
+    key_id(token, &["JWT"])
+}
+
+/// Verify an ID token offline. Use a recent [`Jwks`] from the same NyxID as every trusted issuer.
+/// A missing key gives [`Refusal::UnknownKey`]. A wrong signature gives [`Refusal::Signature`].
+///
+/// Pass the original nonce to require it in the token. Pass the access token to check `at_hash`
+/// when present. Supply both when finishing a sign-in.
+pub fn verify_id_token(
+    token: &str,
+    keys: &Jwks,
+    client_id: &str,
+    issuers: &[&str],
+    access_token: Option<&str>,
+    nonce: Option<&str>,
+) -> Result<VerifiedId, Error> {
+    if client_id.is_empty() || issuers.is_empty() || issuers.contains(&"") {
+        return Err(Error::Misconfigured);
+    }
+    let id = id_key(token)?;
+    let claims: IdClaims = keys.claims(&id, token, &[client_id], issuers)?;
+    rules::started(Some(claims.iat as f64), now())?;
+    if let Some(expected) = nonce
+        && !claims
+            .nonce
+            .as_deref()
+            .is_some_and(|actual| same(actual, expected))
+    {
+        return Err(Refusal::State.into());
+    }
+    if let (Some(access), Some(hash)) = (access_token, claims.at_hash)
+        && hash != URL_SAFE_NO_PAD.encode(&Sha256::digest(access)[..16])
+    {
+        return Err(Refusal::Signature.into());
+    }
+    if claims.sub.is_empty() {
+        return Err(Refusal::Malformed.into());
+    }
+    Ok(VerifiedId {
+        issuer: claims.iss,
+        person: Person {
+            subject: claims.sub,
+            name: claims.name,
+            email: claims.email,
+            email_verified: claims.email_verified == Some(true),
+            picture: claims.picture,
+        },
+    })
 }
 
 impl NyxId {
@@ -148,8 +238,8 @@ impl NyxId {
         let mut scopes = vec!["openid"];
         scopes.extend(request.scopes.iter().filter(|scope| **scope != "openid"));
         let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(memory.verifier.expose()));
-        let mut address =
-            Url::parse(&self.0.address("/oauth/authorize")).map_err(|_| Error::Misconfigured)?;
+        let mut address = Url::parse(&self.0.address(Endpoint::Authorization))
+            .map_err(|_| Error::Misconfigured)?;
         address.query_pairs_mut().extend_pairs([
             ("response_type", "code"),
             ("client_id", &client.id),
@@ -163,10 +253,10 @@ impl NyxId {
         Ok(SignIn { address, memory })
     }
 
-    /// Finishes a sign-in when the browser comes back. Forget the memory whatever the result is.
-    ///
-    /// [`Refusal::Declined`] means that the person or NyxID ended it, or that it took too long. After
-    /// [`Error::Unavailable`] or [`Error::Busy`], let the person begin again.
+    /// Finish a sign-in when the browser comes back. Only [`Error::NotSent`] and [`Error::Busy`]
+    /// allow another try with the same code while it is valid. Otherwise forget the memory.
+    /// Keep a copy of the memory and callback if you need this retry. After [`Error::Unavailable`],
+    /// begin again. The code may already have been used.
     pub async fn finish_sign_in(
         &self,
         client: &Client,
@@ -202,52 +292,80 @@ impl NyxId {
                 ],
             )
             .await?;
-        let token = granted.id_token.as_ref().ok_or(Refusal::Malformed)?;
-        let claims: IdClaims = self
-            .0
-            .claims(token.expose(), &[&client.id], &["JWT"])
-            .await?;
-        let nonce = claims.nonce.ok_or(Refusal::State)?;
-        if !same(&nonce, memory.nonce.expose()) {
-            return Err(Refusal::State.into());
-        }
-        let half = &Sha256::digest(granted.access_token.expose())[..16];
-        if claims
-            .at_hash
-            .is_some_and(|hash| hash != URL_SAFE_NO_PAD.encode(half))
-        {
-            return Err(Refusal::Signature.into());
-        }
-        if claims.sub.is_empty() {
-            return Err(Refusal::Malformed.into());
-        }
-        let person = Person {
-            subject: claims.sub,
-            name: claims.name,
-            email: claims.email,
-            email_verified: claims.email_verified == Some(true),
-            picture: claims.picture,
-        };
+        let verified = self
+            .check_id_token(client, &granted, Some(memory.nonce.expose()))
+            .await?
+            .ok_or(Refusal::Malformed)?;
         Ok(SignedIn {
-            person,
+            issuer: verified.issuer,
+            person: verified.person,
             tokens: granted.tokens(),
         })
     }
 
-    /// Gets new tokens for somebody who is signed in.
+    async fn check_id_token(
+        &self,
+        client: &Client,
+        granted: &Granted,
+        nonce: Option<&str>,
+    ) -> Result<Option<VerifiedId>, Error> {
+        let token = match &granted.id_token {
+            None => return Ok(None),
+            Some(IdToken::Invalid(_)) => return Err(Refusal::Malformed.into()),
+            Some(IdToken::Text(token)) => token.expose(),
+        };
+        // The header only selects a cached set. The offline verifier checks the token itself.
+        let id = id_key(token)?;
+        let keys = self.0.keys.get(&self.0, &id).await?;
+        verify_id_token(
+            token,
+            &keys,
+            &client.id,
+            &self.0.issuers(),
+            Some(granted.access_token.expose()),
+            nonce,
+        )
+        .map(Some)
+    }
+
+    /// Refresh for a known subject. A different person gives [`Refusal::Subject`] in
+    /// [`Refreshed::id_token`]. If no ID token came, the subject cannot be checked.
+    /// See [`Self::refresh`] for storage and retry rules.
+    pub async fn refresh_for(
+        &self,
+        client: &Client,
+        refresh: &Secret,
+        subject: &str,
+    ) -> Result<Refreshed, Error> {
+        let mut result = self.refresh(client, refresh).await?;
+        if let Ok(Some(id)) = &result.id_token
+            && id.person.subject != subject
+        {
+            result.id_token = Err(Refusal::Subject.into());
+        }
+        Ok(result)
+    }
+
+    /// Get new tokens. Prefer [`Self::refresh_for`] when you know the subject.
     ///
-    /// Each refresh token counts once. Let only one request at a time use it, on all replicas together,
-    /// and store the new one before you use anything else of the answer. NyxID ends the whole sign-in if
-    /// an old one comes back more than two minutes later.
+    /// Allow one refresh at a time across all replicas. Save the new refresh token first, even
+    /// when the ID token check failed. Never retry the old one after a successful grant.
     ///
-    /// [`Error::Refused`] means that the person is signed out. After [`Error::Unavailable`], keep the old
-    /// tokens and try again. Do the same after [`Error::Busy`]. NyxID has not seen the token then.
-    pub async fn refresh(&self, client: &Client, refresh: &Secret) -> Result<Tokens, Error> {
+    /// [`Error::NotSent`] and [`Error::Busy`] mean this attempt never went out. Retry at your
+    /// convenience. After [`Error::Unavailable`], retry the same token promptly. NyxID can return
+    /// an active replacement within 120 seconds of rotation while the grant still counts.
+    /// Late reuse can revoke the token family. A later unsent attempt does not reset that window.
+    pub async fn refresh(&self, client: &Client, refresh: &Secret) -> Result<Refreshed, Error> {
         let fields = [
             ("grant_type", "refresh_token"),
             ("refresh_token", refresh.expose()),
         ];
-        Ok(self.grant(About::Other, client, &fields).await?.tokens())
+        let granted = self.grant(About::Refresh, client, &fields).await?;
+        let id_token = self.check_id_token(client, &granted, None).await;
+        Ok(Refreshed {
+            tokens: granted.tokens(),
+            id_token,
+        })
     }
 
     /// Tells NyxID that a refresh token must not count any more. End your own session first, whatever
@@ -263,7 +381,7 @@ impl NyxId {
         ]);
         let (status, _) = self
             .0
-            .ask(About::Other, self.0.post_form("/oauth/revoke", &form)?)
+            .ask(About::Other, self.0.post_form(Endpoint::Revocation, &form)?)
             .await?;
         match status {
             _ if status.is_success() => Ok(()),
@@ -287,17 +405,30 @@ impl NyxId {
         form.extend(fields);
         let (status, body) = self
             .0
-            .ask(about, self.0.post_form("/oauth/token", &form)?)
+            .ask(about, self.0.post_form(Endpoint::Token, &form)?)
             .await?;
-        if status == StatusCode::OK {
-            return read(&body);
-        }
-        let error = serde_json::from_slice::<Refused>(&body)
-            .unwrap_or_default()
-            .error;
-        match status.as_u16() {
-            _ if error == "invalid_grant" => Err(Refusal::Declined.into()),
-            400..=407 if error != "temporarily_unavailable" => Err(Error::Misconfigured),
+        match status {
+            StatusCode::OK => {
+                let granted: Granted = read(&body)?;
+                if !granted
+                    .token_type
+                    .as_str()
+                    .is_some_and(|kind| kind.eq_ignore_ascii_case("Bearer"))
+                {
+                    return Err(Refusal::Kind.into());
+                }
+                Ok(granted)
+            }
+            StatusCode::BAD_REQUEST | StatusCode::UNAUTHORIZED => {
+                let error = serde_json::from_slice::<Refused>(&body)
+                    .unwrap_or_default()
+                    .error;
+                match error.as_str() {
+                    "invalid_grant" => Err(Refusal::Declined.into()),
+                    "temporarily_unavailable" | "server_error" => Err(Error::Unavailable),
+                    _ => Err(Error::Misconfigured),
+                }
+            }
             _ => Err(Error::Unavailable),
         }
     }
