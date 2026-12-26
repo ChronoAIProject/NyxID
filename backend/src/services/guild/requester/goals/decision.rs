@@ -12,6 +12,15 @@ use crate::services::{
     execution_permission_channel,
 };
 
+mod retry;
+
+#[derive(Default)]
+struct Decision {
+    card: Option<AssistantAcknowledgement>,
+    retry_of: Option<String>,
+    steered: Option<Box<CardOrigin>>,
+}
+
 pub(super) struct Context {
     pub origin: Box<CardOrigin>,
     pub message_card: Option<String>,
@@ -39,11 +48,10 @@ pub(crate) async fn capture(
 /// still cannot turn that thread into a private setup request.
 pub(crate) async fn private_setup(db: &Database, c: &ChatAuthority) -> AppResult<bool> {
     match decision(db, c, TurnOrigin::User, &[]).await {
-        Ok(None) => Ok(true),
-        Ok(Some(card)) => Ok(matches!(
-            card.workspace_origin.as_deref(),
-            Some(CardOrigin::Owner)
-        )),
+        Ok(d) => Ok(d.steered.is_none()
+            && d.card.is_none_or(|card| {
+                matches!(card.workspace_origin.as_deref(), Some(CardOrigin::Owner))
+            })),
         Err(AppError::AssistantTurnRequired) => Ok(false),
         Err(e) => Err(e),
     }
@@ -54,25 +62,39 @@ async fn decision(
     c: &ChatAuthority,
     origin: TurnOrigin,
     events: &[assistant_conversation::AgentEvent],
-) -> AppResult<Option<AssistantAcknowledgement>> {
+) -> AppResult<Decision> {
+    let mut result = Decision::default();
+    let mut task = c.execution_task.clone();
     let (id, status) = match origin {
         TurnOrigin::User | TurnOrigin::Channel => {
             let input = db
-                .collection::<Document>(assistant_message::COLLECTION_NAME)
+                .collection::<retry::Request>(assistant_message::COLLECTION_NAME)
                 .find_one(
                     doc! {"conversation_id":&c.conversation_id,"user_id":&c.user_id,
                     "turn_id":&c.turn_id,"role":"user","author":"owner","steering":null},
                 )
-                .projection(doc! {"continuation_of":1})
+                .projection(doc! {"continuation_of":1,"retry_of":1})
                 .await?
                 .ok_or_else(invalid)?;
-            match input.get("continuation_of") {
-                Some(bson::Bson::String(id)) => {
-                    (id.clone(), bson::bson!({"$in":["allowed","used"]}))
+            let card = if let Some(previous) = input.retry_of {
+                if origin != TurnOrigin::User || input.continuation_of.is_some() {
+                    return Err(invalid());
                 }
-                None | Some(bson::Bson::Null) => return Ok(None),
-                _ => return Err(invalid()),
-            }
+                result.retry_of = Some(previous.clone());
+                let source = Box::pin(retry::trace(db, c, previous, input.id)).await?;
+                task = source.task;
+                result.steered = source.steered;
+                source.card
+            } else {
+                input.continuation_of
+            };
+            let Some(id) = card else {
+                if task.is_some_and(|t| t.parent_turn_id.is_some()) {
+                    return Err(invalid());
+                }
+                return Ok(result);
+            };
+            (id, bson::bson!({"$in":["allowed","used"]}))
         }
         TurnOrigin::Event if !c.workspace_report() => {
             let [e] = events else {
@@ -88,7 +110,7 @@ async fn decision(
             }
             (id.to_owned(), bson::bson!("denied"))
         }
-        _ => return Ok(None),
+        _ => return Ok(result),
     };
     let card = db.collection::<AssistantAcknowledgement>(ACKS)
         .find_one(doc! {"_id":id,"conversation_id":&c.conversation_id,"user_id":&c.user_id,
@@ -96,14 +118,11 @@ async fn decision(
             "decided_by":"user","expires_at":{"$gt":DateTime::now()},
             "invocation_id":null,"automation_work":null,"trigger_run_id":null,"voice_request_id":null})
         .await?.ok_or_else(invalid)?;
-    if card.execution_task.as_ref()
-        != c.execution_task
-            .as_ref()
-            .filter(|task| task.parent_turn_id.is_some())
-    {
+    if card.execution_task.as_ref() != task.as_ref().filter(|task| task.parent_turn_id.is_some()) {
         return Err(invalid());
     }
-    Ok(Some(card))
+    result.card = Some(card);
+    Ok(result)
 }
 
 pub(super) async fn resolve(
@@ -125,7 +144,14 @@ pub(super) async fn resolve(
     if c.execution_task != t.execution_task {
         return Err(invalid());
     }
-    let card = decision(db, c, t.origin, &t.events).await?;
+    let Decision {
+        card,
+        retry_of,
+        steered,
+    } = decision(db, c, t.origin, &t.events).await?;
+    if retry_of != t.retry_of {
+        return Err(invalid());
+    }
     let continued = card.is_some();
     let mut message_card = None;
     let origin = if let Some(card) = card {
@@ -142,6 +168,8 @@ pub(super) async fn resolve(
             message_card = Some(card.id);
         }
         card.workspace_origin.ok_or_else(invalid)?
+    } else if let Some(origin) = steered {
+        origin
     } else if let Some(i) = access::cause(thread)? {
         Box::new(CardOrigin::Return {
             source_id: i.source_id.clone(),
@@ -220,7 +248,7 @@ pub(super) async fn resolve(
             || task.task.root_kind != TaskRootKind::Message
             || task.actor_user_id != c.user_id
             || task.hard_deadline <= Utc::now()
-            || (task.parent_turn_id.is_some() && !continued)
+            || (task.parent_turn_id.is_some() && !continued && retry_of.is_none())
         {
             return Err(invalid());
         }

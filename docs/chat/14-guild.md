@@ -259,7 +259,7 @@ read inventory and stage a new workspace. They work in a live turn that the
 owner started with their own message. With
 [execution permissions](../EXECUTION_PERMISSIONS.md) on, that includes a turn
 whose task is the owner's private message. A task from a channel, a group or
-an invocation is refused. A browser continuation after a card must
+an invocation is refused. A browser continuation after a card and a Retry must
 also prove a private owner source, even if the last reply channel is
 now clear. Only a live first-party human
 session for the owner can confirm or approve. A record-only approval never starts work.
@@ -1040,6 +1040,15 @@ owner, conversation, agent, key, expiry and any inherited execution task.
 An inherited task or a history marker alone proves nothing. An unproven
 continuation has no workspace tools. A decision on another service and a
 denial grant no workspace action. The current mode applies to new actions.
+
+Retry keeps the failed turn's scope. Follow at most 32 failed owner
+turns in this chat. Each failed reply must name its successor in
+`retry_claimed_by`. Check the initiating input, inherited task and original
+card, including on a retry of a retry. A result steered into a failed
+reply needs an applied server receipt on that turn and the matching
+workspace link. Missing or conflicting evidence grants no workspace tools.
+A Retry never restores a spent approval, clears the completed-call
+guard or starts a new line of work.
 
 Recheck a returned result's receipt, source item, destination and live
 share. Only that workspace is available and a goal follows the same item
