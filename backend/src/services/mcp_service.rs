@@ -4718,6 +4718,17 @@ impl PreparedProxyCall {
         )
     }
 
+    pub(crate) fn action_facts(&self) -> super::assistant_acknowledgement_service::ActionFacts {
+        use super::assistant_acknowledgement_service as acks;
+        let effects = self.effects();
+        // A method override leaves the actual effect unknown.
+        let overridden = self.carries_method_override();
+        acks::ActionFacts::of(acks::service_action_class(
+            effects.reads && !overridden,
+            effects.destructive || overridden,
+        ))
+    }
+
     pub(crate) fn effects(&self) -> OperationEffects {
         if let Some(publication) = &self.operation.image_publication {
             let reads = publication.read_only();
@@ -7195,9 +7206,7 @@ async fn execute_tool_resolved_inner(
                 super::assistant_service_execution::async_contract_binding(service, endpoint)?
             );
         }
-        let effects = prepared.effects();
-        let read = effects.reads && !prepared.carries_method_override();
-        let destructive = effects.destructive || prepared.carries_method_override();
+        let facts = prepared.action_facts();
         let summary = super::cma_operation::control_confirmation(
             catalog_service_slug,
             prepared.method.as_str(),
@@ -7241,12 +7250,7 @@ async fn execute_tool_resolved_inner(
                         user_service_id,
                         effective_owner_id,
                         &operation,
-                        super::assistant_acknowledgement_service::ActionFacts::of(
-                            super::assistant_acknowledgement_service::service_action_class(
-                                read,
-                                destructive,
-                            ),
-                        ),
+                        facts,
                         prepared.acknowledgement_id.as_deref(),
                         &summary,
                         &target,
@@ -7261,12 +7265,7 @@ async fn execute_tool_resolved_inner(
                         user_service_id,
                         effective_owner_id,
                         &operation,
-                        super::assistant_acknowledgement_service::ActionFacts::of(
-                            super::assistant_acknowledgement_service::service_action_class(
-                                read,
-                                destructive,
-                            ),
-                        ),
+                        facts,
                         prepared.acknowledgement_id.as_deref(),
                         &summary,
                         false,

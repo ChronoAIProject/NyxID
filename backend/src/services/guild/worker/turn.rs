@@ -337,8 +337,10 @@ pub(crate) async fn settled(
     // A transfer may have rotated the lease. This is only evidence about
     // the original turn and grants no authority under the new epoch.
     if !m.owner_kind.is_person()
-        && turn.workspace_actions.is_empty()
-        && !turn.activities.iter().any(|a| a.status == "running")
+        && turn.workspace_actions.as_ref().map_or_else(
+            || !turn.activities.iter().any(|a| a.status == "running"),
+            Vec::is_empty,
+        )
     {
         jobs(db)
             .update_one(

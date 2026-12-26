@@ -3674,6 +3674,10 @@ async fn handle_tools_call_inner(
                 Some(&chat_activity_digest(params)),
                 Some(&retry_identity::legacy_writer_digest(params)),
                 Some(&chat_retry_digest(params)),
+                chat.org_agent_access
+                    .as_ref()
+                    .is_some_and(|a| a.workspace().is_some())
+                    && retry_identity::workspace_read(params),
             )
             .await
             {
@@ -3774,9 +3778,11 @@ async fn handle_tools_call_inner(
             &chat.conversation_id,
             chat.turn_id.as_deref().unwrap_or_default(),
             &id,
-            tool_succeeded(&response),
+            crate::services::assistant_nyxagent::ActivityResult::Tool {
+                ok: tool_succeeded(&response),
+                outcome: service_outcome.as_ref(),
+            },
             failure,
-            service_outcome.as_ref(),
         )
         .await;
     }
@@ -6043,19 +6049,30 @@ async fn webhook_service_gate(
     let Some(chat) = auth.chat.as_ref().filter(|chat| !chat.guest) else {
         return Ok(None);
     };
+    let workspace = chat
+        .org_agent_access
+        .as_ref()
+        .is_some_and(|a| a.workspace().is_some());
+    if service.source.is_user_service() && !workspace {
+        return Ok(None);
+    }
+    let facts = prepared.action_facts();
+    if workspace
+        && facts.class == acks::OwnerActionClass::Read
+        && let Some(id) = crate::services::machine_activity_service::activity_id()
+        && crate::services::assistant_nyxagent::workspace_read_resolved(&state.db, chat, &id)
+            .await
+            .is_err()
+    {
+        return Err(tool_result(
+            request_id,
+            &acks::unavailable().to_string(),
+            true,
+        ));
+    }
     if service.source.is_user_service() {
         return Ok(None);
     }
-    let effects = prepared.effects();
-    // Method overrides have unknown effects; they must never bypass a card.
-    let read_only = effects.reads && !prepared.carries_method_override();
-    let destructive = effects.destructive || prepared.carries_method_override();
-    let facts = acks::ActionFacts {
-        class: acks::service_action_class(read_only, destructive),
-        read_only,
-        destructive,
-        delegation: false,
-    };
     let summary = format!(
         "{} {} on {}",
         prepared.method(),

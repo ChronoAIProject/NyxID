@@ -4659,7 +4659,7 @@ async fn begin_owner_turn_with_handoff(
         )
     };
     row.active_turn = Some(ActiveTurn {
-        workspace_actions: Vec::new(),
+        workspace_actions: None,
         connect_links: Vec::new(),
         supervisor_source: None,
         supervisor_sends: Vec::new(),
@@ -8402,7 +8402,7 @@ pub async fn read_attachment_for_caller(
 pub const MAX_TURN_ACTIVITIES: i64 = 40;
 pub const MAX_ACTIVITY_LABEL_CHARS: usize = 120;
 
-pub(crate) fn append_activity(entry: bson::Document) -> Vec<bson::Document> {
+pub(crate) fn append_activity(entry: bson::Document, read_only: bool) -> Vec<bson::Document> {
     let external =
         super::assistant_checking_notice::requires_check(entry.get_str("label").unwrap_or("tool"));
     let started = entry
@@ -8430,11 +8430,18 @@ pub(crate) fn append_activity(entry: bson::Document) -> Vec<bson::Document> {
         ]},
     };
     if let Some(id) = started {
+        let pending = if read_only { Vec::new() } else { vec![id] };
+        // Preserve unclassified calls if an older turn has no tracking list.
+        let running = doc! {"$map": {
+            "input": {"$filter":{"input":{"$ifNull":["$active_turn.activities",[]]},
+                "as":"a", "cond":{"$eq":["$$a.status","running"]}}},
+            "as":"a", "in":"$$a.id"
+        }};
         fields.insert(
             "active_turn.workspace_actions",
             doc! {"$cond":[
                 {"$eq":["$active_turn.guild.owner_kind","organization"]},
-                {"$setUnion":[{"$ifNull":["$active_turn.workspace_actions",[]]},[id]]},
+                {"$setUnion":[{"$ifNull":["$active_turn.workspace_actions",running]},pending]},
                 "$$REMOVE"
             ]},
         );
@@ -8473,6 +8480,7 @@ pub async fn activity_started_with_digest(
         digest,
         None,
         None,
+        false,
     )
     .await
 }
@@ -8487,6 +8495,7 @@ pub async fn activity_started_with_identity(
     digest: Option<&str>,
     retry_identity: Option<&str>,
     business_identity: Option<&str>,
+    read_only: bool,
 ) -> AppResult<Option<String>> {
     let id = Uuid::new_v4().to_string();
     let label = if label
@@ -8517,10 +8526,28 @@ pub async fn activity_started_with_identity(
                 "active_turn.turn_id": turn_id,
                 "active_turn.stop_requested":{"$ne":true},
             },
-            append_activity(entry),
+            append_activity(entry, read_only),
         )
         .await?;
     Ok((result.matched_count == 1).then_some(id))
+}
+
+/// Service calls start unclassified. Release only this call before dispatch,
+/// even if other activity has already pushed it out of the display.
+pub(crate) async fn workspace_read_resolved(
+    db: &Database,
+    chat: &ChatAuthority,
+    activity: &str,
+) -> AppResult<()> {
+    db.collection::<AssistantConversation>(CONVERSATIONS)
+        .update_one(
+            doc! {"_id":&chat.conversation_id, "user_id":&chat.user_id,
+            "active_turn.turn_id":&chat.turn_id, "active_turn.guild.owner_kind":"organization",
+            "active_turn.workspace_actions":activity},
+            doc! {"$pull":{"active_turn.workspace_actions":activity}},
+        )
+        .await?;
+    Ok(())
 }
 
 /// Refusal code for a retry that repeats a completed call of the turn it retries.
@@ -9209,7 +9236,7 @@ pub async fn record_retry_duplicate_with_outcome(
                 "active_turn.turn_id": turn_id,
                 "active_turn.stop_requested": {"$ne": true},
             },
-            append_activity(entry),
+            append_activity(entry, false),
         )
         .await?;
     Ok(())
@@ -9232,25 +9259,42 @@ pub async fn activity_finished_for_turn(
         conversation_id,
         turn_id,
         activity_id,
-        ok,
+        ActivityResult::Tool { ok, outcome: None },
         failure,
-        None,
     )
     .await
 }
 
-/// Settle a recorded tool call with optional metadata-only service tool outcome.
-#[allow(clippy::too_many_arguments)]
-pub async fn activity_finished_for_turn_with_outcome(
+pub(crate) enum ActivityResult<'a> {
+    Tool {
+        ok: bool,
+        outcome: Option<&'a crate::models::assistant_conversation::ServiceToolOutcome>,
+    },
+    /// Only after the raw response body ends. Local refusals can also
+    /// produce HTTP responses, so never invent downstream tool metadata.
+    ProxyResponse(axum::http::StatusCode),
+}
+
+pub(crate) async fn activity_finished_for_turn_with_outcome(
     db: &Database,
     user_id: &str,
     conversation_id: &str,
     turn_id: &str,
     activity_id: &str,
-    ok: bool,
+    result: ActivityResult<'_>,
     failure: Option<crate::models::assistant_conversation::ActivityFailure>,
-    service_outcome: Option<&crate::models::assistant_conversation::ServiceToolOutcome>,
 ) -> AppResult<()> {
+    use super::service_tool_outcome::{workspace_action_settled, workspace_response_settled};
+    let (ok, service_outcome, settled) = match result {
+        ActivityResult::Tool { ok, outcome } => {
+            (ok, outcome, workspace_action_settled(ok, outcome))
+        }
+        ActivityResult::ProxyResponse(status) => (
+            status.is_success(),
+            None,
+            workspace_response_settled(status.is_success(), status.as_u16()),
+        ),
+    };
     let mut merged = doc! {
         "status": if ok { "completed" } else { "error" },
         "ended_at": "$$NOW",
@@ -9266,7 +9310,6 @@ pub async fn activity_finished_for_turn_with_outcome(
             doc! { "$literal": bson::to_bson(outcome).expect("service tool outcome") },
         );
     }
-    let settled = super::service_tool_outcome::workspace_action_settled(ok, service_outcome);
     let recorded = db.collection::<bson::Document>(CONVERSATIONS)
         .find_one_and_update(
             doc! {

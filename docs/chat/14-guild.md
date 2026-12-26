@@ -1065,11 +1065,14 @@ original encryption context and wake the work. Seal a generated organization
 answer before reading usage. Retry the sealed decision on a meter error.
 For a publication pause, require human resume only for an action still
 without a known outcome. Check before settlement converts unfinished
-activity to an error. Keep the in-flight action IDs on the active turn
-independently of the display history. Remove an ID on a confirmed success
-or a refusal before dispatch. An unknown transport outcome, an incomplete
-response, a stop, or an error without evidence that nothing was sent
-keeps it open. A completed action or an earlier continuation can resume
+activity to an error. Track unresolved changes on the active turn independently
+of the display history. Use the same classification as action cards. A known
+read never holds the work, even while running or after an error. Treat an
+unknown call as a change until its operation is resolved. Clear a change on
+confirmed success, refusal before dispatch or a complete downstream 4xx
+response other than 408. A timeout, 5xx, lost body, unknown transport
+outcome, stop or failure without outcome metadata keeps it open.
+A completed action or an earlier continuation can resume
 at the last confirmed step under a fresh matching claim. Keep an
 admitted turn running during a refresh of the same choice. Recheck the
 exact operation, connection and arguments. Withdraw an invalid request

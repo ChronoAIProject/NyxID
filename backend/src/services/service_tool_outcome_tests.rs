@@ -16,8 +16,19 @@ fn workspace_action_needs_a_confirmed_result_or_an_unsent_request() {
         let outcome = build(stage, None, None, None, None);
         assert!(workspace_action_settled(false, Some(&outcome)), "{stage:?}");
     }
+    for status in 400..=499 {
+        let outcome = build(Downstream, Some(status), None, None, None);
+        assert_eq!(
+            workspace_action_settled(false, Some(&outcome)),
+            status != 408,
+            "{status}"
+        );
+    }
     for (stage, status, code) in [
         (TransportUnknown, None, "provider_outcome_unknown"),
+        (ResponseBody, Some(409), "response_body_read_failed"),
+        (Downstream, Some(408), "request_timeout"),
+        (Downstream, Some(502), "bad_gateway"),
         (TurnStopped, None, "turn_stopped"),
         (ResponseBody, Some(200), "response_validation_failed"),
         (ResponseBody, Some(502), "response_body_read_failed"),

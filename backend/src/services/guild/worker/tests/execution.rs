@@ -1729,6 +1729,40 @@ async fn workspace_republishing_an_interrupted_action_requires_human_resume() {
 #[tokio::test]
 async fn workspace_republishing_an_unknown_outcome_requires_human_resume() {
     republish_interrupted(Action::Unknown).await;
+    republish_interrupted(Action::UnknownDuringRead).await;
+}
+
+#[tokio::test]
+async fn workspace_republishing_after_failed_native_read_continues() {
+    republish_interrupted(Action::NativeRead).await;
+}
+
+#[tokio::test]
+async fn workspace_republishing_during_a_read_continues() {
+    republish_interrupted(Action::RunningRead).await;
+    republish_interrupted(Action::ProxyRead).await;
+}
+
+#[tokio::test]
+async fn workspace_republishing_after_failed_service_reads_continues() {
+    republish_interrupted(Action::Read("GET", 404)).await;
+    republish_interrupted(Action::Read("POST", 502)).await;
+}
+
+#[tokio::test]
+async fn workspace_republishing_after_refused_changes_continues() {
+    republish_interrupted(Action::ProxyRefused).await;
+    for status in [409, 422] {
+        republish_interrupted(Action::Change(status)).await;
+    }
+}
+
+#[tokio::test]
+async fn workspace_republishing_after_unconfirmed_changes_requires_human_resume() {
+    republish_interrupted(Action::ProxyDropped).await;
+    for status in [408, 502] {
+        republish_interrupted(Action::Change(status)).await;
+    }
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -1737,6 +1771,172 @@ enum Action {
     Running,
     Finished,
     Unknown,
+    UnknownDuringRead,
+    NativeRead,
+    RunningRead,
+    ProxyRead,
+    ProxyRefused,
+    ProxyDropped,
+    Read(&'static str, u16),
+    Change(u16),
+}
+
+// Exercise the universal wrapper and the real activity writes. The same
+// operation name can describe either a read or a change.
+async fn interrupted_call(state: &AppState, thread: &AssistantConversation, action: Action) {
+    use crate::handlers::mcp_transport::chat_tool_for_test as tool;
+    use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
+    let db = &state.db;
+    let key = crate::services::key_service::get_api_key(
+        db,
+        &thread.user_id,
+        &thread.credential_api_key_id,
+    )
+    .await
+    .unwrap();
+    let auth = Box::pin(crate::mw::auth::api_key_auth_user(
+        db, &key, None, None, None,
+    ))
+    .await
+    .unwrap();
+    if action == Action::NativeRead {
+        let reply = tool(state, &auth, "nyxid__guild_get_work", json!({})).await;
+        let active = engine::get(db, &thread.user_id, &thread.id)
+            .await
+            .unwrap()
+            .active_turn
+            .unwrap();
+        let call = active.activities.last().expect("recorded native call");
+        assert_eq!(call.status, "error", "{reply}");
+        assert!(call.service_outcome.is_none());
+        return;
+    }
+    if matches!(
+        action,
+        Action::ProxyRead | Action::ProxyRefused | Action::ProxyDropped
+    ) {
+        use crate::services::{
+            assistant_activity_decision as activity, assistant_service_execution, proxy_service,
+        };
+        install_service(db, &thread.user_id, "https://example.invalid").await;
+        let connection = proxy_service::read_connection_authority(db, &thread.user_id, "first")
+            .await
+            .unwrap()
+            .unwrap();
+        let id = Uuid::new_v4().to_string();
+        let proxy = activity::ProxyActivity::new(id.clone());
+        let used = proxy.used.clone();
+        activity::PROXY_ACTIVITY
+            .scope(proxy, async {
+                assistant_service_execution::check_http(
+                    state,
+                    &auth,
+                    None,
+                    None,
+                    &connection.target,
+                    if action == Action::ProxyRead {
+                        "HEAD"
+                    } else {
+                        "POST"
+                    },
+                    "operation",
+                    None,
+                    &[],
+                    None,
+                    None,
+                    &Default::default(),
+                )
+                .await
+                .unwrap();
+                activity::approval(db, auth.assistant_chat.as_ref().unwrap(), "decision", false)
+                    .await
+                    .unwrap();
+            })
+            .await;
+        assert!(used.load(SeqCst));
+        if action != Action::ProxyRead {
+            let chat = auth.assistant_chat.as_ref().unwrap();
+            let response = axum::response::Response::builder()
+                .status(409)
+                .body(axum::body::Body::from("conflict"))
+                .unwrap();
+            let response = activity::proxy_response(
+                db,
+                chat,
+                chat.turn_id.as_deref().unwrap(),
+                &id,
+                false,
+                Ok(response),
+            )
+            .await
+            .unwrap();
+            if action == Action::ProxyRefused {
+                axum::body::to_bytes(response.into_body(), 64)
+                    .await
+                    .unwrap();
+            }
+        }
+        return;
+    }
+    let (verb, status) = match action {
+        Action::RunningRead => ("GET", 200),
+        Action::Read(verb, status) => (verb, status),
+        Action::Change(status) => ("POST", status),
+        _ => unreachable!(),
+    };
+    let provider = MockServer::start().await;
+    install_service(db, &thread.user_id, &provider.uri()).await;
+    // Give the fixture a single connection for this catalog.
+    db.collection::<Document>("user_services")
+        .update_one(
+            doc! {"_id":"second"},
+            doc! {"$set":{"slug":"other","catalog_service_id":"other"}},
+        )
+        .await
+        .unwrap();
+    let mut endpoint =
+        crate::test_utils::test_service_endpoint("catalog", "operation", verb, "/operation");
+    if matches!(action, Action::Read("POST", _)) {
+        endpoint.risk = Some(crate::models::service_endpoint::EndpointRisk::Read);
+    }
+    db.collection("service_endpoints")
+        .insert_one(endpoint)
+        .await
+        .unwrap();
+    let sent = Arc::new(tokio::sync::Notify::new());
+    let signal = sent.clone();
+    Mock::given(method(verb))
+        .respond_with(move |_: &wiremock::Request| {
+            signal.notify_one();
+            let response = ResponseTemplate::new(status).set_body_json(json!({}));
+            if action == Action::RunningRead {
+                response.set_delay(Duration::from_secs(60))
+            } else {
+                response
+            }
+        })
+        .mount(&provider)
+        .await;
+    let call = Box::pin(tool(state, &auth, "service__operation", json!({})));
+    if action == Action::RunningRead {
+        tokio::select! {
+            () = sent.notified() => {},
+            reply = call => panic!("expected a running read, got {reply}"),
+        }
+        let active = engine::get(db, &thread.user_id, &thread.id)
+            .await
+            .unwrap()
+            .active_turn
+            .unwrap();
+        assert_eq!(active.activities.last().unwrap().status, "running");
+    } else {
+        let reply = call.await;
+        assert_eq!(
+            reply["result"]["structuredContent"]["nyxid_service_outcome"]["downstream_status"],
+            status,
+            "{reply}"
+        );
+    }
 }
 
 pub(super) async fn read_action(
@@ -1794,14 +1994,48 @@ async fn republish_interrupted(action: Action) {
         .scope(
             (),
             Box::pin(async {
-                let (state, org, stub, server) = organization::fixture().await;
-                let db = &state.db;
+                let (mut state, org, stub, server) = organization::fixture().await;
+                let db = &state.db.clone();
                 let admin = guild::sync::tests::reviewer(db, &stub, &org, "admin").await;
+                if matches!(
+                    action,
+                    Action::Read(..)
+                        | Action::RunningRead
+                        | Action::UnknownDuringRead
+                        | Action::Change(_)
+                ) {
+                    bill(&mut state, &org, 1_000_000).await;
+                    readiness::ready_test_replica(db).await;
+                    db.collection::<Document>(guild_share::COLLECTION_NAME)
+                        .update_one(
+                            doc! {"user_id":&org},
+                            doc! {"$set":{"organization.mode":"autopilot"}},
+                        )
+                        .await
+                        .unwrap();
+                }
                 let (held, session) = ready(&state).await;
                 let driver = Driver::default();
                 let (original, thread) = start(&state, &driver, &held, &session).await;
                 response(db, &thread).await;
-                if action != Action::None {
+                if action == Action::UnknownDuringRead {
+                    let turn = original.turn_id.as_deref().unwrap();
+                    // A turn from before tracking still has an unclassified call.
+                    engine::activity_started_for_turn(db, &org, &thread.id, turn, "read")
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    db.collection::<Document>(
+                        crate::models::assistant_conversation::COLLECTION_NAME,
+                    )
+                    .update_one(
+                        doc! {"_id":&thread.id},
+                        doc! {"$unset":{"active_turn.workspace_actions":""}},
+                    )
+                    .await
+                    .unwrap();
+                    Box::pin(interrupted_call(&state, &thread, Action::RunningRead)).await;
+                } else if matches!(action, Action::Running | Action::Finished | Action::Unknown) {
                     let first = read_action(db, &thread, action == Action::Finished).await;
                     if action == Action::Unknown {
                         use crate::services::service_tool_outcome as outcome;
@@ -1818,13 +2052,17 @@ async fn republish_interrupted(action: Action) {
                             &thread.id,
                             original.turn_id.as_ref().unwrap(),
                             &first,
-                            false,
+                            engine::ActivityResult::Tool {
+                                ok: false,
+                                outcome: Some(&lost),
+                            },
                             None,
-                            Some(&lost),
                         )
                         .await
                         .unwrap();
                     }
+                } else if action != Action::None {
+                    Box::pin(interrupted_call(&state, &thread, action)).await;
                 }
                 db.collection::<Document>("assistant_agents")
                     .update_one(
@@ -1848,18 +2086,26 @@ async fn republish_interrupted(action: Action) {
                 ))
                 .await
                 .unwrap();
-                if matches!(action, Action::Running | Action::Unknown) {
-                    let last = jobs(db)
-                        .find_one(doc! {"_id":&current.id})
-                        .await
-                        .unwrap()
-                        .unwrap();
-                    assert_eq!(last.reason.as_deref(), Some("restart_required"));
+                let paused = jobs(db)
+                    .find_one(doc! {"_id":&current.id})
+                    .await
+                    .unwrap()
+                    .unwrap();
+                if matches!(
+                    action,
+                    Action::Running
+                        | Action::Unknown
+                        | Action::UnknownDuringRead
+                        | Action::ProxyDropped
+                        | Action::Change(408 | 502)
+                ) {
+                    assert_eq!(paused.reason.as_deref(), Some("restart_required"));
                     assert!(stub.resumes.lock().unwrap().is_empty());
                     server.abort();
                     db.drop().await.unwrap();
                     return;
                 }
+                assert_eq!(paused.phase, "waiting", "reason {:?}", paused.reason);
                 Box::pin(continue_after_pause(
                     &state,
                     &stub,

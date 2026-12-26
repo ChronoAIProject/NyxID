@@ -581,6 +581,23 @@ async fn check_http_projected_inner(
         )
         .await?;
     }
+    let read = matches!(method, "GET" | "HEAD" | "OPTIONS")
+        && !method_override
+        && !(stream && is_shared_chat(chat));
+    let destructive = projection.destructive || method == "DELETE" || method_override;
+    // A raw proxy activity is inserted lazily at the decision gate. A
+    // stream handshake gives no evidence about later calls on the stream.
+    if chat
+        .org_agent_access
+        .as_ref()
+        .is_some_and(|a| a.workspace().is_some())
+    {
+        let class = acks::service_action_class(read, destructive);
+        let _ = crate::services::assistant_activity_decision::PROXY_ACTIVITY.try_with(|a| {
+            a.read_only
+                .set(!stream && class == acks::OwnerActionClass::Read)
+        });
+    }
     let Some(id) = id else {
         if !chat.guest
             && chat.turn_live
@@ -715,10 +732,6 @@ async fn check_http_projected_inner(
             }
         }
     }
-    let read = matches!(method, "GET" | "HEAD" | "OPTIONS")
-        && !method_override
-        && !(stream && is_shared_chat(chat));
-    let destructive = projection.destructive || method == "DELETE" || method_override;
     let summary = if raw_inference {
         format!(
             "Use {} / {} for this turn",
