@@ -189,10 +189,8 @@ pub(crate) async fn decision(
         current["review"],
         current["workspace_name"]
     ]));
-    let active = current["grant"]["state"] == "active";
-    let valid = current["known"] == true
-        && current["share"]["state"] != "closed"
-        && (active || current["grant"].is_null() || current["renewable"] == true);
+    let active = current["can_use"] == true;
+    let valid = active || current["can_give"] == true;
     let Some(choice) = confirm else {
         return Ok(
             json!({"review":review,"version":head.generation,"digest":head.digest,"workspace":ws,"agent":agent,
@@ -229,7 +227,10 @@ pub(crate) async fn decision(
     } else {
         current
     };
-    if result["grant"]["state"] != "active" {
+    if result["share"]["state"] != "active"
+        || result["grant"]["state"] != "active"
+        || result["grant"]["access"] != "owner"
+    {
         return Err(Error::Changed);
     }
     let share = result["share"]["share_id"]

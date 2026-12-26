@@ -1750,6 +1750,12 @@ async fn workspace_republishing_after_failed_service_reads_continues() {
 }
 
 #[tokio::test]
+async fn workspace_republishing_after_native_input_rejection_continues() {
+    republish_interrupted(Action::MissingFields).await;
+    republish_interrupted(Action::MalformedWrapper).await;
+}
+
+#[tokio::test]
 async fn workspace_republishing_after_refused_changes_continues() {
     republish_interrupted(Action::ProxyRefused).await;
     for status in [409, 422] {
@@ -1765,6 +1771,14 @@ async fn workspace_republishing_after_unconfirmed_changes_requires_human_resume(
     }
 }
 
+#[tokio::test]
+async fn workspace_republishing_needs_a_successful_receipt_after_a_redirected_change() {
+    for status in [404, 403, 502, 200] {
+        republish_interrupted(Action::Redirect(status)).await;
+    }
+    republish_interrupted(Action::ProxyRedirect).await;
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum Action {
     None,
@@ -1773,10 +1787,14 @@ enum Action {
     Unknown,
     UnknownDuringRead,
     NativeRead,
+    MissingFields,
+    MalformedWrapper,
     RunningRead,
     ProxyRead,
     ProxyRefused,
     ProxyDropped,
+    ProxyRedirect,
+    Redirect(u16),
     Read(&'static str, u16),
     Change(u16),
 }
@@ -1799,8 +1817,24 @@ async fn interrupted_call(state: &AppState, thread: &AssistantConversation, acti
     ))
     .await
     .unwrap();
-    if action == Action::NativeRead {
-        let reply = tool(state, &auth, "nyxid__guild_get_work", json!({})).await;
+    if matches!(
+        action,
+        Action::NativeRead | Action::MissingFields | Action::MalformedWrapper
+    ) {
+        let (name, arguments_json) = match action {
+            Action::NativeRead => ("nyxid__guild_get_work", "{}"),
+            Action::MissingFields => ("nyxid__guild_create_work", "{}"),
+            Action::MalformedWrapper => ("nyxid__guild_create_work", "{"),
+            _ => unreachable!(),
+        };
+        let reply = crate::handlers::mcp_transport::chat_tool_json_for_test(
+            state,
+            &auth,
+            name,
+            arguments_json,
+        )
+        .await;
+        assert_eq!(reply["result"]["isError"], true, "{reply}");
         let active = engine::get(db, &thread.user_id, &thread.id)
             .await
             .unwrap()
@@ -1813,7 +1847,7 @@ async fn interrupted_call(state: &AppState, thread: &AssistantConversation, acti
     }
     if matches!(
         action,
-        Action::ProxyRead | Action::ProxyRefused | Action::ProxyDropped
+        Action::ProxyRead | Action::ProxyRefused | Action::ProxyDropped | Action::ProxyRedirect
     ) {
         use crate::services::{
             assistant_activity_decision as activity, assistant_service_execution, proxy_service,
@@ -1856,10 +1890,11 @@ async fn interrupted_call(state: &AppState, thread: &AssistantConversation, acti
         assert!(used.load(SeqCst));
         if action != Action::ProxyRead {
             let chat = auth.assistant_chat.as_ref().unwrap();
-            let response = axum::response::Response::builder()
-                .status(409)
-                .body(axum::body::Body::from("conflict"))
-                .unwrap();
+            let mut builder = axum::response::Response::builder().status(409);
+            if action == Action::ProxyRedirect {
+                builder = builder.extension(proxy_service::RedirectedFailure);
+            }
+            let response = builder.body(axum::body::Body::from("conflict")).unwrap();
             let response = activity::proxy_response(
                 db,
                 chat,
@@ -1870,7 +1905,7 @@ async fn interrupted_call(state: &AppState, thread: &AssistantConversation, acti
             )
             .await
             .unwrap();
-            if action == Action::ProxyRefused {
+            if action != Action::ProxyDropped {
                 axum::body::to_bytes(response.into_body(), 64)
                     .await
                     .unwrap();
@@ -1881,7 +1916,7 @@ async fn interrupted_call(state: &AppState, thread: &AssistantConversation, acti
     let (verb, status) = match action {
         Action::RunningRead => ("GET", 200),
         Action::Read(verb, status) => (verb, status),
-        Action::Change(status) => ("POST", status),
+        Action::Change(status) | Action::Redirect(status) => ("POST", status),
         _ => unreachable!(),
     };
     let provider = MockServer::start().await;
@@ -1905,7 +1940,18 @@ async fn interrupted_call(state: &AppState, thread: &AssistantConversation, acti
         .unwrap();
     let sent = Arc::new(tokio::sync::Notify::new());
     let signal = sent.clone();
-    Mock::given(method(verb))
+    let final_method = if matches!(action, Action::Redirect(_)) {
+        Mock::given(method("POST"))
+            .and(wiremock::matchers::path("/operation"))
+            .respond_with(ResponseTemplate::new(303).insert_header("Location", "/receipt"))
+            .expect(1)
+            .mount(&provider)
+            .await;
+        "GET"
+    } else {
+        verb
+    };
+    Mock::given(method(final_method))
         .respond_with(move |_: &wiremock::Request| {
             signal.notify_one();
             let response = ResponseTemplate::new(status).set_body_json(json!({}));
@@ -1931,11 +1977,14 @@ async fn interrupted_call(state: &AppState, thread: &AssistantConversation, acti
         assert_eq!(active.activities.last().unwrap().status, "running");
     } else {
         let reply = call.await;
-        assert_eq!(
-            reply["result"]["structuredContent"]["nyxid_service_outcome"]["downstream_status"],
-            status,
-            "{reply}"
-        );
+        let outcome = &reply["result"]["structuredContent"]["nyxid_service_outcome"];
+        assert_eq!(outcome["downstream_status"], status, "{reply}");
+        if matches!(action, Action::Redirect(403 | 404 | 502)) {
+            assert_eq!(outcome["stage"], "response_body");
+            assert_eq!(outcome["error_code"], "response_validation_failed");
+        } else {
+            assert_eq!(outcome["stage"], "downstream");
+        }
     }
 }
 
@@ -2003,6 +2052,9 @@ async fn republish_interrupted(action: Action) {
                         | Action::RunningRead
                         | Action::UnknownDuringRead
                         | Action::Change(_)
+                        | Action::MissingFields
+                        | Action::MalformedWrapper
+                        | Action::Redirect(_)
                 ) {
                     bill(&mut state, &org, 1_000_000).await;
                     readiness::ready_test_replica(db).await;
@@ -2097,6 +2149,8 @@ async fn republish_interrupted(action: Action) {
                         | Action::Unknown
                         | Action::UnknownDuringRead
                         | Action::ProxyDropped
+                        | Action::ProxyRedirect
+                        | Action::Redirect(403 | 404 | 502)
                         | Action::Change(408 | 502)
                 ) {
                     assert_eq!(paused.reason.as_deref(), Some("restart_required"));
