@@ -29,9 +29,23 @@ pub struct Input {
 }
 
 /// W19 and W20 apply across turns until a new human message.
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Continuation {
     pub receipt_id: String,
     pub work_item_id: String,
     pub starts: i32,
+}
+
+/// Scope of an owner card at issue. References only, revalidated on use.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum CardOrigin {
+    Owner,
+    Channel {
+        destination: super::guild_link::Destination,
+    },
+    Return {
+        source_id: String,
+        receipt_id: String,
+    },
 }

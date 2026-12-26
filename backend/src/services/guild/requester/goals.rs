@@ -7,6 +7,7 @@ use access::Access;
 use futures::TryStreamExt;
 use guild_client::contract::{org::Owner, runtime::AgentOwner};
 
+pub(crate) mod decision;
 pub(in crate::services::guild) mod facts;
 #[cfg(test)]
 mod tests;
@@ -147,41 +148,34 @@ fn eligible(c: &ChatAuthority) -> bool {
         && c.report_to.is_none()
 }
 
-struct Scope {
-    thread: Box<AssistantConversation>,
+pub(super) struct Scope {
+    pub(super) thread: Box<AssistantConversation>,
+    pub(super) prior: Option<Box<Link>>,
+    pub(super) destination: Option<Destination>,
     shares: Vec<Share>,
     unavailable: Vec<Share>,
     incomplete: bool,
     message_card: Option<String>,
 }
 
-// An Allow starts a user turn without the original event. It does not
-// reset the follow-up line. Expose only the message which started this
-// continuation. The ordinary gate still consumes the exact arguments.
-async fn message_continuation(db: &Database, c: &ChatAuthority) -> AppResult<String> {
-    use crate::models::{assistant_acknowledgement, assistant_message};
-    let source = db
-        .collection::<Document>(assistant_message::COLLECTION_NAME)
-        .find_one(
-            doc! {"conversation_id":&c.conversation_id,"user_id":&c.user_id,
-            "turn_id":&c.turn_id,"role":"user","author":"owner","steering":null,
-            "continuation_of":{"$type":"string"}},
-        )
-        .projection(doc! {"continuation_of":1})
-        .await?
-        .ok_or_else(invalid)?;
-    let id = source.get_str("continuation_of").map_err(|_| invalid())?;
-    db.collection::<Document>(assistant_acknowledgement::COLLECTION_NAME)
-        .find_one(
-            doc! {"_id":id,"conversation_id":&c.conversation_id,"user_id":&c.user_id,
-            "api_key_id":&c.api_key_id,"requester_agent_id":&c.agent_id,"kind":"action",
-            "tool_name":"nyxid__guild_send_message","status":"allowed","decided_by":"user",
-            "expires_at":{"$gt":DateTime::now()}},
-        )
-        .projection(doc! {"_id":1})
-        .await?
-        .ok_or_else(invalid)?;
-    Ok(id.to_owned())
+fn private_turn(thread: &AssistantConversation, c: &ChatAuthority) -> bool {
+    let Some(t) = chat::live_turn(thread, Utc::now()) else {
+        return false;
+    };
+    !(t.stop_requested
+        || !access::private(thread, matches!(&c.guild, Some(Authority::Worker(_))))
+        || chat::is_phone_call_conversation(thread)
+        || t.voice_request_id.is_some()
+        || t.channel_adapter_origin.is_some()
+        || t.invocation_id.is_some()
+        || t.automation_work.is_some()
+        || t.trigger_run_id.is_some()
+        || t.report_to.is_some()
+        || !t.also_deliver.is_empty()
+        || t.channel_guest.is_some()
+        || t.platform_origin.is_some()
+        || t.collaboration.is_some()
+        || thread.role != c.role)
 }
 
 async fn scope(db: &Database, c: &ChatAuthority) -> AppResult<Scope> {
@@ -206,22 +200,8 @@ async fn scope(db: &Database, c: &ChatAuthority) -> AppResult<Scope> {
         )
         .await?
         .ok_or_else(invalid)?;
-    let t = chat::live_turn(&thread, Utc::now()).ok_or_else(invalid)?;
-    if t.stop_requested
-        || !access::private(&thread, matches!(&c.guild, Some(Authority::Worker(_))))
-        || chat::is_phone_call_conversation(&thread)
-        || t.voice_request_id.is_some()
-        || t.channel_adapter_origin.is_some()
-        || t.invocation_id.is_some()
-        || t.automation_work.is_some()
-        || t.trigger_run_id.is_some()
-        || t.report_to.is_some()
-        || !t.also_deliver.is_empty()
-        || t.channel_guest.is_some()
-        || t.platform_origin.is_some()
-        || t.collaboration.is_some()
-        || thread.role != c.role
-    {
+    let t = thread.active_turn.as_ref().ok_or_else(invalid)?;
+    if !private_turn(&thread, c) {
         return Err(invalid());
     }
     if db
@@ -237,71 +217,26 @@ async fn scope(db: &Database, c: &ChatAuthority) -> AppResult<Scope> {
         return Err(invalid());
     }
     let mut filter = doc! {"user_id":&c.user_id,"agent_id":&c.agent_id,"desired":true};
-    let mut message_card = None;
-    match (&c.guild, t.origin) {
-        (Some(Authority::Worker(m)), TurnOrigin::Trigger) if t.guild.as_deref() == Some(m) => {
-            let share = worker::execution_share(db, &thread, None).await?;
-            filter.extend(doc! {"_id":share.id,"workspace_id":share.workspace_id,
-            "runtime_id":share.runtime_id,"generation":m.share_generation});
+    let (message_card, prior, destination) = if let Some(Authority::Worker(m)) = &c.guild {
+        if t.origin != TurnOrigin::Trigger || t.guild.as_deref() != Some(m) {
+            return Err(invalid());
         }
-        (Some(Authority::Report), TurnOrigin::Event)
-            if report_only(&thread) && thread.guild_run_id.is_none() && t.guild.is_none() =>
-        {
-            let source = Box::pin(access::source(db, &thread)).await?;
-            filter.extend(access::share_filter(&source));
+        let share = worker::execution_share(db, &thread, None).await?;
+        filter.extend(doc! {"_id":share.id,"workspace_id":share.workspace_id,
+        "runtime_id":share.runtime_id,"generation":m.share_generation});
+        (None, None, None)
+    } else {
+        let ctx = Box::pin(decision::resolve(db, c, &thread)).await?;
+        let prior = Box::pin(decision::line(db, &thread, &ctx.origin)).await?;
+        if let Some(row) = &prior {
+            filter.extend(access::share_filter(row));
         }
-        (None, TurnOrigin::User | TurnOrigin::Channel)
-            if thread.guild_run_id.is_none()
-                && t.guild.is_none()
-                && t.events.iter().all(|e| e.guild_input.is_some()) =>
-        {
-            if t.events.is_empty()
-                && (thread.guild_continuation.is_some()
-                    || t.execution_task
-                        .as_ref()
-                        .is_some_and(|task| task.parent_turn_id.is_some()))
-            {
-                message_card = Some(Box::pin(message_continuation(db, c)).await?);
-            } else if access::cause(&thread)?.is_some() {
-                let source = Box::pin(access::source(db, &thread)).await?;
-                filter.extend(access::share_filter(&source));
-            }
-            use crate::models::execution_permission::{Audience, TaskRootKind};
-            if t.execution_task.as_ref().is_some_and(|task| {
-                task.cancelled
-                    || task.task.root_kind != TaskRootKind::Message
-                    || task.actor_user_id != c.user_id
-                    || task.hard_deadline <= Utc::now()
-                    || (task.parent_turn_id.is_some() && message_card.is_none())
-                    || match &task.audience {
-                        Audience::Private { user_id } => user_id != &c.user_id,
-                        Audience::Channel { .. } => {
-                            t.origin != TurnOrigin::Channel || task.channel_source.is_none()
-                        }
-                        Audience::Group { .. } => true,
-                    }
-            }) {
-                return Err(invalid());
-            }
-            if t.origin == TurnOrigin::Channel {
-                let origin = t.asked_from.as_ref().ok_or_else(invalid)?;
-                access::destination(db, &c.user_id, origin).await?;
-                if thread.channel.as_ref().is_some_and(|ch| {
-                    ch.platform != origin.platform
-                        || ch.partition != origin.partition
-                        || ch.nyxbot_channel_id != origin.nyxbot_channel_id
-                }) {
-                    return Err(invalid());
-                }
-            } else if thread.channel.is_some()
-                || t.asked_from.is_some()
-                || thread.reply_channel.is_some()
-            {
-                return Err(invalid());
-            }
-        }
-        _ => return Err(invalid()),
-    }
+        let destination = match *ctx.origin {
+            crate::models::guild_turn::CardOrigin::Channel { destination } => Some(destination),
+            _ => prior.as_ref().and_then(|row| row.destination.clone()),
+        };
+        (ctx.message_card, prior, destination)
+    };
     let mut shares: Vec<Share> = db
         .collection(guild_share::COLLECTION_NAME)
         .find(filter)
@@ -318,11 +253,13 @@ async fn scope(db: &Database, c: &ChatAuthority) -> AppResult<Scope> {
             && s.remote_id.is_some()
             && s.tools != Tools::Off
     });
-    if shares.is_empty() && (!c.is_orchestrator() || c.guild.is_some()) {
+    if shares.is_empty() && (!c.is_orchestrator() || c.guild.is_some() || prior.is_some()) {
         return Err(invalid());
     }
     Ok(Scope {
         message_card,
+        prior,
+        destination,
         incomplete: shares.len() != count,
         unavailable,
         shares,
@@ -388,8 +325,8 @@ pub(super) fn returned(row: &Link, a: &Access) -> String {
 }
 
 fn unavailable() -> AppError {
-    AppError::NotFound(
-        "Workspace access or item unavailable. Call nyxid__guild_list_workspaces and use its exact workspace value before acting."
+    AppError::ValidationError(
+        "The workspace, its access or the selected item is no longer available for this request. List workspaces again with nyxid__guild_list_workspaces. Do not switch to a different workspace."
             .into(),
     )
 }
@@ -427,7 +364,9 @@ async fn workspaces(state: &AppState, c: &ChatAuthority, s: &Scope) -> AppResult
         rows.push((&share.workspace_id, row));
     }
     let mut issues = vec![];
-    if setup::private_owner(c)
+    if s.prior.is_none()
+        && s.destination.is_none()
+        && setup::private_owner(c)
         && s.thread.channel.is_none()
         && (!missing.is_empty() || !organizations.is_empty())
         && let Ok(found) =
@@ -517,7 +456,9 @@ pub(crate) async fn prepare(
     }
     let scope = Box::pin(scope(&state.db, c))
         .await
-        .map_err(|_| unavailable())?;
+        .map_err(|_| AppError::ValidationError(
+            "Workspace access could not be verified for this turn. Do not retry the action. Ask the owner to make a new request in their private chat.".into()
+        ))?;
     if let Some(id) = &scope.message_card
         && (name != SEND || args["acknowledgement_id"].as_str() != Some(id.as_str()))
     {
@@ -688,12 +629,12 @@ impl Prepared {
         let mut data = if let Some((i, a)) = self.selected {
             let share = &self.scope.shares[i];
             if let Some(request) = self.request {
-                return Box::pin(start(state, &self.scope.thread, share, &a, request)).await;
+                return Box::pin(start(state, &self.scope, share, &a, request)).await;
             }
             if collaboration(name) {
                 let (mut data, error) = Box::pin(outgoing::tool(
                     state,
-                    &self.scope.thread,
+                    &self.scope,
                     share,
                     &a,
                     name,
@@ -754,13 +695,24 @@ impl Prepared {
 
 async fn start(
     state: &AppState,
-    thread: &AssistantConversation,
+    scope: &Scope,
     share: &Share,
     a: &Access,
     request: create::Request,
 ) -> AppResult<(Value, bool)> {
     let db = transaction_service::durable_database(&state.db);
-    let (id, first) = Box::pin(create::reserve_for(state, thread, request, Some(share))).await?;
+    let thread = &scope.thread;
+    let (id, first) = Box::pin(create::reserve_for(
+        state,
+        thread,
+        request,
+        Some((share, scope)),
+    ))
+    .await
+    .map_err(|e| match e {
+        AppError::AssistantTurnRequired => unavailable(),
+        other => other,
+    })?;
     let mut created = None;
     if let Some(row) = first {
         match Box::pin(create::send(state, &db, &row, true)).await {

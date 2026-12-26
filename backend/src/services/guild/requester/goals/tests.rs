@@ -29,6 +29,10 @@ async fn scenario(f: impl AsyncFnOnce(&Case)) {
 }
 
 async fn scenario_with(request: &str, f: impl AsyncFnOnce(&mut Case)) {
+    owner_scenario(request, false, f).await;
+}
+
+async fn owner_scenario(request: &str, enrolled: bool, f: impl AsyncFnOnce(&mut Case)) {
     registration::TEST_READY
         .scope((), async {
             crate::test_utils::init_test_audit_chain_hmac_key();
@@ -37,6 +41,13 @@ async fn scenario_with(request: &str, f: impl AsyncFnOnce(&mut Case)) {
             input.origin = TurnOrigin::User;
             input.conversation_id = None;
             input.text = request.into();
+            if enrolled {
+                crate::services::execution_permission_dispatch::phase_b_tests::enroll(
+                    &state.db, &owner,
+                )
+                .await;
+                input.execution_enrollment = true;
+            }
             input.owner_instruction_source = Some(chat::OwnerInstructionSource::FirstPartyOwner);
             let thread = Box::pin(chat::begin_turn(
                 &state.db,
@@ -955,15 +966,280 @@ async fn workspace_card_uses_current_owner_without_storing_a_display_name() {
     .await
 }
 
+impl Case {
+    async fn pending(&self, name: &str, args: &Value) -> String {
+        let (reply, error) = self.call(name, args).await;
+        assert!(error);
+        assert_eq!(reply["error"], "acknowledgement_required", "{reply}");
+        let cards = self
+            .state
+            .db
+            .collection::<Document>(crate::models::assistant_acknowledgement::COLLECTION_NAME);
+        let filter = doc! {"conversation_id":&self.thread.id,"status":"pending","tool_name":format!("nyxid__{name}")};
+        let card = cards.find_one(filter).await.unwrap().unwrap();
+        card.get_str("_id").unwrap().to_owned()
+    }
+
+    async fn resume(&mut self, id: &str, allow: bool, enrolled: bool) {
+        self.settle().await;
+        let db = &self.state.db;
+        let user = &self.chat.user_id;
+        let thread = &self.thread.id;
+        Box::pin(acks::decide(db, user, thread, id, allow))
+            .await
+            .unwrap();
+        let mut start = if allow {
+            chat::TurnStart::from(&chat::TurnRequest {
+                conversation_id: Some(thread.clone()),
+                acknowledgement_id: Some(id.into()),
+                retry_of: None,
+                attachment_ids: vec![],
+                agent_id: None,
+                text: "Continue".into(),
+                model: None,
+                access_mode: None,
+            })
+        } else {
+            assert!(
+                Box::pin(acks::source::publish_owner_denial(db, user, id, thread))
+                    .await
+                    .unwrap()
+            );
+            assistant_team::event_turn(thread)
+        };
+        start.execution_enrollment = enrolled;
+        self.thread = Box::pin(chat::begin_turn(
+            db,
+            user,
+            start,
+            &self.state.encryption_keys,
+        ))
+        .await
+        .unwrap();
+        self.chat = Box::pin(acks::chat_for_conversation(db, &self.thread))
+            .await
+            .unwrap()
+            .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn denial_or_an_unrelated_service_decision_restores_reads_but_grants_no_action() {
+    for denied in [false, true] {
+        owner_scenario("Private request", true, async |c| {
+            c.mode("ask_every_time").await;
+            let mut goal = c.goal().await;
+            let card = if denied {
+                c.pending(CREATE, &goal).await
+            } else {
+                Box::pin(acks::request(
+                    &c.state.db,
+                    &c.chat,
+                    acks::Request {
+                        kind: "action",
+                        service: None,
+                        tool: Some("nyxid.service_execution"),
+                        arguments: Some(&json!({"operation":{"name":"post"}})),
+                        summary: "Post a comment",
+                        platform: false,
+                    },
+                ))
+                .await
+                .unwrap()
+                .id
+            };
+            c.resume(&card, !denied, true).await;
+            assert_eq!(c.goal().await["workspace"], goal["workspace"]);
+            goal["acknowledgement_id"] = json!(card);
+            assert!(c.call(CREATE, &goal).await.1);
+            goal.as_object_mut().unwrap().remove("acknowledgement_id");
+            if denied {
+                assert!(c.call(CREATE, &goal).await.1);
+                goal["goal"] = json!("A different request");
+            }
+            assert_ne!(c.pending(CREATE, &goal).await, card);
+            assert!(c.remote.created.lock().unwrap().is_empty());
+        })
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn workspace_decision_rechecks_owner_agent_chat_key_expiry_and_live_access() {
+    scenario_with("Private request", async |c| {
+        c.mode("ask_every_time").await;
+        let mut args = c.goal().await;
+        let id = c.pending(CREATE, &args).await;
+        c.resume(&id, true, false).await;
+        args["acknowledgement_id"] = json!(id);
+        let cards = c
+            .state
+            .db
+            .collection::<Document>(crate::models::assistant_acknowledgement::COLLECTION_NAME);
+        let original = cards.find_one(doc! {"_id":&id}).await.unwrap().unwrap();
+        for changed in [
+            doc! {"conversation_id":"elsewhere"},
+            doc! {"user_id":"another"},
+            doc! {"api_key_id":"another"},
+            doc! {"requester_agent_id":"another"},
+            doc! {"decided_by":"orchestrator"},
+            doc! {"expires_at":DateTime::from_millis(1)},
+            doc! {"workspace_origin":null},
+            doc! {"status":"pending"},
+        ] {
+            cards
+                .update_one(doc! {"_id":&id}, doc! {"$set":changed})
+                .await
+                .unwrap();
+            assert!(visible(&c.state.db, &c.chat).await.is_err());
+            assert!(c.call(CREATE, &args).await.1);
+            cards
+                .replace_one(doc! {"_id":&id}, &original)
+                .await
+                .unwrap();
+        }
+        assert_eq!(c.goal().await["workspace"], args["workspace"]);
+        c.share(doc! {"$set":{"tools":"read"}}).await;
+        let (reply, error) = c.call(CREATE, &args).await;
+        assert!(error);
+        assert!(
+            reply["message"]
+                .as_str()
+                .unwrap()
+                .contains("nyxid__guild_list_workspaces"),
+            "{reply}"
+        );
+        assert!(c.remote.created.lock().unwrap().is_empty());
+    })
+    .await
+}
+
+#[tokio::test]
+async fn approved_coordinator_question_in_a_specialists_own_chat_runs_once() {
+    scenario_with("Ask our coordinator", async |c| {
+        let db = &c.state.db;
+        db.collection::<Document>(crate::models::assistant_agent::COLLECTION_NAME)
+            .update_one(
+                doc! {"_id":&c.chat.agent_id},
+                doc! {"$set":{"kind":"specialist","name":"analyst"}},
+            )
+            .await
+            .unwrap();
+        db.collection::<Document>(assistant_conversation::COLLECTION_NAME)
+            .update_one(doc! {"_id":&c.thread.id}, doc! {"$set":{"role":"subagent"}})
+            .await
+            .unwrap();
+        c.thread = chat::get(db, &c.chat.user_id, &c.thread.id).await.unwrap();
+        c.chat = acks::chat_for_conversation(db, &c.thread)
+            .await
+            .unwrap()
+            .unwrap();
+        *c.remote.coordinator.lock().unwrap() = Some(other());
+        c.mode("ask_every_time").await;
+        let mut args = json!({"workspace":c.goal().await["workspace"],"text":"What is waiting?"});
+        let card = c.pending(COORDINATOR, &args).await;
+        c.resume(&card, true, false).await;
+        assert!(!c.chat.is_orchestrator());
+        assert!(!visible(&c.state.db, &c.chat).await.unwrap().contains(&ASK));
+        args["acknowledgement_id"] = json!(card);
+        assert_eq!(c.ok(COORDINATOR, &args).await["asked"], true);
+        assert!(c.call(COORDINATOR, &args).await.1);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn approved_channel_goal_keeps_its_private_route_and_rechecks_the_binding() {
+    use crate::models::nyxbot_channel as channel;
+    scenario_with("Channel request", async |c| {
+        let db = &c.state.db;
+        let channels = db.collection::<Document>(channel::COLLECTION_NAME);
+        let private = doc!{"_id":"bot","user_id":&c.chat.user_id,"status":"active",
+            "platform":"private","binding_id":"route"};
+        channels.insert_one(private).await.unwrap();
+        let binding = doc!{"_id":"route","user_id":&c.chat.user_id,"channel_id":"bot",
+            "partition":"one","owner_chat":true,"kind":"private","platform_chat_id":"chat"};
+        db.collection::<Document>(channel::THREADS_COLLECTION_NAME).insert_one(binding).await.unwrap();
+        let channel = doc!{"nyxbot_channel_id":"bot","partition":"one","platform":"private","thread":null};
+        let turn = doc!{"active_turn.origin":"channel","active_turn.asked_from":&channel,"reply_channel":&channel};
+        db.collection::<Document>(assistant_conversation::COLLECTION_NAME)
+            .update_one(doc!{"_id":&c.thread.id},doc!{"$set":turn}).await.unwrap();
+        c.thread = chat::get(db,&c.chat.user_id,&c.thread.id).await.unwrap();
+        c.chat = acks::chat_for_conversation(db,&c.thread).await.unwrap().unwrap();
+        c.mode("ask_every_time").await;
+        let mut args = c.goal().await;
+        let card = c.pending(CREATE,&args).await;
+        c.resume(&card,true,false).await;
+        assert!(c.thread.reply_channel.is_none());
+        assert!(!decision::private_setup(&c.state.db,&c.chat).await.unwrap());
+        args["acknowledgement_id"] = json!(card);
+        channels.update_one(doc!{"_id":"bot"},doc!{"$set":{"binding_id":"new"}}).await.unwrap();
+        assert!(c.call(CREATE,&args).await.1);
+        channels.update_one(doc!{"_id":"bot"},doc!{"$set":{"binding_id":"route"}}).await.unwrap();
+        assert_eq!(c.ok(CREATE,&args).await["created"],true);
+        let row = links(&c.state.db).find_one(doc!{"conversation_id":&c.thread.id}).await.unwrap().unwrap();
+        assert_eq!(row.destination.unwrap().origin.nyxbot_channel_id,"bot");
+    }).await
+}
+
 #[tokio::test]
 async fn private_create_card_is_specific_to_the_destination_and_arguments() {
-    scenario(async |c| {
+    approved_goal(false, false).await;
+}
+
+#[tokio::test]
+async fn enrolled_owner_can_start_one_approved_goal() {
+    approved_goal(true, false).await;
+}
+
+#[tokio::test]
+async fn approved_report_goal_stays_on_the_same_line() {
+    approved_goal(false, true).await;
+}
+
+#[tokio::test]
+async fn enrolled_approved_report_goal_stays_on_the_same_line() {
+    approved_goal(true, true).await;
+}
+
+async fn approved_goal(enrolled: bool, report: bool) {
+    owner_scenario("Private request", enrolled, async |c| {
         let db = &c.state.db;
+        assert_eq!(c.chat.execution_task.is_some(), enrolled);
+        if report {
+            c.ok(CREATE, &c.goal().await).await;
+            c.settle().await;
+            let mut item = c.remote.returned.lock().unwrap().clone().unwrap();
+            item["status"] = json!("completed");
+            item["revision"] = json!(3);
+            item["result"] = json!({"summary":"Verified result"});
+            *c.remote.returned.lock().unwrap() = Some(item.clone());
+            push(
+                &c.state,
+                3,
+                "work_item.moved",
+                json!({"work_item":item,"from":"working","cause":"submit"}),
+            )
+            .await;
+            let runtime = &c.state.guild.as_ref().unwrap().runtime_id;
+            for _ in 0..4 {
+                let Some(job) = acquire(db, runtime).await.unwrap() else {
+                    break;
+                };
+                Box::pin(drive(&c.state, db, job, &Driver::default())).await;
+            }
+            c.thread = chat::get(db, &c.chat.user_id, &c.thread.id).await.unwrap();
+            c.chat = acks::chat_for_conversation(db, &c.thread)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(c.chat.workspace_report());
+        }
         c.mode("ask_every_time").await;
         let mut args = c.goal().await;
         let (reply, error) = c.call(CREATE, &args).await;
         assert!(error);
-        assert_eq!(reply["error"], "acknowledgement_required");
+        assert_eq!(reply["error"], "acknowledgement_required", "{reply}");
         let card = db
             .collection::<crate::models::assistant_acknowledgement::AssistantAcknowledgement>(
                 crate::models::assistant_acknowledgement::COLLECTION_NAME,
@@ -974,60 +1250,94 @@ async fn private_create_card_is_specific_to_the_destination_and_arguments() {
             .unwrap();
         assert!(card.summary.contains("Test"));
         assert!(!card.summary.contains("Compare"));
-        assert!(c.remote.created.lock().unwrap().is_empty());
-        c.settle().await;
-        Box::pin(acks::decide(
-            db,
-            &c.chat.user_id,
-            &c.chat.conversation_id,
-            &card.id,
-            true,
-        ))
-        .await
-        .unwrap();
-        let request = chat::TurnRequest {
-            conversation_id: Some(c.chat.conversation_id.clone()),
-            acknowledgement_id: Some(card.id.clone()),
-            retry_of: None,
-            attachment_ids: vec![],
-            agent_id: None,
-            text: "Continue".into(),
-            model: None,
-            access_mode: None,
-        };
-        let next = Box::pin(chat::begin_turn(
-            db,
-            &c.chat.user_id,
-            &request,
-            &c.state.encryption_keys,
-        ))
-        .await
-        .unwrap();
-        let chat = Box::pin(acks::chat_for_conversation(db, &next))
+        assert_eq!(c.remote.created.lock().unwrap().len(), usize::from(report));
+        let turn = c.chat.turn_id.clone();
+        c.resume(&card.id, true, enrolled).await;
+        if enrolled && !report {
+            assert_eq!(c.chat.execution_task.as_ref().unwrap().parent_turn_id, turn);
+        }
+        assert_eq!(
+            c.thread.guild_continuation.as_ref().map(|m| m.starts),
+            report.then_some(1)
+        );
+        assert_eq!(
+            decision::private_setup(&c.state.db, &c.chat).await.unwrap(),
+            !report
+        );
+        let auth = crate::test_utils::test_auth_user(&c.chat.user_id);
+        let second = format!("wsp_{:026}", 2);
+        let choice = serde_json::from_value(json!({"workspace_id":second})).unwrap();
+        registration::update(&c.state, &auth, &c.chat.agent_id, Some(choice))
             .await
-            .unwrap()
             .unwrap();
-        args["acknowledgement_id"] = json!(card.id);
-        let call = async |args: &Value| {
-            Box::pin(assistant_team::execute_tool(
-                &c.state,
-                &chat,
-                "nyxid__guild_create_work",
-                args,
-            ))
+        assert!(guild::publish_one(&c.state).await.unwrap());
+        let list = c.ok(LIST, &json!({})).await;
+        let rows = list["workspaces"].as_array().unwrap();
+        assert_eq!(rows.len(), if report { 1 } else { 2 });
+        assert!(rows.iter().any(|row| row["workspace"] == args["workspace"]));
+        if report {
+            let rows = c
+                .state
+                .db
+                .collection::<Document>(assistant_conversation::COLLECTION_NAME);
+            let receipt = &c.thread.guild_continuation.as_ref().unwrap().receipt_id;
+            rows.update_one(
+                doc! {"_id":&c.thread.id},
+                doc! {"$set":{"guild_continuation.receipt_id":"different"}},
+            )
             .await
-        };
+            .unwrap();
+            assert!(c.call(LIST, &json!({})).await.1);
+            rows.update_one(
+                doc! {"_id":&c.thread.id},
+                doc! {"$set":{"guild_continuation.receipt_id":receipt}},
+            )
+            .await
+            .unwrap();
+        }
+        args["acknowledgement_id"] = json!(card.id);
         let mut changed = args.clone();
         changed["goal"] = json!("Another goal");
-        assert!(call(&changed).await.1);
+        assert!(c.call(CREATE, &changed).await.1);
+        changed = args.clone();
+        changed["workspace"] = if report {
+            json!("a".repeat(64))
+        } else {
+            rows.iter().find(|r| r["name"] == "Studio").unwrap()["workspace"].clone()
+        };
+        assert!(c.call(CREATE, &changed).await.1);
         *c.remote.coordinator.lock().unwrap() = Some(other());
-        assert!(call(&args).await.1);
+        let (reason, error) = c.call(CREATE, &args).await;
+        assert!(
+            error
+                && reason["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("nyxid__guild_list_workspaces"),
+            "{reason}"
+        );
         *c.remote.coordinator.lock().unwrap() = None;
-        let (reply, error) = call(&args).await;
-        assert!(!error, "{} {}", reply["error"], reply["message"]);
-        assert_eq!(reply["key"], "T-1");
-        assert!(call(&args).await.1);
-        assert_eq!(c.remote.created.lock().unwrap().len(), 1);
+        let reply = c.ok(CREATE, &args).await;
+        assert_eq!(reply["created"], true);
+        assert!(c.call(CREATE, &args).await.1);
+        c.mode("autopilot").await;
+        assert!(c.call(CREATE, &args).await.1);
+        assert_eq!(
+            c.ok(LIST, &json!({})).await["workspaces"]
+                .as_array()
+                .unwrap()
+                .len(),
+            rows.len()
+        );
+        let calls = c.remote.created.lock().unwrap();
+        assert_eq!(calls.len(), 1 + usize::from(report));
+        if report {
+            assert_eq!(calls[1].1["follows_id"], id("wrk"));
+            assert_eq!(calls[1].1["limits"]["max_follow_ups"], limits::FOLLOW_UPS);
+        } else {
+            assert_eq!(reply["key"], "T-1");
+            assert!(calls[0].1["follows_id"].is_null());
+        }
     })
     .await
 }

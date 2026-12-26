@@ -179,7 +179,14 @@ export function GuildAgentDialog({ agent, target }: { readonly agent: AssistantA
         : translateUi("Loading sharing settings…")}</DialogDescription>
       {query.isError && <Button onClick={() => void query.refetch()}>{translateUi("Retry")}</Button>}
     </DialogHeader>;
-    const others = query.data?.shares?.filter((s) => s.enabled && s.workspace_id !== target.id) ?? [];
+    const others = query.data?.shares?.filter(s => s.enabled && s.workspace_id !== target.id &&
+      ["active", "pending", "paused"].includes(s.status)) ?? [];
+    const names = others.flatMap(s => {
+      const name = target.places.find(p => p.id === s.workspace_id)?.name.trim();
+      return name ? [name] : [];
+    });
+    const count = others.length - names.length;
+    if (count) names.push(count === 1 ? translateUi("1 other workspace") : translateUi("{{count}} other workspaces", { count }));
     if (save.isSuccess) {
       const saved = save.variables;
       const confirmed = saved.enabled
@@ -207,7 +214,7 @@ export function GuildAgentDialog({ agent, target }: { readonly agent: AssistantA
     return <WorkspaceConsent key={JSON.stringify([current.enabled, current.workspace_id, current.tools, current.generation, current.can_describe, current.can_show_details])}
       target={target} agent={agent} choice={current} pending={save.isPending}
       saved={save.isSuccess} blocked={!!query.data?.shares?.length && current.generation === 0 && !query.data.can_share_multiple}
-      others={others.map((s) => target.places.find((p) => p.id === s.workspace_id)?.name ?? s.workspace_id)}
+      others={names}
       submit={save.mutate} error={save.error} resetError={save.reset} />;
   }
   const title = translateUi("Workspace sharing");
@@ -312,7 +319,7 @@ function ShareList({ choice, places, ...props }: SharesProps & {
     <GroupedList>
       {rows.map((row) => <GroupedDisclosure key={row.workspace_id} onClick={() => setEditing(row.workspace_id)}>
         <span className="min-w-0 break-words">
-          <span className="block">{places?.find((p) => p.id === row.workspace_id)?.name ?? row.workspace_id}</span>
+          <span className="block">{places?.find((p) => p.id === row.workspace_id)?.name || translateUi("Workspace name unavailable")}</span>
           <span className="block type-secondary text-text-secondary">{sharingStatus(row.status)}</span>
         </span>
       </GroupedDisclosure>)}
@@ -349,7 +356,7 @@ function GuildChoice({ agent, choice, pending, submit, places, blocked, existing
     try { await submit(values); } catch { /* Keep the draft and show the mutation error. */ }
   });
   const labels = toolLabels();
-  const destination = choice.workspace_id && (places?.find((p) => p.id === choice.workspace_id)?.name ?? choice.workspace_id);
+  const destination = choice.workspace_id && (places?.find((p) => p.id === choice.workspace_id)?.name || translateUi("Workspace name unavailable"));
   return <Form {...form}>
     <form className="space-y-3" onSubmit={saving} noValidate>
       <GroupedList footer={<span role="status">{sharingStatus(choice.status)}</span>}>
@@ -364,12 +371,14 @@ function GuildChoice({ agent, choice, pending, submit, places, blocked, existing
         {active && <FormField control={form.control} name="workspace_id" render={({ field, fieldState }) => (
           <GroupedRow asChild className="grouped-field">
             <FormItem>
-              <FormLabel>{places ? translateUi("Workspace") : translateUi("Workspace ID")}</FormLabel>
+              <FormLabel>{places || choice.enabled ? translateUi("Workspace") : translateUi("Workspace ID")}</FormLabel>
               <FormControl>{places ? <NativeSelect {...field} disabled={choice.enabled || pending}>
                 {!choice.enabled && <option value="">{translateUi("Choose a workspace")}</option>}
-                {missing && !stopped && choice.enabled && <option value={selected}>{selected}</option>}
+                {missing && !stopped && choice.enabled && <option value={selected}>{translateUi("Workspace name unavailable")}</option>}
                 {places.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
-              </NativeSelect> : <GroupedInput autoComplete="off" readOnly={choice.enabled} {...field} />}</FormControl>
+              </NativeSelect> : choice.enabled
+                ? <GroupedInput readOnly value={translateUi("Workspace name unavailable")} />
+                : <GroupedInput autoComplete="off" {...field} />}</FormControl>
               {places?.length === 0 && !choice.enabled && <p className="type-secondary">{translateUi("Join a workspace as a member to share your agent.")}</p>}
               {unavailableHere && <p role="status" className="type-secondary">{unavailable()}</p>}
               {fieldState.error && <FormMessage role="alert">{translateUi("Enter a valid workspace ID.")}</FormMessage>}
@@ -393,7 +402,7 @@ function GuildChoice({ agent, choice, pending, submit, places, blocked, existing
         pending={pending} disabled={!form.formState.isValid || (active && missing)} save={saving} discard={() => form.reset()}
         changes={() => describeChanges(form.formState.defaultValues, form.getValues(), [
           { key: "enabled", label: translateUi("Share with a workspace") },
-          { key: "workspace_id", label: translateUi("Workspace"), format: (id) => places?.find((p) => p.id === id)?.name ?? String(id ?? "") },
+          { key: "workspace_id", label: translateUi("Workspace"), format: (id) => places?.find((p) => p.id === id)?.name || (id ? translateUi("Workspace name unavailable") : "") },
           { key: "access", label: translateUi("Who can assign work"), format: labelValue(assignmentLabels(), assignmentLabels().owner) },
           { key: "show_skills", label: translateUi("Show skill names") },
           { key: "show_model", label: translateUi("Show the model on the agent and its runs") },
@@ -512,7 +521,7 @@ function WorkspaceConsent({ target, agent, choice, pending, submit, error, reset
   const [confirming, setConfirming] = useState(false);
   const name = agent.display_name || agent.name;
   const other = choice.workspace_id && choice.workspace_id !== target.id ? choice.workspace_id : null;
-  const workspace = other ? target.places.find((p) => p.id === other)?.name || other : target.name;
+  const workspace = other ? target.places.find((p) => p.id === other)?.name || t("Workspace name unavailable") : target.name;
   const stopping = !choice.enabled && (choice.workspace_id !== null || choice.status !== "archived");
   const creating = !choice.enabled && !stopping;
   const specialist = agent.kind === "specialist";

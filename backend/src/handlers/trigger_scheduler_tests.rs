@@ -1543,6 +1543,7 @@ async fn confirmation_waits_and_resumes(kind: &str) {
             automation_update: None,
             voice_request_id: None,
             continuation_receipt_id: None,
+            workspace_origin: None,
             skill_selection: None,
             operation_selection: None,
             operation_contract_digest: None,

@@ -455,6 +455,25 @@ pub(super) fn cause(thread: &AssistantConversation) -> AppResult<Option<&Input>>
     found.map(Some).ok_or_else(invalid)
 }
 
+/// Recheck the line under the same conversation fence as the reservation.
+/// Steering between preparation and the write must not change the cause.
+pub(super) fn same_line(
+    expected: &AssistantConversation,
+    live: &AssistantConversation,
+) -> AppResult<()> {
+    if expected.guild_continuation != live.guild_continuation {
+        return Err(invalid());
+    }
+    if live
+        .active_turn
+        .as_ref()
+        .is_some_and(|t| t.events.iter().any(|e| e.guild_input.is_some()))
+    {
+        cause(live)?;
+    }
+    Ok(())
+}
+
 pub(super) async fn source(db: &Database, thread: &AssistantConversation) -> AppResult<Link> {
     let i = cause(thread)?.ok_or_else(invalid)?;
     if !live(db).await? {

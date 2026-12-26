@@ -72,7 +72,9 @@ it("withdraws the existing choice without sending a different workspace", async 
   const user = userEvent.setup();
   mount();
   await user.click(screen.getByRole("button", { name: "Workspace sharing" }));
-  expect(await screen.findByLabelText("Workspace ID")).toHaveAttribute("readonly");
+  expect(await screen.findByLabelText("Workspace")).toHaveValue("Workspace name unavailable");
+  expect(screen.getByLabelText("Workspace")).toHaveAttribute("readonly");
+  expect(screen.queryByDisplayValue(workspace)).toBeNull();
   await user.click(screen.getByRole("switch"));
   await user.click(screen.getByRole("button", { name: "Save changes" }));
   await confirmChanges();
@@ -183,7 +185,8 @@ it("lists each status and withdraws only the named workspace at the reviewed gen
   expect(await screen.findByText("Shared with the workspace.")).toBeVisible();
   expect(screen.getByText("Workspace sharing is paused.")).toBeVisible();
   expect(screen.getByRole("button", { name: "Share with another workspace" })).toBeEnabled();
-  await user.click(screen.getByText(other));
+  expect(screen.getByRole("dialog")).not.toHaveTextContent("wsp_");
+  await user.click(screen.getByText("Workspace sharing is paused."));
   await user.click(screen.getByRole("switch"));
   await user.click(screen.getByRole("button", { name: "Save changes" }));
   await confirmChanges();

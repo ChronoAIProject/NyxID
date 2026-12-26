@@ -20,13 +20,14 @@ pub(super) fn message_text(args: &Value) -> AppResult<&str> {
 
 pub(super) async fn tool(
     state: &AppState,
-    thread: &AssistantConversation,
+    scope: &goals::Scope,
     share: &Share,
     a: &Access,
     name: &str,
     args: &Value,
     approved_message: bool,
 ) -> AppResult<(Value, bool)> {
+    let thread = scope.thread.as_ref();
     let durable = transaction_service::durable_database(&state.db);
     let db = &durable;
     if !live(db).await? || a.info.stopped.is_some() {
@@ -99,7 +100,7 @@ pub(super) async fn tool(
         _ => return Err(invalid()),
     };
     let text = message_text(args)?;
-    let mut row = Box::pin(intent(state, thread, share, edge, text, run.as_ref())).await?;
+    let mut row = Box::pin(intent(state, scope, share, edge, text, run.as_ref())).await?;
     let saved =
         transaction_service::run_db_only(db, &(db, &row, thread), |tx, (db, row, thread)| {
             Box::pin(save(db, tx, row, thread))
@@ -169,12 +170,13 @@ fn outcome(row: &Link) -> (Value, bool) {
 
 async fn intent(
     state: &AppState,
-    thread: &AssistantConversation,
+    scope: &goals::Scope,
     share: &Share,
     edge: Communication,
     text: &str,
     run: Option<&Run>,
 ) -> AppResult<Link> {
+    let thread = &scope.thread;
     let turn = thread.active_turn.as_ref().ok_or_else(invalid)?;
     let id = Uuid::new_v4().to_string();
     let hash = digest(
@@ -204,8 +206,8 @@ async fn intent(
             depth: 0,
             origin_link: None,
         });
-    } else if let Some(channel) = &thread.channel {
-        row.destination = Some(access::destination(&state.db, &thread.user_id, channel).await?);
+    } else {
+        row.destination.clone_from(&scope.destination);
     }
     let generation = row.generation.to_string();
     let path = super::super::record::path("create", &generation);
@@ -255,6 +257,9 @@ async fn save(
         .find_one_and_update(doc!{"_id":&row.conversation_id,"user_id":&row.user_id,"agent_id":&row.agent_id,
           "active_turn.turn_id":&row.turn_id,"active_turn.stop_requested":false,"credential_api_key_id":&row.credential_id},
           doc!{"$inc":{"async_operation_generation":1_i64}}).session(&mut *tx).await?.ok_or_else(invalid)?;
+    if row.parent.is_none() {
+        access::same_line(thread, &live)?;
+    }
     if !access::matches(row, &live) {
         return Err(invalid());
     }
