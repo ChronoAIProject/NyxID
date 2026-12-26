@@ -24,6 +24,8 @@ use std::collections::{BTreeMap, HashSet};
 
 struct Inventory {
     agents: Vec<AssistantAgent>,
+    unavailable: Vec<Value>,
+    specialists: BTreeMap<String, (AssistantAgent, Value, Value)>,
     keys: BTreeMap<String, PersonalKey>,
     machines: BTreeMap<String, Value>,
     skills: BTreeMap<String, SkillReference>,
@@ -168,14 +170,86 @@ pub(in crate::services::assistant_workspaces) async fn personal_key(
     connected(db, owner).await?.remove(id).ok_or(Error::Changed)
 }
 
+// A setup may publish an existing organization specialist. It cannot edit
+// its grants, credentials, model or direct-chat policy.
+async fn organization_entry(
+    state: &AppState,
+    actor: &str,
+    id: &str,
+) -> Result<Option<(AssistantAgent, Value, Value)>> {
+    use crate::services::{guild::registration::governance, org_agent_service};
+    let db = &state.db;
+    let Some((agent, policy)) = governance::draft(db, actor, id).await? else {
+        return Ok(None);
+    };
+    let mut services = vec![];
+    let targets = agent
+        .grants
+        .service_ids
+        .iter()
+        .chain(&agent.grants.platform_service_ids)
+        .cloned()
+        .collect::<Vec<_>>();
+    if !targets.is_empty() {
+        let Some(access) =
+            org_agent_service::resolve_key_access(db, actor, Some(&agent.user_id)).await?
+        else {
+            return Ok(None);
+        };
+        let catalog = Box::pin(team::grant_catalog(
+            db,
+            &state.node_ws_manager,
+            actor,
+            mcp_service::ServiceScope::Organization { access: &access },
+            &targets,
+        ))
+        .await?;
+        for id in &targets {
+            let Some(s) = catalog.iter().find(|s| &s.service_id == id && s.executable) else {
+                return Ok(None);
+            };
+            services.push(service(s, None, Some(&agent.operation_scopes)));
+        }
+    }
+    let mut agent = agent;
+    crate::services::guild::organization::skills::restrict(&mut agent, &policy.public_skills);
+    let existing = json!({"services":services,"skills":agent.skills.iter().map(skill).collect::<Vec<_>>(),"machines":[],"model":policy::preference(&agent.model,agent.model_choice.as_deref(),true,true)});
+    Ok(Some((agent, json!(policy), existing)))
+}
+
 async fn load(state: &AppState, actor: Actor<'_>, with_orgs: bool) -> Result<Inventory> {
     let db = &state.db;
     let owner = &actor.owner();
-    let agents: Vec<_> = team::agents(db, owner, false)
+    let (agents, others): (Vec<_>, Vec<_>) = team::agents(db, owner, false)
         .await?
         .into_iter()
-        .filter(|a| a.user_id == *owner)
-        .collect();
+        .partition(|a| a.user_id == *owner);
+    let mut specialists = BTreeMap::new();
+    let mut unavailable = Vec::new();
+    if with_orgs
+        && !others.is_empty()
+        && crate::services::guild::registration::governance::actor_enabled(db, owner).await?
+    {
+        for a in others {
+            if let Ok(Some(entry)) = Box::pin(organization_entry(state, owner, &a.id)).await {
+                specialists.insert(a.id, entry);
+            } else if let Ok((agent, _)) =
+                crate::services::guild::registration::governance::manager(db, owner, &a.id).await
+                && let Some(cfg) = &state.guild
+                && crate::services::guild::organization::enabled(
+                    db,
+                    &agent.user_id,
+                    &cfg.runtime_id,
+                )
+                .await
+                .unwrap_or(false)
+            {
+                // A failed preview can never become an approved plan entry.
+                unavailable.push(json!({"id":agent.id,"name":agent.name,"kind":"specialist",
+                    "ready":false,"reason":"This agent is not available right now."}));
+            }
+        }
+    }
     let settings = assistant_settings_service::get(db, owner).await?;
     let remaining = (settings.max_live_subagents as usize)
         .saturating_sub(agents.iter().filter(|a| !a.is_nyxbot()).count());
@@ -221,12 +295,25 @@ async fn load(state: &AppState, actor: Actor<'_>, with_orgs: bool) -> Result<Inv
             (n.id, row)
         })
         .collect();
-    let shares: Vec<_> = db
+    let mut shares: Vec<_> = db
         .collection::<guild_share::Share>(guild_share::COLLECTION_NAME)
         .find(doc! {"user_id":owner})
         .await?
         .try_collect()
         .await?;
+    if !specialists.is_empty() {
+        let mut rows=db.collection::<guild_share::Share>(guild_share::COLLECTION_NAME)
+            .find(doc!{"agent_id":{"$in":specialists.keys().collect::<Vec<_>>()},"organization":{"$type":"object"}})
+            .await?;
+        while let Some(share) = rows.try_next().await? {
+            if specialists
+                .get(&share.agent_id)
+                .is_some_and(|(a, _, _)| a.user_id == share.user_id)
+            {
+                shares.push(share);
+            }
+        }
+    }
     let (organizations, workspace_names) = if with_orgs {
         let names = shares.iter().any(|s| s.desired);
         let mut directory = super::super::operations::setup_directory(state, actor, names).await?;
@@ -246,6 +333,8 @@ async fn load(state: &AppState, actor: Actor<'_>, with_orgs: bool) -> Result<Inv
     let model_policy = policy::active(db, owner).await?;
     Ok(Inventory {
         agents,
+        specialists,
+        unavailable,
         keys: connected(db, owner).await?,
         services,
         skills,
@@ -333,11 +422,19 @@ pub(super) async fn inspect(state: &AppState, actor: Actor<'_>) -> Result<Value>
         let missing: Vec<_> = inv
             .shares
             .iter()
-            .filter(|s| s.desired && s.status != guild_share::Status::Active)
+            .filter(|s| {
+                s.desired
+                    && (s.status != guild_share::Status::Active
+                        || s.organization
+                            .as_ref()
+                            .is_some_and(|c| c.requires_confirmation))
+            })
             .take(25)
             .collect();
         if !missing.is_empty() {
-            for issue in reconnect::describe(state, missing, &inv.workspace_names).await {
+            for issue in
+                reconnect::describe(state, &actor.owner(), missing, &inv.workspace_names).await
+            {
                 problems.insert(
                     (
                         issue["agent_id"].as_str().unwrap_or_default().to_owned(),
@@ -359,6 +456,13 @@ pub(super) async fn inspect(state: &AppState, actor: Actor<'_>) -> Result<Value>
             "mode":a.access_mode_override.unwrap_or(inv.mode),"model":inv.model(a),"ready":reason.is_none(),"reason":reason,
             "workspaces":workspaces,"existing":inv.existing(a)})
     }).collect();
+    agents.extend(inv.unavailable.iter().cloned());
+    for (a, policy, existing) in inv.specialists.values() {
+        let workspaces=inv.shares.iter().filter(|s|s.agent_id==a.id && s.desired && inv.workspace_names.contains_key(&s.workspace_id))
+            .map(|s|json!({"id":s.workspace_id,"name":inv.workspace_names.get(&s.workspace_id).map(|v| &v["name"]),"status":s.status,"issue":problems.get(&(s.agent_id.clone(),s.workspace_id.clone()))})).collect::<Vec<_>>();
+        agents.push(json!({"id":a.id,"name":a.name,"kind":"specialist","mode":"nyxmode","model":existing["model"],
+           "organization":policy,"ready":policy["can_publish"]==true && inv.reason(&a.id).is_none(),"existing":existing,"workspaces":workspaces}));
+    }
     agents.extend(
         inv.keys.values().map(
             |k| json!({"id":k.id,"name":k.name,"kind":"connected","ready":true,"note":RUNNER}),
@@ -411,6 +515,33 @@ async fn resolve_agent(
     let empty = json!({"services":[],"skills":[],"machines":[]});
     let mut row = json!({"ref":a.reference,"kind":a.kind,"id":a.id,"job":a.job,"assigners":assigners(plan,a),
         "existing":empty,"added":empty,"payer":owner,"ready":false,"mode":null,"model":null});
+    if let Some((specialist, org, existing)) = inv.specialists.get(id) {
+        if a.kind != Kind::Specialist
+            || plan.organization_id.as_deref() != Some(&specialist.user_id)
+            || !a.services.is_empty()
+            || !a.machine_ids.is_empty()
+            || !a.skill_ids.is_empty()
+            || a.model.is_some()
+        {
+            return Err(bad("id", "invalid_selection"));
+        }
+        let reason = if org["can_publish"] != true {
+            Some("An organization administrator must approve this change.")
+        } else {
+            inv.reason(id)
+        };
+        row["name"] = json!(specialist.name);
+        row["handle"] = json!(specialist.name);
+        row["organization"] = org.clone();
+        row["existing"] = existing.clone();
+        row["model"] = existing["model"].clone();
+        row["mode"] = json!(a.mode.unwrap_or_default());
+        row["access"] = json!(a.access.unwrap_or(guild_share::Assignment::Workspace));
+        row["payer"] = json!(specialist.user_id);
+        row["ready"] = json!(reason.is_none());
+        row["reason"] = json!(reason);
+        return Ok((row, json!({"share":null,"publication":org["version"]})));
+    }
     if a.kind == Kind::Cma {
         row["name"] = json!(a.name);
         row["reason"] = json!(NO_CMA);
@@ -787,6 +918,9 @@ async fn source_revisions(
     use crate::models::{downstream_service, org_membership, user_endpoint, user_service};
     let mut services = std::collections::BTreeSet::new();
     for row in agents {
+        if row["organization"].is_object() {
+            continue;
+        }
         for key in ["existing", "added"] {
             for service in row[key]["services"].as_array().into_iter().flatten() {
                 services.insert(service["id"].as_str().ok_or(Error::Invalid)?);
@@ -939,6 +1073,45 @@ pub(super) async fn check_step(
                 return Err(Error::Changed);
             }
             (old.clone(), previous.clone())
+        } else if let Some(org) = old["organization"]["id"].as_str() {
+            let id = old["id"].as_str().ok_or(Error::Changed)?;
+            let (_, policy, _) = inv
+                .specialists
+                .get(id)
+                .filter(|(a, p, _)| a.user_id == org && p["can_publish"] == true)
+                .ok_or(Error::Changed)?;
+            if policy != &old["organization"]
+                || result(run, "agent", index).is_some_and(|seen| seen != id)
+            {
+                return Err(Error::Changed);
+            }
+            let current = inv.shares.iter().find(|s| {
+                s.agent_id == id && Some(s.workspace_id.as_str()) == result(run, "workspace", None)
+            });
+            if let Some(generation) = result(run, "consent", index) {
+                let share = current.ok_or(Error::Changed)?;
+                if share.generation.to_string() != generation
+                    || !share.desired
+                    || json!(share.access) != old["access"]
+                    || share
+                        .organization
+                        .as_ref()
+                        .is_none_or(|c| c.requires_confirmation || json!(c.mode) != old["mode"])
+                    || !state
+                        .guild
+                        .as_ref()
+                        .is_some_and(|config| config.runtime_id == share.runtime_id)
+                    || result(run, "share", index).is_some_and(|remote| {
+                        share.remote_id.as_deref() != Some(remote)
+                            || share.status != guild_share::Status::Active
+                    })
+                {
+                    return Err(Error::Changed);
+                }
+            } else if current.is_some() {
+                return Err(Error::Changed);
+            }
+            Box::pin(resolve_agent(&state.db, &inv, &owner, plan, i, false)).await?
         } else if let Some(id) = result(run, "agent", index) {
             let a = inv
                 .agents
@@ -1102,6 +1275,11 @@ pub(super) async fn check_step(
         None
     };
     Ok(local
-        .and_then(|id| inv.agents.iter().find(|a| a.id == id))
+        .and_then(|id| {
+            inv.agents
+                .iter()
+                .find(|a| a.id == id)
+                .or_else(|| inv.specialists.get(id).map(|(a, _, _)| a))
+        })
         .map(authority))
 }

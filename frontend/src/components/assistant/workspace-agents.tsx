@@ -1,3 +1,4 @@
+import { organizationAgentLabel } from "@/lib/assistant/workspace-labels";
 import { useRef, useState, type ReactNode } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Button } from "@/components/ui/button";
@@ -38,6 +39,7 @@ function sharingStatus(workspace: Props["workspace"], connections: Props["connec
 export function PersonalWorkspaceAgents({ board, onShare, workspace, manage, connections, complete, connect, empty }: Props) {
   const enabled = useFeature(FEATURE_FLAG.ASSISTANT_GUILD);
   const engine = useFeature(FEATURE_FLAG.NYXAGENT_ENGINE);
+  const team = useFeature(FEATURE_FLAG.ASSISTANT_WORKSPACE_ORG_AGENTS) && workspace.owner?.type === "organization";
   const disabled = !enabled || !engine ||
     (connect.error instanceof ApiError && connect.error.errorResponse.error === "agents_disabled");
   const cma = useFeature(FEATURE_FLAG.ASSISTANT_WORKSPACE_CMA_AGENTS);
@@ -61,8 +63,8 @@ export function PersonalWorkspaceAgents({ board, onShare, workspace, manage, con
     {!ready && cmaOnly}
     {ready
       ? <>
-        {empty && <p className="type-secondary text-text-secondary">{t("Share your NyxBot or a personal specialist to give it work here.")}</p>}
-        <Button data-workspace-share="" aria-haspopup="dialog" size="sm" onClick={(event) => onShare(event.currentTarget)}>{cma ? t("Add an agent") : t("Share my agent")}</Button>
+        {empty && <p className="type-secondary text-text-secondary">{team ? t("Share an agent to give it work here.") : t("Share your NyxBot or a personal specialist to give it work here.")}</p>}
+        <Button data-workspace-share="" aria-haspopup="dialog" size="sm" onClick={(event) => onShare(event.currentTarget)}>{cma ? t("Add an agent") : team ? t("Share an agent") : t("Share my agent")}</Button>
       </>
       : <p className="type-secondary text-text-secondary">{reason}</p>}
   </div>;
@@ -90,6 +92,8 @@ export function WorkspaceShareActions({ board, places, returnLink, more, ...prop
 
 function sharingReason(reason: string) {
   switch (reason) {
+    case "administrator": return t("An organization administrator must approve this change.");
+    case "confirmation": return t("An organization administrator needs to confirm this agent’s settings.");
     case "reconnect": return t("This agent is no longer connected to this workspace.");
     case "membership": return t("You don’t have an active membership here. Ask a workspace administrator to restore access.");
     case "permission": return t("You can’t share agents here. Ask a workspace administrator to allow it.");
@@ -113,11 +117,12 @@ export function WorkspaceSharingIssues({ board, workspace, role, places }: {
   if (workspace.state !== "active") return null;
   return <>
     {workspace.sharing_issues?.map(issue => {
+      const name = issue.organization_id ? organizationAgentLabel(issue.name, issue.belongs_to ?? undefined) : issue.name;
       const reason = role === "viewer" ? "permission" : issue.reason;
       return <div key={issue.agent_id} className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-line p-3">
-        <p className="type-body"><bdi className="type-secondary-emphasis">{issue.name}</bdi> · {sharingReason(reason)}</p>
-        {reason === "reconnect" && <Button size="sm" aria-haspopup="dialog" onClick={e => setReview({ issue, opener: e.currentTarget })}>
-          {t("Reconnect {{agent}}", { agent: issue.name })}
+        <p className="type-body"><bdi className="type-secondary-emphasis">{name}</bdi> · {sharingReason(reason)}</p>
+        {(reason === "reconnect" || reason === "confirmation") && <Button size="sm" aria-haspopup="dialog" onClick={e => setReview({ issue, opener: e.currentTarget })}>
+          {reason === "confirmation" ? t("Review {{agent}}", { agent: name }) : t("Reconnect {{agent}}", { agent: name })}
         </Button>}
       </div>;
     })}
@@ -146,6 +151,8 @@ export function WorkspaceAgentPicker({ board, workspace, places, refresh, opener
   const title = useRef<HTMLHeadingElement>(null);
   const enabled = useFeature(FEATURE_FLAG.ASSISTANT_GUILD);
   const engine = useFeature(FEATURE_FLAG.NYXAGENT_ENGINE);
+  const organizations = useFeature(FEATURE_FLAG.ASSISTANT_WORKSPACE_ORG_AGENTS);
+  const owner = places.find(place => place.id === workspace.id)?.owner;
   const [selected, setSelected] = useState<AssistantAgent>();
   const own = useQuery({
     queryKey: [...accountKey(board), "personal-agents"],
@@ -154,11 +161,16 @@ export function WorkspaceAgentPicker({ board, workspace, places, refresh, opener
     refetchOnWindowFocus: false, refetchOnReconnect: false,
   });
   const candidates = own.data?.agents.filter((agent) =>
-    agent.status !== "destroyed" && !agent.share_role && agent.owner_kind !== "org" &&
-    (!agent.owner_id || agent.owner_id === board.user));
+    agent.status !== "destroyed" && !agent.share_role && (agent.owner_kind === "org"
+      ? organizations && owner?.type === "organization" && !!owner.id && agent.owner_id === owner.id &&
+        agent.kind === "specialist" && (agent.can_govern || agent.can_maintain)
+      : !agent.owner_id || agent.owner_id === board.user));
+  const withTeam = candidates?.some(a => a.owner_kind === "org");
   const fixed = suggestion ?? reconnect;
   const chosen = fixed ? own.isFetchedAfterMount && own.isSuccess &&
-    candidates?.find(a => a.id === fixed.agent_id && a.owner_id === board.user) : selected;
+    candidates?.find(a => a.id === fixed.agent_id && (a.owner_kind === "org"
+      ? fixed.organization_id === a.owner_id && (!(reconnect || suggestion?.reconnect) || a.can_govern)
+      : !fixed.organization_id && a.owner_id === board.user)) : selected;
   return <OverlayLayer layer={layer}>
     <Dialog open={enabled && engine} onOpenChange={(next) => { if (!next) close(); }}>
       <DialogContent className="bg-popover [overflow-wrap:anywhere]" onOpenAutoFocus={(event) => {
@@ -175,13 +187,16 @@ export function WorkspaceAgentPicker({ board, workspace, places, refresh, opener
       }}>
         {chosen ? <GuildAgentDialog agent={chosen}
           target={{ id: workspace.id, name: workspace.name, stopped: workspace.stopped, places, refresh, close, suggestion,
+            reviewSettings: reconnect?.reason === "confirmation",
             reconnectGeneration: suggestion?.reconnect ? suggestion.generation : reconnect?.generation }} /> : fixed ? <DialogHeader>
             <DialogTitle ref={title} tabIndex={-1}>{t("Workspace sharing")}</DialogTitle>
             <DialogDescription>{own.isPending ? t("Loading…") : t("This agent is not available to you.")}</DialogDescription>
           </DialogHeader> : <>
           <DialogHeader>
-            <DialogTitle ref={title} tabIndex={-1} className="pr-8 outline-none">{workspace.stopped ? t("Manage sharing") : t("Share my agent")}</DialogTitle>
-            <DialogDescription>{workspace.stopped ? t("You can still stop sharing an agent.") : t("Choose your NyxBot or a personal specialist for {{workspace}}. You pay for its runs.", { workspace: workspace.name })}</DialogDescription>
+            <DialogTitle ref={title} tabIndex={-1} className="pr-8 outline-none">{workspace.stopped ? t("Manage sharing") : withTeam ? t("Share an agent") : t("Share my agent")}</DialogTitle>
+            <DialogDescription>{workspace.stopped ? t("You can still stop sharing an agent.") : withTeam
+              ? t("Choose an agent for {{workspace}}. Its owner pays for its work.", { workspace: workspace.name })
+              : t("Choose your NyxBot or a personal specialist for {{workspace}}. You pay for its runs.", { workspace: workspace.name })}</DialogDescription>
           </DialogHeader>
           <WorkspaceCmaAgents board={board} name={workspace.name} stopped={!!workspace.stopped} />
           {own.isPending && <p role="status">{t("Loading…")}</p>}
@@ -192,7 +207,7 @@ export function WorkspaceAgentPicker({ board, workspace, places, refresh, opener
               className="flex w-full items-center justify-between gap-3 border-b border-hairline px-2 py-3 text-left hover:bg-overlay"
               onClick={() => setSelected(agent)}>
               <span className="min-w-0 break-words type-secondary-emphasis">{agent.display_name || agent.name}</span>
-              <span className="type-secondary text-text-secondary">{agent.kind === "nyxbot" ? t("NyxBot") : t("Specialist")}</span>
+              <span className="type-secondary text-text-secondary">{agent.owner_kind === "org" ? agent.owner_name || t("Organization") : agent.kind === "nyxbot" ? t("NyxBot") : t("Specialist")}</span>
             </button>)}
           </div>
         </>}

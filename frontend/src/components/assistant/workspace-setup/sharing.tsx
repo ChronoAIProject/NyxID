@@ -1,3 +1,4 @@
+import { organizationAgentLabel } from "@/lib/assistant/workspace-labels";
 import { useEffect, useState } from "react";
 import { useFeature } from "@/hooks/use-feature-flag";
 import { useWorkspaceRead } from "@/hooks/use-assistant-workspaces";
@@ -13,7 +14,8 @@ import { AssistantButton as Button } from "../ui/button";
 import { WorkspaceAgentPicker } from "../workspace-agents";
 
 export function SharingDraft({ draft, scope }: { draft: Sharing; scope: Scope }) {
-  const enabled = useFeature(FEATURE_FLAG.ASSISTANT_GUILD);
+  const org = useFeature(FEATURE_FLAG.ASSISTANT_WORKSPACE_ORG_AGENTS);
+  const enabled = useFeature(FEATURE_FLAG.ASSISTANT_GUILD) && (!draft.organization_id || org);
   const [selected, select] = useState(draft.workspace_id ?? "");
   const [opener, open] = useState<HTMLButtonElement>();
   const [saved, setSaved] = useState(false);
@@ -26,7 +28,7 @@ export function SharingDraft({ draft, scope }: { draft: Sharing; scope: Scope })
   const session = { user: scope.owner, revision: scope.revision };
   const list = useWorkspaceRead({ ...session, view: "mine" }, directory, { enabled: enabled && !expired && !saved });
 
-  const places = list.data?.workspaces.filter(p => p.state === "active" && p.role !== "viewer") ?? [];
+  const places = list.data?.workspaces.filter(p => p.state === "active" && p.role !== "viewer" && (!draft.organization_id || (p.owner.type === "organization" && p.owner.id === draft.organization_id))) ?? [];
   const destinations = draft.workspace_id ? places.filter((p) => p.id === draft.workspace_id) : places;
   const workspace = destinations.find(p => p.id === selected);
   const info = useWorkspaceRead({ ...session, workspace: workspace?.id, view: "workspace" }, workspaceSchema,
@@ -34,9 +36,14 @@ export function SharingDraft({ draft, scope }: { draft: Sharing; scope: Scope })
   if (!enabled || expired || saved) return null;
   const stopped = info.data?.stopped;
   return <section className="space-y-3 rounded-2xl border border-line bg-panel p-4 [overflow-wrap:anywhere]">
-    <h3 className="type-section-heading">{t("Workspace sharing")} · {draft.agent_name}</h3>
+    <h3 className="type-section-heading">{t("Workspace sharing")} · {draft.organization_id ? organizationAgentLabel(draft.agent_name, list.data?.organizations[draft.organization_id]) : draft.agent_name}</h3>
     {draft.reconnect && <p className="type-body">{t("This agent is no longer connected to this workspace. Review sharing to reconnect it. NyxBot will then continue your request here.")}</p>}
-    {draft.description !== null && <p className="whitespace-pre-wrap type-body">{draft.description || t("The default description is “Personal NyxID agent”.")}</p>}
+    {draft.organization_id && <p>{t("{{organization}} pays for this agent’s work.", { organization: list.data?.organizations[draft.organization_id] || t("Organization") })}</p>}
+    {draft.restricted_chat && <p>{t("Direct chat is restricted. Sharing can let more people give this agent work in this workspace.")}</p>}
+    {!!draft.unavailable_skills?.length && <p className="[overflow-wrap:anywhere]">
+      {t("Skills unavailable in workspaces")} · {draft.unavailable_skills.join(", ")}
+    </p>}
+    {draft.description !== null && (!draft.organization_id || draft.description) && <p className="whitespace-pre-wrap type-body">{draft.description || t("The default description is “Personal NyxID agent”.")}</p>}
     {list.isError ? <Button onClick={() => void list.refetch()}>{t("Retry")}</Button>
       : list.isPending ? <p role="status">{t("Loading…")}</p>
       : !places.length ? <p>{t("Join a workspace as a member to share your agent.")}</p>

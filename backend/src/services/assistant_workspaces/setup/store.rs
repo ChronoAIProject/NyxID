@@ -455,6 +455,8 @@ pub(super) async fn draft_share(
     if !reconnect
         && description.is_none()
         && args.get("access").is_none()
+        && args.get("mode").is_none()
+        && args.get("tools").is_none()
         && args.get("show_model").is_none()
         && args.get("show_skills").is_none()
     {
@@ -470,10 +472,19 @@ pub(super) async fn draft_share(
     if state.guild.is_none() || !registration::can_draft(db, owner).await? {
         return Err(Error::Refused);
     }
-    let agent = registration::agent(db, owner, id)
-        .await?
-        .ok_or(Error::Refused)?;
-    let shares = registration::all(db, owner, id).await?;
+    let (name, policy) = if let Some(local) = registration::agent(db, owner, id).await? {
+        if args.get("mode").is_some() || args.get("tools").is_some() {
+            return Err(Error::Invalid);
+        }
+        (local.name, None)
+    } else {
+        let (agent, policy) = registration::governance::draft(db, owner, id)
+            .await?
+            .ok_or(Error::Refused)?;
+        (agent.name, Some(policy))
+    };
+    let principal = policy.as_ref().map_or(owner.as_str(), |p| p.id.as_str());
+    let shares = registration::all(db, principal, id).await?;
     let mut active = shares.iter().filter(|s| s.desired);
     let directory;
     let workspace = if let Some(name) = args["workspace_name"].as_str() {
@@ -487,8 +498,15 @@ pub(super) async fn draft_share(
             .into_iter()
             .flatten()
             .filter(|p| p["name"] == name)
+            .filter(|p| {
+                policy.as_ref().is_none_or(|org| {
+                    p["owner"]["type"] == "organization" && p["owner"]["id"] == org.id
+                })
+            })
             .filter_map(|p| p["id"].as_str())
-            .filter(|ws| shares.iter().any(|s| s.desired && s.workspace_id == *ws));
+            .filter(|ws| {
+                policy.is_some() || shares.iter().any(|s| s.desired && s.workspace_id == *ws)
+            });
         match (matches.next(), matches.next()) {
             (Some(ws), None) => Some(ws),
             _ => return Err(schema::issue("workspace_id", "choose_workspace")),
@@ -531,13 +549,24 @@ pub(super) async fn draft_share(
     }
     let mut row = initial(chat)?;
     row.phase = "proposal".into();
-    let mut payload = json!({"id":row.id,"agent_id":id,"agent_name":agent.name,
+    let mut payload = json!({"id":row.id,"agent_id":id,"agent_name":name,
         "workspace_id":workspace,
         "description":description.map(str::trim),
         "generation":existing.map_or(0,|s|s.generation),"expires_at":row.expires_at});
     if reconnect {
         payload["reconnect"] = json!(true);
         payload["source_agent"] = json!(chat.agent_id);
+    }
+    if let Some(policy) = &policy {
+        payload["organization_id"] = json!(policy.id);
+        payload["policy_version"] = json!(policy.version);
+        payload["restricted_chat"] = json!(policy.restricted_chat);
+        payload["unavailable_skills"] = json!(policy.unavailable_skills);
+        for key in ["mode", "tools"] {
+            if let Some(value) = args.get(key) {
+                payload[key] = value.clone();
+            }
+        }
     }
     if let Some(choice) = args.get("access") {
         payload["access"] = choice.clone();
@@ -564,7 +593,14 @@ pub(super) async fn draft_share(
         ))
     })
     .await?;
-    Ok(json!({"draft_id":row.id,"owner_review_required":true,"continue_after_save":reconnect}))
+    let mut answer =
+        json!({"draft_id":row.id,"owner_review_required":true,"continue_after_save":reconnect});
+    if let Some(policy) = policy {
+        answer["organization_pays"] = json!(true);
+        answer["administrator_required_for_publication"] = json!(true);
+        answer["restricted_chat"] = json!(policy.restricted_chat);
+    }
+    Ok(answer)
 }
 
 pub(super) async fn sharing(
@@ -591,13 +627,27 @@ pub(super) async fn sharing(
         return Err(Error::Unavailable);
     }
     let id = draft["agent_id"].as_str().ok_or(Error::Unavailable)?;
+    let principal = if let Some(org) = draft["organization_id"].as_str() {
+        let Some((_, policy)) = registration::governance::draft(&state.db, owner, id).await? else {
+            return Ok(None);
+        };
+        if policy.id != org
+            || draft["policy_version"] != policy.version
+            || (draft["reconnect"] == true && !policy.can_publish)
+        {
+            return Ok(None);
+        }
+        org
+    } else if registration::agent(&state.db, owner, id).await?.is_some() {
+        owner
+    } else {
+        return Ok(None);
+    };
     let current = match draft["workspace_id"].as_str() {
-        Some(ws) => registration::current(&state.db, owner, id, ws).await?,
+        Some(ws) => registration::current(&state.db, principal, id, ws).await?,
         None => None,
     };
-    if draft["generation"] != current.map_or(0, |s| s.generation)
-        || registration::agent(&state.db, owner, id).await?.is_none()
-    {
+    if draft["generation"] != current.map_or(0, |s| s.generation) {
         return Ok(None);
     }
     if draft["reconnect"] == true

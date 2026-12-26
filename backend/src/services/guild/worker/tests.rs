@@ -148,6 +148,7 @@ impl Remote {
         let path = req.uri().path();
         self.ask_data.lock().unwrap().contains_key(path)
             || path.ends_with("/coordinator/asks")
+            || path.ends_with("/usage")
             || path.ends_with("/team")
             || path.ends_with("/agents")
             || path.ends_with("/departments")
@@ -185,6 +186,13 @@ impl Remote {
             }
             w
         };
+        if path.ends_with("/usage") {
+            assert!(req.uri().query().is_some_and(
+                |q| q.contains(&format!("id={}", id("agt"))) && q.contains("by=agent")
+            ));
+            return Json(json!({"items":[{"id":id("agt"),"name":"atlas","runs":3,"runs_of_unknown_cost":1,
+              "input_tokens":2,"output_tokens":3,"spend_micros":77}],"counted_since":Utc::now().to_rfc3339()})).into_response();
+        }
         let eligibility = req
             .uri()
             .query()

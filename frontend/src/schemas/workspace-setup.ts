@@ -40,15 +40,16 @@ const access = resources.extend({
 const availability = z.object({
   note: z.string().optional(), ready: z.boolean(), reason: z.string().nullish(), mode: mode.nullish(), model: z.string().nullish(),
 });
+const organization = z.object({ id, unavailable_skills: z.array(z.string()).optional(), can_publish: z.boolean(), version: id, restricted_chat: z.boolean() }).optional();
 export const inventory = resources.extend({
   agents: z.array(named.extend({
-    ...availability.shape, kind: z.enum(["nyxbot", "specialist", "connected", "cma"]), existing: access.optional(),
+    ...availability.shape, organization, kind: z.enum(["nyxbot", "specialist", "connected", "cma"]), existing: access.optional(),
   })),
   cma_available: z.boolean().optional(), cma_incomplete: z.boolean().optional(),
   organizations: z.array(named), models: z.array(named),
 });
 const resolved = availability.extend({
-  ref, kind, name: id, job: id, id: id.nullable(), existing: access, added: access,
+  ref, kind, organization, name: id, job: id, id: id.nullable(), existing: access, added: access,
   cma_preset: z.enum(["guarded","autonomous"]).nullable().optional(),
   assigners: z.array(ref), payer: id, access: assignment.optional(),
   sharing: z.object({ description: z.string(), show_model: z.boolean(), show_skills: z.boolean() }).optional(),
@@ -69,6 +70,9 @@ const reference = z.object({
 });
 const sharing = z.object({
   reconnect: z.boolean().optional(),
+  unavailable_skills: z.array(z.string()).optional(),
+  organization_id: id.optional(), policy_version: id.optional(), restricted_chat: z.boolean().optional(),
+  tools: z.enum(["off","read","read_and_create"]).optional(), mode: mode.optional(),
   id: z.uuid(), agent_id: z.uuid(), agent_name: id, workspace_id: id.nullable(), description: z.string().nullable(),
   show_skills: z.boolean().optional(), show_model: z.boolean().optional(), access: assignment.optional(),
   generation: z.number().int().nonnegative(), expires_at: z.iso.datetime({ offset: true }),
@@ -86,7 +90,9 @@ export const proposal = reference.extend({
     refs.size === card.plan.agents.length && refs.has(card.plan.coordinator) &&
     card.plan.departments.every(d => refs.has(d.lead) && d.agents.every(r => refs.has(r))) &&
     card.plan.agents.every(a => card.agents.some(row => row.ref === a.ref && row.kind === a.kind &&
-      row.id === (a.id ?? null) && row.job === a.job && row.access === a.access && row.assigners.every(r => refs.has(r))));
+      row.id === (a.id ?? null) && row.job === a.job &&
+      (row.organization ? row.kind === "specialist" && row.payer === row.organization.id && row.payer === card.plan.organization_id &&
+        row.payer === card.audience.id && row.access === (a.access ?? "workspace") : row.access === a.access) && row.assigners.every(r => refs.has(r))));
 });
 
 export type Plan = z.infer<typeof plan>;

@@ -53,6 +53,7 @@ export const FEATURE_FLAG = {
   // Default off: the Notifications bell, feed, sidebar unread markers and push switches.
   ASSISTANT_NOTIFICATIONS: "assistant:notifications",
   ASSISTANT_GUILD: "assistant:guild",
+  ASSISTANT_WORKSPACE_ORG_AGENTS: "assistant:workspace-org-agents",
   ASSISTANT_WORKSPACES: "assistant:workspaces",
   ASSISTANT_WORKSPACE_SETUP: "assistant:workspace-setup",
   ASSISTANT_WORKSPACE_CMA_AGENTS: "assistant:workspace-cma-agents",

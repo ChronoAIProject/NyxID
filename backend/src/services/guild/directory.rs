@@ -345,6 +345,15 @@ impl Directory {
         workspace: &WorkspaceId,
         actor: &str,
     ) -> Result<Option<String>, DirectoryError> {
+        self.membership(workspace, actor, false).await
+    }
+
+    async fn membership(
+        &self,
+        workspace: &WorkspaceId,
+        actor: &str,
+        read_only: bool,
+    ) -> Result<Option<String>, DirectoryError> {
         let mut query = PageQuery {
             limit: Some(200),
             cursor: None,
@@ -360,7 +369,7 @@ impl Directory {
                 .into_iter()
                 .find(|m| m.subject == actor && m.active)
             {
-                if row.role == guild_client::contract::org::Role::Viewer {
+                if !read_only && row.role == guild_client::contract::org::Role::Viewer {
                     return Ok(None);
                 }
                 let key = serde_json::to_string(&(workspace, &row.id, row.revision))
@@ -541,4 +550,113 @@ fn advance(query: &mut PageQuery, cursor: Option<String>) -> Result<bool, Direct
     }
     query.cursor = Some(cursor);
     Ok(true)
+}
+
+// Only supplement a redacted per-agent row that the person has already
+// read. Never return the service account's report, cursor or totals.
+pub(crate) async fn agent_spend(
+    state: &AppState,
+    actor: &str,
+    workspace: &WorkspaceId,
+    query: &guild_client::contract::usage::UsageQuery,
+    rows: &mut [serde_json::Value],
+) -> crate::errors::AppResult<()> {
+    use crate::models::guild_share;
+    use futures::TryStreamExt;
+    use guild_client::contract::{ids::AgentId, usage::UsageBy};
+    use mongodb::bson::doc;
+    let Some(runtime) = state.guild.as_ref() else {
+        return Ok(());
+    };
+    if query.by != UsageBy::Agent || query.id.is_some() {
+        return Ok(());
+    }
+    let ids = rows
+        .iter()
+        .filter(|r| r["spend_micros"].is_null())
+        .filter_map(|r| r["id"].as_str())
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    if ids.is_empty() {
+        return Ok(());
+    }
+    let mut shares=state.db.collection::<Share>(guild_share::COLLECTION_NAME)
+        .find(doc!{"runtime_id":&runtime.runtime_id,"workspace_id":workspace.as_str(),"remote_id":{"$in":ids},"organization":{"$type":"object"}}).await?;
+    // All supplemental lookups share one page deadline. A failed or slow
+    // lookup leaves the amount hidden in the original person report.
+    let deadline = tokio::time::Instant::now() + DIRECTORY_TIMEOUT;
+    while let Some(share) = shares.try_next().await? {
+        if tokio::time::Instant::now() >= deadline {
+            break;
+        }
+        let Some(remote) = &share.remote_id else {
+            continue;
+        };
+        let Ok(agent) = AgentId::try_from(remote.clone()) else {
+            continue;
+        };
+        let Some(row) = rows.iter_mut().find(|r| r["id"] == *remote) else {
+            continue;
+        };
+        let eligible = || async {
+            super::registration::actor_enabled(&state.db, actor)
+                .await
+                .unwrap_or(false)
+                && super::registration::manager(&state.db, actor, &share.agent_id)
+                    .await
+                    .is_ok_and(|(a, _)| a.user_id == share.user_id)
+        };
+        if !eligible().await {
+            continue;
+        }
+        let read = async {
+            let directory = Directory::connect(state).await.ok()?;
+            let binding = directory
+                .binding(workspace.clone(), &share.user_id, OwnerKind::Organization)
+                .await
+                .ok()??;
+            if !binding.matches(&share) {
+                return None;
+            }
+            directory.membership(workspace, actor, true).await.ok()??;
+            let current = directory
+                .client
+                .get_agent(workspace, &agent, &Default::default())
+                .await
+                .ok()?;
+            if current.id != agent
+                || current.owner != AgentOwner::Workspace
+                || current.runtime_id.as_str() != share.runtime_id
+                || current.external_id != share.agent_id
+            {
+                return None;
+            }
+            let exact = guild_client::contract::usage::UsageQuery {
+                id: Some(remote.clone()),
+                cursor: None,
+                limit: Some(1),
+                ..query.clone()
+            };
+            let page = directory.client.get_usage(workspace, &exact).await.ok()?;
+            let [one] = page.items.as_slice() else {
+                return None;
+            };
+            if page.next_cursor.is_some()
+                || one.id != *remote
+                || row["runs"].as_str()?.parse().ok() != Some(one.runs)
+                || row["runs_of_unknown_cost"].as_str()?.parse().ok()
+                    != Some(one.runs_of_unknown_cost)
+            {
+                return None;
+            }
+            directory.membership(workspace, actor, true).await.ok()??;
+            one.spend_micros
+        };
+        if let Ok(Some(amount)) = tokio::time::timeout_at(deadline, Box::pin(read)).await
+            && eligible().await
+        {
+            row["spend_micros"] = serde_json::json!(amount.to_string());
+        }
+    }
+    Ok(())
 }

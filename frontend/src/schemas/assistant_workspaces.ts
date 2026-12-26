@@ -22,6 +22,7 @@ export const directory = z.object({
 export const counter = z.string().regex(/^(0|[1-9]\d{0,19})$/);
 const limits = z.object({ period: counter.nullish(), goal: counter.nullish() }).optional();
 export const sharingIssue = z.object({
+  organization_id: z.string().optional(), belongs_to: z.string().nullish(),
   agent_id: z.string(), name: z.string(), reason: z.string(), generation: z.number().int().positive(),
 });
 export type SharingIssue = z.infer<typeof sharingIssue>;
@@ -34,8 +35,9 @@ export const workspace = z.object({
   created_at: z.iso.datetime({ offset: true }).nullish(),
 });
 export const localWait = z.object({
-  work: z.enum(["start", "question"]),
-  reason: z.enum(["busy", "owner_limit", "hour", "day", "root"]),
+  work: z.enum(["start", "question"]), organization: z.string().nullish(),
+  funding: z.enum(["add_credits", "wallet_suspended", "payment_review", "billing_setup"]).optional(),
+  reason: z.enum(["busy", "owner_limit", "hour", "day", "root", "organization_credit", "needs_confirmation", "organization_wait", "provider_retry", "approval", "review"]),
   resumes_at: z.iso.datetime({ offset: true }).optional(),
   limit: z.number().int().positive().optional(),
 }).optional();

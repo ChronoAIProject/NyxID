@@ -5,6 +5,7 @@ mod card;
 mod config;
 pub(crate) mod credit;
 mod directory;
+pub(crate) use directory::agent_spend;
 pub(crate) mod ingress;
 mod limits;
 pub(crate) mod organization;
@@ -27,6 +28,11 @@ pub use config::Config;
 pub(crate) use config::tests::configured;
 pub(crate) use limits::{MAX_LIVE_INPUTS, MAX_NOTE_CHARS, MAX_PUSH_BYTES, PUSH_TIMEOUT};
 pub(crate) use sync::spawn;
+
+#[cfg(test)]
+pub(crate) fn configure_for_setup_tests(state: &crate::AppState) {
+    organization::configure(&state.guild.as_ref().unwrap().runtime_id);
+}
 
 #[cfg(test)]
 pub(crate) async fn publish_one(state: &crate::AppState) -> crate::errors::AppResult<bool> {

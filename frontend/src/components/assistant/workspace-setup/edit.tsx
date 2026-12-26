@@ -171,8 +171,8 @@ export function Editor({ card, scope, initial, save, pending, error, issue }: {
   }
   function choices() {
     return <>
-      {inventory?.agents.filter(a => !agents.some(item => item.id === a.id)).map(a =>
-        <option value={"id:" + a.id} key={a.id}>{a.name} · {kindName(a.kind)}{!a.ready && " · " + t("Cannot take work yet")}</option>)}
+      {inventory?.agents.filter(a => !agents.some(item => item.id === a.id) && (!a.organization || (a.organization.id === plan.organization_id && a.organization.can_publish))).map(a =>
+        <option value={"id:" + a.id} key={a.id}>{a.name} · {a.organization ? t("Organization") : kindName(a.kind)}{!a.ready && " · " + t("Cannot take work yet")}</option>)}
       <option value="new">{t("New specialist")}</option>
     </>;
   }
@@ -251,9 +251,10 @@ export function Editor({ card, scope, initial, save, pending, error, issue }: {
           <Label className="block">{t("Agent job")}<Input className={field} value={agent.job} maxLength={240}
             onChange={e => update({ ...agent, job: e.target.value })} /></Label>
           {hint(prefix+".job")}
-          {card.can_choose_access && agent.kind !== "cma" && <WorkspaceAssignment department={card.can_choose_department} nyxbot={agent.kind === "nyxbot"}
-            value={agent.access ?? "owner"} choose={access => update({ ...agent, access })} />}
-          {!external && <>
+          {card.can_choose_access && agent.kind !== "cma" && <WorkspaceAssignment department={card.can_choose_department} organization={!!source?.organization} nyxbot={agent.kind === "nyxbot"}
+            value={agent.access ?? (source?.organization ? "workspace" : "owner")} choose={access => update({ ...agent, access })} />}
+          {source?.organization?.restricted_chat && <p>{t("Direct chat is restricted. Sharing can let more people give this agent work in this workspace.")}</p>}
+          {!external && !source?.organization && <>
             <Label className="block">{t("Model")}
               <NativeSelect className={field} value={agent.model ?? ""} onChange={e => update({ ...agent, model: e.target.value || undefined })}>
                 <option value="">{source?.model || resolved?.model || t("Default model")}</option>
@@ -262,9 +263,11 @@ export function Editor({ card, scope, initial, save, pending, error, issue }: {
               </NativeSelect>
             </Label>
             {hint(prefix+".model")}
+          </>}
+          {!external && <>
             <Modes value={agent.mode ?? source?.mode ?? resolved?.mode ?? "nyxmode"} choose={mode => update({ ...agent, mode })} />
             {hint(prefix+".mode")}
-            <Additions problem={accessIssue} agent={agent} inventory={inventory} update={update} />
+            {!source?.organization && <Additions problem={accessIssue} agent={agent} inventory={inventory} update={update} />}
           </>}
         </div>
         <h3 className="type-section-heading">{t("Departments")}</h3>

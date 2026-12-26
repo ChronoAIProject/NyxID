@@ -11,6 +11,19 @@ export function CapacityVisible({ value, children }: { value: boolean; children:
 }
 
 function waitText(wait: LocalWait) {
+  if (wait.reason === "organization_wait") return t("Waiting for the organization agent to be available.");
+  if (wait.reason === "needs_confirmation") return t("An organization administrator needs to confirm this agent’s settings.");
+  if (wait.reason === "provider_retry") return t("Billing is temporarily unavailable. Work will retry automatically.");
+  if (wait.reason === "organization_credit") {
+    const reason = wait.funding === "wallet_suspended" ? t("Waiting because the organization’s wallet is suspended.")
+      : wait.funding === "payment_review" ? t("Waiting for a payment review to finish.")
+      : wait.funding === "billing_setup" ? t("Waiting for the organization to set up billing.")
+      : wait.funding === "add_credits" ? t("Waiting for the organization to add credits.")
+      : t("The organization’s credit or billing setup needs attention.");
+    return [wait.organization, reason].filter(Boolean).join(" · ");
+  }
+  if (wait.reason === "approval") return t("Waiting for approval");
+  if (wait.reason === "review") return t("Waiting for you · Open Approvals");
   const question = wait.work === "question";
   if (wait.reason === "busy") return question
     ? t("Waiting for an answer. The agent is busy with another question.")

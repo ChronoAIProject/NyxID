@@ -254,7 +254,14 @@ earlier check, even on a different replica. No reason is stored on jobs.
 ### Activity and costs
 
 The person token and the same bounded reader serve three independent views.
-Each page makes one request. There is no privileged retry.
+A person's request determines every visible row. Workspace administrators see
+all spend. For an already visible agent row with hidden spend, an organization
+administrator or the agent's maintainer who is also a workspace member can
+see that agent's spend. Check the current registration, workspace ownership,
+membership, runtime, external ID and maintenance rights. Ask the runtime for
+only this agent in the same date range. Require matching counts and check
+membership and maintenance again before returning the amount. A mismatch,
+failure or missing figure leaves the amount hidden. Never infer totals.
 
 - `activity` calls `listEvents` newest first. Optional `agent` and `root`
   filter at the receiver. `kind` selects a human activity category. A
@@ -364,7 +371,13 @@ editing. It never invents dates, budgets or rules. Timelines and first tasks
 the owner supplies go in the coordinator agent's `job` on the card. Starting
 the goal sends only `goal` as the work request.
 
-The team contains 1–32 personal agents. The coordinator sits above up to
+The team contains 1–32 agents. An existing specialist from the organization
+that owns the workspace may join that team's proposal. An unavailable
+specialist is listed by name for its managers without a selectable grant
+or publication. Keep other setup choices available. Show its payer, tools,
+operations and restricted chat warning. Bind the specialist's policy version,
+mode and audience to the administrator's individual publication confirmation.
+The proposal cannot change organization grants, model, memory or direct chat. The coordinator sits above up to
 12 departments. A lead belongs automatically and may join another department.
 Each agent except the coordinator can appear once in each department.
 Reject cycles between leads. People are outside the hierarchy. The owner
@@ -407,8 +420,9 @@ Create binds the reviewed version, explicit start choice and daily starts
 (default 30 over 24 hours). The server sets the limit when creating the workspace,
 verifies it before the goal, and never adopts an existing workspace. The
 coordinator can read all work. Personal agents charge their owner, including
-in an organization workspace. Organization agents charge their organization
-and are outside this personal setup flow.
+in an organization workspace. Organization agents charge their organization.
+The setup records the existing agent ID and uses the same publication check
+as sharing from the workspace. Revalidate the exact organization at each step.
 
 Creation keeps the approved version and progress through interruptions.
 An expiring single-writer lease fences each receipt. Recheck the owner's
@@ -756,6 +770,14 @@ the workspace enables it. After a missed departure, withdrawal can still
 archive the exact runtime and external agent without publishing under
 the replacement membership.
 
+An organization share belongs to the workspace owner independently of any
+member. Losing the runtime connection or publication rights suspends that
+publication until an organization administrator confirms it again. Joining
+again grants no publication. Only an administrator who can participate sees
+a reconnect action. Other participants get a general explanation without
+another person's membership or funding details. A maintainer can still
+propose, narrow or withdraw within the existing publication.
+
 In a private owner chat, list sharing problems separately from usable
 workspace selections. Explain missing membership, insufficient rights,
 disconnection, archive and stop. Offer reconnect only for an existing
@@ -773,6 +795,13 @@ card and continuation. The setup sweep checks up to eight due drafts every
 15 seconds. A busy chat, full pool or temporary stop keeps the draft for another attempt
 after 30 seconds, within the original seven-day lifetime. The draft stores
 references. Read the request text from the original owner message.
+For an organization specialist, bind the original person's private chat
+and session separately from the organization share and its publication.
+Check administrator rights again at continuation. A request already handed
+to a workspace has a link and cannot restart from a reconnect ticket.
+A late child result resumes the held parent under its own claim, including
+the organization's model and credit checks. Only a private requester receives
+a report turn. A funding checkpoint cannot resume a private request.
 
 Both sharing dialogs name the agent’s effective permission mode and explain
 what it asks before doing. The agent’s choice overrides the account setting. Sharing gives no new services or
@@ -930,7 +959,9 @@ Validate its reviewer again at use and consume once. Store personal attribution
 in the security audit. Expire review receipts after 90 days. Organization
 deletion cancels shares before removing credentials. Disabled administrators
 and departed publishers have no ongoing authority. An active administrator
-can withdraw a specific generation even while disconnected.
+can withdraw a specific generation from the specialist’s settings even
+while disconnected. The settings show each workspace ID and ask for
+confirmation before withdrawal.
 
 Each part uses its own agent's connections, mode and payer. When an
 organization agent hands work to a member's personal agent open to the

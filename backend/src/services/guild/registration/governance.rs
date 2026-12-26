@@ -63,6 +63,24 @@ impl Policy {
     }
 }
 
+pub(crate) async fn draft(
+    db: &Database,
+    actor: &str,
+    id: &str,
+) -> AppResult<Option<(AssistantAgent, Policy)>> {
+    let (agent, rights) = match manager(db, actor, id).await {
+        Ok(pair) => pair,
+        Err(AppError::NotFound(_) | AppError::Forbidden(_)) => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let result = match policy(db, actor, &agent, rights).await {
+        Ok(p) if p.available => p,
+        Ok(_) | Err(AppError::NotFound(_) | AppError::Forbidden(_)) => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    Ok(Some((agent, result)))
+}
+
 fn version(
     agent: &AssistantAgent,
     public: &[String],

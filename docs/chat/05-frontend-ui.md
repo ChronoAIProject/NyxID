@@ -934,11 +934,17 @@ this dialog or change sharing by itself.
 
 A disconnected personal agent shows the owner the reason on its workspace
 board. **Reconnect** opens the existing settings for that agent and workspace
-if the owner can publish again. Only **Reconnect and continue** on the
+if the owner can publish again. For an organization specialist this action
+requires an organization administrator and explicit publication confirmation.
+Use the same visible owner label on the sharing card and approval list as on the board. Only **Reconnect and continue** on the
 current private chat card also resumes the original request. Keep all saved
 choices visible and allow confirmation without editing them. Refuse a stale
 generation. Show membership or permission problems without a reconnect
 button. An archived or stopped workspace offers no reconnect action.
+When only publication settings need confirmation, show **Review** with
+the agent name. Show the pending review or temporary delivery wait on
+the work. A grouped notice keeps the agent and workspace names and tells
+administrators without access who can confirm.
 
 A change in chat or in the editor creates a version and clears confirmations.
 Earlier versions are read-only. Review shows each agent's existing and added

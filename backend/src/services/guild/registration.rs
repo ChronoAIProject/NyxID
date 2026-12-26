@@ -1,7 +1,7 @@
 //! Workspace consent. Remote verification precedes the transaction. Only a
 //! committed choice can cause publication, and only the worker publishes.
 mod continuation;
-mod governance;
+pub(crate) mod governance;
 use chrono::Utc;
 use futures::TryStreamExt;
 pub(in crate::services::guild) use governance::{actor_enabled, manager};
@@ -451,18 +451,24 @@ pub(crate) async fn update(
     {
         use crate::services::assistant_workspaces::{Person, setup::reconnect::review};
         let person = Person::authenticated(auth)?;
-        let old = current(
-            &state.db,
-            &auth.user_id.to_string(),
-            id,
-            choice.workspace_id.as_str(),
-        )
-        .await?
-        .ok_or_else(changed)?;
+        let mut principal = auth.user_id.to_string();
+        let version = if let Some(p) = &choice.organization {
+            let (agent, rights) = manager(&state.db, &principal, id).await?;
+            if !rights.can_govern || !p.confirm_publication {
+                return Err(absent());
+            }
+            principal = agent.user_id;
+            Some(p.version.as_str())
+        } else {
+            None
+        };
+        let old = current(&state.db, &principal, id, choice.workspace_id.as_str())
+            .await?
+            .ok_or_else(changed)?;
         if choice.generation != Some(old.generation) {
             return Err(changed());
         }
-        reconnect = Some(Box::pin(review(state, person, &draft.to_string(), &old)).await?);
+        reconnect = Some(Box::pin(review(state, person, &draft.to_string(), &old, version)).await?);
     }
     update_as(
         state,
@@ -503,10 +509,20 @@ pub(crate) async fn share_for_setup(
     workspace_id: WorkspaceId,
     ticket: &Ticket,
     previous: Option<i64>,
-    description: Option<&str>,
+    reviewed: &serde_json::Value,
     access: Option<Assignment>,
 ) -> AppResult<()> {
     let actor = ticket.actor(state).await?;
+    let organization = if let Some(version) = reviewed["organization"]["version"].as_str() {
+        Some(governance::Publication {
+            version: version.to_owned(),
+            mode: serde_json::from_value(reviewed["mode"].clone()).map_err(|_| changed())?,
+            confirm_publication: true,
+            confirm_restricted_chat: reviewed["organization"]["restricted_chat"] == true,
+        })
+    } else {
+        None
+    };
     update_as(
         state,
         actor,
@@ -515,12 +531,18 @@ pub(crate) async fn share_for_setup(
             workspace_id,
             reconnect_draft: None,
             tools: None,
-            access,
-            generation: previous,
-            description: description.map(str::to_owned),
+            access: access.or_else(|| organization.as_ref().map(|_| Assignment::Workspace)),
+            generation: if organization.is_some() {
+                Some(previous.unwrap_or(0))
+            } else {
+                previous
+            },
+            description: reviewed["sharing"]["description"]
+                .as_str()
+                .map(str::to_owned),
             show_skills: None,
             show_model: None,
-            organization: None,
+            organization,
         }),
         None,
         Some((ticket, previous)),

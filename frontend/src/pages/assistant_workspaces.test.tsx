@@ -528,6 +528,22 @@ it.each(["routing","decision"])("answers a %s ask with a worker and payer confir
   }));
 });
 
+it.each([["en", "within 24 hours"], ["zh-CN", "24 小时内"], ["zh-TW", "24 小時內"]])(
+  "explains an organization delivery timeout in %s", async (language, phrase) => {
+    location.item = item;
+    status = "failed";
+    planning = { failure: { code: "delivery_timeout", message: "Expired" } };
+    await appI18n.changeLanguage(language);
+    try {
+      show();
+      expect(await screen.findByText(new RegExp(phrase))).toBeVisible();
+    } finally {
+      cleanup();
+      await appI18n.changeLanguage("en");
+    }
+  },
+);
+
 it.each([
   ["en", "The agent couldn’t complete this work"],
   ["zh-CN", "智能体未能完成这项工作"],
@@ -784,6 +800,19 @@ it.each([true, false])("opens the correct disconnected agent for review with unc
   await user.click(dialog.getByRole("button", { name: "Reconnect" }));
   await waitFor(() => expect(state.writes).toEqual([["PUT", { workspace_id: workspace, generation: 8,
     description: "Reports", ...(!nyxbot && { tools: "off" }) }]]));
+});
+
+it("offers settings review without calling a paused organization agent disconnected", async () => {
+  enableSharing();
+  const request = globalThis.__nyxidAssistantHttpMock!;
+  globalThis.__nyxidAssistantHttpMock = args => args.endpoint.includes("view=workspace")
+    ? Response.json({ ...place, sharing_issues: [{ agent_id: "own", organization_id: "studio", belongs_to: "Studio",
+      generation: 5, reason: "confirmation", name: "Writer" }] })
+    : request(args);
+  show();
+  expect(await screen.findByText(/An organization administrator needs to confirm/)).toBeVisible();
+  expect(screen.getByRole("button", { name: "Review Writer of Studio" })).toBeVisible();
+  expect(screen.queryByText(/no longer connected/)).toBeNull();
 });
 
 it("explains that a viewer needs permission and never offers reconnection", async () => {

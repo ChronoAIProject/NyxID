@@ -412,3 +412,13 @@ it.each([
   await appI18n.changeLanguage("zh-TW");
   expect(describeEventNotice(text).summary).toContain(traditional);
 });
+
+it("keeps the agent and workspace names on grouped confirmation notices", async () => {
+  const text = "Review these agent settings in Workspaces. If you don’t have access, ask an organization administrator who is a member of the workspace to confirm.\natlas (Test)\nscout (Studio)";
+  for (const [locale, word] of [["en", "administrator"], ["zh-CN", "管理员"], ["zh-TW", "管理員"]]) {
+    await appI18n.changeLanguage(locale);
+    const notice = describeEventNotice(text);
+    expect(notice.summary).toContain(word);
+    expect(notice.summary).toContain("atlas (Test)\nscout (Studio)");
+  }
+});

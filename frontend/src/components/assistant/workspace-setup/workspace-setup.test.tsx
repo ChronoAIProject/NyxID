@@ -575,3 +575,20 @@ it("requires a signed link after creation and keeps the paused registration sepa
   expect(screen.queryByRole("button", { name: "Link agent" })).toBeNull();
   expect(writes).toEqual([{ path: "/" + id + "/cma/2", data: { review: "a".repeat(64), expires_at: "2026-12-08T12:00:00.000Z" } }]);
 });
+
+it("binds organization publication to the policy shown on the individual card", async () => {
+  current.plan.organization_id = "organization";
+  current.audience = { id: "organization", name: "Studio Team" };
+  const lead = current.agents[1]!;
+  lead.payer = "organization";
+  lead.access = "workspace";
+  lead.organization = { id: "organization", version: "approved", can_publish: true, restricted_chat: true };
+  const u = mount();
+  await u.click(await screen.findByRole("button", { name: "Review access" }));
+  await u.click(click("Confirm access"));
+  const dialog = await screen.findByRole("dialog", { name: /Pixel/ });
+  expect(within(dialog).getByText(/Direct chat is restricted/)).toBeVisible();
+  expect(within(dialog).getByText("Studio Team")).toBeVisible();
+  await u.click(click("Approve publication"));
+  await waitFor(() => expect(writes[1]?.data).toMatchObject({ agent_ref: "lead", access: "workspace", publication_version: "approved" }));
+});

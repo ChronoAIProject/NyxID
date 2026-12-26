@@ -85,6 +85,7 @@ pub(super) fn changed(before: &Value, after: &Value, i: usize) -> bool {
         "assigners",
         "access",
         "payer",
+        "organization",
         "ready",
         "reason",
     ]
@@ -102,6 +103,7 @@ pub(super) fn changed(before: &Value, after: &Value, i: usize) -> bool {
     for key in [
         "share",
         "cma_deployment",
+        "publication",
         "pins",
         "contracts",
         "platform",

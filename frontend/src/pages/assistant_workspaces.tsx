@@ -599,7 +599,9 @@ function Detail({ board, id, picker, writable }: { board: Board; id: string; pic
         {(item.result || item.failure) && <section className="space-y-2 rounded-lg bg-overlay p-4">
           <h2 className="type-section-heading">{item.failure?.code === "cannot_complete"
             ? translateUi("The agent couldn’t complete this work") : translateUi("Result")}</h2>
-          <p className={prose}>{item.failure?.message ?? item.result?.summary}</p>
+          <p className={prose}>{item.failure?.code === "delivery_timeout"
+            ? translateUi("The organization agent could not deliver its result within 24 hours. Check the agent’s settings before starting again.")
+            : item.failure?.message ?? item.result?.summary}</p>
         </section>}
         <Section title={translateUi("Questions and reviews")} query={questions} empty={translateUi("No questions yet.")}>
           {questions.rows.map((q) => <Ask key={q.id} board={board} question={q} picker={picker}

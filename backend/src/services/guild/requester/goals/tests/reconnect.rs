@@ -439,3 +439,163 @@ async fn a_removal_noticed_only_after_the_return_still_needs_a_review() {
     })
     .await
 }
+
+#[tokio::test]
+async fn organization_reconnect_requires_admin_and_resumes_only_the_personal_request() {
+    organization_reconnect(false).await;
+}
+#[tokio::test]
+async fn organization_reconnect_cannot_restart_a_handoff_waiting_for_credit() {
+    organization_reconnect(true).await;
+}
+async fn organization_reconnect(handed_off: bool) {
+    registration::TEST_READY
+        .scope(
+            (),
+            Box::pin(async {
+                let (state, org, remote, server) =
+                    guild::worker::tests::organization::fixture().await;
+                let db = state.db.clone();
+                guild::organization::configure(&state.guild.as_ref().unwrap().runtime_id);
+                let agent = remote.agent.lock().unwrap().clone();
+                let owner = guild::sync::tests::reviewer(&db, &remote, &org, "admin").await;
+                let editor = guild::sync::tests::reviewer(&db, &remote, &org, "member").await;
+                let mut input = assistant_team::event_turn("");
+                input.origin = TurnOrigin::User;
+                input.conversation_id = None;
+                input.text = REQUEST.into();
+                input.owner_instruction_source =
+                    Some(chat::OwnerInstructionSource::FirstPartyOwner);
+                let thread = Box::pin(chat::begin_turn(&db, &owner, input, &state.encryption_keys))
+                    .await
+                    .unwrap();
+                let chat = Box::pin(acks::chat_for_conversation(&db, &thread))
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let mut c = Case {
+                    state,
+                    thread,
+                    chat,
+                    remote,
+                    server,
+                };
+                let auth = enable(&mut c).await;
+                let ws = id("wsp");
+                let before = registration::current(&db, &org, &agent, &ws)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                guild::organization::confirmation(&db, &before)
+                    .await
+                    .unwrap();
+                db.collection::<Document>(guild_share::COLLECTION_NAME)
+                    .update_one(
+                        doc! {"_id":&before.id},
+                        doc! {"$currentDate":{"due_at":true}},
+                    )
+                    .await
+                    .unwrap();
+                assert!(guild::publish_one(&c.state).await.unwrap());
+                let after = registration::current(&db, &org, &agent, &ws)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert!(
+                    after.organization.as_ref().unwrap().requires_confirmation
+                        && !after.may_be_live
+                );
+                let problems = guild::sharing::organization_issues(&c.state, &editor, &ws, &org)
+                    .await
+                    .unwrap();
+                assert_eq!(problems[0]["reason"], "administrator");
+                let problems = guild::sharing::organization_issues(&c.state, &owner, &ws, &org)
+                    .await
+                    .unwrap();
+                assert_eq!(problems[0]["reason"], "confirmation");
+                let proposal = c
+                    .ok(
+                        DRAFT,
+                        &json!({"workspace_id":ws,"agent_id":agent,"reconnect":true}),
+                    )
+                    .await;
+                assert_eq!(proposal["continue_after_save"], true);
+                c.settle().await;
+                let policy = registration::get(&db, &auth, &agent)
+                    .await
+                    .unwrap()
+                    .organization
+                    .unwrap();
+                let choose = || {
+                    Some(
+                        serde_json::from_value(
+                            json!({"workspace_id":ws,"generation":before.generation,
+            "reconnect_draft":proposal["draft_id"],"organization":{"version":policy.version,
+            "confirm_publication":true,"mode":"nyxmode"}}),
+                        )
+                        .unwrap(),
+                    )
+                };
+                assert!(
+                    registration::update(&c.state, &test_auth_user(&editor), &agent, choose())
+                        .await
+                        .is_err()
+                );
+                Box::pin(registration::update(&c.state, &auth, &agent, choose()))
+                    .await
+                    .unwrap();
+                assert!(guild::publish_one(&c.state).await.unwrap());
+                let current = registration::current(&db, &org, &agent, &ws)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert!(
+                    current.status == guild_share::Status::Active && current.member_id.is_empty()
+                );
+                assert!(
+                    registration::current(&db, &owner, &agent, &ws)
+                        .await
+                        .unwrap()
+                        .is_none()
+                );
+                if handed_off {
+                    db.collection::<Document>(crate::models::guild_link::COLLECTION_NAME).insert_one(doc!{
+                        "_id":"dispatched","conversation_id":&c.thread.id,"turn_id":&c.chat.turn_id,"user_id":&owner,
+                        "phase":"linked","workspace_id":&ws,"item":"child"
+                    }).await.unwrap();
+                    db.collection::<Document>(crate::models::guild_run::COLLECTION_NAME).insert_one(doc!{
+                        "_id":"waiting","item":"child","owner_kind":"organization","user_id":&org,
+                        "workspace_id":&ws,"phase":"waiting","credit_wait":true
+                    }).await.unwrap();
+                    let model=Chat::default();
+                    let _=Box::pin(reconnect::sweep(&c.state,&model)).await;
+                    assert!(model.0.lock().unwrap().is_none());
+                    assert!(db.collection::<Document>(crate::models::guild_run::COLLECTION_NAME)
+                        .find_one(doc!{"_id":"waiting","credit_wait":true,"user_id":&org}).await.unwrap().is_some());
+                    c.server.abort();db.drop().await.unwrap();
+                    return;
+                }
+                let model = Chat::default();
+                Box::pin(reconnect::sweep(&c.state, &model)).await.unwrap();
+                let resumed = model
+                    .0
+                    .lock()
+                    .unwrap()
+                    .take()
+                    .expect("one private continuation");
+                assert_eq!(resumed.user_id, owner);
+                assert_eq!(resumed.id, c.thread.id);
+                assert!(resumed.guild_run_id.is_none());
+                assert!(
+                    guild::worker::execution_share(&db, &resumed, None)
+                        .await
+                        .is_err()
+                );
+                Box::pin(reconnect::sweep(&c.state, &model)).await.unwrap();
+                assert!(model.0.lock().unwrap().is_none());
+                c.server.abort();
+                db.drop().await.unwrap();
+            }),
+        )
+        .await
+}
