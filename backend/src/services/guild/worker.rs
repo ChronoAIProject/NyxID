@@ -9,6 +9,7 @@ mod store;
 pub(super) mod tests;
 mod turn;
 mod usage;
+pub(super) mod values;
 
 use super::{directory::Directory, limits, registration, requester};
 use crate::services::job_health::mongo::DbJob;
@@ -370,7 +371,10 @@ async fn drive(
 }
 
 fn completed_organization_turn(row: &Run) -> bool {
-    !row.owner_kind.is_person() && row.phase == "settled" && !row.has_children
+    !row.owner_kind.is_person()
+        && row.phase == "settled"
+        && !row.has_children
+        && !values::pending(row)
 }
 
 fn delivery_expired(row: &Run) -> bool {
@@ -419,6 +423,7 @@ async fn execute(
         if row.stop_check.is_some()
             || row.phase == "held"
             || (row.phase == "settled" && row.has_children)
+            || values::pending(&row)
         {
             let stopped = session.directory.stopped(&session.held.workspace_id).await;
             if !matches!(stopped, Ok(false)) {
@@ -426,6 +431,7 @@ async fn execute(
                 // guidance or start another round while stopped.
                 if row.phase == "settled"
                     && !row.has_children
+                    && !values::pending(&row)
                     && row.reason.is_none()
                     && row.finish_attempt == 0
                     && !recovery::lost_reply(db, &row).await?
@@ -527,7 +533,7 @@ async fn execute(
         if reason.is_none()
             && row.phase == "settled"
             && state.shutdown.is_draining()
-            && (row.has_children || row.finish_attempt > 0)
+            && (row.has_children || row.finish_attempt > 0 || values::pending(&row))
         {
             // Between rounds there is no running model to interrupt. Let a
             // new replica heartbeat the same run and continue the wait.
@@ -552,6 +558,7 @@ async fn execute(
             }
         } else if reason.is_some()
             || (row.phase == "settled"
+                && !values::pending(&row)
                 && (row.finish_attempt == 0 || remote::children_closed(db, &row, &session).await?))
         {
             return remote::settle(state, db, &row, reason).await;
@@ -561,6 +568,9 @@ async fn execute(
             return store::wait_to_deliver(db, &row).await;
         }
         let step = async {
+            if values::pending(&row) {
+                return Box::pin(values::start(state, db, &row, &session, engine)).await;
+            }
             if row.phase == "held" {
                 if !input::start(state, db, &row, &session, engine).await? {
                     return Ok(false);
@@ -607,7 +617,7 @@ async fn execute(
                 continue;
             }
             Err(e) => return Err(e),
-            Ok(true) if row.phase == "held" => {
+            Ok(true) if row.phase == "held" || values::pending(&row) => {
                 abandoned = false;
                 continue;
             }

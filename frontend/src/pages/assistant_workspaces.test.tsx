@@ -434,6 +434,25 @@ it("lets an agent owner stop new work against the displayed revision", async () 
   await waitFor(() => expect(actions).toEqual([{ kind: "switch_agent", agent: agent.id, revision: 9, enabled: false }]));
 });
 
+it("shows expected and returned values literally including zero, false and unfamiliar types", async () => {
+  location.item = item;
+  mapResponses(view => {
+    if (view === "item") return { ...entry, status: "completed", expected_values: [
+      { name: "arrival", type: "future", description: "<a>Arrival</a>", required: true },
+      { name: "priority", type: "choice", choices: ["high", "low"] },
+    ], result: { summary: "Done", values: { arrival: "<b>Today</b>", price: 0, sent: false, extra: null } } };
+  });
+  show();
+  expect(await screen.findByText("Expected values")).toBeVisible();
+  expect(screen.getByText("<a>Arrival</a>")).toBeVisible();
+  expect(screen.getByText("high / low")).toBeVisible();
+  const section = screen.getByText("Returned values").closest("section")!;
+  for (const text of ["<b>Today</b>", "0", "false", "Not provided"]) {
+    expect(within(section).getByText(text)).toBeVisible();
+  }
+  expect(section.querySelector("a, b")).toBeNull();
+});
+
 it("leaves untrusted content as text and makes a viewer read-only", async () => {
   role = "viewer";
   status = "waiting";

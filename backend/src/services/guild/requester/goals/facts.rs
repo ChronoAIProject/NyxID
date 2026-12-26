@@ -212,6 +212,7 @@ pub(super) async fn read(
                 || v.capabilities.iter().any(|v| v.chars().count() > 48);
             let mut row=json!({"id":v.id,"name":text(&v.name,80),"description":text(&v.description,200),
                 "capabilities":v.capabilities.iter().take(12).map(|s|text(s,48)).collect::<Vec<_>>(),
+                "supports_expected_values":v.returns_values(),
                 "capabilities_incomplete":v.capabilities.len()>12,
                 "active_runs":v.active_runs,"capacity":v.max_concurrent_runs,"connected":assignment::connected(v),"waiting":assignment::wait(v),
                 "last_seen_at":v.last_seen_at,
@@ -320,7 +321,15 @@ pub(super) async fn read(
 fn fit(data: &mut Value) -> AppResult<()> {
     const BUDGET: usize = MAX_BYTES - 256;
     for keys in [
-        &["description", "capabilities", "goal", "result", "failure"][..],
+        &[
+            "description",
+            "capabilities",
+            "goal",
+            "result",
+            "failure",
+            "expected_values",
+            "values",
+        ][..],
         &["title", "asks", "dependencies", "waiting_for"][..],
         &["assigned_to", "not_before"][..],
         &["belongs_to"][..],
@@ -528,6 +537,21 @@ pub(in crate::services::guild) fn work_rows(
         }
         if detail {
             row["goal"] = json!(label(&w.goal, 1000, partial));
+            if !w.expected_values.is_empty() {
+                let fields = json!(w.expected_values);
+                if team::looks_secret(&fields.to_string()) {
+                    *partial = true;
+                } else {
+                    row["expected_values"] = fields;
+                }
+            }
+            if let Some(values) = super::super::render::result_values(w) {
+                if team::looks_secret(&values.to_string()) {
+                    *partial = true;
+                } else {
+                    row["values"] = values.clone();
+                }
+            }
             row["result"] = json!(w.result.as_ref().map(|s| label(&s.summary, 2000, partial)));
             row["failure"] = json!(w.failure.as_ref().map(|f| label(&f.message, 500, partial)));
         }

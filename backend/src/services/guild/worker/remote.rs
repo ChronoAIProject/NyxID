@@ -201,6 +201,7 @@ pub(super) async fn claim(
             "external_spend_reporter":r.spend_reporter.is_some(),
             "earlier_usage":bson::to_bson(&earlier).map_err(|_|invalid())?,
             "live_messages":live_messages,"peers":bson::to_bson(&peers).map_err(|_|invalid())?,
+            "expects_values":!w.expected_values.is_empty(),
             "creator_hash":input::creator_hash(&w.created_by),
             "parent_hash":w.parent_id.as_ref().map(|id|super::super::routing::digest(id.as_str())),
             "sealed":sealed,"remote_until":DateTime::from_chrono(initial)},
@@ -387,6 +388,7 @@ enum Finish {
 
 fn failure(code: &str, usage: Option<Usage>) -> Finish {
     let message = match code {
+        "cannot_complete" => "The agent could not provide the requested result fields.",
         "confirmation_required" => "This work needed confirmation. The action was not taken.",
         "timeout" => "This work reached its time limit.",
         "delivery_timeout" => {
@@ -412,15 +414,7 @@ fn blocked(text: &str) -> Option<String> {
         nyxid_work: String,
         reason: String,
     }
-    let text = text.trim();
-    let body = text
-        .strip_prefix("```")
-        .and_then(|s| s.split_once('\n'))
-        .filter(|(language, _)| {
-            language.trim().is_empty() || language.trim().eq_ignore_ascii_case("json")
-        })
-        .and_then(|(_, s)| s.strip_suffix("\n```"))
-        .map_or(text, str::trim);
+    let body = values::unfence(text);
     if !body.starts_with('{') {
         return None;
     }
@@ -450,7 +444,7 @@ pub(super) async fn settle(
         turn::latch(db, row, reason).await?
     }
     let current;
-    let row = if reason == Some(authorization::WAIT) {
+    let row = if reason == Some(authorization::WAIT) || reason.is_none() {
         turn::stop(db, row).await?;
         // Settlement can advance running to settled while we stop.
         current = store::owned(db, row).await?;
@@ -518,7 +512,8 @@ pub(super) async fn settle(
                 if let Some(reply) = result.filter(|r| {
                     r.status == "completed"
                         && !r.text.trim().is_empty()
-                        && r.text.chars().count() <= limits::MAX_SUMMARY_CHARS
+                        && (row.expects_values
+                            || r.text.chars().count() <= limits::MAX_SUMMARY_CHARS)
                         && !crate::services::assistant_team_service::looks_secret(&r.text)
                 }) {
                     if let Some(reason) = blocked(&reply.text) {
@@ -531,11 +526,18 @@ pub(super) async fn settle(
                             usage,
                         })
                     } else {
-                        Finish::Submit(Submit {
-                            result: Submission {
+                        let result = if !row.expects_values {
+                            Submission {
                                 summary: reply.text,
                                 output: None,
-                            },
+                            }
+                        } else if let Some(result) = values::submission(&reply.text) {
+                            result
+                        } else {
+                            return values::correct(state, db, row, &[]).await;
+                        };
+                        Finish::Submit(Submit {
+                            result,
                             artifacts: vec![],
                             model: None,
                             usage,
@@ -581,13 +583,16 @@ async fn send_finish(state: &AppState, db: &Database, row: &Run, first: bool) ->
     let directory = Directory::connect(state).await.map_err(|_| invalid())?;
     let client = agent(row, &directory)?;
     let held = held(row)?;
-    let key = if row.finish_attempt == 0 {
+    let mut key = if row.finish_attempt == 0 {
         format!("finish-{}", row.id)
     } else {
         format!("finish-{}-{}", row.id, row.finish_attempt)
     };
     if jobs(db).find_one(store::local(row)).await?.is_none() {
         return Err(invalid());
+    }
+    if row.value_attempt > 0 {
+        key.push_str(&format!("-values-{}", row.value_attempt));
     }
     let result = match &mut action {
         Finish::Submit(submit) => {
@@ -663,6 +668,18 @@ async fn send_finish(state: &AppState, db: &Database, row: &Run, first: bool) ->
             }
             if let Some(wait) = delay(&directory, &e) {
                 return defer(db, row, wait).await;
+            }
+            if matches!(action, Finish::Submit(_))
+                && let guild_client::Error::Refused(problem) = &e
+                && problem.problem.code == guild_client::contract::error::ErrorCode::InvalidRequest
+                && (row.expects_values
+                    || problem
+                        .problem
+                        .errors
+                        .iter()
+                        .any(|e| e.field.starts_with("/result/output/values")))
+            {
+                return values::correct(state, db, row, &problem.problem.errors).await;
             }
             if matches!(action, Finish::Submit(_))
                 && e.code() == Some(guild_client::contract::error::ErrorCode::OpenChildren)

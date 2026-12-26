@@ -7,6 +7,7 @@ use crate::models::assistant_settings::AccessMode;
 use crate::services::{audit_service, security_effect_service};
 use access::Access;
 use guild_client::contract::common::Limits;
+use guild_client::contract::values::{ExpectedValue, ValueType};
 use zeroize::Zeroizing;
 
 pub(crate) struct Request {
@@ -15,8 +16,50 @@ pub(crate) struct Request {
     pub target: AgentId,
     pub title: String,
     pub goal: String,
+    pub expected_values: Vec<ExpectedValue>,
     pub criteria: Vec<String>,
     pub coordination: bool,
+}
+
+pub(super) async fn check_values(
+    db: &Database,
+    expected: &[ExpectedValue],
+    agent: &guild_client::contract::runtime::Agent,
+) -> AppResult<()> {
+    if expected.is_empty() {
+        return Ok(());
+    }
+    if !registration::capability_ready(db, super::super::VALUES_READINESS).await? {
+        return Err(AppError::ValidationError(
+            "Workspace values are not ready yet. Try again later.".into(),
+        ));
+    }
+    if !agent.returns_values() {
+        return Err(AppError::ValidationError(Refusal::Values.message().into()));
+    }
+    Ok(())
+}
+
+fn valid_values(entries: &[ExpectedValue]) -> bool {
+    let mut seen = std::collections::HashSet::new();
+    entries.len() <= 30
+        && entries.iter().all(|v| {
+            !v.name.is_empty()
+                && v.name.len() <= 64
+                && v.name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
+                && seen.insert(&v.name)
+                && v.kind != ValueType::Unknown
+                && (v.kind == ValueType::Choice) != v.choices.is_empty()
+                && v.choices.len() <= 50
+                && v.choices
+                    .iter()
+                    .all(|s| !s.trim().is_empty() && s.chars().count() <= 200)
+                && v.description.chars().count() <= 500
+        })
+        && serde_json::to_string(entries)
+            .is_ok_and(|s| s.len() <= 64 * 1024 && !team::looks_secret(&s))
 }
 
 pub(super) fn body(request: &Request) -> AppResult<CreateWorkItem> {
@@ -25,6 +68,7 @@ pub(super) fn body(request: &Request) -> AppResult<CreateWorkItem> {
         || title.chars().count() > 200
         || request.goal.trim().is_empty()
         || request.goal.chars().count() > limits::MAX_SUMMARY_CHARS
+        || !valid_values(&request.expected_values)
         || request.criteria.len() > 50
         || request
             .criteria
@@ -41,7 +85,7 @@ pub(super) fn body(request: &Request) -> AppResult<CreateWorkItem> {
         title,
         goal: request.goal.clone(),
         acceptance_criteria: request.criteria.clone(),
-        expected_values: vec![],
+        expected_values: request.expected_values.clone(),
         assignee: Some(Assignee::Agent(request.target.clone())),
         start: true,
         limits: Limits {
@@ -204,12 +248,14 @@ pub(super) async fn reserve_for(
         });
         link.root = Some(run.root);
         let target = Box::pin(access.target(&link)).await?.agent;
+        check_values(db, &body.expected_values, &target).await?;
         let local = target.runtime_id.as_str() == link.runtime_id && target.owner == access.giver;
         if local && depth + 1 >= super::super::capacity::slots(db, &link.user_id, None).await? {
             return Err(invalid());
         }
     } else {
-        Box::pin(access.target(&link)).await?;
+        let target = Box::pin(access.target(&link)).await?.agent;
+        check_values(db, &body.expected_values, &target).await?;
         if access.info.coordinator.as_ref().unwrap_or(&access.creator) != &request.target {
             return Err(invalid());
         }
@@ -463,8 +509,8 @@ async fn attempt(
     let thread = access::thread(db, row).await?;
     access::local(db, row, &thread).await?;
     let access = Access::load(state, row).await?;
-    let wait = match Box::pin(access.target(row)).await {
-        Ok(t) => t.wait,
+    let target = match Box::pin(access.target(row)).await {
+        Ok(t) => t,
         Err(access::TargetError::Retry(after)) => return Ok((Some(after), None)),
         Err(access::TargetError::Refused(r)) => {
             let reason = match r {
@@ -489,6 +535,16 @@ async fn attempt(
         .decrypt_record(&row.sealed.as_ref().ok_or_else(invalid)?.bytes, &context)
         .await?;
     let body: CreateWorkItem = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
+    if !body.expected_values.is_empty() {
+        if !registration::capability_ready(db, super::super::VALUES_READINESS).await? {
+            return Ok((Some(retry(row, Duration::ZERO)), None));
+        }
+        if !target.agent.returns_values() {
+            store::refuse(db, row, "values_required", inline).await?;
+            return Ok((None, None));
+        }
+    }
+    let wait = target.wait;
     if body.follows_id.as_ref().map(|i| i.as_str()) != row.follows_id.as_deref()
         || (row.follows_id.is_some() && !live(db).await?)
     {

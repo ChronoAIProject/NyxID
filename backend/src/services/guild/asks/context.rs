@@ -372,7 +372,8 @@ async fn facts(db: &Database, row: &Job, a: &Access, ask: &Ask) -> Facts<Plan> {
             input(
                 Kind::Review,
                 root,
-                json!({"work":work(&w),"submission":result,"artifact_metadata":evidence}),
+                json!({"work":work(&w),"expected_values":w.expected_values,
+                    "submission":result,"artifact_metadata":evidence}),
             )
         }
         AskBody::Question { text, choices } => {
