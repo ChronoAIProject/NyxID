@@ -49,7 +49,7 @@ Grant administration, limits, request examples, credential rotation, and mandato
 Some agent runtimes cannot execute a CLI but can make HTTP requests. Every
 `nyxid` command in this skill has a direct REST equivalent against the
 NyxID API (base URL below is the deployment you authenticate against,
-e.g. `https://nyx-api.chrono-ai.fun`):
+e.g. `https://api.nyxid.ai`):
 
 - **Auth**: send `Authorization: Bearer <token>` on every request — a
   NyxID agent API key (`nyxid_ag_...`) or a user access token. Ask the

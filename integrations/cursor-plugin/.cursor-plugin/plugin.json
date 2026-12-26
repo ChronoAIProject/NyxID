@@ -2,7 +2,7 @@
   "name": "nyxid",
   "displayName": "NyxID",
   "description": "Connect Cursor agents to NyxID for credential brokering, service discovery, and proxied downstream API calls without exposing upstream secrets.",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "category": "developer-tools",
   "tags": [
     "credentials",
@@ -42,7 +42,7 @@
         "title": "NyxID base URL",
         "description": "API origin where the hosted NyxID MCP endpoint is served.",
         "format": "uri",
-        "default": "https://nyx-api.chrono-ai.fun"
+        "default": "https://api.nyxid.ai"
       }
     }
   }

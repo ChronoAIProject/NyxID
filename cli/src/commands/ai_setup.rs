@@ -65,7 +65,15 @@ const CLAUDE_PLUGIN_STATUS_LABEL: &str = "plugin (all skills)";
 
 /// The default hosted NyxID URL used in the repo's SKILL.md.
 /// Replaced with the user's actual server URL at install time.
-const DEFAULT_HOSTED_URL: &str = "https://nyx-api.chrono-ai.fun";
+const DEFAULT_HOSTED_URL: &str = "https://api.nyxid.ai";
+
+/// The hosted service's earlier address. Sessions saved there still work and
+/// belong to the same service.
+const EARLIER_HOSTED_URL: &str = "https://nyx-api.chrono-ai.fun";
+
+fn is_hosted(base_url: &str) -> bool {
+    [DEFAULT_HOSTED_URL, EARLIER_HOSTED_URL].contains(&base_url.trim_end_matches('/'))
+}
 
 /// The default hosted dashboard URL.
 const DEFAULT_HOSTED_DASHBOARD: &str = "https://nyx.chrono-ai.fun";
@@ -799,7 +807,7 @@ async fn install_claude_code(content: &SkillContent, base_url: &str) -> Result<(
     // legacy installer rewrites URLs to the user's own server. Self-hosted
     // deployments therefore stay on the legacy per-skill install so their
     // skill content points at the right server.
-    let self_hosted = base_url.trim_end_matches('/') != DEFAULT_HOSTED_URL;
+    let self_hosted = !is_hosted(base_url);
     if self_hosted {
         eprintln!(
             "  Self-hosted NyxID ({base_url}): using the URL-substituted single-skill install (the plugin bundle targets the hosted service)."
@@ -1090,9 +1098,8 @@ async fn update(tool: Option<AiToolTarget>, base_url: &Option<String>) -> Result
         eprintln!("Updating {t}...");
         match t {
             AiToolTarget::ClaudeCode => {
-                let plugin_managed = base.trim_end_matches('/') == DEFAULT_HOSTED_URL
-                    && claude_cli_plugin_present()
-                    && claude_cli_available();
+                let plugin_managed =
+                    is_hosted(&base) && claude_cli_plugin_present() && claude_cli_available();
                 if plugin_managed {
                     install_release_plugin()?;
                     eprintln!("  Plugin {PLUGIN_SPEC} updated.");
@@ -1548,6 +1555,20 @@ mod command_tests {
             "api=https://my.api dash=https://my.dash \
              local_api=https://my.api local_dash=https://my.dash"
         );
+    }
+
+    #[test]
+    fn both_addresses_of_the_hosted_service_are_hosted() {
+        for base in [
+            "https://api.nyxid.ai",
+            "https://api.nyxid.ai/",
+            "https://nyx-api.chrono-ai.fun",
+        ] {
+            assert!(is_hosted(base), "{base}");
+        }
+        for base in ["https://nyxid.example", "https://api.nyxid.ai.example"] {
+            assert!(!is_hosted(base), "{base}");
+        }
     }
 
     #[test]

@@ -56,7 +56,7 @@ export function verifyMarkdownContract(path, markdown, origin = getPublicOrigin(
       `${path}: missing code ${marker}`,
     );
   if (route === "/") {
-    assert.ok(code.some(value => value.trim().split(/\s+/).at(-1) === "https://nyx-api.chrono-ai.fun/mcp" && value.includes("claude mcp add --transport http --scope user")), "Home: retain the visible MCP setup example");
+    assert.ok(code.some(value => value.trim().split(/\s+/).at(-1) === "https://api.nyxid.ai/mcp" && value.includes("claude mcp add --transport http --scope user")), "Home: retain the visible MCP setup example");
     const bodies = prefix ? [
       "台面上积下的事，醒来前就办妥。",
       "智能体在你连接的应用和聊天渠道里办事。",

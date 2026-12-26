@@ -295,7 +295,7 @@ Same for `nyxid node rotate-token`.
 
 ## 7. Verification
 
-Manual tests (run each against prod `https://nyx-api.chrono-ai.fun` after `nyxid login`):
+Manual tests (run each against prod `https://api.nyxid.ai` after `nyxid login`):
 
 1. **api-key rotate happy path.** `nyxid api-key rotate <known-key>` → confirm panel shows the right name + id → click Rotate → secret panel shows masked dots → Reveal → Copy → ack → terminal prints `✓ API key '...' rotated. New value was shown in the browser.` and exits 0. `script -q /tmp/log nyxid api-key rotate ... ; grep -E 'nyxid_(ag_|sk_)' /tmp/log` returns nothing.
 2. **node rotate-token happy path.** Same shape, two secret rows. Download bundles both + the `nyxid node rekey ...` template.

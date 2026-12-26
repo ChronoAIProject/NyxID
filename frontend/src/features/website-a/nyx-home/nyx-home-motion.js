@@ -781,7 +781,7 @@ void main(){
 
   /* ---------- 6. setup command ---------- */
   const TERM = {
-    claude: () => [make('s', null, '$'), ' claude mcp add --transport http --scope user ', make('i', null, 'nyxid'), ' https://nyx-api.chrono-ai.fun/mcp'],
+    claude: () => [make('s', null, '$'), ' claude mcp add --transport http --scope user ', make('i', null, 'nyxid'), ' https://api.nyxid.ai/mcp'],
     cursor: () => [make('s', null, '$'), ' nyxid mcp config --tool ', make('i', null, 'cursor')],
   };
   const termOut = $('[data-term-out]');

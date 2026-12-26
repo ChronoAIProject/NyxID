@@ -195,7 +195,7 @@ for (const locale of ["en", "zh"]) {
 }
 await fs.writeFile(
   path.join(dist, "llms.txt"),
-  `# NyxID\n\n> Public product and documentation reading index. Unavailable solutions are explicitly marked on their pages.\n\n- [English](${PUBLIC_ORIGIN}/read/en/index.md)\n- [中文](${PUBLIC_ORIGIN}/read/zh/index.md)\n- [API developer tool playbook](https://nyx-api.chrono-ai.fun/llms.txt)\n- [API full tool playbook](https://nyx-api.chrono-ai.fun/llms-full.txt)\n\n` +
+  `# NyxID\n\n> Public product and documentation reading index. Unavailable solutions are explicitly marked on their pages.\n\n- [English](${PUBLIC_ORIGIN}/read/en/index.md)\n- [中文](${PUBLIC_ORIGIN}/read/zh/index.md)\n- [API developer tool playbook](https://api.nyxid.ai/llms.txt)\n- [API full tool playbook](https://api.nyxid.ai/llms-full.txt)\n\n` +
     (websiteRelease.footerStatus
       ? `- [Service status](${websiteRelease.footerStatus})\n`
       : "") +

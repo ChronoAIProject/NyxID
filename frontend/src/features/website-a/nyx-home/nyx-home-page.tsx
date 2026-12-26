@@ -781,7 +781,7 @@ export default function NyxHomePage() {
                   <s>$</s>
                   {" claude mcp add --transport http --scope user "}
                   <i>nyxid</i>
-                  {" https://nyx-api.chrono-ai.fun/mcp"}
+                  {" https://api.nyxid.ai/mcp"}
                 </pre>{" "}
               </div>{" "}
               <a className="link" href={s.siteHref("/agents")}>{t("Your agent")}<span aria-hidden="true">→</span></a>

@@ -305,7 +305,7 @@ Audit entries for org-policy-gated decisions include `routed_via: "org"`, `org_u
 For running multiple identities on one machine, the CLI supports `--profile`:
 
 ```bash
-nyxid login --base-url https://nyx-api.chrono-ai.fun --profile coding-agent
+nyxid login --base-url https://api.nyxid.ai --profile coding-agent
 nyxid proxy request llm-openai /chat/completions --profile coding-agent -m POST -d '...'
 NYXID_PROFILE=coding-agent nyxid proxy request ...  # or via env var
 ```

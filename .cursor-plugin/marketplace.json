@@ -9,7 +9,7 @@
       "name": "nyxid",
       "source": "integrations/cursor-plugin",
       "description": "Connect Cursor agents to NyxID for credential brokering, service discovery, and proxied downstream API calls without exposing upstream secrets.",
-      "version": "0.1.0",
+      "version": "0.1.1",
       "category": "developer-tools",
       "tags": [
         "credentials",
