@@ -982,6 +982,26 @@ pub(crate) async fn revoke_in_session(
     revoke_matching(db, tx, filter).await
 }
 
+/// End personal consent in just the workspace that confirmed departure.
+/// Also retire unpublished choices, which have no remote archive to observe.
+pub(crate) async fn departed(db: &Database, owner: &str, workspace: &WorkspaceId) -> AppResult<()> {
+    let scope = (db, owner, workspace.as_str());
+    transaction_service::run_db_only(db, &scope, |tx, &(db, owner, workspace)| {
+        Box::pin(async move {
+            revoke_matching(
+                db,
+                tx,
+                doc! {
+                    "user_id":owner,"workspace_id":workspace,"organization":null,
+                    "owner_kind":{"$in":[null,"person"]},"desired":true
+                },
+            )
+            .await
+        })
+    })
+    .await
+}
+
 async fn revoke_matching(
     db: &Database,
     tx: &mut ClientSession,

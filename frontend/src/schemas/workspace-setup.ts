@@ -78,7 +78,7 @@ const sharing = z.object({
   generation: z.number().int().nonnegative(), expires_at: z.iso.datetime({ offset: true }),
 });
 export type Sharing = z.infer<typeof sharing>;
-export const proposalList = z.object({ proposals: z.array(reference), sharing: sharing.optional(), cma_button: z.string().max(64).optional() });
+export const proposalList = z.object({ proposals: z.array(reference), sharing: sharing.optional(), cma_button: z.string().max(64).optional(), leave_button: z.string().max(64).optional() });
 export const proposal = reference.extend({
   can_choose_department: z.boolean().optional(), can_choose_access: z.boolean().optional(), needs_review: z.boolean().optional(), changed_agents: z.array(ref).optional(),
   refresh_required: z.boolean().optional(), create_ready: z.boolean().optional(), daily_starts: z.number().int().positive().optional(),

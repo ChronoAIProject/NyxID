@@ -44,6 +44,8 @@ export const localWait = z.object({
 }).optional();
 export type LocalWait = NonNullable<z.infer<typeof localWait>>;
 export const agent = z.object({
+  revision: z.number().int().positive().optional(),
+  switched_off: z.object({ reason: z.string() }).nullish(),
   local_wait: localWait,
   last_seen_at: z.string().nullish(),
   may_start: z.object({ allowed: z.boolean(), obstacles: z.array(z.string()) }).optional(),
@@ -128,6 +130,8 @@ export type Agent = z.infer<typeof agent>;
 export type Item = z.infer<typeof workItem>;
 export type Question = z.infer<typeof question>;
 export type Action =
+  | { kind: "switch_agent"; agent: string; revision: number; enabled: boolean }
+  | { kind: "leave"; proposal?: string; review: string; new_owner?: string }
   | { kind: "new_workspace"; name: string; key_prefix: string; organization?: string; access?: Access }
   | { kind: "create_department"; fields: DepartmentFields }
   | { kind: "edit_department"; department: string; revision: number; fields: Partial<DepartmentFields> }

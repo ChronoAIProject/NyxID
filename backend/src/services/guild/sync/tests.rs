@@ -859,6 +859,46 @@ async fn held_publish() {
 }
 
 #[tokio::test]
+async fn workspace_departure_keeps_a_returning_member_from_republishing() {
+    registration::TEST_READY
+        .scope((), async {
+            let (mut state, owner, agent) = setup().await;
+            let (stub, server) = serve(&mut state, &owner).await;
+            let db = &state.db;
+            let shares = db.collection::<Share>(COLLECTION_NAME);
+            registration::update(&state, &test_auth_user(&owner), &agent.id, Some(choice()))
+                .await
+                .unwrap();
+            assert!(one(&state, &stub.runtime).await.unwrap());
+            let row = shares.find_one(doc! {}).await.unwrap().unwrap();
+            let ws = WorkspaceId::try_from(row.workspace_id).unwrap();
+            registration::departed(db, &owner, &ws).await.unwrap();
+            // The runtime sees the same active member again even before cleanup.
+            assert!(one(&state, &stub.runtime).await.unwrap());
+            replay(db, &stub.runtime).await.unwrap();
+            assert!(!one(&state, &stub.runtime).await.unwrap());
+            let ended = shares.find_one(doc! {}).await.unwrap().unwrap();
+            assert!(
+                !ended.desired
+                    && ended.generation == row.generation + 1
+                    && ended.status == Status::Archived
+            );
+            // The existing withdrawal path can PUT an archived record to
+            // clear public fields. It must never republish an active agent.
+            {
+                let puts = stub.puts.lock().unwrap();
+                assert_eq!(puts.len(), 2);
+                assert_eq!(puts[0]["state"], "active");
+                assert_eq!(puts[1]["state"], "archived");
+                assert_eq!(puts[1]["resources"], json!([]));
+            }
+            server.abort();
+            db.drop().await.unwrap();
+        })
+        .await;
+}
+
+#[tokio::test]
 async fn manage_only_and_viewer_archive_once_and_republish_when_access_returns() {
     registration::TEST_READY
         .scope((), async {

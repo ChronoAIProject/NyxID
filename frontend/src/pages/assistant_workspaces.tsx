@@ -12,6 +12,8 @@ import { PersonalWorkspaceAgents, WorkspaceShareActions, WorkspaceAgentPicker, W
 import { toast } from "sonner";
 import { Link, useNavigate, useSearch } from "@tanstack/react-router";
 import { History, List, Network, ArrowLeft, Bot, Building2, CheckCircle2, ChevronRight, Circle, CircleDashed, CircleDot, Clock3, Layers3, Plus, UserRound } from "lucide-react";
+import { AgentSwitch } from "@/components/assistant/workspace-switch";
+import { LeaveWorkspace } from "@/components/assistant/workspace-leave";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
@@ -421,6 +423,7 @@ function BoardView({ board, work, item, initial, workspace, role, places, activi
               <More query={members} />
             </section>
           </WorkspaceForm>}
+          {picker.member && <LeaveWorkspace board={board} />}
           {writable && <Change board={board} kind="create" picker={picker} />}
           </>}
         </div>
@@ -460,8 +463,10 @@ function BoardView({ board, work, item, initial, workspace, role, places, activi
               <Bot className="size-4 shrink-0 text-text-tertiary" />
               <div className="min-w-0"><p className="type-secondary-emphasis">{a.name}</p>
                 {labels.lines.has(a.id) && <p className={secondary}><bdi>{labels.lines.get(a.id)}</bdi></p>}
+                <AgentSwitch problem={problem} board={board} agent={a} member={picker.member} writable={writable} admin={manage}
+                  payingOwner={owner.type === "person" && owner.id === board.user} />
                 <PublicDetails agent={a} />
-                <p className={secondary}>{a.enabled ? label(a.state) : translateUi("Disabled")} · {connection ? label(connection.delivery_state) : translateUi("Connection unknown")}</p>
+                <p className={secondary}>{a.enabled || a.state !== "active" ? label(a.state) : translateUi("Disabled")} · {connection ? label(connection.delivery_state) : translateUi("Connection unknown")}</p>
               </div>
             </div>;
           })}

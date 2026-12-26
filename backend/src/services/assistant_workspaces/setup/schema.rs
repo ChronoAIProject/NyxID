@@ -382,6 +382,9 @@ pub(crate) fn tool_schema(name: &str) -> Value {
             "show_skills":{"type":"boolean"},"show_model":{"type":"boolean"}});
         return object(fields, json!(["agent_id"]));
     }
+    if name == "workspace_leave" {
+        return object(json!({"workspace_id":string(30)}), json!(["workspace_id"]));
+    }
     if name == "inspect_workspace_setup" {
         return object(
             json!({"proposal_id":string(36),"workspace_id":string(30)}),

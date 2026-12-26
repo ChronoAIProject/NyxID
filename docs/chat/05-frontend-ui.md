@@ -1062,6 +1062,14 @@ consent](14-guild.md#personal-sharing-and-consent) and offers **Workspace
 tools** for a specialist. **Share** records the choice directly. Agent
 settings keep their switch, workspace field and change review.
 
+Every member, including a viewer, can [leave the workspace](14-guild.md#leaving-and-switching-agents)
+from List. The same review appears on the private chat card or button.
+Only the signed-in click sends the request. Show consequences and any
+choice of successor first. A missing reply never implies success.
+Agent cards explain a switch and offer the next permitted action.
+After a change display the returned state, even when another reason
+keeps the agent off.
+
 The dialog shows progress and errors in place. Acceptance queues registration.
 While registration or withdrawal is pending, the open dialog checks only
 the local sharing status. Confirmation refreshes the workspace agent list

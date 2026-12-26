@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useInfiniteQuery, useMutation, useQuery, useQueryClient, type InfiniteData } from "@tanstack/react-query";
 import { z } from "zod";
 import { ApiError } from "@/lib/api-error";
 import { assistantHttp, assistantJson } from "@/lib/assistant/assistant-http";
@@ -8,14 +8,14 @@ import { getAssistantIdentityRevision } from "@/lib/assistant/identity";
 import { parseRedirectUris } from "@/lib/oauth";
 import { useAuthStore } from "@/stores/auth-store";
 import { FEATURE_FLAG, userHasFeature } from "@/lib/feature-flags";
-import { page, position, itemId, workspaceId, type Action } from "@/schemas/assistant_workspaces";
+import { agent, memberId, page, position, itemId, workspaceId, type Action, type Agent } from "@/schemas/assistant_workspaces";
 
 const path = "/assistant/nyxagent/workspaces";
-type View = "activity" | "usage" | "period_use" | "team" | "work_tree" | "waits" | "departments" | "invitations" | "identity" | "mine" | "workspace" | "item" | "work" | "parts" | "runs" | "messages" | "comments" | "questions" | "members" | "agents" | "connections";
+type View = "leave" | "activity" | "usage" | "period_use" | "team" | "work_tree" | "waits" | "departments" | "invitations" | "identity" | "mine" | "workspace" | "item" | "work" | "parts" | "runs" | "messages" | "comments" | "questions" | "members" | "agents" | "connections";
 export type Session = { user: string; revision: number };
 export type Board = Session & { workspace: string };
 type Request = Session & { workspace?: string; item?: string; view: View; filters?: Partial<
-  Record<"may_start_for" | "agent" | "root" | "kind" | "department" | "by" | "from" | "to", string>
+  Record<"proposal" | "may_start_for" | "agent" | "root" | "kind" | "department" | "by" | "from" | "to", string>
 > };
 
 export function accountKey({ user, revision }: Session) {
@@ -42,7 +42,7 @@ function key(request: Request) {
   return [...accountKey(request), request.workspace, request.view, request.item, request.filters];
 }
 
-async function read<T>(request: Request, schema: z.ZodType<T>, signal: AbortSignal, cursor?: string) {
+async function read<T>(request: Request, schema: z.ZodType<T>, signal?: AbortSignal, cursor?: string) {
   const params = new URLSearchParams({ view: request.view });
   if (request.workspace) params.set("workspace", request.workspace);
   if (request.item) params.set("item", request.item);
@@ -131,7 +131,9 @@ export async function sendInvitation<T>(
   return parsed.data;
 }
 
-export function useWorkspaceChange(board: Session & { workspace?: string }) {
+type LeaveReview = { workspace: string; organization: boolean };
+
+export function useWorkspaceChange(board: Session & { workspace?: string }, leave?: LeaveReview) {
   const client = useQueryClient();
   const pending = useRef<{ payload: string; key: string } | null>(null);
   const refresh = () => client.invalidateQueries({ queryKey: accountKey(board) });
@@ -141,18 +143,56 @@ export function useWorkspaceChange(board: Session & { workspace?: string }) {
       const payload = JSON.stringify(action);
       if (pending.current?.payload !== payload) pending.current = { payload, key: crypto.randomUUID() };
       const authorityGuard = guard(board);
-      const response = await assistantJson(path, {
-        method: "POST", body: { workspace: board.workspace, key: pending.current.key, action },
-        authorityGuard, reportErrors: false,
-      });
-      authorityGuard();
+      let response: unknown;
+      try {
+        response = await assistantJson(path, {
+          method: "POST", body: { workspace: board.workspace, key: pending.current.key, action },
+          authorityGuard, reportErrors: false,
+        });
+        authorityGuard();
+        if (action.kind === "leave") z.object({ ok: z.literal(true) }).parse(response);
+      } catch (error) {
+        // A lost browser reply needs a read, never a second submission.
+        // The server already checked an explicitly unconfirmed outcome.
+        if (action.kind !== "leave" || !leave || (error instanceof ApiError &&
+          ((error.status >= 400 && error.status < 500 && error.status !== 408) ||
+            error.errorResponse.error === "leave_unconfirmed"))) throw error;
+        authorityGuard();
+        const member = await read({ ...board, workspace: leave.workspace, view: "identity" },
+          memberId.nullable()).catch(() => undefined);
+        // Loss of organization access can also hide a membership.
+        if (member !== null || leave.organization) throw error;
+      }
+      if (action.kind === "switch_agent") {
+        const updated = agent.parse(response);
+        const revision = updated.revision;
+        if (updated.id !== action.agent || !revision) throw new Error("Invalid switch response");
+        // A successful request may uncover another reason. Show the actual
+        // switch even if the subsequent eligibility refresh is unavailable.
+        client.setQueriesData<InfiniteData<{ items: Agent[] }>>(
+          { queryKey: [...accountKey(board), board.workspace, "agents"] },
+          data => data && ({ ...data, pages: data.pages.map(page => ({
+            ...page, items: page.items.map(row => row.id === updated.id && (row.revision ?? 0) <= revision
+              ? { ...row, revision, enabled: updated.enabled, switched_off: updated.switched_off, may_start: undefined }
+              : row),
+          })) }),
+        );
+      }
       const id = action.kind === "create" ? z.object({ id: itemId }).parse(response).id
         : action.kind === "new_workspace" ? z.object({ id: workspaceId }).parse(response).id : undefined;
       pending.current = null;
       return id;
     },
-    onSuccess: refresh,
-    onError: (error) => {
+    onSuccess: (_, action) => {
+      if (action.kind === "leave") {
+        // Refresh membership only. A workspace read could enter an open workspace.
+        void client.invalidateQueries({ queryKey: [...accountKey(board), undefined, "mine"] });
+        return;
+      }
+      return refresh();
+    },
+    onError: (error, action) => {
+      if (action.kind === "leave") return;
       if (error instanceof ApiError && error.status < 500 && error.status !== 429) void refresh();
     },
   });
