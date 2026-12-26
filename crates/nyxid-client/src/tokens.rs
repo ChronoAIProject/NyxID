@@ -5,7 +5,7 @@ use serde::{Deserialize, de::DeserializeOwned, de::IgnoredAny};
 use sha2::{Digest, Sha256};
 
 use crate::{
-    Caller, Error, Holder, NyxId, Refusal, Secret, SeenOnce, Service,
+    Caller, Error, Holder, Jwks, NyxId, Refusal, Secret, SeenOnce, Service,
     nyxid::{Inner, name},
     once::now,
     rules::{self, Marks, Stated},
@@ -295,27 +295,48 @@ impl Inner {
         audiences: &[&str],
         kinds: &[&str],
     ) -> Result<C, Error> {
-        if token.len() > LONGEST {
-            return Err(Refusal::Malformed.into());
-        }
-        let header = jsonwebtoken::decode_header(token).map_err(|_| Refusal::Malformed)?;
-        if header.alg != Algorithm::RS256
-            || header
-                .typ
-                .is_some_and(|kind| !kinds.contains(&kind.as_str()))
-        {
-            return Err(Refusal::Kind.into());
-        }
-        let id = header.kid.ok_or(Refusal::Malformed)?;
-        let key = self.keys.get(self, &id).await?.ok_or(Refusal::UnknownKey)?;
+        let id = key_id(token, kinds)?;
+        let keys = self.keys.get(self, &id).await?;
+        keys.claims(&id, token, audiences, &self.issuers())
+    }
+
+    pub fn issuers(&self) -> Vec<&str> {
+        names(&self.settings.issuer, &self.aliases.issuers)
+    }
+}
+
+pub(crate) fn key_id(token: &str, kinds: &[&str]) -> Result<String, Error> {
+    if token.len() > LONGEST {
+        return Err(Refusal::Malformed.into());
+    }
+    let header = jsonwebtoken::decode_header(token).map_err(|_| Refusal::Malformed)?;
+    if header.alg != Algorithm::RS256
+        || header
+            .typ
+            .is_some_and(|kind| !kinds.contains(&kind.as_str()))
+    {
+        return Err(Refusal::Kind.into());
+    }
+    header.kid.ok_or(Refusal::Malformed.into())
+}
+
+impl Jwks {
+    pub(crate) fn claims<C: DeserializeOwned>(
+        &self,
+        id: &str,
+        token: &str,
+        audiences: &[&str],
+        issuers: &[&str],
+    ) -> Result<C, Error> {
+        let key = self.key(id)?;
         let mut rules = Validation::new(Algorithm::RS256);
         rules.set_audience(audiences);
-        rules.set_issuer(&names(&self.settings.issuer, &self.aliases.issuers));
+        rules.set_issuer(issuers);
         rules.set_required_spec_claims(&["exp", "iss", "aud", "sub"]);
         // `rules::in_time` decides, to the second.
         rules.validate_exp = false;
         rules.validate_nbf = false;
-        let claims = jsonwebtoken::decode::<serde_json::Value>(token, &key, &rules)
+        let claims = jsonwebtoken::decode::<serde_json::Value>(token, key, &rules)
             .map_err(|error| why(&error))?;
         // `jsonwebtoken` takes a list too, if one of the names is in it.
         if !claims.claims["iss"].is_string() {

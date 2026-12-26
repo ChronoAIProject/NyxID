@@ -192,6 +192,11 @@ async fn each_kind_of_no_means_something_else() {
             r#"{"error":"invalid_grant"}"#,
             Refusal::Declined.into(),
         ),
+        (
+            401,
+            r#"{"error":"invalid_grant"}"#,
+            Refusal::Declined.into(),
+        ),
         (401, r#"{"error":"invalid_client"}"#, Error::Misconfigured),
         (400, r#"{"error":"invalid_request"}"#, Error::Misconfigured),
         (
@@ -199,6 +204,7 @@ async fn each_kind_of_no_means_something_else() {
             r#"{"error":"temporarily_unavailable"}"#,
             Error::Unavailable,
         ),
+        (400, r#"{"error":"server_error"}"#, Error::Unavailable),
         (429, "", Error::Unavailable),
         (503, "", Error::Unavailable),
         (200, "{}", Error::Unavailable),
@@ -225,9 +231,11 @@ async fn tokens_are_renewed_and_given_back() {
     stand_in.answer(
         "/oauth/token",
         200,
-        json!({ "access_token": "a2", "refresh_token": "r2", "expires_in": 60 }),
+        json!({ "token_type": "bEaReR", "access_token": "a2", "refresh_token": "r2", "expires_in": 60 }),
     );
-    let tokens = nyxid.refresh(&client(), &"r1".into()).await.unwrap();
+    let refreshed = nyxid.refresh(&client(), &"r1".into()).await.unwrap();
+    assert_eq!(refreshed.id_token, Ok(None));
+    let tokens = refreshed.tokens;
     assert_eq!(
         (tokens.access.expose(), tokens.refresh.unwrap().expose()),
         ("a2", "r2")
@@ -244,4 +252,216 @@ async fn tokens_are_renewed_and_given_back() {
         nyxid.revoke(&client(), &"r2".into()).await,
         Err(Error::Unavailable)
     );
+}
+
+#[tokio::test]
+async fn an_outage_cannot_decline_a_refresh() {
+    let server = StandIn::start().await;
+    let nyxid = server.nyxid();
+    for status in [503, 500, 599, 600, 408, 425, 429, 403, 404] {
+        server.answer("/oauth/token", status, json!({"error": "invalid_grant"}));
+        let error = nyxid
+            .refresh(&client(), &"refresh".into())
+            .await
+            .unwrap_err();
+        assert_eq!(error, Error::Unavailable, "{status}");
+    }
+}
+
+#[tokio::test]
+async fn only_bearer_grants_count() {
+    let server = StandIn::start().await;
+    let nyxid = server.nyxid();
+    for kind in [json!("DPoP"), json!(""), json!(42), Value::Null] {
+        let response = changed("/grant/refresh", &json!({"token_type": kind}));
+        server.answer("/oauth/token", 200, response);
+        let error = nyxid
+            .refresh(&client(), &"refresh".into())
+            .await
+            .unwrap_err();
+        assert_eq!(error, Refusal::Kind.into());
+        let (sign_in, query) = start(&nyxid);
+        let result = finish(&nyxid, sign_in.memory, &query["state"]).await;
+        assert_eq!(result.unwrap_err(), Refusal::Kind.into());
+    }
+}
+
+#[tokio::test]
+async fn an_id_token_needs_a_valid_issue_time() {
+    let server = StandIn::start().await;
+    let nyxid = server.nyxid();
+    for (iat, reason) in [
+        (json!(now() + 30), Refusal::NotYet),
+        (Value::Null, Refusal::Malformed),
+    ] {
+        let (sign_in, query) = start(&nyxid);
+        grant(&server, &query["nonce"], &json!({"iat": iat}));
+        let result = finish(&nyxid, sign_in.memory, &query["state"]).await;
+        assert_eq!(result.unwrap_err(), reason.into());
+    }
+}
+
+#[tokio::test]
+async fn a_sign_in_from_0_1_still_finishes() {
+    // Serialized by 0.1.0 after start_sign_in with a test client.
+    const STORED: &str = r#"{"state":"jB_oLxEZ5KUMexbXfXZI9rLESWtSiObKcxy3T8QzMjc","nonce":"GSZKKb63tyOOduQBwVCMYnba6ggJGSzO2iotapu8Ako","verifier":"BFtNOztjYJJeVdu11Eaj_Iw0Y5vHa6hcEaVkiXPibwo","redirect_uri":"https://app.test/callback?from=nyxid"}"#;
+    let memory: SignInMemory = serde_json::from_str(STORED).unwrap();
+    let saved = serde_json::to_value(&memory).unwrap();
+    let old: Value = serde_json::from_str(STORED).unwrap();
+    for field in ["state", "nonce", "verifier", "redirect_uri"] {
+        assert!(saved[field] == old[field]);
+    }
+    let server = StandIn::start().await;
+    grant(&server, old["nonce"].as_str().unwrap(), &json!({}));
+    let signed = finish(&server.nyxid(), memory, old["state"].as_str().unwrap())
+        .await
+        .unwrap();
+    assert_eq!(signed.person.subject, PERSON);
+    let form = &server.asked("/oauth/token")[0].form;
+    assert!(form["code_verifier"] == old["verifier"]);
+    assert_eq!(form["redirect_uri"], BACK);
+}
+
+#[test]
+fn an_id_token_can_be_checked_offline() {
+    use jsonwebtoken::Algorithm;
+    use nyxid_client::{Jwks, verify_id_token};
+    let key = Key::first();
+    let keys = Jwks::from_json(&key.jwks()).unwrap();
+    let hash = URL_SAFE_NO_PAD.encode(&Sha256::digest("access")[..16]);
+    let claims = changed("/id_token", &json!({"at_hash": hash, "iat": now() + 5}));
+    let verify = |token: &str| {
+        verify_id_token(
+            token,
+            &keys,
+            "app",
+            &["https://alias.test", ISSUER],
+            Some("access"),
+            Some("nonce"),
+        )
+    };
+    let signed = key.sign(&claims);
+    let id = verify(&signed).unwrap();
+    assert_eq!(id.issuer, ISSUER);
+    assert_eq!(id.person.subject, PERSON);
+    assert_eq!(verify(&key.sign_as(None, &claims)), Ok(id.clone()));
+    let bare = changed("/id_token", &json!({"nonce": null, "at_hash": null}));
+    assert_eq!(
+        verify_id_token(
+            &key.sign(&bare),
+            &keys,
+            "app",
+            &[ISSUER],
+            Some("access"),
+            None
+        ),
+        Ok(id.clone())
+    );
+    assert_eq!(
+        verify_id_token(
+            &key.sign(&example("/id_token")),
+            &keys,
+            "app",
+            &[ISSUER],
+            None,
+            None
+        ),
+        Ok(id)
+    );
+    assert_eq!(
+        verify_id_token(&signed, &keys, "different", &[ISSUER], None, None),
+        Err(Refusal::Audience.into())
+    );
+    assert_eq!(
+        verify_id_token(&signed, &keys, "app", &["https://other.test"], None, None),
+        Err(Refusal::Issuer.into())
+    );
+    for (token, reason) in [
+        (Key::second().sign(&claims), Refusal::UnknownKey),
+        (
+            Key::second().sign_with(Some("first"), Algorithm::RS256, &claims),
+            Refusal::Signature,
+        ),
+        (
+            key.sign_with(Some("first"), Algorithm::RS512, &claims),
+            Refusal::Kind,
+        ),
+        (key.sign_as(Some("at+jwt"), &claims), Refusal::Kind),
+        (key.sign(&bare), Refusal::State),
+        (key.sign(&example("/id_token")), Refusal::Signature),
+    ] {
+        assert_eq!(verify(&token), Err(reason.into()));
+    }
+    for (field, value, reason) in [
+        ("sub", json!(""), Refusal::Malformed),
+        ("nonce", json!("other"), Refusal::State),
+        ("iat", json!(now() + 60), Refusal::NotYet),
+        ("nbf", json!(now() + 60), Refusal::NotYet),
+        ("exp", json!(now()), Refusal::Expired),
+    ] {
+        let mut wrong = claims.clone();
+        wrong[field] = value;
+        assert_eq!(verify(&key.sign(&wrong)), Err(reason.into()), "{field}");
+    }
+}
+
+#[tokio::test]
+async fn a_refresh_reports_the_signed_issuer_and_person() {
+    let server = StandIn::start().await;
+    let nyxid = server.nyxid();
+    let claims = changed("/id_token", &json!({"at_hash": null, "nonce": null}));
+    let response = changed(
+        "/grant/refresh",
+        &json!({"id_token": Key::first().sign(&claims)}),
+    );
+    server.answer("/oauth/token", 200, response);
+    let result = nyxid
+        .refresh_for(&client(), &"old".into(), PERSON)
+        .await
+        .unwrap();
+    let id = result.id_token.unwrap().unwrap();
+    assert_eq!(id.issuer, ISSUER);
+    assert_eq!(id.person.subject, PERSON);
+    assert_eq!(server.asked("/.well-known/jwks.json").len(), 1);
+}
+
+#[tokio::test]
+async fn a_failed_id_check_never_hides_rotated_tokens() {
+    use jsonwebtoken::Algorithm;
+    let server = StandIn::start().await;
+    let claims = changed("/id_token", &json!({"at_hash": null}));
+    let valid = Key::first().sign(&claims);
+    let wrong = Key::second().sign_with(Some("first"), Algorithm::RS256, &claims);
+    for (id_token, expected, error) in [
+        (json!(valid), OWNER, Refusal::Subject.into()),
+        (json!(wrong), PERSON, Refusal::Signature.into()),
+        (
+            json!(Key::first().sign(&example("/id_token"))),
+            PERSON,
+            Refusal::Signature.into(),
+        ),
+        (json!("bad"), PERSON, Refusal::Malformed.into()),
+        (json!({}), PERSON, Refusal::Malformed.into()),
+        (json!(valid), PERSON, Error::Unavailable),
+    ] {
+        if error == Error::Unavailable {
+            server.answer("/.well-known/jwks.json", 503, "");
+        }
+        let response = changed(
+            "/grant/refresh",
+            &json!({
+                "id_token": id_token, "refresh_token": "rotated", "access_token": "new-access"
+            }),
+        );
+        server.answer("/oauth/token", 200, response);
+        let result = server
+            .nyxid()
+            .refresh_for(&client(), &"old".into(), expected)
+            .await
+            .unwrap();
+        assert_eq!(result.id_token, Err(error));
+        assert!(result.tokens.refresh.unwrap().expose() == "rotated");
+        assert!(result.tokens.access.expose() == "new-access");
+    }
+    assert_eq!(server.asked("/oauth/token").len(), 6);
 }

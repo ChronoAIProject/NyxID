@@ -1,8 +1,9 @@
-use reqwest::StatusCode;
+use base64::{Engine, engine::general_purpose::STANDARD};
+use http::{HeaderValue, Request, StatusCode, header};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    AccessToken, Agent, AgentKey, Client, Error, NyxId, Refusal, Service,
+    AccessToken, Agent, AgentKey, Client, Endpoint, Error, NyxId, Refusal, Service,
     nyxid::{About, name, read},
 };
 
@@ -228,7 +229,7 @@ impl NyxId {
         form.extend(more);
         let (status, body) = self
             .0
-            .ask(about, self.0.post_form("/oauth/introspect", &form)?)
+            .ask(about, self.0.post_form(Endpoint::Introspection, &form)?)
             .await?;
         match status {
             StatusCode::OK => read(&body),
@@ -346,15 +347,16 @@ impl NyxId {
         client: &Client,
         question: &serde_json::Value,
     ) -> Result<(StatusCode, Vec<u8>), Error> {
-        let request = self
-            .0
-            .post("/oauth/organization-memberships")
-            .basic_auth(
-                &client.id,
-                client.secret.as_ref().map(crate::Secret::expose),
+        let secret = client.secret.as_ref().map_or("", crate::Secret::expose);
+        let credentials = STANDARD.encode(format!("{}:{secret}", client.id));
+        let request = Request::post(self.0.address(Endpoint::Memberships))
+            .header(
+                header::AUTHORIZATION,
+                authorization(format!("Basic {credentials}"))?,
             )
-            .header("content-type", "application/json")
-            .body(question.to_string());
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(question.to_string().into_bytes())
+            .map_err(|_| Error::Misconfigured)?;
         self.0.ask(About::Other, request).await
     }
 
@@ -391,15 +393,24 @@ impl NyxId {
             picture: Option<String>,
             org_memberships: Option<Vec<Belongs>>,
         }
-        let request = self
-            .0
-            .get("/oauth/userinfo")
-            .bearer_auth(token.token.expose());
+        let request = Request::get(self.0.address(Endpoint::UserInfo))
+            .header(
+                header::AUTHORIZATION,
+                authorization(format!("Bearer {}", token.token.expose()))?,
+            )
+            .body(Vec::new())
+            .map_err(|_| Error::Misconfigured)?;
         let (status, body) = self.0.ask(About::Other, request).await?;
         match status {
             StatusCode::OK => {}
-            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => {
-                return Err(Refusal::Inactive.into());
+            StatusCode::UNAUTHORIZED => return Err(Refusal::Inactive.into()),
+            StatusCode::FORBIDDEN => {
+                // A proxy may also answer 403. NyxID uses 1002 for more than one error.
+                let denied: serde_json::Value = read(&body)?;
+                if denied["error"] == "forbidden" && denied["error_code"] == 1002 {
+                    return Err(Refusal::Inactive.into());
+                }
+                return Err(Error::Unavailable);
             }
             _ => return Err(Error::Unavailable),
         }
@@ -427,4 +438,10 @@ impl NyxId {
                 .map(|all| all.into_iter().filter_map(membership).collect()),
         })
     }
+}
+
+fn authorization(text: String) -> Result<HeaderValue, Error> {
+    let mut value = HeaderValue::try_from(text).map_err(|_| Error::Misconfigured)?;
+    value.set_sensitive(true);
+    Ok(value)
 }

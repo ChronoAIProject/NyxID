@@ -4,15 +4,15 @@ use std::{
     time::{Duration, Instant},
 };
 
+use http::{Request, StatusCode};
 use jsonwebtoken::{
     DecodingKey,
     jwk::{JwkSet, KeyAlgorithm, PublicKeyUse},
 };
-use reqwest::StatusCode;
 use tokio::sync::watch;
 
 use crate::{
-    Error,
+    Endpoint, Error, Refusal,
     nyxid::{About, Inner, read},
 };
 
@@ -41,15 +41,13 @@ struct State {
 }
 
 struct Set {
-    keys: HashMap<String, DecodingKey>,
+    keys: Arc<Jwks>,
     asked: Instant,
     forgotten: u64,
 }
 
 enum Found {
-    Key(DecodingKey),
-    /// NyxID has just said that there is no such key.
-    None,
+    Keys(Arc<Jwks>),
     /// NyxID has just not answered.
     Failed,
     /// Look again when this closes.
@@ -65,17 +63,17 @@ impl Keys {
         self.state().forgotten += 1;
     }
 
-    /// None if NyxID has no such key.
-    pub async fn get(&self, nyxid: &Arc<Inner>, id: &str) -> Result<Option<DecodingKey>, Error> {
+    /// Get the set for this token, refreshing once if its key is new.
+    pub async fn get(&self, nyxid: &Arc<Inner>, id: &str) -> Result<Arc<Jwks>, Error> {
         for _ in 0..=QUESTIONS {
             match self.find(nyxid, id) {
-                Found::Key(key) => return Ok(Some(key)),
-                Found::None => return Ok(None),
+                Found::Keys(keys) => return Ok(keys),
                 Found::Failed => break,
                 // It never sends anything, so this ends when the question ends.
                 Found::Wait(mut end) => drop(end.changed().await),
             }
         }
+        // Even if this lookup was never sent, a preceding grant may have been spent.
         Err(Error::Unavailable)
     }
 
@@ -84,12 +82,9 @@ impl Keys {
         if let Some(set) = &state.known
             && set.asked.elapsed() < LIVES
             && set.forgotten == state.forgotten
+            && (set.asked.elapsed() < UNKNOWN || set.keys.0.contains_key(id))
         {
-            match set.keys.get(id) {
-                Some(key) => return Found::Key(key.clone()),
-                None if set.asked.elapsed() < UNKNOWN => return Found::None,
-                None => {}
-            }
+            return Found::Keys(Arc::clone(&set.keys));
         }
         if let Some(end) = &state.asking
             && end.has_changed().is_ok()
@@ -112,7 +107,7 @@ impl Keys {
             state.failed = said.is_err().then(Instant::now);
             if let Ok(keys) = said {
                 state.known = Some(Set {
-                    keys,
+                    keys: Arc::new(keys),
                     asked,
                     forgotten,
                 });
@@ -124,35 +119,51 @@ impl Keys {
     }
 }
 
-async fn ask(nyxid: &Inner) -> Result<HashMap<String, DecodingKey>, Error> {
-    let (status, body) = nyxid
-        .ask(About::PublicKeys, nyxid.get("/.well-known/jwks.json"))
-        .await?;
+async fn ask(nyxid: &Inner) -> Result<Jwks, Error> {
+    let request = Request::get(nyxid.address(Endpoint::PublicKeys))
+        .body(Vec::new())
+        .map_err(|_| Error::Misconfigured)?;
+    let (status, body) = nyxid.ask(About::PublicKeys, request).await?;
     if status != StatusCode::OK {
         return Err(Error::Unavailable);
     }
-    let set: JwkSet = read(&body)?;
-    let mut keys = HashMap::new();
-    for key in &set.keys {
-        let signs = key
-            .common
-            .public_key_use
-            .as_ref()
-            .is_none_or(|usage| *usage == PublicKeyUse::Signature);
-        let rs256 = key
-            .common
-            .key_algorithm
-            .is_none_or(|algorithm| algorithm == KeyAlgorithm::RS256);
-        if let (true, true, Some(id), Ok(decoding)) =
-            (signs, rs256, &key.common.key_id, DecodingKey::from_jwk(key))
-        {
-            keys.insert(id.clone(), decoding);
-        }
+    Jwks::from_json(&body)
+}
+
+/// A trusted set of public keys for offline ID token checks.
+pub struct Jwks(HashMap<String, DecodingKey>);
+
+impl Jwks {
+    pub(crate) fn key(&self, id: &str) -> Result<&DecodingKey, Refusal> {
+        self.0.get(id).ok_or(Refusal::UnknownKey)
     }
-    // NyxID always has a key that signs.
-    if keys.is_empty() {
-        Err(Error::Unavailable)
-    } else {
-        Ok(keys)
+
+    /// Read the JWKS document from your own trusted source. An unreadable set or one
+    /// with no usable signing keys gives [`Error::Unavailable`].
+    pub fn from_json(body: &[u8]) -> Result<Self, Error> {
+        let set: JwkSet = read(body)?;
+        let mut keys = HashMap::new();
+        for key in &set.keys {
+            let signs = key
+                .common
+                .public_key_use
+                .as_ref()
+                .is_none_or(|usage| *usage == PublicKeyUse::Signature);
+            let rs256 = key
+                .common
+                .key_algorithm
+                .is_none_or(|algorithm| algorithm == KeyAlgorithm::RS256);
+            if let (true, true, Some(id), Ok(decoding)) =
+                (signs, rs256, &key.common.key_id, DecodingKey::from_jwk(key))
+            {
+                keys.insert(id.clone(), decoding);
+            }
+        }
+        // NyxID always has a key that signs.
+        if keys.is_empty() {
+            Err(Error::Unavailable)
+        } else {
+            Ok(Self(keys))
+        }
     }
 }
