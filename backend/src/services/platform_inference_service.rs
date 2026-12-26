@@ -1952,6 +1952,32 @@ mod tests {
         );
     }
 
+    async fn claim_approved_step(
+        db: &Database,
+        setup_id: &str,
+    ) -> crate::models::platform_installation::SetupStepJob {
+        use crate::models::platform_installation::{STEPS, SetupStepJob};
+
+        // Approval queues the step on the host clock. Make this exact step due
+        // on the database clock used by the worker before claiming it once.
+        let queued = db
+            .collection::<SetupStepJob>(STEPS)
+            .find_one_and_update(
+                doc! {"setup_id": setup_id, "phase": "queued", "attempts": 0_i64, "claim_id": null},
+                doc! {"$currentDate": {"retry_at": true}},
+            )
+            .await
+            .unwrap()
+            .expect("approval must queue a fresh step");
+        let job = super::super::platform_provisioning_service::claim_step(db)
+            .await
+            .unwrap()
+            .expect("the queued step must be claimable");
+        assert_eq!(job.id, queued.id);
+        assert_eq!(job.setup_id, setup_id);
+        job
+    }
+
     async fn prepare_second_client(
         f: &super::super::platform_onboarding_test_support::Fixture,
     ) -> (String, crate::models::platform_setup::PlatformSetup) {
@@ -2042,8 +2068,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let job = p::claim_step(&f.state.db).await.unwrap().unwrap();
-        assert_eq!(job.setup_id, approved.id);
+        let job = claim_approved_step(&f.state.db, &approved.id).await;
         let base = f.server.uri();
         let service = telegram::service(&f.state, &base);
         let (_, url) = service.begin_approved(&job, "D restaurant").await.unwrap();
@@ -2086,8 +2111,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let job = p::claim_step(&f.state.db).await.unwrap().unwrap();
-        assert_eq!(job.setup_id, row.id);
+        let job = claim_approved_step(&f.state.db, &row.id).await;
         Box::pin(p::execute_step(&f.state, &job)).await.unwrap();
         Mock::given(method("POST"))
             .and(path("/bot100:manager-test-secret/getManagedBotToken"))

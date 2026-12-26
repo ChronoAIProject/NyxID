@@ -1506,16 +1506,23 @@ async fn lark_attachment_platform_cards_bind_materialized_bytes_and_boundary_con
 async fn lark_attachment_actual_send_revalidates_after_delayed_credential_preparation() {
     let _budget_guard = crate::services::assistant_upload_service::byte_budget::test_guard().await;
     use std::time::Duration;
+    use tokio::sync::{mpsc, oneshot};
     for drift in ["attachment", "key", "contract", "stop"] {
         let u = setup("attachment_final_send").await;
-        Mock::given(path("/token"))
-            .respond_with(
-                ResponseTemplate::new(200)
-                    .set_delay(Duration::from_millis(500))
-                    .set_body_json(json!({"token":"test-token","expires_in":60})),
-            )
-            .mount(&u.server)
-            .await;
+        // Keep the token response pending until the change has committed.
+        let (exchange, mut requests) = mpsc::channel(1);
+        let token = axum::Router::new().route(
+            "/token",
+            axum::routing::post(move || async move {
+                let (release, changed) = oneshot::channel();
+                exchange.send(release).await.unwrap();
+                changed.await.unwrap();
+                axum::Json(json!({"token":"test-token","expires_in":60}))
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}/token", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, token).await.unwrap() });
         let key = Uuid::new_v4().to_string();
         KeySecret::Credential
             .insert(
@@ -1544,7 +1551,7 @@ async fn lark_attachment_actual_send_revalidates_after_delayed_credential_prepar
             .await
             .unwrap();
         let config = crate::models::downstream_service::TokenExchangeConfig {
-            endpoint: format!("{}/token", u.server.uri()),
+            endpoint,
             request_encoding: "json".into(),
             request_template: json!({}),
             token_response_path: "token".into(),
@@ -1566,20 +1573,10 @@ async fn lark_attachment_actual_send_revalidates_after_delayed_credential_prepar
             .unwrap();
         let auth = authenticate(&u.f).await;
         let (response, ()) = tokio::join!(call(&u, &auth, false, args(&u.attachment_id)), async {
-            tokio::time::timeout(Duration::from_secs(10), async {
-                while !u
-                    .server
-                    .received_requests()
-                    .await
-                    .unwrap()
-                    .iter()
-                    .any(|r| r.url.path() == "/token")
-                {
-                    tokio::task::yield_now().await;
-                }
-            })
-            .await
-            .expect("credential exchange reached");
+            let release = tokio::time::timeout(Duration::from_secs(10), requests.recv())
+                .await
+                .expect("credential exchange reached")
+                .expect("token server still running");
             let (collection, filter, change) = match drift {
                 "attachment" => (
                     crate::models::assistant_upload::COLLECTION_NAME,
@@ -1603,23 +1600,19 @@ async fn lark_attachment_actual_send_revalidates_after_delayed_credential_prepar
                 ),
                 _ => unreachable!(),
             };
-            u.f.state
-                .db
-                .collection::<bson::Document>(collection)
-                .update_one(filter, change)
-                .await
-                .unwrap();
+            let changed =
+                u.f.state
+                    .db
+                    .collection::<bson::Document>(collection)
+                    .update_one(filter, change)
+                    .await
+                    .unwrap();
+            assert_eq!(changed.modified_count, 1, "{drift}");
+            release.send(()).expect("token exchange still pending");
         });
+        server.abort();
         assert_error(&response);
-        assert!(
-            u.server
-                .received_requests()
-                .await
-                .unwrap()
-                .iter()
-                .all(|r| r.url.path() == "/token"),
-            "{drift}: {response}"
-        );
+        assert_no_requests(&u).await;
         u.f.state.db.drop().await.unwrap();
     }
 }

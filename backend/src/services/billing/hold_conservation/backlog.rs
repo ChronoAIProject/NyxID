@@ -765,12 +765,23 @@ mod tests {
         assert!(result[0].detail.contains("under an hour old"));
     }
 
+    #[derive(Clone, Copy)]
+    enum CursorPause {
+        Delay(Duration),
+        Expire,
+    }
     tokio::task_local! {
-        static CURSOR_PAUSE: Duration;
+        static CURSOR_PAUSE: CursorPause;
     }
     pub(super) async fn pause_cursor() {
-        if let Ok(delay) = CURSOR_PAUSE.try_with(|delay| *delay) {
-            tokio::time::sleep(delay).await;
+        match CURSOR_PAUSE.try_with(|pause| *pause) {
+            Ok(CursorPause::Delay(delay)) => tokio::time::sleep(delay).await,
+            Ok(CursorPause::Expire) => {
+                // Cross the timer's millisecond tick only once we hold a real snapshot.
+                tokio::time::advance(CLIENT_TIMEOUT + Duration::from_millis(1)).await;
+                std::future::pending().await
+            }
+            Err(_) => {}
         }
     }
 
@@ -781,7 +792,7 @@ mod tests {
             .insert_many((0..600).map(|i| row(&format!("r-{i}"), "forwarded", 4000)))
             .await
             .unwrap();
-        let read = CURSOR_PAUSE.scope(Duration::from_millis(100), async {
+        let read = CURSOR_PAUSE.scope(CursorPause::Delay(Duration::from_millis(100)), async {
             for collection in [WALLETS, GRANTS, PERIODS] {
                 let result = scan(&db, collection, 1000).await.unwrap();
                 assert_eq!(result.rows, 600);
@@ -853,18 +864,20 @@ mod tests {
             .await
             .unwrap();
         commands.lock().unwrap().clear();
-        let started = Instant::now();
-        let result = CURSOR_PAUSE
-            .scope(
-                CLIENT_TIMEOUT + Duration::from_secs(1),
-                scan(&db, GRANTS, 100),
-            )
-            .await;
-        let failure = result.err().unwrap();
+        // The aggregate runs on a real socket. Don't spend the simulated
+        // decode deadline waiting for the first batch on a busy server.
+        let failure = crate::test_utils::with_manual_clock(async {
+            let started = tokio::time::Instant::now();
+            let result = CURSOR_PAUSE
+                .scope(CursorPause::Expire, scan(&db, GRANTS, 100))
+                .await;
+            assert!(started.elapsed() >= CLIENT_TIMEOUT);
+            result.err().unwrap()
+        })
+        .await;
         assert_eq!(failure.reason, "deadline_exceeded");
         assert_eq!(failure.stage, "decode");
         assert_eq!(failure.database_code, None);
-        assert!(started.elapsed() >= CLIENT_TIMEOUT);
         // Cancelling the query drops the session and the driver queues an abort.
         tokio::time::timeout(Duration::from_secs(2), async {
             while !commands

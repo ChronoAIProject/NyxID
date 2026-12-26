@@ -192,18 +192,38 @@ mod tests {
         *winner.lock().unwrap() = successor;
     }
 
+    async fn claim_initial_notice(db: &Database, setup: &str) -> Document {
+        // The host queues the notice, but the claim compares retry_at with
+        // MongoDB time. Make just this unclaimed notice due on that clock.
+        let queued = db
+            .collection::<Document>(NOTICES)
+            .find_one_and_update(
+                doc! {
+                    "setup_id": setup, "kind": "awaiting_child_review", "completed": false,
+                    "attempts": 0_i64, "claim_generation": 0_i64, "claim_id": null,
+                    "retry_at": {"$type": "date"},
+                },
+                doc! {"$currentDate": {"retry_at": true}},
+            )
+            .await
+            .unwrap()
+            .expect("expected a fresh setup notice");
+        let claimed = claim_notice(db).await.unwrap().expect("notice must be due");
+        assert_eq!(
+            claimed.get_str("_id").unwrap(),
+            queued.get_str("_id").unwrap()
+        );
+        assert_eq!(claimed.get_i64("claim_generation").unwrap(), 1);
+        claimed
+    }
+
     #[tokio::test]
     async fn round2_setup_lost_claim_never_sends_or_changes_successor() {
         Box::pin(async {
             let f = super::super::platform_onboarding_test_support::distinct_fixture().await;
             Box::pin(f.observe()).await;
             let before_dispatch = f.server.received_requests().await.unwrap().len();
-            let due = f.state.db.collection::<Document>(NOTICES).update_one(
-                doc! {"setup_id": &f.setup.id, "kind": "awaiting_child_review", "attempts": 0_i64, "completed": false},
-                doc! {"$currentDate": {"retry_at": true}},
-            ).await.unwrap();
-            assert_eq!(due.matched_count, 1, "expected one newly queued notice");
-            let old = claim_notice(&f.state.db).await.unwrap().unwrap();
+            let old = claim_initial_notice(&f.state.db, &f.setup.id).await;
             let winner = std::sync::Arc::new(std::sync::Mutex::new(None));
             let base = f.server.uri();
             let service = super::super::telegram_new_tests::service(&f.state, &base);
@@ -253,7 +273,7 @@ mod tests {
             use wiremock::{Mock, ResponseTemplate, matchers::path_regex};
             let f = super::super::platform_onboarding_test_support::distinct_fixture().await;
             Box::pin(f.observe()).await;
-            let claimed = claim_notice(&f.state.db).await.unwrap().unwrap();
+            let claimed = claim_initial_notice(&f.state.db, &f.setup.id).await;
             // Preparation has used all but one second of the original lease.
             f.state
                 .db
@@ -319,7 +339,7 @@ mod tests {
                 .unwrap(),
             1
         );
-        let old = claim_notice(&f.state.db).await.unwrap().unwrap();
+        let old = claim_initial_notice(&f.state.db, &f.setup.id).await;
         f.state
             .db
             .collection::<Document>(NOTICES)

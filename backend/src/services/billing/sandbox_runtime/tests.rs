@@ -179,6 +179,10 @@ fn allocation() -> SandboxAllocation {
 
 async fn fixture(name: &str) -> Fixture {
     let db = crate::test_utils::connect_transaction_test_database(name).await;
+    fixture_with_database(db).await
+}
+
+async fn fixture_with_database(db: Database) -> Fixture {
     super::super::ledger::init_billing_ledger_hmac_key(zeroize::Zeroizing::new(
         super::super::ledger::TEST_BILLING_LEDGER_HMAC_KEY,
     ));
