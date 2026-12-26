@@ -20,13 +20,17 @@ pub(crate) async fn admit(
     if let Some(prior) = &claim.checkpoint {
         filter.extend(
             doc! {"phase":"held","turn_id":null,"conversation_id":thread,"checkpoint":prior,
-            "round":m.round,"resumed_card":{"$type":"string"}},
+            "round":m.round,"$or":[{"resumed_card":{"$type":"string"}},{"credit_resume":true}]},
         );
         let next = jobs(db)
             .find_one(filter.clone())
             .session(&mut *tx)
             .await?
             .ok_or_else(invalid)?;
+        update
+            .get_document_mut("$set")
+            .map_err(|_| invalid())?
+            .insert("continuation", !next.credit_resume);
         let children =
             authorization::admit(db, tx, &next, conversation, claim.arguments.as_deref()).await?;
         update
@@ -59,25 +63,27 @@ pub(crate) async fn admit(
     } else {
         return Err(invalid());
     }
-    if claim.checkpoint.is_some() {
-        // An older replica can have reserved the offer before takeover.
-        update
-            .get_document_mut("$set")
-            .map_err(|_| invalid())?
-            .insert("continuation", true);
-    }
     erasure_admission::fence_in_session(db, owner, tx).await?;
     let row = jobs(db)
         .find_one_and_update(filter, update)
         .session(&mut *tx)
         .await?
         .ok_or_else(invalid)?;
-    if m.round == 0 && claim.checkpoint.is_none() && row.repeats == 0 {
+    if row.owner_kind != m.owner_kind {
+        return Err(invalid());
+    }
+    if (m.round == 0 && claim.checkpoint.is_none() && row.repeats == 0) || row.credit_resume {
         // Check the committed count, not an earlier estimate that included
         // parallel reservations which could still be refused.
         use super::super::capacity::Budget;
         Budget::Work
-            .windows(db, tx, owner, Some((&row.workspace_id, &row.root)))
+            .windows(
+                db,
+                tx,
+                owner,
+                row.owner_kind,
+                Some((&row.workspace_id, &row.root)),
+            )
             .await?
             .notify(db, tx)
             .await?;
@@ -99,6 +105,44 @@ pub(crate) async fn admit(
         return Err(invalid());
     }
     Ok(m.round == 0 && share.show_model)
+}
+
+// The run and share were already written by admit in this transaction.
+// Pin the resolved default before any provider can use the new key.
+pub(crate) async fn bind_organization_route(
+    db: &Database,
+    tx: &mut ClientSession,
+    claim: &ClaimInput,
+    agent: &crate::models::assistant_agent::AssistantAgent,
+    route: &guild_share::ModelRoute,
+) -> AppResult<()> {
+    use super::super::organization::model;
+    let m = &claim.marker;
+    let run = jobs(db)
+        .find_one(store::live(&m.run_id, m.worker_epoch, m.share_generation))
+        .session(&mut *tx)
+        .await?
+        .ok_or_else(invalid)?;
+    let shares = db.collection::<Share>(guild_share::COLLECTION_NAME);
+    let share = shares
+        .find_one(store::share_filter(&run))
+        .session(&mut *tx)
+        .await?
+        .ok_or_else(invalid)?;
+    let previous = share
+        .organization
+        .as_ref()
+        .and_then(|c| c.model_route.as_ref())
+        .ok_or_else(invalid)?;
+    if !model::matches_choice(model::automatic(agent), Some(previous), Some(route)) {
+        return Err(AppError::AssistantModelAuthorityChanged);
+    }
+    if previous != route {
+        model::audit_change(db, tx, &share, previous, route).await?;
+        shares.update_one(doc!{"_id":&share.id},doc!{"$set":{"organization.model_route":bson::to_document(route).map_err(|_|invalid())?}})
+            .session(tx).await?;
+    }
+    Ok(())
 }
 
 // Still inside first admission, after policy has resolved the turn. A
@@ -164,6 +208,9 @@ async fn authorized_share(
         .find_one(execution(m, owner, thread, turn))
         .await?
         .ok_or_else(invalid)?;
+    if row.owner_kind != m.owner_kind {
+        return Err(invalid());
+    }
     let share = store::share(db, &row).await?.ok_or_else(invalid)?;
     if store::revoked(db, &row).await? {
         return Err(invalid());
@@ -206,6 +253,19 @@ pub(in crate::services::guild) async fn execution_share(
     Ok(share)
 }
 
+pub(super) async fn pause_publication(db: &Database, row: &Run) -> AppResult<()> {
+    let mut filter = store::local(row);
+    filter.extend(doc! {"owner_kind":"organization","phase":"running","reason":null,"card":null,"revoked":{"$ne":true}});
+    jobs(db)
+        .update_one(
+            filter,
+            doc! {"$set":{"reason":authorization::WAIT,"credit_wait":true,
+            "credit_reason":"publication","credit_signal":true}},
+        )
+        .await?;
+    Ok(())
+}
+
 // The stop watcher may observe only the already admitted turn. Keep every
 // credential, steering and tool lookup on the active-only path.
 pub(crate) async fn watch(
@@ -222,7 +282,14 @@ pub(crate) async fn watch(
         .find_one(execution(m, &thread.user_id, &thread.id, turn))
         .await?
         .ok_or_else(invalid)?;
-    if store::revoked(db, &row).await? || store::observed(db, &row).await?.is_none() {
+    if row.owner_kind != m.owner_kind || store::revoked(db, &row).await? {
+        return Err(invalid());
+    }
+    if store::observed(db, &row).await?.is_none() {
+        // The watcher can see a model outage before the worker does.
+        if store::pending(db, &row).await? {
+            pause_publication(db, &row).await?;
+        }
         return Err(invalid());
     }
     db.collection::<AssistantConversation>(assistant_conversation::COLLECTION_NAME)
@@ -266,6 +333,25 @@ pub(crate) async fn settled(
 ) -> AppResult<bool> {
     let turn = thread.active_turn.as_ref().ok_or_else(invalid)?;
     let m = turn.guild.as_ref().ok_or_else(invalid)?;
+    // Record this before settlement turns unfinished calls into errors.
+    // A transfer may have rotated the lease. This is only evidence about
+    // the original turn and grants no authority under the new epoch.
+    if !m.owner_kind.is_person()
+        && turn.workspace_actions.as_ref().map_or_else(
+            || !turn.activities.iter().any(|a| a.status == "running"),
+            Vec::is_empty,
+        )
+    {
+        jobs(db)
+            .update_one(
+                doc! {"_id":&m.run_id,"owner_kind":"organization","user_id":&thread.user_id,
+                "conversation_id":&thread.id,"turn_id":&turn.turn_id,"phase":"running",
+                "reason":authorization::WAIT,"credit_reason":"publication"},
+                doc! {"$set":{"actions_settled_for":&turn.turn_id}},
+            )
+            .session(&mut *tx)
+            .await?;
+    }
     // A card fences dispatch immediately, but the originating response
     // may finish normally and keep its model session for continuation.
     let mut filter = execution(m, &thread.user_id, &thread.id, &turn.turn_id);
@@ -276,7 +362,23 @@ pub(crate) async fn settled(
         .session(&mut *tx)
         .await?;
     let Some(row) = current else { return Ok(false) };
-    Ok(store::observed(db, &row).await?.is_some() && !store::revoked(db, &row).await?)
+    if !row.owner_kind.is_person() && row.has_children && row.reason.is_none() {
+        // The old key cannot poll during synthesis. Retain only this turn's
+        // watches for cleanup, fencing any concurrent poll in this transaction.
+        db.collection::<Document>(crate::models::async_service_operation::COLLECTION_NAME)
+            .update_many(
+                doc! {"user_id":&row.user_id,"workspace_owner":&row.user_id,
+                "agent_id":&row.agent_id,"conversation_id":&thread.id,"turn_id":&turn.turn_id,
+                "api_key_id":&thread.credential_api_key_id,"state":{"$in":["submitting","waiting","ready","queued"]}},
+                vec![doc! {"$set":{"workspace_parent":&row.id,"lease_id":null,"lease_until":null,
+                "poll_at":"$deadline"}}],
+            )
+            .session(&mut *tx).await?;
+    }
+    // Preserve the paid result locally during a temporary loss of readiness.
+    // The delivery path must still establish the current share independently.
+    Ok(!store::revoked(db, &row).await?
+        && (store::observed(db, &row).await?.is_some() || store::pending(db, &row).await?))
 }
 
 pub(in crate::services::guild) async fn latch(
@@ -324,6 +426,19 @@ async fn stop_and_cleanup(db: &Database, row: &Run, revoke: bool) -> AppResult<(
     {
         Box::pin(engine::request_stop_row_target(db, &current)).await?;
         Box::pin(engine::force_stop(db, &row.user_id, thread, turn)).await?;
+    }
+    if !row.owner_kind.is_person() {
+        // A synthesis round never inherits control of earlier operations.
+        // Retire them together only when the parent stops or ends.
+        for prior in row
+            .previous_turns
+            .iter()
+            .map(String::as_str)
+            .chain([turn.as_str()])
+        {
+            crate::services::async_service_operation::cancel_turn(db, &row.user_id, thread, prior)
+                .await?;
+        }
     }
     if revoke && !current.credential_api_key_id.is_empty() {
         match key_service::delete_api_key(db, &row.user_id, &current.credential_api_key_id).await {

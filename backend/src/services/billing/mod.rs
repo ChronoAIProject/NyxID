@@ -399,6 +399,46 @@ impl BillingService {
         &self.owner_resolver
     }
 
+    pub(crate) fn rate_cache_ttl_secs(&self) -> u64 {
+        self.config.billing_rate_cache_ttl_secs
+    }
+
+    // Only a net wallet charge requires tax readiness. Reuse the same
+    // caches as admission without opening a meter or reserving any money.
+    pub(crate) async fn workspace_tax_profile(
+        &self,
+        wallet: &BillingWallet,
+    ) -> AppResult<crate::models::billing_tax_profile::BillingTaxProfile> {
+        let lago = self.lago.as_deref().ok_or_else(|| {
+            crate::errors::AppError::BillingNotConfigured(
+                "Organization billing is unavailable".into(),
+            )
+        })?;
+        purchases::ensure_usage_period(&self.db, lago, wallet).await?;
+        let ttl = self.rate_cache_ttl_secs();
+        let profile = taxes::ensure_fresh(&self.db, lago, wallet, ttl).await?;
+        if self.config.billing_country_tax.enabled {
+            return country_tax::require_ready_profile(&self.db, wallet, ttl).await;
+        }
+        Ok(profile)
+    }
+
+    pub(crate) async fn workspace_billing_ready(&self, owner: &str) -> AppResult<bool> {
+        if !self.billing_enabled() || self.config.billing_fail_closed || self.lago.is_none() {
+            return Ok(false);
+        }
+        let Some(org) = self
+            .db
+            .collection::<crate::models::user::User>(crate::models::user::COLLECTION_NAME)
+            .find_one(doc! {"_id":owner,"user_type":"org","is_active":true})
+            .await?
+        else {
+            return Ok(false);
+        };
+        crate::services::feature_flag_service::billing_recipient_rollout_enabled(&self.db, &org)
+            .await
+    }
+
     pub fn billing_enabled(&self) -> bool {
         self.config.billing_enabled
     }
@@ -912,7 +952,9 @@ impl BillingService {
         ctx: &BillingRouteContext,
     ) -> AppResult<MeteredProxyContext> {
         crate::services::managed_execution_service::validate_route(ctx)?;
-        if ctx.managed_admission.is_none() || !self.config.billing_enabled {
+        if ctx.managed_admission.is_none()
+            || (!self.config.billing_enabled && ctx.workspace.is_none())
+        {
             return Err(crate::errors::AppError::BillingNotConfigured(
                 "Managed execution requires enabled billing and durable admission".into(),
             ));
@@ -948,6 +990,61 @@ impl BillingService {
         ctx: &BillingRouteContext,
         required: bool,
     ) -> AppResult<MeteredProxyContext> {
+        use crate::errors::AppError;
+        let Some(payer) = ctx.workspace.as_ref() else {
+            let open = Box::pin(self.try_open(ctx, required));
+            if let Some(cleanup) = &ctx.cleanup {
+                return tokio::time::timeout_at(cleanup.funding_deadline, open)
+                    .await
+                    .map_err(|_| {
+                        AppError::BillingProviderUnavailable("Operation funding timed out".into())
+                    })?;
+            }
+            return open.await;
+        };
+        Box::pin(payer.check_route(&self.db, ctx)).await?;
+        let result = if !self.config.billing_enabled || self.lago.is_none() {
+            Err(AppError::BillingNotConfigured(
+                "Organization billing is unavailable".into(),
+            ))
+        } else {
+            Box::pin(self.try_open(ctx, required)).await
+        };
+        if let Err(
+            error @ (AppError::BillingProviderUnavailable(_)
+            | AppError::BillingNotConfigured(_)
+            | AppError::PlanEntitlementRequired(_)),
+        ) = &result
+            && !payer.waiting(&self.db).await?
+        {
+            if self.config.billing_enabled
+                && self.lago.is_some()
+                && ctx.ingress == BillingIngress::Mcp
+                && ctx.assistant_source.as_deref() != Some("model")
+                && matches!(
+                    error,
+                    AppError::PlanEntitlementRequired(_) | AppError::BillingNotConfigured(_)
+                )
+                && provisioning::get_wallet(&self.db, payer.owner())
+                    .await?
+                    .and_then(|wallet| wallet.lago_subscription_id)
+                    .is_some_and(|s| !s.is_empty())
+            {
+                return Err(AppError::Forbidden("This tool is unavailable for the organization. Continue without it if possible.".into()));
+            }
+            Box::pin(crate::services::guild::credit::refusal(
+                &self.db, ctx, error, None,
+            ))
+            .await?;
+        }
+        result
+    }
+
+    async fn try_open(
+        &self,
+        ctx: &BillingRouteContext,
+        required: bool,
+    ) -> AppResult<MeteredProxyContext> {
         let model_paid = ctx.model_tariff.as_ref().is_some_and(|t| t.paid());
         let required = required || model_paid;
         if model_paid && (!self.config.billing_enabled || self.lago.is_none()) {
@@ -972,7 +1069,32 @@ impl BillingService {
                 "Runtime allocation pricing requires dedicated prepaid window admission".into(),
             ));
         }
-        let org_guest = ctx.org_channel_guest.is_some();
+        let organization_paid =
+            ctx.org_channel_guest.is_some() || ctx.workspace.is_some() || ctx.cleanup.is_some();
+        if let Some(workspace) = &ctx.workspace {
+            if !self.config.billing_enabled
+                || self.lago.is_none()
+                || ctx.org_channel_guest.is_some()
+                || ctx.public_admission.is_some()
+            {
+                return Err(crate::errors::AppError::BillingNotConfigured(
+                    "Organization work requires active billing".into(),
+                ));
+            }
+
+            if let Err(error) = crate::services::org_channel_service::budget::require_wallet(
+                &self.db,
+                workspace.owner(),
+            )
+            .await
+            {
+                Box::pin(crate::services::guild::credit::wallet_refusal(
+                    &self.db, ctx, &error,
+                ))
+                .await?;
+                return Err(error);
+            }
+        }
         if let Some(guest) = &ctx.org_channel_guest {
             if !self.config.billing_enabled || self.lago.is_none() {
                 return Err(crate::errors::AppError::BillingNotConfigured(
@@ -1003,7 +1125,7 @@ impl BillingService {
             // Staged rollout: charging applies only to owners covered by the
             // billing feature flag. Everyone else is metered for
             // observability but never charged on either layer.
-            let rollout_enabled = if (required && !managed) || org_guest {
+            let rollout_enabled = if (required && !managed) || organization_paid {
                 // Autonomous channels have a persisted owner but no acting
                 // organization member. Use the owner's rollout baseline.
                 let owner = self
@@ -1033,10 +1155,20 @@ impl BillingService {
             // so BYOK and unconfigured services never draw from wallets.
             let platform_billable = if rollout_enabled && ctx.service_platform_billable {
                 charging_wallet = self
-                    .wallet_for_charging(&ctx.billing_owner_id, org_guest)
+                    .wallet_for_charging(&ctx.billing_owner_id, organization_paid)
                     .await?;
                 let chargeable = charging_wallet.is_some();
-                if (required || org_guest) && !chargeable {
+                if ctx.workspace.is_some() && !chargeable {
+                    let error = crate::errors::AppError::BillingNotConfigured(
+                        "The organization needs a billing wallet and subscription".into(),
+                    );
+                    Box::pin(crate::services::guild::credit::refusal(
+                        &self.db, ctx, &error, None,
+                    ))
+                    .await?;
+                    return Err(error);
+                }
+                if (required || organization_paid) && !chargeable {
                     return Err(crate::errors::AppError::BillingNotConfigured(
                         if managed { "Managed execution requires a provisioned billing wallet and subscription" } else {
                             "A provisioned Lago billing wallet and subscription are required for paid channels, including grant or allowance funding"
@@ -1047,7 +1179,12 @@ impl BillingService {
             } else {
                 false
             };
-            if (org_guest && !rollout_enabled)
+            if ctx.workspace.is_some() && !rollout_enabled {
+                return Err(crate::errors::AppError::BillingNotConfigured(
+                    "Organization billing is unavailable".into(),
+                ));
+            }
+            if (organization_paid && !rollout_enabled)
                 || ((public || managed || model_paid) && (!rollout_enabled || !platform_billable))
             {
                 return Err(crate::errors::AppError::BillingProviderUnavailable(
@@ -1093,7 +1230,7 @@ impl BillingService {
         } else {
             None
         };
-        if (required || org_guest)
+        if (required || organization_paid)
             && self.config.billing_enabled
             && ctx.has_billable_layers()
             && reservation.is_none()
@@ -2963,6 +3100,8 @@ pub mod account_reconciliation;
 
 #[cfg(test)]
 mod exact_tests;
+#[cfg(test)]
+pub(crate) use exact_tests::{workspace_reserve, workspace_tariff, workspace_wallet};
 
 #[cfg(test)]
 mod legacy_v1_fixture;

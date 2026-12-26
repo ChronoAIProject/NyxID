@@ -105,7 +105,11 @@ fn project(
             .description
             .as_deref()
             .filter(|s| !s.is_empty())
-            .unwrap_or(DEFAULT_DESCRIPTION)
+            .unwrap_or(if row.organization.is_some() {
+                "Organization specialist"
+            } else {
+                DEFAULT_DESCRIPTION
+            })
             .into(),
         model: model.filter(|_| row.show_model),
         skills,
@@ -118,7 +122,7 @@ pub(super) async fn load(db: &Database, row: &Share, name: String) -> AppResult<
     {
         return Ok(Some(project(row, name, None, None, None)));
     }
-    let Some(agent) = db
+    let Some(mut agent) = db
         .collection::<AssistantAgent>(assistant_agent::COLLECTION_NAME)
         .find_one(
             doc! {"_id":&row.agent_id,"user_id":&row.user_id,"destroyed_at":null,"name":&name,
@@ -127,13 +131,21 @@ pub(super) async fn load(db: &Database, row: &Share, name: String) -> AppResult<
         .projection(doc! {
             "_id":1, "user_id":1, "kind":1, "name":1, "created_by":1,
             "created_at":1, "updated_at":1, "model":1, "model_choice":1,
-            "skills":1, "system_skill_overrides":1,
+            "skills":1, "system_skill_overrides":1, "operation_scopes":1,
         })
         .await?
     else {
         return Ok(None);
     };
-    let context = if row.show_skills {
+    let context = if let Some(consent) = &row.organization {
+        if row.show_skills {
+            use super::organization::skills;
+            skills::restrict(&mut agent, &consent.public_skills);
+            let visible = skills::selection(db, &agent).await;
+            skills::restrict(&mut agent, &visible);
+        }
+        None
+    } else if row.show_skills {
         system::for_person(db, &row.user_id, false).await?
     } else {
         None

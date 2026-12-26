@@ -158,7 +158,7 @@ impl Effect {
                 .session(&mut *tx)
                 .await?;
             let mut waiting = scope.clone();
-            waiting.extend(doc!{"phase":"waiting","answered":true,"resume_sent":{"$ne":true},"lease_until":null});
+            waiting.extend(doc!{"phase":"waiting","$or":[{"answered":true},{"credit_wait":true}],"resume_sent":{"$ne":true},"lease_until":null});
             db.collection::<bson::Document>(guild_run::COLLECTION_NAME)
                 .update_many(waiting, doc! {"$currentDate":{"due_at":true}})
                 .session(&mut *tx)
@@ -226,6 +226,7 @@ impl Effect {
             .session(&mut *tx)
             .await?;
         while let Some(share) = shares.next(&mut *tx).await.transpose()? {
+            let kind = share.owner_kind();
             let Some(remote) = share.remote_id else {
                 continue;
             };
@@ -242,12 +243,19 @@ impl Effect {
                 Err(crate::errors::AppError::Conflict(_)) => continue,
                 result => result?,
             }
-            runs.update_one(key,doc!{"$setOnInsert":{
+            let mut fields = doc! {
                 "_id":uuid::Uuid::new_v4().to_string(),"user_id":&share.user_id,"agent_id":&share.agent_id,
                 "runtime_id":&id.runtime_id,"generation":share.generation,"event_id":&id.event_id,
                 "sequence":id.sequence,"root":root,"epoch":0_i64,"phase":"offered","active":false,
                 "created_at":bson::DateTime::from_chrono(row.received_at),"due_at":bson::DateTime::now(),
-            }}).upsert(true).session(&mut *tx).await?;
+            };
+            if !kind.is_person() {
+                fields.insert("owner_kind", "organization");
+            }
+            runs.update_one(key, doc! {"$setOnInsert":fields})
+                .upsert(true)
+                .session(&mut *tx)
+                .await?;
         }
         Ok(())
     }

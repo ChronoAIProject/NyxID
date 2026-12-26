@@ -21,6 +21,45 @@ use crate::{
     },
 };
 
+use crate::services::guild::worker::authorization::reviews;
+
+#[derive(serde::Deserialize)]
+pub(crate) struct Page {
+    after: Option<String>,
+}
+
+pub(crate) async fn pending_reviews(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    axum::extract::Query(page): axum::extract::Query<Page>,
+) -> AppResult<Json<reviews::Page>> {
+    Box::pin(reviews::list(&state, &auth, page.after))
+        .await
+        .map(Json)
+}
+
+pub(crate) async fn review(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path(id): Path<String>,
+) -> AppResult<(
+    [(header::HeaderName, &'static str); 1],
+    Json<reviews::Details>,
+)> {
+    let data = Box::pin(reviews::details(&state, &auth, &id)).await?;
+    Ok(([(header::CACHE_CONTROL, "private, no-store")], Json(data)))
+}
+
+pub(crate) async fn decide(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path(id): Path<String>,
+    Json(answer): Json<reviews::Answer>,
+) -> AppResult<StatusCode> {
+    Box::pin(reviews::decide(&state, &auth, &id, answer)).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
 pub(crate) async fn selection(
     State(state): State<AppState>,
     auth: AuthUser,

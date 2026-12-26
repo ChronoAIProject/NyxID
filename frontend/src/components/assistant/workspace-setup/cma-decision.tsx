@@ -10,7 +10,7 @@ import { assistantJson } from "@/lib/assistant/assistant-http";
 import { nyxBotQueryKeys } from "@/hooks/use-nyxbot-agents";
 import { translateUi as t } from "@/i18n/use-ui-translation";
 import { CmaTerms } from "../workspace-cma-agents";
-import { actions, feedback, result, when } from "../workspace-cma-link";
+import { actions, feedback, result, when, knownLink, ending } from "../workspace-cma-link";
 
 const preview = z.object({
   conversation: z.string().max(128),
@@ -72,10 +72,11 @@ export function CmaDecision({ id, conversation, deny, disabled }: Props) {
   }}>{t("Deny")}</Button>;
   if (submit.isError) return <p role="alert" className="type-body">{feedback(submit.error)}</p>;
   if (submit.isSuccess) return <p role="status" className="type-body">
-    {submit.data.grant?.end?.phase === "stopping" ? t("Being stopped")
+    {ending(submit.data) ?? (!knownLink(submit.data) ? t("Unavailable")
+      : submit.data.grant?.end?.phase === "stopping" ? t("Being stopped")
       : submit.data.share?.state === "cancelled" ? t("Not linked")
       : submit.data.grant?.state === "active" ? t("Permission ends {{date}}.", { date: when(submit.data.grant.expires_at) })
-      : t("Stopped taking work")}
+      : t("Stopped taking work"))}
   </p>;
   if (review.isError || failed) return <div role="alert" className="space-y-2 type-body">
     <p>{feedback(review.error)}</p>{declineButton}

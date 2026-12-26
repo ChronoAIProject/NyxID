@@ -118,7 +118,19 @@ pub(super) async fn read(state: &AppState, person: Person, q: Read) -> Result<Va
             };
             let mut request = call(state, "getUsage", Some(&ws), None)?;
             request.request = request.request.query(&query);
-            usage(&ws, &query, &request.send(state, person).await?)
+            let mut page = usage(&ws, &query, &request.send(state, person).await?)?;
+            if by == UsageBy::Agent {
+                Box::pin(crate::services::guild::agent_spend(
+                    state,
+                    &person.user.to_string(),
+                    &ws,
+                    &query,
+                    page["items"].as_array_mut().ok_or(Error::Unavailable)?,
+                ))
+                .await?;
+                person.check(state).await?;
+            }
+            Ok(page)
         }
         View::PeriodUse if !history && dates == (None, None, None) && q.cursor.is_none() => {
             let query = PeriodUseQuery {

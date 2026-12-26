@@ -271,6 +271,10 @@ fn reserve_and_open_durable_once<'a>(
         super::contention::transaction_retry(&mut transaction_attempt).await;
         let result: AppResult<super::reservation::BillingReservation> = async {
             let now = Utc::now();
+            if let Some(work)=&ctx.workspace {
+                if work.owner()!=ctx.billing_owner_id || work.owner()!=ctx.actor_user_id {return Err(AppError::AssistantTurnRequired)}
+                work.check_snapshot(&db,session).await?;
+            }
             if let Some(tariff)=&ctx.model_tariff {super::model_tariffs::fence_admission(&db,session,tariff).await?;}
             if let Some(admission) = &ctx.public_admission {
                 use crate::models::platform_public_budget::{CALLS,PublicCallReservation};
@@ -310,7 +314,12 @@ fn reserve_and_open_durable_once<'a>(
             let settling = !matches!(row.get("active_settlement"), None | Some(Bson::Null));
             let wallet: crate::models::billing_wallet::BillingWallet = bson::from_document(row)
                 .map_err(|_| AppError::Internal("Invalid billing wallet".into()))?;
-            if wallet.is_suspended() { return Err(AppError::WalletSuspended); }
+            if let Some(cleanup)=&ctx.cleanup {
+                cleanup.claim(&db,session,&ctx).await?;
+            } else if wallet.is_suspended() { return Err(AppError::WalletSuspended); }
+            if ctx.workspace.is_some() && wallet.lago_subscription_id.as_deref().is_none_or(str::is_empty) {
+                return Err(AppError::BillingNotConfigured("Organization subscription is missing".into()));
+            }
             if wallet.lago_subscription_id != expected_subscription { return Err(AppError::Conflict("Billing subscription changed; retry".into())); }
             let mut layers = layers.clone();
             for (layer, candidates) in layers.iter_mut().zip(&allowance_candidates) {
@@ -359,9 +368,12 @@ fn reserve_and_open_durable_once<'a>(
                     layer.grant_reservations.push(GrantReservationAllocation { grant_id: grant.id, amount: wanted, service_limit_key: key });
                     remaining_cost = remaining_cost.checked_sub(wanted)?;
                 }
-                layer.reserved_credits = super::taxes::reserve_gross_in_session(
-                    &db, session, &wallet, layer, remaining_cost,
+                // The submitted job already exists. Meter its bounded cleanup
+                // at the normal rate and settle the actual usage with no new hold.
+                let gross = super::taxes::reserve_gross_in_session(
+                    &db, session, &wallet, layer, remaining_cost,ctx.cleanup.is_some(),
                 ).await?;
+                layer.reserved_credits = if ctx.cleanup.is_some() { Credits::ZERO } else { gross };
             }
             let total = layers.iter().map(|layer| layer.reserved_credits)
                 .try_fold(Credits::ZERO, Credits::checked_add)?;
@@ -2198,6 +2210,7 @@ mod tests {
         let row = UsageMeterRow {
             model_tariff: None,
             org_channel_guest: None,
+            workspace_execution: None,
             stuck_request_exit: None,
             rollup_pending: true,
             id: row_id.to_string(),

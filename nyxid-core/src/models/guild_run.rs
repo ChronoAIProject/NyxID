@@ -1,4 +1,4 @@
-//! One personal candidate for a pushed offer. The claim key is the row ID.
+//! One candidate for a pushed offer. The claim key is the row ID.
 //! No Debug implementation. Remote fences and sealed replay bodies stay local.
 use bson::{Binary, DateTime};
 use serde::{Deserialize, Serialize};
@@ -10,8 +10,16 @@ pub struct Run {
     #[serde(rename = "_id")]
     pub id: String,
     pub user_id: String,
+    #[serde(
+        default,
+        skip_serializing_if = "super::guild_share::OwnerKind::is_person"
+    )]
+    pub owner_kind: super::guild_share::OwnerKind,
     pub agent_id: String,
     pub generation: i64,
+    /// The immutable record context when an organization renews its publication.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub record_generation: Option<i64>,
     /// Frozen at first admission only if the share permits disclosure.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_label: Option<String>,
@@ -32,6 +40,16 @@ pub struct Run {
     pub event_id: String,
     pub sequence: i64,
     pub phase: String,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub credit_wait: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_attempt: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credit_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery_wait_at: Option<DateTime>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub credit_resume: bool,
     pub created_at: DateTime,
     pub epoch: i64,
     /// The last signed stop or resume notice that requires a live check.
@@ -41,6 +59,8 @@ pub struct Run {
     pub revoked: bool,
     #[serde(default)]
     pub sent_at: Option<DateTime>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deadline: Option<DateTime>,
     #[serde(default)]
     pub admitted_at: Option<DateTime>,
     #[serde(default)]
@@ -68,6 +88,8 @@ pub struct Run {
     /// Only a definite open_children refusal advances the finish key.
     #[serde(default)]
     pub finish_attempt: u32,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub restart_pause: bool,
     #[serde(default)]
     pub open_children: Option<Vec<String>>,
     #[serde(default)]
@@ -88,7 +110,7 @@ pub struct Run {
     pub card: Option<String>,
     #[serde(default)]
     pub card_at: Option<DateTime>,
-    /// Denied or expired requests, at most one per prior authorization pause.
+    /// Requests explicitly denied by a person, at most one per prior authorization pause.
     #[serde(default)]
     pub refused_calls: Vec<String>,
     #[serde(default)]
@@ -102,6 +124,12 @@ pub struct Run {
     pub arguments_too_large: bool,
     #[serde(default)]
     pub approved_call: Option<String>,
+    /// An intervening funding wait changes the checkpoint, never the decision receipt.
+    #[serde(default)]
+    pub approval_receipt: Option<String>,
+    /// Expired decisions need a fresh prompt even if the mode now allows the action.
+    #[serde(default)]
+    pub reconfirm_calls: Vec<String>,
     /// Previous claims whose child links were rebound at authorization.
     /// These turns were metered on their own leases.
     #[serde(default)]
@@ -134,4 +162,8 @@ pub struct EarlierUsage {
     pub input_tokens: u64,
     pub output_tokens: u64,
     pub spend_micros: u64,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }

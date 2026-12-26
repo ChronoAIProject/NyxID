@@ -24,12 +24,14 @@ use std::collections::HashMap;
 // callbacks do not acquire a new activity or issue additional database queries.
 pub struct ProxyActivity {
     id: String,
+    pub(super) read_only: std::cell::Cell<bool>,
     pub used: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 impl ProxyActivity {
     pub fn new(id: String) -> Self {
         Self {
             id,
+            read_only: Default::default(),
             used: Default::default(),
         }
     }
@@ -135,15 +137,21 @@ async fn bind_inner(
         if publish_flags {
             binding.mark_proxy();
         }
+        let read_only = PROXY_ACTIVITY
+            .try_with(|a| a.read_only.get())
+            .unwrap_or(false);
         let insert = conversations.update_one(
             doc! {"_id": &chat.conversation_id, "user_id": &chat.user_id,
             "credential_api_key_id": &chat.api_key_id, "active_turn.turn_id": &execution.turn_id,
             "active_turn.stop_requested": {"$ne": true},
             "active_turn.activities.id": {"$ne": &execution.activity_id}},
-            super::assistant_nyxagent::append_activity(doc! {
-                "id": &execution.activity_id, "label": "service_request", "status": "running",
-                "started_at": bson::DateTime::now(), "ended_at": bson::Bson::Null,
-            }),
+            super::assistant_nyxagent::append_activity(
+                doc! {
+                    "id": &execution.activity_id, "label": "service_request", "status": "running",
+                    "started_at": bson::DateTime::now(), "ended_at": bson::Bson::Null,
+                },
+                read_only,
+            ),
         );
         match session.as_deref_mut() {
             Some(session) => {
@@ -713,7 +721,7 @@ pub async fn proxy_response(
         return Ok(response);
     }
     let (parts, body) = response.into_parts();
-    let ok = parts.status.is_success();
+    let status = parts.status;
     let db = db.clone();
     let user = chat.user_id.clone();
     let conversation = chat.conversation_id.clone();
@@ -729,7 +737,10 @@ pub async fn proxy_response(
             }
             yield chunk;
         }
-        let _=super::assistant_nyxagent::activity_finished_for_turn(&db,&user,&conversation,&turn,&activity,ok,None).await;
+        let _ = super::assistant_nyxagent::activity_finished_for_turn_with_outcome(
+            &db, &user, &conversation, &turn, &activity,
+            super::assistant_nyxagent::ActivityResult::ProxyResponse(status), None,
+        ).await;
     };
     Ok(axum::response::Response::from_parts(
         parts,

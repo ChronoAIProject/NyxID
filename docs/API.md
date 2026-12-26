@@ -10150,11 +10150,11 @@ rejected. Every read and preview uses the acting person's live source access.
 | `POST /api/v1/assistant/nyxagent/key-requests/{id}` | First-party owner with write access. Send an empty JSON object to issue exactly the prepared key with its reviewed operation limits in one write. The successful response contains `id`, `expires_at` and one-time `full_key` with caching disabled. Unknown, foreign, expired or used requests cannot reveal a value. |
 | `GET /api/v1/assistant/nyxagent/workspaces/proposals/{id}/cma/{index}` | Read the signed-in owner's current review for one CMA agent of a paused setup. The zero-based agent index is bound to the approved version and workspace. |
 | `POST /api/v1/assistant/nyxagent/workspaces/proposals/{id}/cma/{index}` | Send the exact `review` and `expires_at` within 30 days. Omit expiry only to accept an existing active grant. Returns `linked` and `until`. The job separately checks registration. |
-| `GET /api/v1/assistant/nyxagent/workspaces/cma-agents` | [Personal CMA agents](chat/14-guild.md#personal-cma-agents). First-party session. Query `workspace` and optional `cursor`. Returns `items` (up to eight with agent, name, preset, share, latest grant, renewable, replaced, matching registration with workspace decision and opaque review), `now` and `next_cursor`. |
+| `GET /api/v1/assistant/nyxagent/workspaces/cma-agents` | [Personal CMA agents](chat/14-guild.md#personal-cma-agents). First-party session. Query `workspace` and optional `cursor`. Returns `items` (up to eight with agent, name, preset, share, latest grant, renewable, replaced, matching registration with workspace decision and opaque review), `now` and `next_cursor`. Grant endings include `removed_from_workspace`. Unrecognized share or grant values project as `unknown` and disable actions for that entry. |
 | `GET /api/v1/assistant/nyxagent/workspaces/cma-agents/{id}` | Read the signed-in owner's live review for a private CMA approval or action button. The opaque review binds the exact intent and current CMA and workspace details. |
 | `POST /api/v1/assistant/nyxagent/workspaces/cma-agents/{id}` | First-party decision with only `review` (4 KiB request limit). Consumes the matching request once and returns the same observed share and grant as the page. A stale decision cannot dispatch a change. |
 | `POST /api/v1/assistant/nyxagent/workspaces/cma-agents` | Closed JSON up to 4 KiB. Send `workspace`, `agent`, `review`, and `action` (`link`, `renew`, `stop` or `unlink`). Only link and renew also require `preset` (`autonomous` or `guarded`) and `expires_at` within 30 days. Returns `share` and `grant`. Stale review returns 412, unavailable deployment 503 `cma_not_available`, definite refusal 503 `cma_refused`. Refresh on uncertainty. |
-| `GET /api/v1/assistant/nyxagent/workspaces` | [Workspaces](chat/14-guild.md#assistant-workspaces) read by `view` (mine, workspace, identity, work, members, agents, departments, connections, item, parts, runs, messages, comments, questions, invitations, team, work_tree, waits, [activity, usage, period_use](chat/14-guild.md#activity-and-costs)), with `workspace`, `item` and opaque `cursor` as applicable. Lists use pages of 30 except the membership snapshot. For `view=agents`, optional `may_start_for` takes a work item ID or `new`. Each agent then includes `may_start` with `allowed` and `obstacles` for the signed-in person. Agent and team rows can include `last_seen_at` for display only. Team rows project `offline` from the service's explicit obstacle on the existing read. A connection alone says nothing about presence. Item and run failures expose the optional code `cannot_complete` with the public failure message. Other failure codes stay private. The workspace view includes optional `stopped` with timestamp `at` and plain text `reason`. A change refused during an [administrator stop](chat/14-guild.md#administrator-stops) returns 409 `workspace_stopped`. [Map snapshots](chat/14-guild.md#map-reads) use the same cursor and stream positions. Visible rows may include a current [`local_wait`](chat/14-guild.md#waiting-for-an-agent) with owner-only limits and estimated time. |
+| `GET /api/v1/assistant/nyxagent/workspaces` | [Workspaces](chat/14-guild.md#assistant-workspaces) read by `view` (mine, workspace, identity, work, members, agents, departments, connections, item, parts, runs, messages, comments, questions, invitations, team, work_tree, waits, [activity, usage, period_use](chat/14-guild.md#activity-and-costs)), with `workspace`, `item` and opaque `cursor` as applicable. Lists use pages of 30 except the membership snapshot. For `view=agents`, optional `may_start_for` takes a work item ID or `new`. Each agent then includes `may_start` with `allowed` and `obstacles` for the signed-in person. Agent and team rows can include `last_seen_at` for display only. Team rows project `offline` from the service's explicit obstacle on the existing read. A connection alone says nothing about presence. Item and run failures expose the optional code `cannot_complete` or `delivery_timeout` with the public failure message. Other failure codes stay private. The workspace view includes optional `stopped` with timestamp `at` and plain text `reason`. A change refused during an [administrator stop](chat/14-guild.md#administrator-stops) returns 409 `workspace_stopped`. [Map snapshots](chat/14-guild.md#map-reads) use the same cursor and stream positions. Visible rows may include a current [`local_wait`](chat/14-guild.md#waiting-for-an-agent) with owner-only limits and estimated time. Organization waits can indicate `provider_retry`, `organization_wait` or `needs_confirmation`. A sharing issue uses `confirmation` for settings review and `reconnect` for a disconnected agent. A funding wait may include the organization's name. Only organization administrators and maintainers of the agent receive the specific `funding` reason (`add_credits`, `wallet_suspended`, `payment_review`, `billing_setup`). Amounts are excluded. |
 | `POST /api/v1/assistant/nyxagent/workspaces` | JSON with UUID `key`, `workspace` (except new workspace) and `action` (kind new_workspace, settings, create_department, edit_department, archive_department, create, comment, answer, review, decide, route, assign, start, resume, cancel, connect_nyxid, create_invitation, revoke_invitation, preview_invitation or accept_invitation). Resume takes `item` and the exact `run` from the item detail’s optional `resume_run` field. Preview and acceptance take an invitation ID and token in the request body. See [planning and invitations](chat/14-guild.md#planning-and-invitations). Each user action keeps its idempotency key across retries. Settings require the workspace revision. [Department edits and archives](chat/14-guild.md#departments) require the department revision. Each becomes the upstream `If-Match`. Body limit 96 KiB, upstream replies 2 MiB and 10 seconds. |
 | `GET` and `POST /api/v1/assistant/nyxagent/workspaces/proposals…` | [Workspace setup proposals](#workspace-setup-proposals) in a private owner chat. |
 | `GET /api/v1/assistant/nyxagent/workspaces/events` | Workspaces SSE with `workspace` and optional 19-digit `after`. The page receives live, changed, gap, capacity, refused and retry signals. Their data is a sequence, or `none` without one. A capacity signal refreshes the board without moving the cursor. Resume after the last sequence. |
@@ -10481,7 +10481,7 @@ Responses are private and uncached.
 | GET `?conversation_id=…` | `proposals` lists up to 50 newest unexpired references with proposal_id, conversation_id, turn_id, version, digest, status and expires_at. Optional `sharing` is this chat’s current private sharing draft (id, agent_id, agent_name, nullable workspace_id and description, optional show_skills, show_model and access, generation, expires_at). It grants nothing. |
 | GET `/{id}` | Current card. Optional `?version=…` selects an immutable earlier version. |
 | POST `/{id}/edit` | Supply version, digest, complete plan and optional daily_starts (1–100000, initially 30). Returns the revised card. |
-| POST `/{id}/confirm` | Supply version, digest and agent_ref. Echo the reviewed agent’s `access` when set. An omitted choice can only confirm `owner`. |
+| POST `/{id}/confirm` | Supply version, digest and agent_ref. For an organization specialist also supply the reviewed organization.version as publication_version. Echo the reviewed agent’s `access` when set. An omitted choice can only confirm `owner`. |
 | POST `/{id}/approve` | Supply version, digest and confirm_coordinator set to true. Records approval only, permanently inert. |
 | POST `/{id}/create` | Supply version, digest, confirm_coordinator true and required boolean start_goal. Requires create_ready and all agent confirmations. |
 | POST `/{id}/resume` | Supply version and digest. The same owner retries eligible paused steps with the original choice. |
@@ -10547,8 +10547,8 @@ including path, port and query. Encode each parameter value once.
 
 Sign-in preserves the address. The person chooses their agent and any
 workspace tools, then confirms sharing on NyxID. Other parameters are
-ignored. A person without access sees no workspace details. If personal
-sharing is disabled, the page says so. A verified **Back to** link shows
+ignored. A person without access sees no workspace details. If no sharing
+option is enabled, the page says so. A verified **Back to** link shows
 the registered app name and destination host (the scheme for a native
 redirect without a host). A missing or unmatched pair omits the link.
 A missing or invalid workspace ID shows a short error. The verified link
@@ -10581,18 +10581,18 @@ authorization or OAuth scope go to the product.
 ### Personal agent choice
 
 `/api/v1/assistant/nyxagent/agents/{id}/guild` requires a first-party
-human credential for the person who owns the live agent. A foreign,
-organization-owned or retired agent returns 404. The
+human credential for the person who owns the live agent or an authorized
+[organization reviewer](#organization-agent-choice). A foreign or retired agent returns 404. The
 [sharing contract](chat/14-guild.md#personal-sharing-and-consent) describes
 directory disclosure, authority, billing and the standing child-work approval.
 
 | Method | Request and result |
 | --- | --- |
 | GET | Returns 200 with `enabled` (the owner's choice), nullable `workspace_id`, `tools`, `status`, `generation` (zero before first consent), nullable `description`, `show_skills`, `show_model`, `can_describe` and `can_show_details`. The initial choice is off. `shares` lists these choices by workspace, including archived generations with their workspace IDs. `can_share_multiple` reports serving support. Each entry also returns `access` (default `owner`) and `can_choose_access`. The additional `can_choose_department` indicates support for the department choice in sharing and proposal review. The original top-level fields represent a single row or the off state when there is no unambiguous choice. |
-| PUT | Requires a valid `workspace_id`. A specialist accepts optional `tools` of `off` (default), `read` or `read_and_create`. Omit it for NyxBot. Pass the selected workspace’s `generation` (zero for a new row, 409 on mismatch). When `can_describe`, optionally include `description` (plain text, up to 2,000 characters, blank clears, 400 for invalid text or detected credentials). Only send `show_skills` and `show_model` when `can_show_details`. When `can_choose_access`, send `access` as `owner` or `workspace` for the selected generation. Also accept `department` when `can_choose_department` is true. Omission preserves the same share’s disclosure and assignment choices. A private reconnect card includes its UUID as `reconnect_draft` to continue the source request once after confirmation. A plain save starts no turn. No other fields are accepted. Returns 202 after recording the choice and scheduling registration. |
+| PUT | Requires a valid `workspace_id`. A specialist accepts optional `tools` of `off` (default), `read` or `read_and_create`. Omit it for NyxBot. Pass the selected workspace’s `generation` (zero for a new row, 409 on mismatch). When `can_describe`, optionally include `description` (plain text, up to 2,000 characters, blank clears, 400 for invalid text or detected credentials). Only send `show_skills` and `show_model` when `can_show_details`. When `can_choose_access`, send `access` as `owner` or `workspace` for the selected generation. Also accept `department` when `can_choose_department` is true. Omission preserves the same share’s disclosure and assignment choices. A private reconnect card includes its UUID as `reconnect_draft` to continue the source request once after confirmation. The draft remains with the requesting person even when the administrator confirms an organization publication. A plain save starts no turn. No other fields are accepted. Returns 202 after recording the choice and scheduling registration. |
 | DELETE | Append `/{workspace_id}?generation=N` to revoke that choice and schedule its archive (204). A stale version returns 409. The original path remains idempotent for a single choice and refuses ambiguous requests with 409. GET and DELETE remain available when new sharing is unavailable. |
 
-The workspace detail may include `sharing_issues` for the signed-in person's own agents. Each entry gives the local `agent_id`, name, current generation and reason. Only `reconnect` offers a sharing review. This information conveys no workspace access.
+The workspace detail may include `sharing_issues` for the signed-in person's own agents and organization specialists they manage. For an organization share only an administrator can reconnect and the entry identifies the organization with `organization_id`. Each entry gives the local `agent_id`, name, current generation and reason. Only `reconnect` offers a sharing review. This information conveys no workspace access.
 
 Both visibility choices start off. When permitted, agents expose a display
 label in `model` and enabled skill names as `skills: [{name}]`. A run's
@@ -10606,6 +10606,41 @@ failure, a conflicting change or an additional workspace before fleet support re
 409. Status is `pending`, `active`, `disabled` (workspace switch), `paused` (local
 gate), `blocked` (workspace or member), `retrying`, `archiving` or `archived`
 (including never shared). No status grants authority on its own.
+
+### Organization agent choice
+
+On the same endpoint, an administrator or maintainer receives an
+`organization` object with id, can_publish, available, restricted_chat, unavailable_skills and version.
+The unavailable list names attachments excluded from workspace execution.
+The additional boolean `model_unavailable` explains when publication is
+unavailable because no approved model transport can run. The version
+binds the [default choice or exact explicit model route](chat/14-guild.md#organization-execution)
+without exposing credentials.
+A private sharing draft may select an existing specialist of the workspace's
+own organization. It carries organization_id, policy_version, restricted_chat, unavailable_skills
+and optional mode and tools. The card verifies the version and actor again.
+A draft grants no rights. Confirm publication in the private sharing dialog.
+
+The entry includes mode and requires_confirmation. A new choice uses workspace
+access. The owner choice restricts assignment to workspace administrators.
+A PUT includes the generation and an organization object with that exact
+version, mode (nyxmode, ask_every_time or autopilot), confirm_publication
+and confirm_restricted_chat. Confirm publication when publishing, widening
+or renewing a suspended share. Restricted direct chat requires separate
+confirmation. Only administrators can confirm publication. DELETE always
+specifies the workspace and generation. Administrators retain withdrawal
+when disconnected. See [organization ownership](chat/14-guild.md#organization-ownership).
+
+Under `/api/v1/assistant/nyxagent/workspaces/reviews`, GET lists up to 20 pending
+reviews for the current first-party person. Follow next with after, including
+for empty pages. Each checked entry includes `workspace_name` and `item_title`.
+An unavailable check omits that entry and sets `partial` on the page.
+GET /{id} returns the exact operation, summary and version
+for an eligible reviewer without caching. The request field contains JSON
+text so that the browser can display even large integer identifiers exactly.
+POST /{id} with version and a
+boolean allow records one decision (204). A lost race or changed version
+requires refreshing. A withdrawn or invisible request returns 404.
 
 ## Assistant agent avatars
 

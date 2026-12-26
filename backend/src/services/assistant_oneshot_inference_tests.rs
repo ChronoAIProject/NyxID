@@ -1403,6 +1403,7 @@ async fn workspace_generation_charges_owner_with_private_meter_ids_and_no_tools(
     let id = uuid::Uuid::new_v4().to_string();
     let result = Box::pin(workspace_text(
         &state,
+        None,
         ACTOR,
         &id,
         "Review",

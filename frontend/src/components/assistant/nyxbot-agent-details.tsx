@@ -633,7 +633,8 @@ function AgentDetailsContent({
                         <OrgAgentMemberAccess orgId={agent.owner_id} agentId={agent.id} />
                       )}
                       <ShareAgentDialog agent={agent} />
-                      {!readOnly && !agent.share_role && agent.owner_kind !== "org" && <GuildAgentDialog key={agent.id} agent={agent} />}
+                      {!agent.share_role && (agent.owner_kind === "org" ? agent.kind === "specialist" && agent.can_govern : !readOnly) &&
+                        <GuildAgentDialog key={agent.id} agent={agent} />}
                       {!agent.share_role && agent.can_use !== false ? (
                         <AgentAutomations agentId={agent.id} />
                       ) : null}

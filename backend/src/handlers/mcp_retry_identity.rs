@@ -109,6 +109,32 @@ pub(super) fn legacy_writer_digest(params: &Value) -> String {
     super::legacy_chat_retry_digest(params)
 }
 
+/// Only a resolved native call has a known class before catalog lookup.
+/// Never use the wrapper's own class or the displayed activity label.
+pub(super) fn workspace_read(params: &Value) -> bool {
+    use crate::services::assistant_continuation;
+    let Some(name) = business_name(params) else {
+        return false;
+    };
+    if params["name"] == "nyx__call_tool"
+        && !assistant_continuation::wrapped_native_activity_names().contains(name)
+    {
+        return false;
+    }
+    native_read(name, params)
+}
+
+fn native_read(name: &str, params: &Value) -> bool {
+    use crate::services::assistant_acknowledgement_service as acks;
+    let read =
+        |args: &Value| acks::known_action_class(name, args) == Some(acks::OwnerActionClass::Read);
+    if params["name"] == "nyx__call_tool" {
+        decode_arguments(&params["arguments"]).is_ok_and(|args| read(&args))
+    } else {
+        read(&params["arguments"])
+    }
+}
+
 /// Historical generic labels cannot distinguish native writes either. Only
 /// established native reads avoid that ambiguity gate; provider calls retain
 /// their canonical name regardless of slug prefix or guessed HTTP semantics.
@@ -117,19 +143,7 @@ pub(super) fn review_tool(params: &Value) -> Option<&str> {
         return Some(name);
     }
     let name = business_name(params)?;
-    let decoded;
-    let args = if params["name"] == "nyx__call_tool" {
-        decoded = match decode_arguments(&params["arguments"]) {
-            Ok(args) => args,
-            Err(_) => return Some(name),
-        };
-        &decoded
-    } else {
-        &params["arguments"]
-    };
-    (crate::services::assistant_acknowledgement_service::known_action_class(name, args)
-        != Some(crate::services::assistant_acknowledgement_service::OwnerActionClass::Read))
-    .then_some(name)
+    (!native_read(name, params)).then_some(name)
 }
 
 /// Can the legacy hash prove the decoded business identity? Its parser replaces
@@ -306,6 +320,33 @@ mod tests {
                 "tool_name":"nyxid__create_schedule","arguments_json":"{}","result_query":query}});
             matching_digests(&malformed); // Malformed calls refuse without panics.
         }
+    }
+
+    #[test]
+    fn workspace_read_uses_the_actual_native_target_and_arguments() {
+        let wrap = |name: &str, args: &str| {
+            json!({"name":"nyx__call_tool", "arguments":{
+            "tool_name":name,"arguments_json":args}})
+        };
+        assert!(workspace_read(&json!({"name":"nyx__search_tools"})));
+        assert!(workspace_read(&wrap(
+            "nyxid__settings_link",
+            r#"{"area":"agent_details"}"#
+        )));
+        assert!(!workspace_read(&wrap(
+            "nyxid__settings_link",
+            r#"{"area":"triggers","instruction":"test"}"#
+        )));
+        assert!(!workspace_read(&wrap("nyxid__settings_link", "{")));
+        for target in [
+            "nyx__call_tool",
+            "nyx__search_tools",
+            "service__get",
+            "nyxid__unknown",
+        ] {
+            assert!(!workspace_read(&wrap(target, "{}")), "{target}");
+        }
+        assert!(!workspace_read(&json!({"name":"nyx__call_tool"})));
     }
 
     #[test]

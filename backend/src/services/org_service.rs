@@ -329,12 +329,6 @@ pub async fn delete_org_user(
             "external API keys",
         ),
         (
-            crate::models::api_key::COLLECTION_NAME,
-            // Soft-deleted via `is_active = false`.
-            doc! { "user_id": org_user_id, "is_active": true },
-            "NyxID API keys",
-        ),
-        (
             crate::models::user_provider_token::COLLECTION_NAME,
             // Soft-deleted via `status = "revoked"`.
             doc! { "user_id": org_user_id, "status": { "$ne": "revoked" } },
@@ -421,6 +415,10 @@ pub async fn delete_org_user(
     ];
 
     let mut blockers: Vec<String> = Vec::new();
+    let keys = deletion::independent_keys(db, org_user_id).await?;
+    if keys > 0 {
+        blockers.push(format!("{keys} NyxID API keys"));
+    }
     for (collection_name, filter, label) in &blocker_specs {
         let count = db
             .collection::<bson::Document>(collection_name)
@@ -439,6 +437,7 @@ pub async fn delete_org_user(
     }
 
     let deletion_marker = deletion::start(db, org_user_id, actor).await?;
+    Box::pin(deletion::delete_workspace_threads(db, org_user_id)).await?;
 
     // Cascade dead state once the live blockers are clear. Historical
     // approval requests and dead grants would otherwise be unreachable

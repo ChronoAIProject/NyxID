@@ -228,6 +228,7 @@ async fn new_user_nyxagent_chat_transport_completes_without_approval_preferences
             None,
             Some(SERVER_TURN_POLICY),
             None,
+            None,
             TurnOrigin::User,
         )
         .await
@@ -275,6 +276,7 @@ async fn pinned_nyxagent_request_refuses_a_changed_destination_before_forwarding
             Some("pinned-window"),
             Some(NyxAgentDestination::for_service(&service.id, url)),
             Some(SERVER_TURN_POLICY),
+            None,
             None,
             TurnOrigin::User,
         )

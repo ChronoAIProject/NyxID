@@ -27,7 +27,7 @@ function Additions({ agent, inventory, update, problem }: {
   problem?: PlanIssue;
   agent: PlanAgent; inventory: Inventory; update: (a: PlanAgent) => void;
 }) {
-  const existing = inventory.agents.find(a => a.id === agent.id)?.existing;
+  const existing = inventory.agents.find(a => agentKey(a) === agentKey(agent))?.existing;
   const skills = inventory.skills.filter(s => !existing?.skills.some(x => x.id === s.id));
   const machines = inventory.machines.filter(m => !existing?.machines.some(x => x.id === m.id));
   const services = inventory.services.filter(s => !existing?.services.some(x => x.id === s.id));
@@ -92,6 +92,10 @@ function Additions({ agent, inventory, update, problem }: {
   </details>;
 }
 
+function agentKey(a: Pick<PlanAgent, "kind" | "id">) {
+  return a.kind + ":" + a.id;
+}
+
 function validReporting(plan: Plan) {
   const remaining = new Set(plan.agents.map(a => a.ref));
   while (remaining.size) {
@@ -141,10 +145,10 @@ export function Editor({ card, scope, initial, save, pending, error, issue }: {
   const agent = agents.find(a => a.ref === selected) ?? agents.find(a => a.ref === coordinator)!;
   const prefix = "agents[" + agents.indexOf(agent) + "]";
   const accessIssue = invalid && ["services","skill_ids","machine_ids"].some(key => invalid.path.startsWith(prefix + "." + key)) ? invalid : undefined;
-  const source = inventory.agents.find(a => a.id === agent.id);
-  const resolved = card.agents.find(a => a.ref === agent.ref && a.id === agent.id);
+  const source = inventory.agents.find(a => agentKey(a) === agentKey(agent));
+  const resolved = card.agents.find(a => a.ref === agent.ref && a.kind === agent.kind && a.id === agent.id);
   const external = agent.kind === "connected" || agent.kind === "cma";
-  const name = (a: PlanAgent) => a.name || inventory.agents.find(item => item.id === a.id)?.name || kindName(a.kind);
+  const name = (a: PlanAgent) => a.name || inventory.agents.find(item => agentKey(item) === agentKey(a))?.name || kindName(a.kind);
   const options = (list: PlanAgent[]) => list.map(a => <option key={a.ref} value={a.ref}>{name(a)}</option>);
   const problem = validate(plan);
   const update = (a: PlanAgent) => form.setValue("agents", agents.map(item => item.ref === a.ref ? a : item));
@@ -159,7 +163,7 @@ export function Editor({ card, scope, initial, save, pending, error, issue }: {
     form.setValue("departments", departments.map((d, i) => i === index ? { ...d, ...patch } : d));
   }
   function choose(value: string, replace?: PlanAgent) {
-    const existing = inventory?.agents.find(a => "id:" + a.id === value);
+    const existing = inventory?.agents.find(a => agentKey(a) === value);
     const next: PlanAgent = {
       ref: replace?.ref ?? crypto.randomUUID(), job: replace?.job ?? "", services: [], skill_ids: [], machine_ids: [],
       ...(existing ? { kind: existing.kind, id: existing.id } :
@@ -171,8 +175,8 @@ export function Editor({ card, scope, initial, save, pending, error, issue }: {
   }
   function choices() {
     return <>
-      {inventory?.agents.filter(a => !agents.some(item => item.id === a.id)).map(a =>
-        <option value={"id:" + a.id} key={a.id}>{a.name} · {kindName(a.kind)}{!a.ready && " · " + t("Cannot take work yet")}</option>)}
+      {inventory?.agents.filter(a => !agents.some(item => agentKey(item) === agentKey(a)) && (!a.organization || (a.organization.id === plan.organization_id && a.organization.can_publish))).map(a =>
+        <option value={agentKey(a)} key={agentKey(a)}>{a.name} · {a.organization ? t("Organization") : kindName(a.kind)}{!a.ready && " · " + t("Cannot take work yet")}</option>)}
       <option value="new">{t("New specialist")}</option>
     </>;
   }
@@ -251,9 +255,10 @@ export function Editor({ card, scope, initial, save, pending, error, issue }: {
           <Label className="block">{t("Agent job")}<Input className={field} value={agent.job} maxLength={240}
             onChange={e => update({ ...agent, job: e.target.value })} /></Label>
           {hint(prefix+".job")}
-          {card.can_choose_access && agent.kind !== "cma" && <WorkspaceAssignment department={card.can_choose_department} nyxbot={agent.kind === "nyxbot"}
-            value={agent.access ?? "owner"} choose={access => update({ ...agent, access })} />}
-          {!external && <>
+          {card.can_choose_access && agent.kind !== "cma" && <WorkspaceAssignment department={card.can_choose_department} organization={!!source?.organization} nyxbot={agent.kind === "nyxbot"}
+            value={agent.access ?? (source?.organization ? "workspace" : "owner")} choose={access => update({ ...agent, access })} />}
+          {source?.organization?.restricted_chat && <p>{t("Direct chat is restricted. Sharing can let more people give this agent work in this workspace.")}</p>}
+          {!external && !source?.organization && <>
             <Label className="block">{t("Model")}
               <NativeSelect className={field} value={agent.model ?? ""} onChange={e => update({ ...agent, model: e.target.value || undefined })}>
                 <option value="">{source?.model || resolved?.model || t("Default model")}</option>
@@ -262,9 +267,11 @@ export function Editor({ card, scope, initial, save, pending, error, issue }: {
               </NativeSelect>
             </Label>
             {hint(prefix+".model")}
+          </>}
+          {!external && <>
             <Modes value={agent.mode ?? source?.mode ?? resolved?.mode ?? "nyxmode"} choose={mode => update({ ...agent, mode })} />
             {hint(prefix+".mode")}
-            <Additions problem={accessIssue} agent={agent} inventory={inventory} update={update} />
+            {!source?.organization && <Additions problem={accessIssue} agent={agent} inventory={inventory} update={update} />}
           </>}
         </div>
         <h3 className="type-section-heading">{t("Departments")}</h3>

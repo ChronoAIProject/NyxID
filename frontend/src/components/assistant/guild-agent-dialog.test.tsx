@@ -5,6 +5,7 @@ import { afterEach, expect, it, vi } from "vitest";
 import { ApiError } from "@/lib/api-error";
 import { assistantAgentSchema } from "@/schemas/assistant-nyxagent";
 import { confirmChanges } from "@/test-helpers/confirm-changes";
+import { Dialog, DialogContent } from "@/components/ui/dialog";
 import { GuildAgentDialog } from "./guild-agent-dialog";
 
 const api = vi.hoisted(() => ({ enabled: true, picker: false, get: vi.fn(), write: vi.fn() }));
@@ -256,4 +257,92 @@ it("saves the assignment audience for this workspace with the generation the own
   await confirmChanges();
   await waitFor(() => expect(api.write).toHaveBeenCalledWith(path, { method: "PUT",
     body: { workspace_id: workspace, tools: "off", generation: 4, access: "workspace" } }));
+});
+
+it("lets the organization administrator withdraw a specific generation without contacting the workspace", async () => {
+  api.get.mockResolvedValue({ ...off, shares: [{ ...on, generation: 7, status: "paused" }],
+    organization: { id: "studio", version: "policy", can_publish: true, restricted_chat: false, available: false } });
+  const agent = assistantAgentSchema.parse({
+    id: "agent", name: "atlas", owner_id: "studio", owner_kind: "org", can_govern: true,
+    kind: "specialist", status: "idle", created_at: "2026-10-26T00:00:00Z", last_active_at: "2026-10-26T00:00:00Z",
+  });
+  render(<QueryClientProvider client={new QueryClient()}><GuildAgentDialog agent={agent} /></QueryClientProvider>);
+  const user = userEvent.setup();
+  await user.click(screen.getByRole("button", { name: "Workspace sharing" }));
+  await user.click(await screen.findByRole("button", { name: "Stop sharing" }));
+  expect(api.write).not.toHaveBeenCalled();
+  expect(screen.getByText(/Stop sharing atlas/)).toBeVisible();
+  expect(screen.queryByText(/You pay/)).toBeNull();
+  await user.click(screen.getByRole("button", { name: "Stop sharing" }));
+  await waitFor(() => expect(api.write).toHaveBeenCalledWith(path + "/" + workspace + "?generation=7", expect.objectContaining({ method: "DELETE" })));
+  expect(api.get.mock.calls.every(([url]) => url === path)).toBe(true);
+});
+
+function organizationConsent(admin: boolean, modelUnavailable = false, reconnect = false, channel = false) {
+  api.picker = true;
+  api.get.mockResolvedValue({ ...off, shares: reconnect ? [{ ...on, generation: 7, status: "blocked", requires_confirmation: true, mode: "nyxmode", access: "workspace" }] : [], can_choose_access: true, can_describe: true, can_share_multiple: true,
+    organization: { id: "studio", version: "policy", can_publish: admin, restricted_chat: true, available: !modelUnavailable, model_unavailable: modelUnavailable, channel_model: channel, unavailable_skills: ["Private recipes", "Field notes"] } });
+  const agent = assistantAgentSchema.parse({
+    id: "agent", name: "atlas", owner_id: "studio", owner_kind: "org", owner_name: "Studio",
+    kind: "specialist", status: "idle", created_at: "", last_active_at: "",
+  });
+  render(<QueryClientProvider client={new QueryClient()}><Dialog open><DialogContent>
+    <GuildAgentDialog agent={agent} target={{ id: workspace, name: "Design", places: [], close: vi.fn(), reconnectGeneration: reconnect ? 7 : undefined }} />
+  </DialogContent></Dialog></QueryClientProvider>);
+}
+
+it("defaults organization work to everyone and asks before expanding restricted chat access", async () => {
+  organizationConsent(true);
+  const user = userEvent.setup();
+  expect(await screen.findByText(/Studio pays/)).toBeVisible();
+  expect(screen.getByText(/Skills unavailable in workspaces/)).toHaveTextContent("Private recipes, Field notes");
+  expect(screen.getByText(/Direct chat is restricted/)).toBeVisible();
+  expect(screen.getByLabelText("Who can assign work")).toHaveValue("workspace");
+  const mode = screen.getByLabelText("Permission mode");
+  expect(mode).toHaveValue("nyxmode");
+  await user.selectOptions(mode, "autopilot");
+  expect(screen.getByText(/Full access lets/)).toBeVisible();
+  const share = screen.getByRole("button", { name: "Share" });
+  expect(share).toBeDisabled();
+  await user.click(screen.getByRole("checkbox"));
+  await user.click(share);
+  await waitFor(() => expect(api.write).toHaveBeenCalledWith(path, expect.objectContaining({ body: expect.objectContaining({
+    generation: 0, access: "workspace", organization: {
+      version: "policy", mode: "autopilot", confirm_publication: true, confirm_restricted_chat: true,
+    },
+  }) })));
+});
+
+it("keeps initial publication with an organization administrator", async () => {
+  organizationConsent(false);
+  expect(await screen.findByText(/An organization administrator must approve/)).toBeVisible();
+  expect(screen.queryByRole("button", { name: "Share" })).toBeNull();
+  expect(screen.queryByRole("checkbox")).toBeNull();
+  expect(api.write).not.toHaveBeenCalled();
+});
+
+it("explains a missing model route before publication", async () => {
+  organizationConsent(true, true);
+  expect(await screen.findByText(/Choose an available model/)).toBeVisible();
+  expect(screen.queryByRole("button", { name: "Share" })).toBeNull();
+});
+
+it("explains channel-only models without naming the provider", async () => {
+  organizationConsent(true, true, false, true);
+  expect(await screen.findByText(/model for messaging channels/)).toBeVisible();
+  expect(screen.queryByRole("button", { name: "Share" })).toBeNull();
+});
+
+it.each([true, false])("requires administrator rights to reconnect an organization agent (%s)", async (admin) => {
+  organizationConsent(admin, false, true);
+  expect(await screen.findByText(/Studio pays/)).toBeVisible();
+  if (admin) {
+    const button = screen.getByRole("button", { name: "Reconnect" });
+    expect(button).toBeDisabled();
+    await userEvent.setup().click(screen.getByRole("checkbox"));
+    expect(button).toBeEnabled();
+  } else {
+    expect(screen.getByText(/An organization administrator must approve/)).toBeVisible();
+    expect(screen.queryByRole("button", { name: "Reconnect" })).toBeNull();
+  }
 });

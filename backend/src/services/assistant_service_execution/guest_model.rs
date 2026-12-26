@@ -15,10 +15,15 @@ pub(crate) fn is_shared_chat(chat: &acks::ChatAuthority) -> bool {
 }
 
 pub(crate) fn owner_model_route_allowed(chat: &acks::ChatAuthority) -> bool {
-    !chat.guest && !is_shared_chat(chat)
+    !chat.guest
+        && !is_shared_chat(chat)
+        && chat
+            .org_agent_access
+            .as_ref()
+            .is_none_or(|a| a.workspace().is_none())
 }
 
-async fn conversation(
+pub(super) async fn conversation(
     db: &Database,
     chat: &acks::ChatAuthority,
 ) -> AppResult<AssistantConversation> {

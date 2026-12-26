@@ -632,6 +632,7 @@ async fn distinguishes_stopped_turn_when_call_observes_stop() {
         None,
         None,
         None,
+        false,
     )
     .await
     .unwrap()
@@ -1468,6 +1469,7 @@ async fn rolling_upgrade_bson_compat_and_settlement_does_not_invent_running_outc
         None,
         None,
         None,
+        false,
     )
     .await
     .unwrap()

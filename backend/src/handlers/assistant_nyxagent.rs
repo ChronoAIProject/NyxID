@@ -2974,6 +2974,7 @@ async fn proxy(
         None,
         policy,
         None,
+        None,
         TurnOrigin::User,
     )
     .await
@@ -3015,6 +3016,7 @@ async fn proxy_raw(
     destination: Option<crate::services::platform_manager_contract::NyxAgentDestination>,
     policy: Option<BillingRoutePolicy>,
     turn_usage: Option<&crate::models::usage_meter::TurnUsageIdentity>,
+    workspace: Option<super::proxy::WorkspaceEngine>,
     origin: TurnOrigin,
 ) -> AppResult<Response> {
     #[cfg(test)]
@@ -3087,6 +3089,9 @@ async fn proxy_raw(
     if let Some(policy) = policy {
         request.extensions_mut().insert(policy);
     }
+    if let Some(access) = workspace {
+        request.extensions_mut().insert(access);
+    }
     if let Some(identity) = turn_usage {
         request.extensions_mut().insert(identity.clone());
     }
@@ -3129,7 +3134,67 @@ async fn proxy_raw(
     .await
 }
 
+// The subscriber owns a particular engine window. Its cancellation is
+// metering-only and must outlive the grant that allowed the model to run.
+async fn workspace_cancel(
+    db: &mongodb::Database,
+    user: &str,
+    usage: &crate::models::usage_meter::TurnUsageIdentity,
+    key: &str,
+    request: &crate::services::platform_manager_contract::NyxAgentRequest,
+) -> AppResult<bool> {
+    let path = request.relative_path.as_str();
+    if !subscriber_control(request.method.as_str(), path)
+        || !(path.ends_with("/cancel") || path == "v1/responses/lookup")
+    {
+        return Ok(false);
+    }
+    let destination = &request
+        .destination
+        .as_ref()
+        .ok_or(AppError::AssistantTurnRequired)?
+        .0;
+    if request.body.is_some() || destination.is_empty() || request.idempotency_key.is_empty() {
+        return Err(AppError::AssistantTurnRequired);
+    }
+    let mut active = doc! {"active_turn.turn_id":&usage.turn_id,
+    "active_turn.guild.owner_kind":"organization",
+    "active_turn.restart_admission.credential_id":key,
+    "active_turn.restart_admission.window.key":&request.idempotency_key,
+    "active_turn.restart_admission.reattach.destination_hash":destination};
+    let mut windows = vec![];
+    if matches!(path, "v1/responses/cancel" | "v1/responses/lookup") {
+        windows.push(
+            doc! {"active_turn":null,"stopped_window.turn_id":&usage.turn_id,
+            "stopped_window.window_key":&request.idempotency_key,"stopped_window.credential_id":key,
+            "stopped_window.destination_hash":destination},
+        );
+    } else {
+        let id = path
+            .strip_prefix("v1/responses/")
+            .and_then(|s| s.strip_suffix("/cancel"))
+            .ok_or(AppError::AssistantTurnRequired)?;
+        active.insert("active_turn.running_response.response_id", id);
+        active.insert("active_turn.running_response.credential_api_key_id", key);
+    }
+    windows.push(active);
+    if db
+        .collection::<bson::Document>("assistant_conversations")
+        .find_one(doc! {
+            "_id":&usage.conversation_id,"agent_id":&usage.agent_id,"user_id":user,
+            "guild_run_id":{"$type":"string"},"credential_api_key_id":key,"$or":windows
+        })
+        .projection(doc! {"_id":1})
+        .await?
+        .is_none()
+    {
+        return Err(AppError::AssistantTurnRequired);
+    }
+    Ok(true)
+}
+
 struct HttpNyxAgentEgress {
+    organization: bool,
     state: AppState,
     auth: AuthUser,
     origin: TurnOrigin,
@@ -3145,6 +3210,7 @@ pub(crate) fn http_egress(
         state,
         auth,
         turn_usage: None,
+        organization: false,
         origin: TurnOrigin::User,
     })
 }
@@ -3161,6 +3227,11 @@ pub(crate) fn turn_http_egress(
             .active_turn
             .as_ref()
             .map_or(TurnOrigin::User, |turn| turn.origin),
+        organization: row
+            .active_turn
+            .as_ref()
+            .and_then(|t| t.guild.as_ref())
+            .is_some_and(|m| !m.owner_kind.is_person()),
         turn_usage: crate::services::billing::turn_usage_identity(row),
     })
 }
@@ -3383,6 +3454,38 @@ impl crate::services::platform_manager_contract::NyxAgentEgress for HttpNyxAgent
                 if user_id != &self.auth.user_id.to_string() {
                     return Err(AppError::Forbidden("Owner execution required".into()));
                 }
+                let usage = self.turn_usage.as_deref().filter(|id| id.turn_id == *turn);
+                let cancel = self.organization
+                    && Box::pin(workspace_cancel(
+                        &self.state.db,
+                        user_id,
+                        usage.ok_or(AppError::AssistantTurnRequired)?,
+                        &credential.api_key_id,
+                        &request,
+                    ))
+                    .await?;
+                let workspace = if self.organization && !cancel {
+                    let usage = usage.ok_or(AppError::AssistantTurnRequired)?;
+                    let row = engine::get(&self.state.db, user_id, &usage.conversation_id).await?;
+                    let access = Box::pin(crate::services::guild::organization::conversation(
+                        &self.state.db,
+                        &row,
+                    ))
+                    .await?
+                    .ok_or(AppError::AssistantTurnRequired)?;
+                    if !access
+                        .workspace()
+                        .is_some_and(|w| w.payer.bound(&row.id, turn, &credential.api_key_id))
+                    {
+                        return Err(AppError::AssistantTurnRequired);
+                    }
+                    Some(super::proxy::WorkspaceEngine {
+                        access,
+                        key: credential.api_key_id.clone(),
+                    })
+                } else {
+                    None
+                };
                 box_nyxagent_future(|| {
                     proxy_raw(
                         &self.state,
@@ -3395,7 +3498,8 @@ impl crate::services::platform_manager_contract::NyxAgentEgress for HttpNyxAgent
                             .then_some(request.idempotency_key.as_str()),
                         request.destination,
                         request.billing_policy,
-                        self.turn_usage.as_deref().filter(|id| id.turn_id == *turn),
+                        usage,
+                        workspace,
                         self.origin,
                     )
                 })
@@ -3821,6 +3925,7 @@ pub(super) async fn restart_metadata(
                         None,
                         Some(destination),
                         policy,
+                        None,
                         None,
                         TurnOrigin::User,
                     )

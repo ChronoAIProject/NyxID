@@ -2695,9 +2695,13 @@ async fn execute_turn_inner(
             .await
             .map_err(proxy_turn_error)?;
         Some(
-            super::assistant_platform_model::selected_manifest(state, &row.user_id, &row.model)
-                .await
-                .map_err(proxy_turn_error)?,
+            super::assistant_platform_model::manifest_for(
+                state,
+                super::assistant_platform_model::turn_subject(row),
+                &row.model,
+            )
+            .await
+            .map_err(proxy_turn_error)?,
         )
     } else {
         None

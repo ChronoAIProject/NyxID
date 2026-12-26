@@ -15,6 +15,7 @@ use serde_json::Value;
 use std::time::Duration;
 
 pub struct PublicCatalogOrnnReader {
+    pub(crate) catalog_id: Option<String>,
     origin: String,
     base: String,
     approved: Option<String>,
@@ -22,6 +23,7 @@ pub struct PublicCatalogOrnnReader {
 
 #[derive(Deserialize)]
 struct OriginRecord {
+    _id: mongodb::bson::Bson,
     base_url: String,
     approved_private_base_url: Option<String>,
 }
@@ -51,6 +53,7 @@ async fn active_service(
         return Err(unavailable());
     }
     Ok(PublicCatalogOrnnReader {
+        catalog_id: service._id.as_str().map(str::to_owned),
         origin: url.origin().ascii_serialization(),
         base: service.base_url,
         approved: service.approved_private_base_url,
@@ -465,6 +468,7 @@ mod tests {
         let route = format!("/api/v1/skills/{ID}");
         Mock::given(method("GET")).and(path(&route)).respond_with(ResponseTemplate::new(503).set_body_json(json!({"createdByEmail":"never-read@example.invalid","message":"sensitive upstream body"}))).mount(&server).await;
         let reader = PublicCatalogOrnnReader {
+            catalog_id: None,
             origin: server.uri(),
             base: server.uri(),
             approved: None,

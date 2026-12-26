@@ -479,7 +479,8 @@ struct Submission {
 fn public_failure_code<'de, D: serde::Deserializer<'de>>(
     d: D,
 ) -> std::result::Result<Option<String>, D::Error> {
-    Ok(Option::<String>::deserialize(d)?.filter(|s| s == "cannot_complete"))
+    Ok(Option::<String>::deserialize(d)?
+        .filter(|s| matches!(s.as_str(), "cannot_complete" | "delivery_timeout")))
 }
 
 #[derive(Deserialize, Serialize)]
@@ -1038,9 +1039,25 @@ pub(crate) async fn read(state: &AppState, person: Person, query: Read) -> Resul
                     place.id.as_str(),
                 ))
                 .await
-                && !issues.is_empty()
             {
-                result["sharing_issues"] = json!(issues);
+                let mut issues = issues;
+                if let Owner::Organization(org) = &place.owner
+                    && let Ok(Ok(extra)) = tokio::time::timeout(
+                        Duration::from_secs(2),
+                        Box::pin(crate::services::guild::sharing::organization_issues(
+                            state,
+                            &person.user.to_string(),
+                            place.id.as_str(),
+                            org,
+                        )),
+                    )
+                    .await
+                {
+                    issues.extend(extra);
+                }
+                if !issues.is_empty() {
+                    result["sharing_issues"] = json!(issues);
+                }
             }
             Ok(result)
         }

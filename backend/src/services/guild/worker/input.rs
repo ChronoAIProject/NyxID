@@ -68,7 +68,7 @@ pub(super) fn briefing(b: &Briefing) -> Brief {
 
 // Only the typed actor and held item in the authenticated response are
 // evidence. The service binds the latter to Acting-Run at send time.
-pub(super) fn creator_hash(actor: &Actor) -> Option<String> {
+pub(in crate::services::guild) fn creator_hash(actor: &Actor) -> Option<String> {
     match actor {
         Actor::Member(id) => Some(digest(id.as_str())),
         Actor::Agent(id) => Some(digest(id.as_str())),
@@ -514,7 +514,7 @@ pub(super) async fn start(
         messages.push(message(row, g, sender));
     }
     let text = stage(brief.work, messages, brief.answers, &updates)?;
-    let (checkpoint, decision, arguments) = if row.resumed_card.is_some() {
+    let (checkpoint, decision, arguments) = if row.resumed_card.is_some() || row.credit_resume {
         let (notice, sealed) = authorization::context(state, db, row).await?;
         (
             Some(row.checkpoint.clone().ok_or_else(invalid)?),
@@ -533,6 +533,7 @@ pub(super) async fn start(
             worker_epoch: row.epoch,
             round: row.round,
             share_generation: row.generation,
+            owner_kind: row.owner_kind,
         },
         children: vec![],
         directed,
@@ -581,7 +582,10 @@ pub(super) async fn acknowledge(
                 return Err(invalid());
             }
             jobs(db)
-                .update_one(store::local(row), doc! {"$addToSet":{"taken":id}})
+                .update_one(
+                    store::local(row),
+                    doc! {"$addToSet":{"taken":id},"$unset":{"delivery_wait_at":1}},
+                )
                 .await?;
         }
     }
@@ -603,7 +607,10 @@ pub(super) async fn acknowledge(
                     && g.taken_by.as_ref() == Some(&session.held.run_id) =>
             {
                 jobs(db)
-                    .update_one(store::local(row), doc! {"$addToSet":{"taken":id}})
+                    .update_one(
+                        store::local(row),
+                        doc! {"$addToSet":{"taken":id},"$unset":{"delivery_wait_at":1}},
+                    )
                     .await?;
             }
             Err(e) => {

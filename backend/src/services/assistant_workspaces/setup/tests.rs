@@ -71,6 +71,7 @@ pub(super) async fn draft(f: &fixtures::Fixture) -> Value {
 }
 pub(super) fn confirm(card: &Value, agent: &str) -> Request {
     Request::Confirm(Confirm {
+        publication_version: None,
         version: card["version"].as_i64().unwrap(),
         digest: card["digest"].as_str().unwrap().into(),
         agent_ref: agent.into(),
@@ -1501,4 +1502,330 @@ async fn workspace_stop_explained_only_for_a_visible_destination_without_a_draft
         Err(Error::Refused)
     ));
     f.state.db.drop().await.unwrap();
+}
+
+async fn organization_setup() -> (
+    fixtures::Fixture,
+    Person,
+    wiremock::MockServer,
+    String,
+    String,
+) {
+    use crate::{models::org_membership, test_utils::test_user};
+    use wiremock::{
+        Mock, ResponseTemplate,
+        matchers::{method, path},
+    };
+    let (mut f, person) = fixture().await;
+    let server = directory_fixture(&mut f).await;
+    guild::configure_for_setup_tests(&f.state);
+    guild::organization::model::default_service(&f.state).await;
+    let db = &f.state.db;
+    let org = Uuid::new_v4().to_string();
+    let specialist = Uuid::new_v4().to_string();
+    db.collection(user::COLLECTION_NAME)
+        .insert_one(test_user(&org, user::UserType::Org))
+        .await
+        .unwrap();
+    db.collection::<Document>(org_membership::COLLECTION_NAME).insert_one(doc!{"_id":Uuid::new_v4().to_string(),
+        "org_user_id":&org,"member_user_id":&f.owner,"role":"admin","created_at":bson::DateTime::now()}).await.unwrap();
+    for key in [
+        flags::ASSISTANT_GUILD_FLAG_KEY,
+        flags::NYXAGENT_ENGINE_FLAG_KEY,
+        "assistant:org-agents",
+    ] {
+        let now = bson::DateTime::now();
+        db.collection::<Document>("feature_flag_overrides")
+            .insert_one(doc! {"_id":key,"flag_key":key,"target_kind":"global",
+            "enabled":true,"created_at":now,"updated_at":now,"updated_by":"test"})
+            .await
+            .unwrap();
+    }
+    let agents = db.collection::<Document>(assistant_agent::COLLECTION_NAME);
+    let mut agent = agents
+        .find_one(doc! {"_id":&f.chat.agent_id})
+        .await
+        .unwrap()
+        .unwrap();
+    agent.extend(
+        doc! {"_id":&specialist,"kind":"specialist","name":"atlas","user_id":&org,"org_user_ids":[],
+        "machine_node_ids":["personal"],"saved_login_ids":["private"]},
+    );
+    agent.insert(
+        "grants",
+        bson::to_document(&assistant_agent::AgentGrants::default()).unwrap(),
+    );
+    agents.insert_one(agent).await.unwrap();
+    Mock::given(method("POST"))
+        .and(path("/v1/people/workspaces"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!({"workspaces":[],"can_create_for":[org]})),
+        )
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    (f, person, server, org, specialist)
+}
+
+#[test]
+fn cma_and_local_ids_are_distinct_but_a_second_copy_of_the_same_cma_agent_is_rejected() {
+    let mut team = plan("agent");
+    team["agents"][1] = json!({"ref":"writer","kind":"cma","id":"agent","job":"Write"});
+    assert!(
+        serde_json::from_value::<Plan>(team.clone())
+            .unwrap()
+            .validate(true)
+            .is_ok()
+    );
+    team["agents"][0]["kind"] = json!("cma");
+    assert!(
+        serde_json::from_value::<Plan>(team)
+            .unwrap()
+            .validate(true)
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn mixed_workspace_rechecks_each_agent_and_keeps_cma_permission_separate_on_restart() {
+    use crate::services::assistant_workspaces::operations::cma::tests::Test;
+
+    let (f, person, server, org, specialist) = Box::pin(organization_setup()).await;
+    let db = &f.state.db;
+    let mut auth = test_auth_user(&f.owner);
+    auth.session_id = Some(person.sid);
+    flag(&f, flags::ASSISTANT_CMA_SANDBOXES_FLAG_KEY, true).await;
+    let t = Test::with_session(f.state.clone(), auth, server, true, true).await;
+    let specialists =
+        db.collection::<assistant_agent::AssistantAgent>(assistant_agent::COLLECTION_NAME);
+    specialists.update_one(doc!{"_id":&specialist}, doc!{"$set":{"skills":[{
+        "source":"ornn","skill_id":"disabled","name":"Disabled","version":"1.0","sha256":"a".repeat(64),"disabled":true
+    }]}}).await.unwrap();
+    db.collection::<Document>(crate::models::api_key::COLLECTION_NAME)
+        .update_one(
+            doc! {"_id":&f.chat.api_key_id},
+            doc! {"$set":{"allow_all_services":true}},
+        )
+        .await
+        .unwrap();
+    let mut team = plan(&f.chat.agent_id);
+    team["organization_id"] = json!(org);
+    team["agents"][0]["access"] = json!("workspace");
+    team["agents"][1] = json!({"ref":"writer","kind":"specialist","id":specialist,"job":"Write"});
+    team["agents"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"ref":"art","kind":"cma","id":"agt_one","job":"Illustrate"}));
+    team["departments"][0]["agents"] = json!(["art"]);
+    let card = Box::pin(propose(
+        &f.state,
+        &f.chat,
+        "draft_workspace",
+        &json!({"plan":team}),
+    ))
+    .await
+    .unwrap();
+    let id = proposal_id(&card);
+    let view = Box::pin(human(&f.state, person, id, Request::Read(None)))
+        .await
+        .unwrap();
+    let agents = &view["agents"];
+    assert_eq!(agents[1]["existing"]["skills"], json!([]));
+    assert_eq!(agents[1]["payer"], org);
+    assert_eq!(agents[1]["access"], "workspace");
+    assert_eq!(agents[2]["payer"], f.owner);
+    assert_eq!(agents[2]["assigners"], json!([]));
+    assert!(agents[2]["organization"].is_null() && agents[2]["access"].is_null());
+    for (i, name) in ["chief", "writer", "art"].iter().enumerate() {
+        let Request::Confirm(mut c) = confirm(&card, name) else {
+            unreachable!()
+        };
+        c.access = serde_json::from_value(agents[i]["access"].clone()).unwrap();
+        c.publication_version = agents[i]["organization"]["version"]
+            .as_str()
+            .map(str::to_owned);
+        let reviewed = Box::pin(human(&f.state, person, id, Request::Confirm(c)))
+            .await
+            .unwrap();
+        assert_eq!(reviewed["can_approve"], i == 2);
+    }
+    let head = store::current(db, &f.owner, id).await.unwrap();
+    let (_, payload) = store::open(&f.state, &head, head.generation).await.unwrap();
+    let plan: Plan = serde_json::from_value(payload["plan"].clone()).unwrap();
+    let mut run = apply::prepare(&head, &plan, person, true);
+    let steps = |i| {
+        run.steps
+            .iter()
+            .filter(move |s| s.index == Some(i) && s.kind != "department")
+            .map(|s| s.kind.as_str())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(steps(1), ["agent", "consent", "share"]);
+    assert_eq!(steps(2), ["cma_permission", "cma_registration"]);
+    for step in &mut run.steps {
+        step.result = match (step.kind.as_str(), step.index) {
+            ("workspace", _) => Some(crate::services::assistant_workspaces::tests::WS.to_owned()),
+            ("connection", _) => Some("connected".into()),
+            ("agent", Some(1)) => Some(specialist.clone()),
+            ("cma_permission", Some(2)) => Some("share".into()),
+            _ => None,
+        };
+    }
+    let mut restored = bson::from_bson(bson::to_bson(&run).unwrap()).unwrap();
+    apply::wake(&mut restored, person);
+    assert_eq!(
+        apply::result(&restored, "cma_permission", Some(2)),
+        Some("share")
+    );
+    assert_eq!(apply::remote(&restored, 2), None);
+    let department = restored
+        .steps
+        .iter()
+        .find(|s| s.kind == "department")
+        .unwrap();
+    assert_eq!(apply::dependencies(&plan, department), [1, 2]);
+    let stored = specialists
+        .find_one(doc! {"_id":&specialist})
+        .await
+        .unwrap()
+        .unwrap();
+    for required in [&[0][..], &[2], &[1], &[1, 2]] {
+        let observed = Box::pin(inventory::check_step(
+            &f.state,
+            person,
+            &plan,
+            &payload["resolved"],
+            &restored,
+            required,
+        ))
+        .await
+        .unwrap();
+        if required == [1] {
+            assert_eq!(observed, Some(inventory::authority(&stored)));
+        } else if required == [2] {
+            assert_eq!(observed, None);
+        }
+    }
+    assert_eq!(t.grants(), 0);
+}
+
+#[tokio::test]
+async fn workspace_organization_drafts_bind_the_reviewed_specialist_without_editing_its_grants() {
+    let (f, person, _server, org, specialist) = Box::pin(organization_setup()).await;
+    let db = &f.state.db;
+    let agents = db.collection::<Document>(assistant_agent::COLLECTION_NAME);
+    let services = db.collection::<Document>("downstream_services");
+    let direct = doc! {"slug":crate::services::assistant_direct::DIRECT_LLM_SLUG};
+    services
+        .update_one(direct.clone(), doc! {"$set":{"is_active":false}})
+        .await
+        .unwrap();
+    let inventory = Box::pin(propose(
+        &f.state,
+        &f.chat,
+        "inspect_workspace_setup",
+        &json!({}),
+    ))
+    .await
+    .unwrap();
+    let listed = inventory["agents"].as_array().unwrap();
+    assert!(listed.iter().any(|a| a["id"] == f.chat.agent_id));
+    let unavailable = listed.iter().find(|a| a["id"] == specialist).unwrap();
+    assert_eq!(unavailable["ready"], false);
+    assert_eq!(
+        unavailable["reason"],
+        "This agent is not available right now."
+    );
+    assert!(unavailable["existing"].is_null());
+    services
+        .update_one(direct, doc! {"$set":{"is_active":true}})
+        .await
+        .unwrap();
+    let args = json!({"agent_id":specialist,"mode":"ask_every_time","tools":"read","description":"Public job"});
+    let answer = Box::pin(propose(&f.state, &f.chat, "draft_workspace_share", &args))
+        .await
+        .unwrap();
+    assert_eq!(answer["restricted_chat"], true);
+    assert_eq!(answer["organization_pays"], true);
+    let list = || Request::List(f.chat.conversation_id.clone());
+    let draft = Box::pin(human(&f.state, person, "", list())).await.unwrap();
+    assert_eq!(draft["sharing"]["organization_id"], org);
+    assert_eq!(draft["sharing"]["tools"], "read");
+    let mut p = plan(&f.chat.agent_id);
+    p["agents"][1] = json!({"ref":"writer","kind":"specialist","id":specialist,"job":"Write copy"});
+    assert!(
+        Box::pin(propose(
+            &f.state,
+            &f.chat,
+            "draft_workspace",
+            &json!({"plan":p})
+        ))
+        .await
+        .is_err()
+    );
+    p["organization_id"] = json!(org);
+    let record = Box::pin(propose(
+        &f.state,
+        &f.chat,
+        "draft_workspace",
+        &json!({"plan":p}),
+    ))
+    .await
+    .unwrap();
+    let id = proposal_id(&record);
+    let view = Box::pin(human(&f.state, person, id, Request::Read(None)))
+        .await
+        .unwrap();
+    let agent = &view["agents"][1];
+    assert_eq!(agent["access"], "workspace");
+    assert_eq!(agent["mode"], "nyxmode");
+    assert_eq!(agent["existing"]["machines"], json!([]));
+    assert_eq!(agent["payer"], org);
+    assert_eq!(agent["organization"]["restricted_chat"], true);
+    assert!(
+        Box::pin(human(&f.state, person, id, confirm(&record, "writer")))
+            .await
+            .is_err()
+    );
+    let Request::Confirm(mut c) = confirm(&record, "writer") else {
+        unreachable!()
+    };
+    c.access = Some(crate::models::guild_share::Assignment::Workspace);
+    c.publication_version = Some(
+        agent["organization"]["version"]
+            .as_str()
+            .unwrap()
+            .to_owned(),
+    );
+    Box::pin(human(&f.state, person, id, Request::Confirm(c)))
+        .await
+        .unwrap();
+    p["agents"][1]["machine_ids"] = json!(["personal"]);
+    assert!(
+        Box::pin(propose(
+            &f.state,
+            &f.chat,
+            "draft_workspace",
+            &json!({"plan":p})
+        ))
+        .await
+        .is_err()
+    );
+    agents
+        .update_one(
+            doc! {"_id":&specialist},
+            doc! {"$inc":{"org_use_revision":1}},
+        )
+        .await
+        .unwrap();
+    let after = Box::pin(human(&f.state, person, "", list())).await.unwrap();
+    assert!(after.get("sharing").is_none());
+    assert_eq!(
+        db.collection::<Document>(crate::models::guild_share::COLLECTION_NAME)
+            .count_documents(doc! {"agent_id":&specialist})
+            .await
+            .unwrap(),
+        0
+    );
 }

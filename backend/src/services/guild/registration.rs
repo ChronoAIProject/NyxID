@@ -1,8 +1,11 @@
-//! Personal consent. Remote verification precedes the transaction. Only a
+//! Workspace consent. Remote verification precedes the transaction. Only a
 //! committed choice can cause publication, and only the worker publishes.
+mod continuation;
+pub(crate) mod governance;
 use chrono::Utc;
 use futures::TryStreamExt;
-use guild_client::contract::ids::WorkspaceId;
+pub(in crate::services::guild) use governance::{actor_enabled, manager};
+use guild_client::contract::{ids::WorkspaceId, runtime::AgentOwner};
 use mongodb::{
     ClientSession, Database, IndexModel,
     bson::{self, doc},
@@ -17,7 +20,7 @@ use crate::{
     errors::{AppError, AppResult},
     models::{
         assistant_agent::{AgentKind, COLLECTION_NAME as AGENTS},
-        guild_share::{Assignment, COLLECTION_NAME, Share, Status, Tools},
+        guild_share::{Assignment, COLLECTION_NAME, OwnerKind, Share, Status, Tools},
         user::COLLECTION_NAME as USERS,
     },
     mw::auth::{AuthUser, require_first_party_human},
@@ -77,6 +80,7 @@ pub(crate) struct Choice {
     description: Option<String>,
     show_skills: Option<bool>,
     show_model: Option<bool>,
+    organization: Option<governance::Publication>,
 }
 
 #[derive(Serialize)]
@@ -85,6 +89,8 @@ pub(crate) struct Selection {
     pub single: Entry,
     pub shares: Vec<Entry>,
     pub can_share_multiple: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub organization: Option<governance::Policy>,
 }
 
 #[derive(Serialize)]
@@ -102,6 +108,10 @@ pub(crate) struct Entry {
     pub show_model: bool,
     pub can_describe: bool,
     pub can_show_details: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mode: Option<crate::models::assistant_settings::AccessMode>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub requires_confirmation: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -153,7 +163,11 @@ pub(super) async fn eligible_names(
     if !ready(db).await? {
         return Ok(names);
     }
-    let owners: Vec<_> = rows.iter().map(|s| s.user_id.as_str()).collect();
+    let owners: Vec<_> = rows
+        .iter()
+        .filter(|s| s.organization.is_none())
+        .map(|s| s.user_id.as_str())
+        .collect();
     let users: Vec<bson::Document> = db
         .collection(USERS)
         .find(doc! {
@@ -199,7 +213,7 @@ pub(super) async fn eligible_names(
         if valid_agent(&a.agent)
             && rows
                 .iter()
-                .any(|s| s.agent_id == a._id && s.user_id == a.user_id)
+                .any(|s| s.organization.is_none() && s.agent_id == a._id && s.user_id == a.user_id)
         {
             names.insert((a.user_id, a._id), a.agent.name);
         }
@@ -319,8 +333,14 @@ pub(crate) async fn current(
 
 pub(crate) async fn get(db: &Database, auth: &AuthUser, id: &str) -> AppResult<Selection> {
     require_first_party_human(auth)?;
-    let owner = auth.user_id.to_string();
-    agent(db, &owner, id).await?.ok_or_else(absent)?;
+    let actor = auth.user_id.to_string();
+    let (owner, policy) = if agent(db, &actor, id).await?.is_some() {
+        (actor, None)
+    } else {
+        let (specialist, rights) = manager(db, &actor, id).await?;
+        let policy = governance::policy(db, &actor, &specialist, rights).await?;
+        (specialist.user_id, Some(policy))
+    };
     let rows = all(db, &owner, id).await?;
     let can_describe = capability_ready(db, super::CARD_READINESS).await?;
     let can_choose_access = assignment_ready(db).await?;
@@ -330,7 +350,22 @@ pub(crate) async fn get(db: &Database, auth: &AuthUser, id: &str) -> AppResult<S
         Entry {
             enabled: active.is_some(),
             workspace_id: row.map(|s| s.workspace_id.clone()),
-            access: active.map_or(Assignment::Owner, |s| s.access),
+            access: active.map_or(
+                if policy.is_some() {
+                    Assignment::Workspace
+                } else {
+                    Assignment::Owner
+                },
+                |s| s.access,
+            ),
+            mode: policy.as_ref().map(|_| {
+                active
+                    .and_then(|s| s.organization.as_ref())
+                    .map_or_else(Default::default, |c| c.mode)
+            }),
+            requires_confirmation: policy
+                .as_ref()
+                .map(|p| active.is_some_and(|s| !p.current(s))),
             can_choose_access,
             can_choose_department,
             tools: active.map_or(Tools::Off, |s| s.tools),
@@ -354,15 +389,18 @@ pub(crate) async fn get(db: &Database, auth: &AuthUser, id: &str) -> AppResult<S
         single,
         shares: rows.iter().map(|s| entry(Some(s))).collect(),
         can_share_multiple: multiple(db).await?,
+        organization: policy,
     })
 }
 
 use crate::services::assistant_workspaces::setup::apply::Ticket;
 struct Change<'a> {
+    keys: &'a crate::crypto::aes::EncryptionKeys,
     setup: Option<&'a Ticket>,
     reconnect: Option<crate::services::assistant_workspaces::setup::reconnect::Save>,
     db: &'a Database,
     actor: AuditActor,
+    organization: Option<governance::Approval>,
     agent_id: &'a str,
     agent: Agent,
     workspace: String,
@@ -413,18 +451,24 @@ pub(crate) async fn update(
     {
         use crate::services::assistant_workspaces::{Person, setup::reconnect::review};
         let person = Person::authenticated(auth)?;
-        let old = current(
-            &state.db,
-            &auth.user_id.to_string(),
-            id,
-            choice.workspace_id.as_str(),
-        )
-        .await?
-        .ok_or_else(changed)?;
+        let mut principal = auth.user_id.to_string();
+        let version = if let Some(p) = &choice.organization {
+            let (agent, rights) = manager(&state.db, &principal, id).await?;
+            if !rights.can_govern || !p.confirm_publication {
+                return Err(absent());
+            }
+            principal = agent.user_id;
+            Some(p.version.as_str())
+        } else {
+            None
+        };
+        let old = current(&state.db, &principal, id, choice.workspace_id.as_str())
+            .await?
+            .ok_or_else(changed)?;
         if choice.generation != Some(old.generation) {
             return Err(changed());
         }
-        reconnect = Some(Box::pin(review(state, person, &draft.to_string(), &old)).await?);
+        reconnect = Some(Box::pin(review(state, person, &draft.to_string(), &old, version)).await?);
     }
     update_as(
         state,
@@ -465,10 +509,20 @@ pub(crate) async fn share_for_setup(
     workspace_id: WorkspaceId,
     ticket: &Ticket,
     previous: Option<i64>,
-    description: Option<&str>,
+    reviewed: &serde_json::Value,
     access: Option<Assignment>,
 ) -> AppResult<()> {
     let actor = ticket.actor(state).await?;
+    let organization = if let Some(version) = reviewed["organization"]["version"].as_str() {
+        Some(governance::Publication {
+            version: version.to_owned(),
+            mode: serde_json::from_value(reviewed["mode"].clone()).map_err(|_| changed())?,
+            confirm_publication: true,
+            confirm_restricted_chat: reviewed["organization"]["restricted_chat"] == true,
+        })
+    } else {
+        None
+    };
     update_as(
         state,
         actor,
@@ -477,11 +531,18 @@ pub(crate) async fn share_for_setup(
             workspace_id,
             reconnect_draft: None,
             tools: None,
-            access,
-            generation: previous,
-            description: description.map(str::to_owned),
+            access: access.or_else(|| organization.as_ref().map(|_| Assignment::Workspace)),
+            generation: if organization.is_some() {
+                Some(previous.unwrap_or(0))
+            } else {
+                previous
+            },
+            description: reviewed["sharing"]["description"]
+                .as_str()
+                .map(str::to_owned),
             show_skills: None,
             show_model: None,
+            organization,
         }),
         None,
         Some((ticket, previous)),
@@ -500,8 +561,38 @@ async fn update_as(
     reconnect: Option<crate::services::assistant_workspaces::setup::reconnect::Save>,
 ) -> AppResult<()> {
     let db = &state.db;
-    let owner = &actor.user_id;
-    let agent = agent(db, owner, id).await?.ok_or_else(absent)?;
+    let mut choice = choice;
+    let publication = choice.as_mut().and_then(|c| c.organization.take());
+    let (agent, organization) = match agent(db, &actor.user_id, id).await? {
+        Some(agent) if publication.is_none() => (agent, None),
+        Some(_) => return Err(absent()),
+        None => {
+            if choice.is_some() != publication.is_some()
+                || (choice.is_none() && withdrawal.is_none())
+            {
+                return Err(absent());
+            }
+            let (specialist, rights) = manager(db, &actor.user_id, id).await?;
+            let agent = Agent {
+                kind: specialist.kind,
+                name: specialist.name.clone(),
+            };
+            let approval = Box::pin(governance::Approval::new(
+                db,
+                &specialist,
+                rights,
+                publication,
+            ))
+            .await?;
+            (agent, Some(approval))
+        }
+    };
+    let owner = organization.as_ref().map_or(&actor.user_id, |a| &a.owner);
+    let kind = if organization.is_some() {
+        OwnerKind::Organization
+    } else {
+        OwnerKind::Person
+    };
     let legacy_delete = choice.is_none() && withdrawal.is_none();
     let workspace = match (&choice, &withdrawal) {
         (Some(c), _) => c.workspace_id.as_str().to_owned(),
@@ -533,9 +624,17 @@ async fn update_as(
     {
         return Err(changed());
     }
+    if let Some(approval) = &organization {
+        if choice.as_ref().is_some_and(|c| c.generation.is_none()) {
+            return Err(changed());
+        }
+        if choice.is_some() || !approval.admin {
+            governance::verify(state, &actor.user_id, owner, &workspace).await?;
+        }
+    }
     let target = if let Some(choice) = choice {
         let config = state.guild.as_ref().ok_or_else(absent)?;
-        if !enabled(db, owner).await? {
+        if kind.is_person() && !enabled(db, owner).await? {
             return Err(absent());
         }
         if previous.as_ref().is_some_and(|row| {
@@ -580,7 +679,7 @@ async fn update_as(
         let binding = tokio::time::timeout(limits::DIRECTORY_TIMEOUT, async {
             Directory::connect(state)
                 .await?
-                .binding(choice.workspace_id.clone(), owner)
+                .binding(choice.workspace_id.clone(), owner, kind)
                 .await
         })
         .await
@@ -588,15 +687,21 @@ async fn update_as(
         .map_err(|_| AppError::Conflict("NyxID could not verify workspace sharing.".into()))?
         .filter(|b| b.publish && !b.stopped)
         .ok_or_else(|| AppError::BadRequest("Sharing is unavailable in this workspace.".into()))?;
-        if !enabled(db, owner).await? {
+        if kind.is_person() && !enabled(db, owner).await? {
             return Err(absent());
         }
+        let member: String = match binding.owner {
+            AgentOwner::Member(id) if kind.is_person() => id.into(),
+            AgentOwner::Workspace if !kind.is_person() => String::new(),
+            _ => return Err(changed()),
+        };
         // Only an edit of this exact consent can inherit omitted fields.
         let same = previous.as_ref().filter(|s| {
             s.desired
                 && s.runtime_id == config.runtime_id
                 && s.workspace_id == choice.workspace_id.as_str()
-                && s.member_id == binding.member.as_str()
+                && s.owner_kind() == kind
+                && s.member_id == member
         });
         let description = choice
             .description
@@ -605,9 +710,16 @@ async fn update_as(
             .or_else(|| same.and_then(|s| s.description.as_deref()))
             .filter(|s| !s.is_empty())
             .map(str::to_owned);
-        let access = choice
-            .access
-            .unwrap_or_else(|| same.map_or(Assignment::Owner, |s| s.access));
+        let access = choice.access.unwrap_or_else(|| {
+            same.map_or(
+                if kind.is_person() {
+                    Assignment::Owner
+                } else {
+                    Assignment::Workspace
+                },
+                |s| s.access,
+            )
+        });
         if access == Assignment::Department && !super::requester::live(db).await?
             || access != Assignment::Owner
                 && (choice.generation.is_none() && setup.is_none() || !assignment_ready(db).await?)
@@ -626,7 +738,7 @@ async fn update_as(
                 .unwrap_or_else(|| same.is_some_and(|s| s.show_model)),
             runtime_id: config.runtime_id.clone(),
             workspace_id: choice.workspace_id.into(),
-            member_id: binding.member.into(),
+            member_id: member,
             tools,
         })
     } else {
@@ -636,6 +748,7 @@ async fn update_as(
         allow_additional(db).await?;
     }
     let change = Change {
+        keys: &state.encryption_keys,
         reconnect,
         workspace,
         additional,
@@ -643,6 +756,7 @@ async fn update_as(
         setup: setup.map(|p| p.0),
         db,
         actor,
+        organization,
         agent_id: id,
         agent,
         previous: previous.map(|row| row.generation),
@@ -657,10 +771,11 @@ async fn update_as(
 
 async fn apply(tx: &mut ClientSession, change: &Change<'_>) -> AppResult<()> {
     let db = change.db;
-    let owner = &change.actor.user_id;
+    let actor = &change.actor.user_id;
+    let owner = change.organization.as_ref().map_or(actor, |a| &a.owner);
     let id = change.agent_id;
-    erasure_admission::fence_in_session(db, owner, tx).await?;
-    org_membership_authority::fence_live_member(db, owner, tx).await?;
+    erasure_admission::fence_in_session(db, actor, tx).await?;
+    org_membership_authority::fence_live_member(db, actor, tx).await?;
     let mut live = live_agent(owner, id);
     live.insert("name", &change.agent.name);
     if let Some(ticket) = change.setup {
@@ -703,12 +818,23 @@ async fn apply(tx: &mut ClientSession, change: &Change<'_>) -> AppResult<()> {
         .find_one(doc! {"agent_id":id,"workspace_id":&change.workspace})
         .session(&mut *tx)
         .await?;
-    if old.as_ref().is_some_and(|r| &r.user_id != owner) {
+    if old.as_ref().is_some_and(|r| {
+        &r.user_id != owner || r.organization.is_some() != change.organization.is_some()
+    }) {
         return Err(absent());
     }
     if old.as_ref().map(|r| r.generation) != change.previous {
         return Err(changed());
     }
+    let consent = match &change.organization {
+        Some(approval) => approval.confirm(db, tx, change, old.as_ref()).await?,
+        None => None,
+    };
+    let allowance = limits::allowance(if change.organization.is_some() {
+        OwnerKind::Organization
+    } else {
+        OwnerKind::Person
+    });
     let (workspace, tools, generation) = if let Some(target) = &change.target {
         let now = Utc::now();
         let mut row = old.unwrap_or_else(|| Share {
@@ -718,6 +844,7 @@ async fn apply(tx: &mut ClientSession, change: &Change<'_>) -> AppResult<()> {
             runtime_id: target.runtime_id.clone(),
             workspace_id: target.workspace_id.clone(),
             member_id: target.member_id.clone(),
+            organization: None,
             remote_id: None,
             desired: false,
             tools: Tools::Off,
@@ -728,6 +855,7 @@ async fn apply(tx: &mut ClientSession, change: &Change<'_>) -> AppResult<()> {
             generation: 0,
             sync_revision: 0,
             observed_generation: None,
+            observed_publication: None,
             ended_generation: None,
             handle_hash: None,
             status: Status::Archived,
@@ -738,10 +866,10 @@ async fn apply(tx: &mut ClientSession, change: &Change<'_>) -> AppResult<()> {
             created_at: now,
             updated_at: now,
         });
-        if row.runtime_id != target.runtime_id
-            || row.workspace_id != target.workspace_id
-            || row.member_id != target.member_id
-        {
+        let same_identity = row.runtime_id == target.runtime_id
+            && row.workspace_id == target.workspace_id
+            && row.member_id == target.member_id;
+        if !same_identity {
             // putAgent addresses this exact (workspace, runtime, external
             // agent) and authenticates the owner by subject. A fresh choice
             // for that tuple can replace the inactive member reference. Keep
@@ -758,11 +886,19 @@ async fn apply(tx: &mut ClientSession, change: &Change<'_>) -> AppResult<()> {
                 row.remote_id = None;
             }
             row.observed_generation = None;
+            row.observed_publication = None;
             row.runtime_id.clone_from(&target.runtime_id);
             row.workspace_id.clone_from(&target.workspace_id);
             row.member_id.clone_from(&target.member_id);
         }
-        if row.desired {
+        if row.desired
+            && same_identity
+            && row.organization.is_some()
+            && consent.is_some()
+            && row.member_id.is_empty()
+        {
+            continuation::transfer(db, tx, &row, Some((target.tools, change.keys))).await?;
+        } else if row.desired {
             super::worker::authorization::invalidate(
                 db,
                 tx,
@@ -770,6 +906,7 @@ async fn apply(tx: &mut ClientSession, change: &Change<'_>) -> AppResult<()> {
             )
             .await?;
         }
+        row.organization = consent;
         row.generation += 1;
         if let Some(review) = &change.reconnect {
             review.schedule(db, tx, &row).await?;
@@ -814,11 +951,13 @@ async fn apply(tx: &mut ClientSession, change: &Change<'_>) -> AppResult<()> {
             "access":change.target.as_ref().map(|t|t.access),
             "child_without_card":tools == Tools::ReadAndCreate, "requires_assignment_access":true,
             "held_parent_only":true, "creation_class":"change", "ask_every_time_wins":true,
+            "organization":change.organization.is_some(),
+            "permission_mode":change.organization.as_ref().and_then(|a| a.publication.as_ref()).map(|p|p.mode),
             "confirmation":"agent_mode", "card_required":"authorization_pause",
             "max_depth":limits::MAX_DEPTH, "max_children":limits::CHILDREN_PER_PARENT,
             "max_descendants":limits::DESCENDANTS_PER_ROOT, "starts_per_root":limits::STARTS_PER_ROOT,
-            "starts_per_hour":limits::STARTS_PER_HOUR, "starts_per_day":limits::STARTS_PER_DAY,
-            "active_per_owner":slots, "active_per_agent":limits::ACTIVE_PER_AGENT,
+            "starts_per_hour":allowance.work_hour, "starts_per_day":allowance.work_day,
+            "active_per_owner":slots, "active_per_agent":limits::active_per_agent(),
             "run_minutes":limits::RUN_MINUTES,
         })),
     )?;
@@ -862,5 +1001,33 @@ async fn revoke_matching(
         )
         .session(tx)
         .await?;
+    Ok(())
+}
+
+/// Explicit policy narrowing pauses outstanding work. Automatic
+/// departure pruning never invokes this transition.
+pub(crate) async fn suspend_in_session(
+    db: &Database,
+    tx: &mut ClientSession,
+    owner: &str,
+    agent: &str,
+) -> AppResult<()> {
+    let shares = db.collection::<Share>(COLLECTION_NAME);
+    let mut cursor = shares
+        .find(doc! {"user_id":owner,"agent_id":agent,"desired":true,
+        "member_id":"","organization.requires_confirmation":false})
+        .session(&mut *tx)
+        .await?;
+    while let Some(share) = cursor.next(&mut *tx).await.transpose()? {
+        continuation::transfer(db, tx, &share, None).await?;
+        shares
+            .update_one(
+                doc! {"_id":&share.id,"generation":share.generation},
+                doc! {"$set":{"organization.requires_confirmation":true,"status":"paused"},
+                "$inc":{"generation":1_i64},"$currentDate":{"updated_at":true,"due_at":true}},
+            )
+            .session(&mut *tx)
+            .await?;
+    }
     Ok(())
 }

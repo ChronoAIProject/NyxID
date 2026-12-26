@@ -268,7 +268,7 @@ impl KeySecret {
     }
 }
 
-pub(super) async fn set_catalog_credential(
+pub(crate) async fn set_catalog_credential(
     keys: &EncryptionKeys,
     row: &mut DownstreamService,
     plaintext: &[u8],

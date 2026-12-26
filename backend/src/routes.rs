@@ -3465,6 +3465,16 @@ fn build_router_internal(router_state: Option<AppState>) -> (Router<AppState>, R
                 .layer(DefaultBodyLimit::max(4096)),
         )
         .route(
+            "/nyxagent/workspaces/reviews",
+            get(handlers::guild::pending_reviews),
+        )
+        .route(
+            "/nyxagent/workspaces/reviews/{id}",
+            get(handlers::guild::review)
+                .post(handlers::guild::decide)
+                .layer(DefaultBodyLimit::max(1024)),
+        )
+        .route(
             "/nyxagent/workspaces/share-return",
             post(handlers::assistant_workspaces::share_return)
                 .layer(DefaultBodyLimit::max(16 * 1024)),

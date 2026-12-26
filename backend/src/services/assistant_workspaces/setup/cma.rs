@@ -134,7 +134,8 @@ pub(super) async fn tool(
         rows.iter().any(|p| {
             p["id"] == ws.as_str()
                 && (name == "workspace_cma_end"
-                    || (p["state"] == "active" && p["role"] != "viewer"))
+                    || (p["state"] == "active"
+                        && matches!(p["role"].as_str(), Some("owner" | "admin" | "member"))))
         })
     }) {
         return Err(Error::Refused);
@@ -358,7 +359,8 @@ pub(crate) async fn review(
     let cancelled = preview["share"]["state"] == "cancelled";
     let closed = preview["share"]["state"] == "closed";
     let stopping = preview["grant"]["end"]["phase"] == "stopping";
-    let valid = !closed
+    let valid = preview["known"] == true
+        && !closed
         && !stopping
         && match action {
             "link" => preview["grant"].is_null() || (cancelled && preview["renewable"] == true),

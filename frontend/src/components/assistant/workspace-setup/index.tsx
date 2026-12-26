@@ -145,7 +145,7 @@ function Card({ card, scope, view, refresh }: {
     <footer className="space-y-3 px-3.5 py-4 type-secondary text-muted-foreground sm:px-5">
       <p className="flex items-center gap-2"><Users className="size-4 shrink-0" /><span>{t("People with access")} · {plan.organization_id
         ? card.audience.name : t("Only you")}</span></p>
-      <p className="flex items-center gap-2"><Coins className="size-4 shrink-0" />{t("Who pays")} · {payerName(card, scope.owner, card.payer)}</p>
+      <p className="flex items-center gap-2"><Coins className="size-4 shrink-0" />{t("Who pays")} · {Array.from(new Set(card.agents.map(a => payerName(card, scope.owner, a.payer)))).join(" · ")}</p>
       {card.daily_starts && <p>{t("Daily limit")} · {t("{{count}} starts in 24 hours", { count: card.daily_starts })}</p>}
       {card.needs_review && <div className="space-y-2 text-ask" role="alert">
         <p>{t("Review changes to access or settings for these agents.")} {card.agents.filter(a => card.changed_agents?.includes(a.ref)).map(a => a.name).join(", ")}</p>
@@ -189,7 +189,7 @@ function Card({ card, scope, view, refresh }: {
           <p className="mt-4 type-body">{plan.goal}</p>
           {card.create_ready ? <>
             <p className="my-4 type-body">{t("Create this workspace with the reviewed agents and access. The coordinator can read all work in it.")}</p>
-            <p className="mb-4 type-secondary">{t("{{count}} starts in 24 hours", { count: card.daily_starts })} · {payerName(card, scope.owner, card.payer)}</p>
+            <p className="mb-4 type-secondary">{t("{{count}} starts in 24 hours", { count: card.daily_starts })} · {Array.from(new Set(card.agents.map(a => payerName(card, scope.owner, a.payer)))).join(" · ")}</p>
             <Label className="mb-4 flex items-start gap-2"><input type="checkbox" className="mt-1 accent-violet-deep" checked={start} onChange={e => setStart(e.target.checked)} />
               {t("Start the goal now")}
             </Label>

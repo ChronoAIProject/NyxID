@@ -1,5 +1,7 @@
 use super::*;
+pub(in crate::services::guild) mod execution;
 mod modes;
+pub(in crate::services::guild) mod organization;
 mod refresh;
 mod scenarios;
 mod workspaces;
@@ -39,6 +41,8 @@ pub(in crate::services::guild) struct Remote {
     pub disconnected_target: std::sync::atomic::AtomicBool,
     pub offline_target: std::sync::atomic::AtomicBool,
     pub stopped_target: std::sync::atomic::AtomicBool,
+    pub workspace_read_status: AtomicUsize,
+    pub failed_workspace_reads: AtomicUsize,
     pub fail_read: Mutex<Option<(String, u16)>>,
     pub create_status: AtomicUsize,
     pub stored: Mutex<std::collections::HashMap<String, Value>>,
@@ -56,6 +60,8 @@ pub(in crate::services::guild) struct Remote {
     pub paused_target: std::sync::atomic::AtomicBool,
     pub team_throttled: std::sync::atomic::AtomicBool,
     pub open_target: std::sync::atomic::AtomicBool,
+    pub reviewers: Mutex<Vec<String>>,
+    pub organization_owner: std::sync::atomic::AtomicBool,
     pub organization_target: std::sync::atomic::AtomicBool,
     pub foreign_target: std::sync::atomic::AtomicBool,
     pub work_queries: Mutex<Vec<String>>,
@@ -143,6 +149,7 @@ impl Remote {
         let path = req.uri().path();
         self.ask_data.lock().unwrap().contains_key(path)
             || path.ends_with("/coordinator/asks")
+            || path.ends_with("/usage")
             || path.ends_with("/team")
             || path.ends_with("/agents")
             || path.ends_with("/departments")
@@ -180,6 +187,13 @@ impl Remote {
             }
             w
         };
+        if path.ends_with("/usage") {
+            assert!(req.uri().query().is_some_and(
+                |q| q.contains(&format!("id={}", id("agt"))) && q.contains("by=agent")
+            ));
+            return Json(json!({"items":[{"id":id("agt"),"name":"atlas","runs":3,"runs_of_unknown_cost":1,
+              "input_tokens":2,"output_tokens":3,"spend_micros":77}],"counted_since":Utc::now().to_rfc3339()})).into_response();
+        }
         let eligibility = req
             .uri()
             .query()
@@ -291,7 +305,9 @@ impl Remote {
             } else {
                 self.shared.load(SeqCst)
             };
-            let owner = if external && self.organization_target.load(SeqCst) {
+            let owner = if (external && self.organization_target.load(SeqCst))
+                || (!external && self.organization_owner.load(SeqCst))
+            {
                 json!({"type":"workspace"})
             } else {
                 json!({"type":"member","id":owner})
@@ -700,6 +716,16 @@ async fn guidance(state: &AppState) {
     )
     .await;
 }
+
+// Bracket writes using the clock that supplies MongoDB's $$NOW.
+async fn database_time(db: &Database) -> DateTime {
+    *db.run_command(doc! {"hello":1})
+        .await
+        .unwrap()
+        .get_datetime("localTime")
+        .unwrap()
+}
+
 async fn acquire(state: &AppState) -> Run {
     store::acquire(&state.db, &state.guild.as_ref().unwrap().runtime_id)
         .await
@@ -2041,4 +2067,74 @@ async fn stopped_workspace_skips_an_old_offer_but_keeps_a_finished_result() {
             db.drop().await.unwrap();
         })
         .await
+}
+
+#[tokio::test]
+async fn inherited_workspace_access_without_readiness_never_publishes_or_claims() {
+    use crate::{models::org_membership::OrgRole, services::feature_flag_service as flags};
+    let (state, owner, stub, server) = registration::TEST_READY
+        .scope((), organization::fixture())
+        .await;
+    let db = &state.db;
+    let runtime = &state.guild.as_ref().unwrap().runtime_id;
+    guild::organization::configure(runtime);
+    db.collection::<Document>("feature_flag_overrides")
+        .delete_one(doc! {"_id":flags::WORKSPACE_ORG_AGENTS_FLAG_KEY})
+        .await
+        .unwrap();
+    let enabled = flags::resolve_enabled_features(db, &owner, "", OrgRole::Member)
+        .await
+        .unwrap();
+    assert!(
+        enabled
+            .iter()
+            .any(|f| f == flags::WORKSPACE_ORG_AGENTS_FLAG_KEY)
+    );
+    assert!(
+        !registration::capability_ready(db, guild::ORG_STORAGE_READINESS)
+            .await
+            .unwrap()
+    );
+
+    let shares = db.collection::<Share>(guild_share::COLLECTION_NAME);
+    shares
+        .update_one(
+            doc! {"user_id":&owner},
+            doc! {"$set":{
+                "may_be_live":false,"due_at":DateTime::now()
+            }},
+        )
+        .await
+        .unwrap();
+    offer(&state).await;
+    let mut row = store::acquire(db, runtime).await.unwrap().unwrap();
+    // Exercise the authorization gate on a current claim, past the replay check.
+    row.sent_at = Some(DateTime::now());
+    let directory = Directory::connect(&state).await.ok().unwrap();
+    assert!(remote::claim(&state, db, &row, &directory).await.is_err());
+    assert!(stub.claims.lock().unwrap().is_empty());
+    assert!(guild::publish_one(&state).await.unwrap());
+    let share = shares
+        .find_one(doc! {"user_id":&owner})
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(share.status == guild_share::Status::Paused && !share.may_be_live);
+
+    let now = DateTime::now();
+    db.collection::<Document>("feature_flag_overrides").insert_one(doc!{
+        "_id":"deny","flag_key":flags::WORKSPACE_ORG_AGENTS_FLAG_KEY,
+        "target_kind":"global","enabled":false,"created_at":now,"updated_at":now,"updated_by":"test"
+    }).await.unwrap();
+    let enabled = flags::resolve_enabled_features(db, &owner, "", OrgRole::Member)
+        .await
+        .unwrap();
+    assert!(enabled.iter().any(|f| f == flags::ASSISTANT_GUILD_FLAG_KEY));
+    assert!(
+        !enabled
+            .iter()
+            .any(|f| f == flags::WORKSPACE_ORG_AGENTS_FLAG_KEY)
+    );
+    server.abort();
+    db.drop().await.unwrap();
 }

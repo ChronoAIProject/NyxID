@@ -1,4 +1,4 @@
-//! HTTP/native adapters for agent guidance. All Ornn egress uses the normal proxy.
+//! HTTP/native adapters for agent guidance. Person-bound Ornn egress uses the normal proxy.
 use crate::{
     AppState,
     errors::{AppError, AppResult, skill_read::SkillReadReason},
@@ -1877,6 +1877,43 @@ pub(crate) async fn dispatch(
         return Err(AppError::Forbidden(
             "Only owner turns may access attached skills".into(),
         ));
+    }
+    if let Some(work) = chat.org_agent_access.as_ref().and_then(|a| a.workspace()) {
+        let unavailable = || AppError::SkillRead(SkillReadReason::SkillNotBound);
+        if name != "skill_read"
+            || chat.agent_id != work.agent.id
+            || chat.user_id != work.agent.user_id
+            || !work.payer.bound(
+                &chat.conversation_id,
+                chat.turn_id.as_deref().ok_or_else(unavailable)?,
+                &chat.api_key_id,
+            )
+            || args.get("acknowledgement_id").is_some()
+        {
+            return Err(unavailable());
+        }
+        let outline = match args.get("section") {
+            None => false,
+            Some(section)
+                if section == "outline"
+                    && crate::services::skill_outline::enabled(&state.db, &chat.user_id)
+                        .await? =>
+            {
+                true
+            }
+            _ => return Err(unavailable()),
+        };
+        let reader = Box::pin(crate::services::guild::organization::skills::reader(
+            &state.db,
+            work,
+            arg(args, "skill"),
+        ))
+        .await?;
+        let value = Box::pin(read_attached(&reader, &work.agent, args, outline)).await?;
+        work.payer
+            .validate(&state.db, &chat.user_id, &chat.user_id)
+            .await?;
+        return Ok((value, false));
     }
     if matches!(
         name,

@@ -134,6 +134,21 @@ fn card_hash(card: Option<&Card>) -> Option<String> {
 }
 
 async fn local_card(db: &Database, row: &Share) -> AppResult<Option<Card>> {
+    if row.organization.is_some() {
+        use super::organization::{self, Publication};
+        let agent = match Box::pin(organization::publication(db, row)).await? {
+            Publication::Available(current) => current.agent,
+            Publication::Deferred if row.may_be_live => {
+                return Err(crate::errors::AppError::SecurityReadinessUnavailable);
+            }
+            Publication::Confirmation => {
+                organization::confirmation(db, row).await?;
+                return Ok(None);
+            }
+            _ => return Ok(None),
+        };
+        return card::load(db, row, agent.name).await;
+    }
     if !row.desired || !registration::enabled(db, &row.user_id).await? {
         return Ok(None);
     }
@@ -171,18 +186,48 @@ async fn reconcile(state: &AppState, row: &Share) -> Result<Outcome, DirectoryEr
     // Returning members keep their identity and the archived registration.
     // Another PUT would restore the agent without its owner's review.
     if row.desired && directory.ended(row, &workspace).await? {
+        if row.organization.is_some() {
+            super::organization::confirmation(&db, row)
+                .await
+                .map_err(|_| Unavailable)?;
+        }
         inactive.ended = true;
         return Ok(inactive);
     }
-    let binding = directory.binding(workspace, &row.user_id).await?;
+    let binding = directory.reconcile_binding(workspace, row).await?;
+    // A restored runtime must not republish an organization specialist
+    // on the old decision. A failed read or a temporary stop is not a leave.
+    if row.desired
+        && row.organization.is_some()
+        && binding
+            .as_ref()
+            .is_none_or(|b| !b.matches(row) || (!b.stopped && !b.publish))
+    {
+        super::organization::confirmation(&db, row)
+            .await
+            .map_err(|_| Unavailable)?;
+    }
     let Some(binding) = binding else {
         return Ok(inactive);
     };
-    if binding.member.as_str() != row.member_id {
+    if !binding.matches(row) {
         // A missed leave can leave a cleanup duty against a former member.
         // DELETE targets only this runtime's external agent. Never PUT a
         // new member on the strength of the previous member's consent.
-        if !row.desired {
+        if !row.desired || row.organization.is_some() {
+            if db
+                .collection::<Share>(COLLECTION_NAME)
+                .update_one(
+                    fence(row),
+                    doc! {"$set":{"observed_generation":null,"observed_publication":null}},
+                )
+                .await
+                .map_err(|_| Unavailable)?
+                .matched_count
+                != 1
+            {
+                return Err(Unavailable);
+            }
             directory.archive(row, &binding).await?;
             return Ok(inactive);
         }
@@ -210,6 +255,9 @@ async fn reconcile(state: &AppState, row: &Share) -> Result<Outcome, DirectoryEr
     let mut attempt = doc! {"may_be_live":true};
     if !(publish && row.may_be_live) {
         attempt.insert("observed_generation", bson::Bson::Null);
+        if row.organization.is_some() {
+            attempt.insert("observed_publication", bson::Bson::Null);
+        }
     }
     if db
         .collection::<Share>(COLLECTION_NAME)
@@ -221,7 +269,7 @@ async fn reconcile(state: &AppState, row: &Share) -> Result<Outcome, DirectoryEr
     {
         return Err(Unavailable);
     }
-    if binding.stopped {
+    if binding.stopped || (!publish && row.organization.is_some()) {
         directory.archive(row, &binding).await?;
         return Ok(inactive);
     }
@@ -274,6 +322,16 @@ async fn settle(
             set.insert("may_be_live", outcome.live);
             set.insert("remote_id", outcome.remote_id);
             set.insert("handle_hash", outcome.handle_hash);
+            if let Some(consent) = &row.organization {
+                set.insert(
+                    "observed_publication",
+                    if outcome.live {
+                        consent.publication_id.as_deref()
+                    } else {
+                        None
+                    },
+                );
+            }
             if outcome.ended {
                 set.insert("ended_generation", row.generation);
             }
@@ -350,6 +408,11 @@ async fn check_local(db: &Database, runtime: &str) -> AppResult<()> {
                 .cloned()
             {
                 Some(name) => card::load(db, row, name).await?,
+                None if row.organization.is_some() => match local_card(db, row).await {
+                    Ok(card) => card,
+                    Err(crate::errors::AppError::SecurityReadinessUnavailable) => continue,
+                    Err(e) => return Err(e),
+                },
                 None => None,
             };
             if row.handle_hash != card_hash(card.as_ref()) {
@@ -464,6 +527,10 @@ async fn listen(db: &Database, wake: &Notify) -> AppResult<()> {
 }
 
 pub(crate) fn spawn(state: AppState, engine: Arc<dyn super::worker::Engine>) {
+    if let Some(config) = &state.guild {
+        super::organization::configure(&config.runtime_id);
+        let _ = super::organization::model::RATE_TTL.set(state.config.billing_rate_cache_ttl_secs);
+    }
     super::worker::spawn(state.clone(), engine);
     let Some(config) = &state.guild else {
         state

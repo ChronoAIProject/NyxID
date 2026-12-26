@@ -356,6 +356,10 @@ file contents, transient lease/coordination/deduplication records, erasure
 bookkeeping, and retained financial or integrity content. The retained raw
 Sandbox usage collections follow the
 [financial retention rules](security/PERSONAL_ERASURE_INVENTORY.md#ownership-and-lifecycle-rules).
+Workspace registration, run, request and answer rows belong to the agent's
+owner. For [organization agents](chat/14-guild.md#organization-ownership)
+that ID is the organization, so a member's personal export never includes
+those rows, even for an administrator or maintainer.
 The shared `guild_events` [receipts](chat/14-guild.md#signed-event-receipts)
 are runtime deduplication metadata and have no account export section.
 Saved-login create receipts are transient coordination records and their request

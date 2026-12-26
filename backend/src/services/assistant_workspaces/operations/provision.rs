@@ -419,8 +419,13 @@ async fn workers(
         require(
             row["state"] == "active"
                 && row["enabled"] == true
-                && row["access"] == json!(w.plan.agents[i].access.unwrap_or_default())
-                && row["owner"] == json!(AgentOwner::Member(member.clone())),
+                && (if w.payload["resolved"]["agents"][i]["organization"].is_object() {
+                    row["access"] == w.payload["resolved"]["agents"][i]["access"]
+                        && row["owner"] == json!(AgentOwner::Workspace)
+                } else {
+                    row["access"] == json!(w.plan.agents[i].access.unwrap_or_default())
+                        && row["owner"] == json!(AgentOwner::Member(member.clone()))
+                }),
         )?;
         if let Some(share) = result(w.run, "cma_permission", index) {
             require(cma_registration(&rows, member, share)?["id"] == agent)?;

@@ -724,9 +724,28 @@ pub struct RequestAccess {
     credential: Option<String>,
     shared: Option<super::shared_agent_service::RequestAccess>,
     channel: Option<super::org_channel_service::Access>,
+    workspace: Option<Box<super::guild::organization::Access>>,
 }
 
 impl RequestAccess {
+    pub(crate) fn workspace(&self) -> Option<&super::guild::organization::Access> {
+        self.workspace.as_deref()
+    }
+    pub(crate) fn from_workspace(
+        access: super::guild::organization::Access,
+    ) -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Self {
+            actor: access.agent.user_id.clone(),
+            owner: access.agent.user_id.clone(),
+            acl: OwnerAccess::Forbidden,
+            specialist: None,
+            credential: None,
+            shared: None,
+            channel: None,
+            workspace: Some(Box::new(access)),
+        })
+    }
+
     pub(crate) fn channel(&self) -> Option<&super::org_channel_service::Access> {
         self.channel.as_ref()
     }
@@ -758,6 +777,7 @@ impl RequestAccess {
             acl,
             shared: None,
             channel: Some(channel),
+            workspace: None,
         }))
     }
 
@@ -774,6 +794,7 @@ impl RequestAccess {
             credential: None,
             shared: Some(shared),
             channel: None,
+            workspace: None,
         }
     }
 
@@ -782,6 +803,13 @@ impl RequestAccess {
         agent: &AssistantAgent,
         row: &crate::models::assistant_conversation::AssistantConversation,
     ) -> AppResult<std::sync::Arc<Self>> {
+        if let Some(access) = self.workspace() {
+            access.check(row)?;
+            if agent.id != access.agent.id || agent.user_id != self.owner {
+                return Err(AppError::AssistantTurnRequired);
+            }
+            return Ok(self.clone());
+        }
         if self.shared.is_some() || self.channel.is_some() {
             return Ok(self.clone());
         }
@@ -801,6 +829,7 @@ impl RequestAccess {
             credential: Some(row.credential_api_key_id.clone()),
             shared: None,
             channel: None,
+            workspace: None,
         }))
     }
 
@@ -812,6 +841,9 @@ impl RequestAccess {
     /// The snapshot is the authoritative ACL for an organization-bound key;
     /// callers must not resolve membership a second time.
     pub(crate) fn allows_service(&self, service: &UserService) -> bool {
+        if let Some(access) = self.workspace() {
+            return access.allows(service);
+        }
         if let Some(channel) = &self.channel {
             return channel.allows_service(service)
                 && (channel.execution().guest
@@ -847,7 +879,7 @@ impl RequestAccess {
         tx: &mut mongodb::ClientSession,
     ) -> AppResult<std::sync::Arc<Self>> {
         self.check_conversation(row)?;
-        if self.shared.is_some() || self.channel.is_some() {
+        if self.workspace.is_some() || self.shared.is_some() || self.channel.is_some() {
             return Ok(self.clone());
         }
         let agent = db.collection::<AssistantAgent>(crate::models::assistant_agent::COLLECTION_NAME)
@@ -867,12 +899,16 @@ impl RequestAccess {
             credential: Some(row.credential_api_key_id.clone()),
             shared: None,
             channel: None,
+            workspace: None,
         }))
     }
 
     pub(crate) fn permits_agent(&self, actor: &str, agent: &AssistantAgent) -> bool {
         if !self.matches(actor, &agent.user_id) {
             return false;
+        }
+        if let Some(access) = self.workspace() {
+            return access.agent.id == agent.id;
         }
         if let Some(channel) = self.channel() {
             return channel.agent().id == agent.id;
@@ -897,7 +933,10 @@ impl RequestAccess {
     pub(crate) fn matches(&self, actor: &str, owner: &str) -> bool {
         self.actor == actor
             && self.owner == owner
-            && (self.shared.is_some() || self.channel.is_some() || can_use(&self.acl))
+            && (self.workspace.is_some()
+                || self.shared.is_some()
+                || self.channel.is_some()
+                || can_use(&self.acl))
     }
     pub async fn conversation(
         &self,
@@ -928,6 +967,11 @@ impl RequestAccess {
             .is_some_and(|(expected, _)| expected != id)
         {
             return Err(super::shared_agent_service::missing());
+        }
+        if let Some(access) = self.workspace() {
+            return (access.agent.id == id)
+                .then(|| access.agent.clone())
+                .ok_or(AppError::AssistantTurnRequired);
         }
         if let Some(channel) = &self.channel {
             if channel.agent().id != id {
@@ -986,6 +1030,9 @@ impl RequestAccess {
         if let Some(channel) = &self.channel {
             return channel.check_conversation(row);
         }
+        if let Some(access) = self.workspace() {
+            return access.check(row);
+        }
         self.check(
             &row.user_id,
             row.agent_owner_id.as_deref().unwrap_or_default(),
@@ -1021,6 +1068,7 @@ pub(crate) fn test_request_access(actor: &str, owner: &str, acl: OwnerAccess) ->
         credential: None,
         shared: None,
         channel: None,
+        workspace: None,
     }
 }
 
@@ -1103,7 +1151,41 @@ pub async fn resolve_credential_access(
         }
         return Ok(access);
     }
+    if let Some(row) = row.as_ref().filter(|r| super::guild::execution_thread(r))
+        && let Some(access) = Box::pin(super::guild::organization::conversation(db, row)).await?
+    {
+        let workspace = access.workspace().ok_or(AppError::AssistantTurnRequired)?;
+        let agent = &workspace.agent;
+        if key.user_id != owner
+            || agent.user_id != owner
+            || key.scopes != super::assistant_agent_credential_service::ASSISTANT_SCOPES
+            || key.allow_all_nodes
+            || key.allow_all_services
+            || key.allow_auto_connected_services
+            || !key.allowed_node_ids.is_empty()
+            || key.allowed_service_ids != agent.grants.service_ids
+            || key.allowed_platform_service_ids != agent.grants.platform_service_ids
+            || key.assistant_operation_scopes != agent.operation_scopes
+        {
+            return Err(AppError::AssistantTurnRequired);
+        }
+        return Ok(Some(access));
+    }
     if key.user_id == owner {
+        if row.is_none()
+            && key.platform.as_deref()
+                == Some(super::assistant_agent_credential_service::ASSISTANT_PLATFORM)
+            && !key.allow_all_nodes
+            && !key.allow_auto_connected_services
+            && db
+                .collection::<bson::Document>(USERS)
+                .find_one(doc! {"_id":owner,"user_type":"org"})
+                .projection(doc! {"_id":1})
+                .await?
+                .is_some()
+        {
+            return Err(AppError::AssistantTurnRequired);
+        }
         return Ok(None);
     }
     let row = row
@@ -1170,6 +1252,7 @@ async fn resolve_access(
         credential: key.map(str::to_owned),
         shared: None,
         channel: None,
+        workspace: None,
     })))
 }
 
@@ -1197,6 +1280,7 @@ pub(crate) async fn resolve_org_access(
         credential: None,
         shared: None,
         channel: None,
+        workspace: None,
     })))
 }
 
@@ -1259,7 +1343,7 @@ fn bound_access<'a>(
     owner: Option<&str>,
     snapshot: Option<&'a RequestAccess>,
 ) -> AppResult<Option<&'a RequestAccess>> {
-    if let Some(snapshot) = snapshot.filter(|s| s.channel.is_some()) {
+    if let Some(snapshot) = snapshot.filter(|s| s.channel.is_some() || s.workspace.is_some()) {
         snapshot.check(actor, owner.unwrap_or(actor))?;
         return Ok(Some(snapshot));
     }
@@ -1332,7 +1416,10 @@ pub async fn key_nodes(
     else {
         return Ok((key.allow_all_nodes, key.allowed_node_ids.clone()));
     };
-    if access.shared().is_some() || access.channel().is_some_and(|c| c.execution().guest) {
+    if access.workspace().is_some()
+        || access.shared().is_some()
+        || access.channel().is_some_and(|c| c.execution().guest)
+    {
         return Ok((false, Vec::new()));
     }
     let rows: Vec<crate::models::node::Node> = db
@@ -1394,6 +1481,14 @@ pub async fn authorize_service_with_access(
             return Err(super::shared_agent_service::missing());
         }
         return Ok(());
+    }
+    if let Some(workspace) = access.workspace() {
+        Box::pin(workspace.payer.validate(db, actor, &access.owner)).await?;
+        // A platform credential has no organization connection. Its catalog
+        // grant is checked at final route selection and by the thread key.
+        if instance.is_none() {
+            return Ok(());
+        }
     }
     let owner = &access.owner;
     let id = instance.ok_or_else(|| {
