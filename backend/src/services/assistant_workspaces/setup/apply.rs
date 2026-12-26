@@ -3,7 +3,7 @@
 use super::{schema::Kind, *};
 use crate::services::job_health::mongo::DbJob;
 use crate::{
-    models::workspace_proposal::{COLLECTION_NAME, Creation, Proposal, Step},
+    models::workspace_proposal::{COLLECTION_NAME, Creation, Proposal, Step, StepRetry},
     services::{
         assistant_continuation::canonical_digest, assistant_team_service, transaction_service,
     },
@@ -52,6 +52,7 @@ fn steps_for(
             index,
             key: step_key(head, &nonce, kind, index),
             attempted_at: None,
+            retry: None,
             revision: None,
             result: None,
             reason: None,
@@ -206,7 +207,9 @@ pub(super) fn progress(row: &Proposal) -> Value {
         .map(|s| {
             let status = if s.result.is_some() {
                 "done"
-            } else if s.reason.as_deref() == Some(WAIT) {
+            } else if s.reason.as_deref() == Some(WAIT)
+                || (s.retry.is_some() && !run.paused && !run.complete)
+            {
                 "running"
             } else if s.reason.is_some()
                 || (s.kind == "cma_permission" && result(run, "workspace", None).is_some())
@@ -339,10 +342,20 @@ pub(super) async fn stop(
 
 pub(super) fn wake(run: &mut Creation, person: Person) {
     run.paused = false;
+    run.notified = false;
     run.session_id = person.sid.to_string();
     run.due_at = bson::DateTime::now();
     run.epoch += 1;
     for s in &mut run.steps {
+        if let Some(retry) = &mut s.retry {
+            // Resume opens a new window without shortening a server delay.
+            retry.deadline = later(RETRY_WINDOW);
+            retry.delay_seconds = 0;
+            if retry.due_at > run.due_at {
+                continue;
+            }
+            s.retry = None;
+        }
         if !matches!(s.reason.as_deref(), Some("changed" | "unknown")) {
             s.reason = None;
         }
@@ -607,7 +620,7 @@ impl Ticket {
         )
         .await?;
         let update = doc! {"$set":{format!("creation.steps.{}.result",self.slot):id,
-        format!("creation.steps.{}.reason",self.slot):null}};
+        format!("creation.steps.{}.reason",self.slot):null, format!("creation.steps.{}.retry",self.slot):null}};
         let write = db
             .collection::<Proposal>(COLLECTION_NAME)
             .update_one(self.live(), update)
@@ -702,6 +715,45 @@ fn local_step(s: &Step) -> bool {
     matches!(s.kind.as_str(), "agent" | "share" | "consent" | "limits")
 }
 
+const RETRY_WINDOW: i64 = 300;
+
+fn backoff(previous: Option<&StepRetry>, error: &Error, now: bson::DateTime) -> Option<StepRetry> {
+    let minimum = match error {
+        Error::RetryAfter(_, _, delay) => *delay,
+        Error::Unavailable | Error::Reason(_, "cma_waiting" | "idempotency_in_flight") => {
+            Duration::ZERO
+        }
+        _ => return None,
+    };
+    let delay_seconds = previous.map_or(3, |r| r.delay_seconds.saturating_mul(2).clamp(3, 60));
+    let after = |ms| bson::DateTime::from_millis(now.timestamp_millis().saturating_add(ms));
+    let minimum_ms = i64::try_from(minimum.as_millis()).unwrap_or(i64::MAX);
+    Some(StepRetry {
+        deadline: previous.map_or_else(|| after(RETRY_WINDOW * 1000), |r| r.deadline),
+        due_at: after(minimum_ms.max(delay_seconds * 1000)),
+        delay_seconds,
+    })
+}
+
+fn next_wait(run: &Creation, now: bson::DateTime) -> Option<Duration> {
+    run.steps
+        .iter()
+        .filter(|s| s.result.is_none())
+        .filter_map(|s| {
+            if let Some(retry) = &s.retry {
+                if retry.deadline <= now {
+                    return None;
+                }
+                let next = retry.due_at.min(retry.deadline).timestamp_millis();
+                return Some(Duration::from_millis(
+                    next.saturating_sub(now.timestamp_millis()).max(0) as u64,
+                ));
+            }
+            (s.reason.as_deref() == Some(WAIT)).then_some(Duration::from_secs(3))
+        })
+        .min()
+}
+
 async fn execute(w: &Work<'_>, slot: usize) -> Result<()> {
     let s = &w.run.steps[slot];
     let mut ticket = Ticket::new(w.head, w.run, slot, w.person);
@@ -738,15 +790,18 @@ async fn execute(w: &Work<'_>, slot: usize) -> Result<()> {
         // checks the live session and workspace before doing any more work.
         Err(e @ Error::Reason(_, "workspace_stopped")) => return Err(e),
         Ok(None) => return Ok(()),
-        Ok(Some(v)) => doc! {format!("{prefix}.result"):v,format!("{prefix}.reason"):null},
+        Ok(Some(v)) => {
+            doc! {format!("{prefix}.result"):v,format!("{prefix}.reason"):null,format!("{prefix}.retry"):null}
+        }
         Err(e) => {
+            let retry = backoff(s.retry.as_ref(), &e, bson::DateTime::now());
             let reason = match e {
                 Error::Reason(_, "prefix_taken") => "prefix_taken",
                 Error::Reason(_, "cma_waiting") => "cma_waiting",
                 Error::Reason(_, "cma_paused") => "cma_paused",
                 Error::Reason(_, "unknown") => "unknown",
                 _ if !provision::within_window(s) && !local_step(s) => "unknown",
-                Error::Reason(_, code)
+                Error::Reason(_, code) | Error::RetryAfter(_, code, _)
                     if crate::services::guild::refusals::message(code).is_some() =>
                 {
                     code
@@ -769,7 +824,8 @@ async fn execute(w: &Work<'_>, slot: usize) -> Result<()> {
                 Error::Reason(_, "agents_disabled" | "person_required") => "access",
                 _ => "unavailable",
             };
-            doc! {format!("{prefix}.reason"):reason}
+            let retry = retry.filter(|_| reason != "unknown");
+            doc! {format!("{prefix}.reason"):reason,format!("{prefix}.retry"):encode(&retry)?}
         }
     };
     ticket.update(w.state, change).await
@@ -858,11 +914,11 @@ async fn notify(
         ),
         None,
     );
-    event.id = if prefix_taken(run) {
-        format!("workspace-setup-{}-prefix-{}", head.id, head.generation)
-    } else {
-        format!("workspace-setup-{}", head.id)
-    };
+    // A pause can still be queued when this attempt finishes.
+    event.id = format!(
+        "workspace-setup-{}-{}-{}",
+        head.id, head.generation, run.epoch
+    );
     if !assistant_nyxagent::append_events_in_session(
         db,
         &head.user_id,
@@ -998,10 +1054,12 @@ async fn drive(state: &AppState, head: &Proposal) -> Result<()> {
                 return Ok(());
             }
             let s = &run.steps[slot];
-            if s.result.is_some()
-                || s.reason.as_deref().is_some_and(|r| r != WAIT)
-                || !runnable(&plan, &run, s)
-            {
+            let now = bson::DateTime::now();
+            let blocked = match &s.retry {
+                Some(retry) => now < retry.due_at || now >= retry.deadline,
+                None => s.reason.as_deref().is_some_and(|r| r != WAIT),
+            };
+            if s.result.is_some() || blocked || !runnable(&plan, &run, s) {
                 continue;
             }
             let w = Work {
@@ -1024,14 +1082,27 @@ async fn drive(state: &AppState, head: &Proposal) -> Result<()> {
                 .ok_or(Error::Changed)?;
             run = fresh.creation.ok_or(Error::Changed)?;
         }
-        if !run.steps.iter().any(|s| s.reason.as_deref() == Some(WAIT)) {
+        let Some(wait) = next_wait(&run, bson::DateTime::now()) else {
             break;
-        }
-        // Keep this lease during normal publication. A draining replica
-        // releases it for the recovery sweep instead of waiting another round.
+        };
+        // Recheck the epoch and renew after each bounded sleep. A long
+        // Retry-After spans several leases and never advances a dispatch.
+        let interval = wait.min(Duration::from_secs(30));
         tokio::select! {
-            () = state.shutdown.intake_stopped() => {},
-            () = tokio::time::sleep(Duration::from_secs(3)) => {},
+            () = state.shutdown.intake_stopped() => continue,
+            () = tokio::time::sleep(interval) => {},
+        }
+        if db
+            .collection::<Proposal>(COLLECTION_NAME)
+            .update_one(
+                held(head, &run),
+                doc! {"$set":{"creation.due_at":later(LEASE)}},
+            )
+            .await?
+            .matched_count
+            != 1
+        {
+            return Err(Error::Changed);
         }
     }
     Box::pin(finish(&db, head, &run, person, &payload)).await

@@ -40,6 +40,7 @@ const MAX_REPLY: usize = 2 * 1024 * 1024;
 #[derive(Debug, PartialEq)]
 pub(crate) enum Error {
     Reason(StatusCode, &'static str),
+    RetryAfter(StatusCode, &'static str, Duration),
     Invalid,
     Plan { path: String, reason: &'static str },
     Refused,
@@ -795,7 +796,29 @@ impl Call {
             bytes.extend_from_slice(&chunk);
         }
         if failure {
-            return Err(Error::problem(status, &bytes));
+            let error = Error::problem(status, &bytes);
+            if status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error() {
+                let delay = crate::services::pool_failover::parse_retry_after(
+                    response.headers(),
+                    chrono::Utc::now(),
+                )
+                .unwrap_or_default();
+                if status == StatusCode::TOO_MANY_REQUESTS {
+                    let reason = match error {
+                        Error::Reason(_, code) => code,
+                        _ => "busy",
+                    };
+                    return Err(Error::RetryAfter(status, reason, delay));
+                }
+                if !delay.is_zero() {
+                    return Err(Error::RetryAfter(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "unavailable",
+                        delay,
+                    ));
+                }
+            }
+            return Err(error);
         }
         // Reject even a nominal success that echoes the request credential.
         let token = &bearer.as_bytes()[7..];

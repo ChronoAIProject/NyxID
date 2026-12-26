@@ -561,7 +561,7 @@ pub(crate) async fn tool(
             Ok((json!({"error":"invalid","path":path,"reason":reason}), true))
         }
         Err(Error::Invalid) => Ok((invalid_shape(name, args), true)),
-        Err(Error::Reason(_, code))
+        Err(Error::Reason(_, code) | Error::RetryAfter(_, code, _))
             if let Some(message) = crate::services::guild::refusals::message(code) =>
         {
             Ok((json!({"error":"limit_reached","message":message}), true))
@@ -569,7 +569,7 @@ pub(crate) async fn tool(
         Err(error) => Ok((
             json!({"error":match error{
                 Error::Changed=>"changed",Error::Conflict=>"conflict",
-                Error::Unavailable=>"unavailable",Error::Reason(_,key)=>key,_=>"refused"
+                Error::Unavailable|Error::RetryAfter(..)=>"unavailable",Error::Reason(_,key)=>key,_=>"refused"
             }}),
             true,
         )),

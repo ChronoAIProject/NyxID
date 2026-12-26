@@ -967,6 +967,7 @@ Older approvals stay inert. Poll progress while creating. Show blocked steps
 with reasons, a link to the workspace and an owner-only retry on the card
 and workspace page. A [prefix conflict](14-guild.md#workspace-setup-in-chat)
 offers an editable suggestion and an explicit confirmation to continue.
+Show a [temporary retry](14-guild.md#workspace-setup-in-chat) as in progress.
 For changed or unknown steps, explain how to check
 the result and offer retry only for other eligible steps. Offer Stop setup
 while running or paused. Explain that created work stays and remaining

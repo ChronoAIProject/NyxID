@@ -24,6 +24,7 @@ struct Receiver {
     goals: Vec<Value>,
     attempts: Vec<(String, String)>,
     fail_workspace: bool,
+    transient: Option<u16>,
     refusal: Option<&'static str>,
     writes: Vec<String>,
 }
@@ -102,7 +103,11 @@ fn respond(
         }
         ("POST", "/v1/workspaces") => {
             if let Some(code) = r.refusal {
-                return ResponseTemplate::new(409).set_body_json(json!({"code":code}));
+                let status = if code == "person_required" { 403 } else { 409 };
+                return ResponseTemplate::new(status).set_body_json(json!({"code":code}));
+            }
+            if let Some(status) = r.transient.take() {
+                return ResponseTemplate::new(status).insert_header("Retry-After", "4");
             }
             if r.fail_workspace {
                 return ResponseTemplate::new(503);
@@ -495,7 +500,7 @@ async fn creation_crash_after_every_receipt_two_replicas_share_and_goal_once() {
         thread
             .pending_events
             .iter()
-            .filter(|e| e.id == format!("workspace-setup-{id}"))
+            .filter(|e| e.id.starts_with(&format!("workspace-setup-{id}-")))
             .count(),
         1
     );
@@ -708,6 +713,133 @@ async fn creation_rotates_only_a_refused_write_key_and_keeps_the_resource_marker
     assert_eq!(data.place["extensions"]["nyxid.ai/setup"], marker);
 }
 
+#[test]
+fn creation_backoff_is_bounded_for_unavailable_and_pending_cma() {
+    use reqwest::StatusCode;
+    let now = bson::DateTime::now();
+    for error in [
+        Error::Unavailable,
+        Error::Reason(StatusCode::CONFLICT, "cma_waiting"),
+    ] {
+        let mut retry = None;
+        let mut at = now;
+        for seconds in [3, 6, 12, 24, 48, 60, 60] {
+            let next = backoff(retry.as_ref(), &error, at).unwrap();
+            assert_eq!(
+                next.due_at.timestamp_millis() - at.timestamp_millis(),
+                seconds * 1000
+            );
+            assert_eq!(
+                next.deadline.timestamp_millis() - now.timestamp_millis(),
+                300_000
+            );
+            at = next.due_at;
+            retry = Some(next);
+        }
+    }
+    let delay = Error::RetryAfter(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "unavailable",
+        Duration::from_secs(350),
+    );
+    let retry = backoff(None, &delay, now).unwrap();
+    assert!(retry.due_at > retry.deadline);
+    assert!(
+        backoff(
+            None,
+            &Error::Reason(StatusCode::CONFLICT, "cma_paused"),
+            now
+        )
+        .is_none()
+    );
+    assert!(backoff(None, &Error::Refused, now).is_none());
+}
+
+#[tokio::test]
+async fn creation_recovers_a_retry_deadline_without_resending_after_expiry() {
+    let (mut f, person) = fixture().await;
+    let (_server, records) = serve(&mut f).await;
+    let card = reviewed(&f, person, &plan(&f.chat.agent_id)).await;
+    let id = proposal_id(&card);
+    prepared(&f, person, &card, false).await;
+    let db = &f.state.db;
+    let head = claim(db, Some(id)).await.unwrap().unwrap();
+    let (_, payload) = store::open(&f.state, &head, head.generation).await.unwrap();
+    let plan = serde_json::from_value(payload["plan"].clone()).unwrap();
+    let run = head.creation.as_ref().unwrap();
+    let work = Work {
+        state: &f.state,
+        person,
+        head: &head,
+        payload: &payload,
+        plan: &plan,
+        run,
+    };
+    records.lock().unwrap().fail_workspace = true;
+    execute(&work, 0).await.unwrap();
+    let saved = store::current(db, &f.owner, id).await.unwrap();
+    assert_eq!(progress(&saved)["steps"][0]["status"], "running");
+    db.collection::<Document>(COLLECTION_NAME)
+        .update_one(
+            doc! {"_id":id},
+            doc! {"$set":{"creation.due_at":later(-1),"creation.steps.0.retry.deadline":later(-1)}},
+        )
+        .await
+        .unwrap();
+    process(&f.state, Some(id)).await.unwrap();
+    let paused = store::current(db, &f.owner, id).await.unwrap();
+    assert_eq!(progress(&paused)["status"], "paused");
+    assert_eq!(progress(&paused)["steps"][0]["reason"], "unavailable");
+    assert_eq!(records.lock().unwrap().attempts.len(), 1);
+}
+
+#[tokio::test]
+async fn creation_retries_a_short_outage_and_reports_completion_after_a_pause() {
+    let (mut f, person) = fixture().await;
+    let (_server, records) = serve(&mut f).await;
+    let key = fixtures::ordinary_key(&f).await;
+    let mut p = plan(&f.chat.agent_id);
+    p["agents"] = json!([{"kind":"connected","ref":"chief","id":key,"job":"Lead"}]);
+    p["departments"] = json!([]);
+    let card = reviewed(&f, person, &p).await;
+    let id = proposal_id(&card);
+    prepared(&f, person, &card, false).await;
+    records.lock().unwrap().refusal = Some("limit_reached");
+    process(&f.state, Some(id)).await.unwrap();
+    {
+        let mut data = records.lock().unwrap();
+        data.refusal = None;
+        data.transient = Some(429);
+    }
+    let start = std::time::Instant::now();
+    human(&f.state, person, id, Request::Resume(decision(&card)))
+        .await
+        .unwrap();
+    for _ in 0..300 {
+        let head = store::current(&f.state.db, &f.owner, id).await.unwrap();
+        let run = head.creation.unwrap();
+        assert!(!run.paused, "a short outage paused the job");
+        if run.complete {
+            assert!(start.elapsed() >= Duration::from_secs(4));
+            let thread = f
+                .state
+                .db
+                .collection::<AssistantConversation>(assistant_conversation::COLLECTION_NAME)
+                .find_one(doc! {"_id":&f.chat.conversation_id})
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(thread.pending_events.len(), 2);
+            assert!(thread.pending_events[1].text.contains("\"complete\":true"));
+            let data = records.lock().unwrap();
+            assert_eq!(data.attempts[1], data.attempts[2]);
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("setup never completed");
+}
+
 #[tokio::test]
 async fn creation_stop_and_resume_reuses_keys_survives_draft_expiry_and_skips_goal() {
     let (mut f, person) = fixture().await;
@@ -749,7 +881,7 @@ async fn creation_stop_and_resume_reuses_keys_survives_draft_expiry_and_skips_go
         .unwrap();
     assert_eq!(card["daily_starts"], 17);
     assert_ne!(f.chat.turn_id.as_deref(), card["turn_id"].as_str());
-    records.lock().unwrap().fail_workspace = true;
+    records.lock().unwrap().refusal = Some("person_required");
     let accepted = human(&f.state, person, id, creation(&card, false))
         .await
         .unwrap();
@@ -812,7 +944,7 @@ async fn creation_stop_and_resume_reuses_keys_survives_draft_expiry_and_skips_go
             .session_id,
         ""
     );
-    records.lock().unwrap().fail_workspace = false;
+    records.lock().unwrap().refusal = None;
     human(&f.state, live, id, resume()).await.unwrap();
     wait("complete").await;
     let data = records.lock().unwrap();

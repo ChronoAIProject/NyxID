@@ -228,6 +228,7 @@ permission step with the resulting share ID.
 The worker checks just the workspace directory for a unique registration for
 that member and external share ID. It never provisions a local runtime for
 these agents. Missing, ambiguous and paused registrations hold dependent steps.
+Pending registration gets the [setup retry window](#workspace-setup-in-chat).
 Try again checks the workspace without repeating the grant. Check the exact
 active, enabled, owner-only registration again before dependent writes.
 
@@ -513,8 +514,9 @@ stable. After a definitive refusal of a keyed write, the next attempt uses a
 new key. Read failures never rotate a write key. For uncertain outcomes and
 the [repeat exceptions](#planning-and-invitations), keep the same request
 identity and payload for up to seven days. After that require positive readback for
-an uncertain write and stop if the outcome cannot be proved. Queue a single
-result in the originating private chat. An administrator stop leaves the approved job
+an uncertain write and stop if the outcome cannot be proved. Queue a result
+in the originating private chat when setup needs attention. A resumed job
+reports its result separately, even with the earlier notice still pending. An administrator stop leaves the approved job
 for lease recovery with the same receipts, session checks and retry window.
 The owner can stop a running or paused
 job. Stop advances the epoch, clears the session, preserves receipts, removes
@@ -526,6 +528,12 @@ after seven days.
 
 Create and Resume start a worker immediately. It keeps the lease while
 checking publication about every three seconds and releases it on drain.
+A temporary service failure, timeout, throttle or pending CMA registration
+gets five minutes per affected step before asking for attention. Retry after
+three seconds, doubling up to a minute, and respect a longer `Retry-After`.
+Store the deadline, next check and delay with the step. Independent steps
+can proceed. A manual retry opens a fresh window and honors any outstanding
+service delay. A paused CMA agent still requires attention.
 Every 15 seconds the recovery sweep looks for a due job using the creation
 index. Only a hit requires a serving-readiness check and a claim attempt.
 The owner export includes version and decision metadata. Erasure removes

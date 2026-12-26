@@ -78,4 +78,13 @@ pub struct Step {
     pub revision: Option<i64>,
     pub result: Option<String>,
     pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry: Option<StepRetry>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct StepRetry {
+    pub deadline: bson::DateTime,
+    pub due_at: bson::DateTime,
+    pub delay_seconds: i64,
 }
