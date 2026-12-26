@@ -141,7 +141,7 @@ fn respond(
             json!({"items":r.connections})
         }
         ("GET", p) if p.ends_with("/members") => {
-            json!({"items":[{"id":MEMBER,"revision":1,"subject":owner,"display_name":"Test","role":"owner","active":true,"created_at":NOW}]})
+            json!({"items":[{"id":MEMBER,"revision":1,"subject":owner,"display_name":"Test","role":"owner","effective_role":"owner","active":true,"created_at":NOW}]})
         }
         ("PUT", p) if p.contains("/runtimes/") && !p.contains("/agents/") => {
             let v = json!({"runtime_id":p.rsplit('/').next().unwrap(),"scopes":body["scopes"],"delivery_state":"healthy",

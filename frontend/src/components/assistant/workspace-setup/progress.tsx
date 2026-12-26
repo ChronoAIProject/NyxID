@@ -1,3 +1,4 @@
+import { workspaceLimit } from "@/lib/assistant/workspace-limit";
 import { useState } from "react";
 import { CheckCircle2, Circle, AlertCircle, LoaderCircle } from "lucide-react";
 import { translateUi as t } from "@/i18n/use-ui-translation";
@@ -15,7 +16,7 @@ function StepList({ card, show = "all" }: { card: Proposal; show?: "all" | "done
     connect_runtime: t("Connect private runner"), register: t("Register agent"), bind: t("Link agent key"),
     department: t("Create department"), coordinator: t("Appoint coordinator"), limits: t("Check daily limit"), goal: t("Start goal"),
   };
-  const reasons = {
+  const reasons: Record<string, string> = {
     cma_waiting: t("Linked, waiting for CMA"), cma_paused: t("Linked but can’t take work yet"),
     unknown: t("Check the workspace before repeating this step. Its result is unknown."),
     changed: t("The reviewed settings or access changed. Check them before finishing this step."), access: t("Check your sign-in and permissions."),
@@ -31,7 +32,7 @@ function StepList({ card, show = "all" }: { card: Proposal; show?: "all" | "done
         <Icon className={`mt-0.5 size-4 shrink-0 ${status === "done" ? "text-done" : status === "blocked" ? "text-ask" : ""}`} />
         <span><span className="sr-only">{{ done:t("Done"), blocked:t("Blocked"), running:t("In progress"), pending:t("Pending") }[status]} </span>
           {names[kind]}{subject && <> · {subject}</>}
-          {reason && <span className="block text-ask">{reasons[reason]}</span>}
+          {reason && <span className="block text-ask">{workspaceLimit(reason) ?? reasons[reason] ?? reasons.limit}</span>}
         </span>
       </li>;
     })}

@@ -172,7 +172,7 @@ pub(super) async fn load(
                 // Only retry the read. A new generation still needs a fresh
                 // open revision and the same transactional admission below.
                 if store::check(db, row).await.is_err() {
-                    return Err(Reason::Interrupted);
+                    return Err(Reason::Other);
                 }
             }
             _ => return Err(Reason::Timeout),
@@ -229,14 +229,21 @@ fn fit_coordinator(data: &mut Value) {
 fn roster(team: &Team, partial: &mut bool) -> (Vec<Value>, Vec<Value>) {
     let mut departments = Vec::new();
     for dept in &team.departments {
-        let lead = match &dept.leader {
-            Some(id) => agent_name(team, id, partial),
-            None => Some("a person".into()),
+        let leader = super::super::team_leader(dept);
+        let lead = match &leader {
+            Some(guild_client::contract::common::Leader::Agent(id)) => {
+                agent_name(team, id, partial)
+            }
+            Some(_) => Some("someone else".into()),
+            None => None,
         };
         let agents: Vec<_> = team
             .agents
             .iter()
-            .filter(|a| a.department_ids.contains(&dept.id) || Some(&a.id) == dept.leader.as_ref())
+            .filter(|a| {
+                a.department_ids.contains(&dept.id)
+                    || Some(&a.id) == leader.as_ref().and_then(|l| l.agent())
+            })
             .map(|a| label(&a.name, 80, partial))
             .collect();
         *partial |= !dept.person && agents.len() < dept.member_count as usize;
@@ -248,7 +255,13 @@ fn roster(team: &Team, partial: &mut bool) -> (Vec<Value>, Vec<Value>) {
         let names: Vec<_> = team
             .departments
             .iter()
-            .filter(|d| a.department_ids.contains(&d.id) || d.leader.as_ref() == Some(&a.id))
+            .filter(|d| {
+                a.department_ids.contains(&d.id)
+                    || super::super::team_leader(d)
+                        .as_ref()
+                        .and_then(|l| l.agent())
+                        == Some(&a.id)
+            })
             .map(|d| label(&d.name, 80, partial))
             .collect();
         *partial |=
@@ -312,6 +325,12 @@ async fn facts(db: &Database, row: &Job, a: &Access, ask: &Ask) -> Facts<Plan> {
     match &ask.body {
         AskBody::Routing { .. } if w.status == Status::Queued => Box::pin(route(a, &w)).await,
         AskBody::Review { run_id, .. } if w.status == Status::InReview => {
+            if matches!(
+                w.review,
+                guild_client::contract::work::ReviewPolicy::Unknown
+            ) {
+                return Err(Reason::CannotJudge.into());
+            }
             let run = a
                 .client
                 .get_run(&a.workspace, run_id)
@@ -399,7 +418,9 @@ impl Roster {
             Some(Assignee::Department(id)) => Some(
                 self.departments
                     .iter()
-                    .find(|d| d.id == *id && d.leader == Party::Agent(me.clone()))
+                    .find(|d| {
+                        d.id == *id && d.leader.as_ref().and_then(|lead| lead.agent()) == Some(me)
+                    })
                     .ok_or(Reason::Stopped)?,
             ),
             None if self.coordinator.as_ref() == Some(me) => None,

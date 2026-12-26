@@ -70,6 +70,7 @@ async fn owner_scenario(request: &str, enrolled: bool, f: impl AsyncFnOnce(&mut 
                 server,
             };
             Box::pin(f(&mut c)).await;
+            crate::services::security_readiness_service::stop_test_replica(&c.state.db).await;
             c.server.abort();
             c.state.db.drop().await.unwrap();
         })
@@ -866,7 +867,8 @@ async fn workspace_owner_name_follows_current_organization_membership() {
         models::{org_membership, user},
         test_utils::test_user,
     };
-    scenario(async |c| {
+    scenario_with("Private request", async |c| {
+        reconnect::directory(c).await;
         let id = Uuid::new_v4().to_string();
         *c.remote.workspace_org.lock().unwrap() = Some(id.clone());
         c.remote.organization_target.store(true, SeqCst);
@@ -968,8 +970,9 @@ async fn workspace_card_uses_current_owner_without_storing_a_display_name() {
 }
 
 impl Case {
-    async fn organization_coordinator(&self) {
+    async fn organization_coordinator(&mut self) {
         use crate::models::{org_membership, user};
+        reconnect::directory(self).await;
         let db = &self.state.db;
         let org = Uuid::new_v4().to_string();
         db.collection(user::COLLECTION_NAME)
@@ -1241,13 +1244,13 @@ async fn org_coordinator_keeps_the_members_own_goal_and_return_personal() {
 async fn approved_goal_for(enrolled: bool, report: bool, organization: bool) {
     use crate::models::guild_turn::CardOrigin;
     owner_scenario("Private request", enrolled, async |c| {
-        let db = &c.state.db;
         assert_eq!(c.chat.execution_task.is_some(), enrolled);
         let member = c.chat.user_id.clone();
         let coordinator = organization.then(other);
         if organization {
             c.organization_coordinator().await;
         }
+        let db = &c.state.db;
         if report {
             c.ok(CREATE, &c.goal().await).await;
             c.settle().await;

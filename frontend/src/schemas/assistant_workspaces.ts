@@ -11,6 +11,7 @@ export const membership = z.object({
   id: workspaceId, name: z.string(), role: z.string(), owner: actor, state: z.string(), entered: z.boolean(),
 });
 export const directory = z.object({
+  partial: z.boolean().optional(),
   // Workspace IDs are time-ordered ULIDs. Entry is a flag, not a timestamp.
   workspaces: membership.array().transform((rows) => rows.sort((a, b) =>
     Number(b.state === "active") - Number(a.state === "active") ||
@@ -60,7 +61,7 @@ const party = z.discriminatedUnion("type", [
 export const department = z.object({
   limits,
   id: id("dep"), name: z.string(), description: z.string(), revision: z.number().int().positive(),
-  leader: party, members: z.array(party), routing: z.enum(["leader", "open", "unknown"]),
+  leader: party.or(z.object({ type: z.literal("unknown") })).nullish(), members: z.array(party), routing: z.enum(["leader", "open", "unknown"]),
   state: z.string(),
 });
 export type Department = z.infer<typeof department>;
@@ -79,6 +80,7 @@ export const workItem = z.object({
   limits,
   id: itemId, key: z.string(), title: z.string(), goal: z.string(), status: z.string(),
   assignee: actor.nullish(), result, failure,
+  unknown_review: z.boolean().optional(),
   originator: memberId.optional(), leader: actor.nullish(),
   root_id: itemId.nullish(), department_id: id("dep").nullish(), parent_id: itemId.nullish(), parent_open: z.boolean().nullish(),
   acceptance_criteria: z.array(z.string()), blocked_by: z.array(itemId),
@@ -90,7 +92,7 @@ export const run = z.object({
   progress: z.object({ message: z.string(), percent: z.number().nullish() }).nullish(),
   note: z.string().nullish(), result, failure,
 });
-export const message = z.object({ id: id("gdn"), from: actor, to: id("agt").nullish(), text: z.string(), created_at: z.string() });
+export const message = z.object({ id: id("gdn"), from: actor, recipient: party.nullish(), to: id("agt").nullish(), text: z.string(), created_at: z.string() });
 export const comment = z.object({ id: id("cmt"), author: actor, text: z.string(), created_at: z.string() });
 export const question = z.object({
   local_wait: localWait,

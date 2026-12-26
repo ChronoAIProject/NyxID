@@ -111,15 +111,22 @@ impl Effect {
                 assignee_changed: e.fields.iter().any(|field| field == "assignee"),
                 ..work(&e.work_item)
             }),
-            GuidanceSent(e) => Some(Route {
-                item: e.work_item_id.to_string(),
-                run: e.run_id.as_ref().map(ToString::to_string),
-                guidance: Some(e.id.to_string()),
-                requester: e.to.is_some(),
-                creator_hash: e.creator_ref.as_deref().map(digest),
-                recipient_hash: e.to.as_ref().map(|a| digest(a.as_str())),
-                ..Default::default()
-            }),
+            GuidanceSent(e) => {
+                let recipient = match super::recipient(&e.recipient, &e.to) {
+                    Some(Party::Member(_)) => return effect,
+                    Some(Party::Agent(id)) => Some(id),
+                    None => None,
+                };
+                Some(Route {
+                    item: e.work_item_id.to_string(),
+                    run: e.run_id.as_ref().map(ToString::to_string),
+                    guidance: Some(e.id.to_string()),
+                    requester: recipient.is_some(),
+                    creator_hash: e.creator_ref.as_deref().map(digest),
+                    recipient_hash: recipient.as_ref().map(|a| digest(a.as_str())),
+                    ..Default::default()
+                })
+            }
             AskCreated(e) | AskAnswered(e) | AskEscalated(e) | AskCanceled(e) => {
                 effect.ask = Some(e.clone());
                 e.work_item_id.as_ref().map(|item| Route {

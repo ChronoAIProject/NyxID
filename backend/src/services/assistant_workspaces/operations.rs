@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use guild_client::contract::{
     ask::{Answer, AnswerAsk, AskBody, AskState, Choice, Verdict},
-    common::{Actor, Assignee, Fence, Page, Party, Revision, Timestamp},
+    common::{Actor, Assignee, Fence, Leader, Page, Party, Revision, Timestamp},
     ids::{
         AgentId, AskId, CommentId, DepartmentId, GuidanceId, MemberId, RunId, RuntimeId,
         WorkItemId, WorkspaceId,
@@ -63,8 +63,10 @@ impl Error {
         #[derive(Deserialize)]
         struct Problem {
             code: String,
+            limit: Option<guild_client::contract::ask::StopReason>,
             #[serde(default)]
             current: Value,
+            conflict: Option<guild_client::contract::error::Conflict>,
         }
         let fallback = Self::status(status);
         let Ok(problem) = parse::<Problem>(bytes) else {
@@ -73,14 +75,24 @@ impl Error {
         let reason = match (status.as_u16(), problem.code.as_str()) {
             (409, "already_answered") => "already_answered",
             (409, "open_children") => "open_children",
-            (409, "invalid_state") if problem.current == "stopped" => "workspace_stopped",
+            (409, "invalid_state")
+                if crate::services::guild::stopped(
+                    problem.conflict.as_ref(),
+                    Some(&problem.current),
+                ) =>
+            {
+                "workspace_stopped"
+            }
             (409, "invalid_state") => "invalid_state",
             (409, "idempotency_conflict") => "idempotency_conflict",
             (409, "idempotency_in_flight") => "idempotency_in_flight",
             (409, "already_exists") => "already_exists",
             (403, "person_required") => "person_required",
             (403 | 409, "not_independent") => "not_independent",
-            (409 | 429, "limit_reached") => "limit_reached",
+            (429, "rate_limited") if problem.limit.is_some() => {
+                crate::services::guild::refusals::code(problem.limit)
+            }
+            (409 | 429, "limit_reached") => crate::services::guild::refusals::code(problem.limit),
             _ => return fallback,
         };
         Self::Reason(status, reason)
@@ -278,9 +290,9 @@ impl DepartmentFields {
             return Err(Error::Invalid);
         }
         let update = UpdateDepartment {
-            name: self.name.map(|name| text(name, 100)).transpose()?,
+            name: self.name.map(|name| name_text(name, 100)).transpose()?,
             description: self.description,
-            leader: self.leader.map(Party::Agent),
+            leader: self.leader.map(Leader::Agent),
             members: self
                 .members
                 .map(|ids| ids.into_iter().map(Party::Agent).collect()),
@@ -329,6 +341,8 @@ impl From<Access> for OrganizationAccess {
 
 #[derive(Deserialize)]
 struct Me {
+    #[serde(default)]
+    partial: bool,
     subject: String,
     #[serde(default)]
     person_present: bool,
@@ -345,6 +359,8 @@ struct Membership {
 
 #[derive(Deserialize)]
 struct Found {
+    #[serde(default)]
+    partial: bool,
     workspaces: Vec<Place>,
     can_create_for: Vec<String>,
 }
@@ -412,7 +428,7 @@ struct Department {
     revision: Revision,
     name: String,
     description: String,
-    leader: Party,
+    leader: Option<Leader>,
     members: Vec<Party>,
     routing: Routing,
     state: Lifecycle,
@@ -447,7 +463,7 @@ struct Item {
     parent_id: Option<WorkItemId>,
     department_id: Option<DepartmentId>,
     #[serde(skip_deserializing)]
-    leader: Option<Party>,
+    leader: Option<Leader>,
     #[serde(skip_deserializing)]
     parent_open: Option<bool>,
     assignee: Option<Assignee>,
@@ -458,9 +474,27 @@ struct Item {
     resume_run: Option<RunId>,
     holds: Vec<Hold>,
     blocked_by: Vec<WorkItemId>,
+    #[serde(
+        default,
+        rename(deserialize = "review"),
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "unknown_review"
+    )]
+    unknown_review: Option<bool>,
     acceptance_criteria: Vec<String>,
     result: Option<Submission>,
     failure: Option<Failure>,
+}
+
+fn unknown_review<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<bool>, D::Error> {
+    use guild_client::contract::work::ReviewPolicy;
+    Ok(matches!(
+        ReviewPolicy::deserialize(deserializer)?,
+        ReviewPolicy::Unknown
+    )
+    .then_some(true))
 }
 
 #[derive(Deserialize, Serialize)]
@@ -527,6 +561,8 @@ struct Message {
     id: GuidanceId,
     from: Actor,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    recipient: Option<Party>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     to: Option<AgentId>,
     text: String,
     created_at: Timestamp,
@@ -567,6 +603,13 @@ fn page<T: DeserializeOwned + Serialize>(bytes: &[u8]) -> Result<Value> {
 
 fn parse<T: DeserializeOwned>(bytes: &[u8]) -> Result<T> {
     serde_json::from_slice(bytes).map_err(|_| Error::Unavailable)
+}
+
+fn name_text(input: String, limit: usize) -> Result<String> {
+    if guild_client::contract::common::name_problem(&input).is_some() {
+        return Err(Error::Invalid);
+    }
+    text(input, limit)
 }
 
 fn text(input: String, limit: usize) -> Result<String> {
@@ -688,7 +731,7 @@ impl Call {
             .map_err(|_| Error::Unavailable)?;
         let status = response.status();
         let failure = status.as_u16() != self.success;
-        let limit = if failure { 32 * 1024 } else { MAX_REPLY };
+        let limit = if failure { 64 * 1024 } else { MAX_REPLY };
         if response.content_length().is_some_and(|n| n > limit as u64) {
             return Err(Error::Unavailable);
         }
@@ -804,6 +847,7 @@ async fn directory_for(
     let mut seen = HashSet::new();
     let mut allowed = HashSet::new();
     let mut total = 0;
+    let mut partial = false;
     // A subject with no organizations can still have personal memberships.
     for start in (0..ids.len().max(1)).step_by(100) {
         let organization_ids = &ids[start..ids.len().min(start + 100)];
@@ -819,6 +863,7 @@ async fn directory_for(
             return Err(Error::Unavailable);
         }
         let found: Found = parse(&bytes)?;
+        partial |= found.partial;
         for id in found.can_create_for {
             if !organization_ids.contains(&id.as_str()) {
                 return Err(Error::Unavailable);
@@ -836,7 +881,11 @@ async fn directory_for(
         // Chat has no browser session. Only look up an explicit destination
         // visible to this owner and readable by the connected runtime.
         if !seen.contains(&ws) {
-            return Err(Error::Refused);
+            return Err(if partial {
+                Error::Unavailable
+            } else {
+                Error::Refused
+            });
         }
         let mut request = call(state, "getWorkspace", Some(&ws), None)?;
         request.request = request.request.header("Acting-As", &account.runtime_id);
@@ -862,7 +911,10 @@ async fn directory_for(
         })
         .map(|row| (&row.org_user_id, &row.name))
         .collect();
-    let result = json!({"workspaces":workspaces,"can_create_for":can_create_for,"organizations":organizations});
+    let mut result = json!({"workspaces":workspaces,"can_create_for":can_create_for,"organizations":organizations});
+    if partial {
+        result["partial"] = json!(true);
+    }
     if serde_json::to_vec(&result)
         .map_err(|_| Error::Unavailable)?
         .len()
@@ -1022,6 +1074,9 @@ pub(crate) async fn read(state: &AppState, person: Person, query: Read) -> Resul
             }
             let id = workspace.as_ref().ok_or(Error::Invalid)?;
             let member = me.memberships.into_iter().find(|m| &m.workspace_id == id);
+            if member.is_none() && me.partial {
+                return Err(Error::Reason(StatusCode::CONFLICT, "partial"));
+            }
             value(member.map(|m| m.member_id))
         }
         View::Workspace => {
@@ -1097,7 +1152,19 @@ pub(crate) async fn read(state: &AppState, person: Person, query: Read) -> Resul
         }
         View::Runs => page::<Run>(&bytes),
         View::Comments => page::<Comment>(&bytes),
-        View::Messages => page::<Message>(&bytes),
+        View::Messages => {
+            let mut page = page::<Message>(&bytes)?;
+            for m in page["items"].as_array_mut().into_iter().flatten() {
+                if !m["recipient"].is_null() {
+                    m["to"] = if m["recipient"]["type"] == "agent" {
+                        m["recipient"]["id"].clone()
+                    } else {
+                        Value::Null
+                    };
+                }
+            }
+            Ok(page)
+        }
         View::Questions => page::<Question>(&bytes),
         View::Waits => map::waits(&bytes, cursor.as_deref()),
         View::Team | View::WorkTree => {
@@ -1125,10 +1192,10 @@ async fn leader(
     person: Person,
     ws: &WorkspaceId,
     id: &DepartmentId,
-) -> Result<Option<Party>> {
+) -> Result<Option<Leader>> {
     #[derive(Deserialize)]
     struct Department {
-        leader: Party,
+        leader: Option<Leader>,
         state: Lifecycle,
     }
     let bytes = call(
@@ -1140,7 +1207,9 @@ async fn leader(
     .send(state, person)
     .await?;
     let department: Department = parse(&bytes)?;
-    Ok(matches!(department.state, Lifecycle::Active).then_some(department.leader))
+    Ok(matches!(department.state, Lifecycle::Active)
+        .then_some(department.leader)
+        .flatten())
 }
 
 async fn parent_open(
@@ -1289,7 +1358,7 @@ pub(crate) async fn change(state: &AppState, person: Person, change: Change) -> 
             let body = value(CreateWorkspace {
                 organization_access: access.map(Into::into),
                 owner,
-                name: text(name, 100)?,
+                name: name_text(name, 100)?,
                 key_prefix,
                 spend_unit: Some("credit".into()),
                 limits: Default::default(),
@@ -1305,7 +1374,7 @@ pub(crate) async fn change(state: &AppState, person: Person, change: Change) -> 
             let request = call(state, "updateWorkspace", ws, None)?.at_revision(revision)?;
             let body = value(UpdateWorkspace {
                 organization_access: access.map(Into::into),
-                name: Some(text(name, 100)?),
+                name: Some(name_text(name, 100)?),
                 ..Default::default()
             })?;
             (request, body)
@@ -1316,7 +1385,7 @@ pub(crate) async fn change(state: &AppState, person: Person, change: Change) -> 
             assignee,
         } => {
             let body: CreateWorkItem = serde_json::from_value(json!({
-                "title": text(crate::services::guild::one_line(&title), 200)?,
+                "title": name_text(crate::services::guild::one_line(&title), 200)?,
                 "goal": text(goal, 20000)?,
                 "assignee": assignee.map(Assignee::from),
             }))
@@ -1401,5 +1470,58 @@ pub(crate) async fn change(state: &AppState, person: Person, change: Change) -> 
         value(parse::<Created<WorkItemId>>(&bytes)?)
     } else {
         Ok(json!({"ok": true}))
+    }
+}
+
+#[cfg(test)]
+mod contract_tests {
+    use super::*;
+
+    #[test]
+    fn workspace_conflicts_and_named_limits_use_only_known_fields() {
+        let read =
+            |v: Value| Error::problem(StatusCode::CONFLICT, &serde_json::to_vec(&v).unwrap());
+        let reason = |key| Error::Reason(StatusCode::CONFLICT, key);
+        for body in [
+            json!({"code":"invalid_state","current":"stopped"}),
+            json!({"code":"invalid_state","conflict":{"stopped":true}}),
+        ] {
+            assert_eq!(read(body), reason("workspace_stopped"));
+        }
+        assert_eq!(
+            read(json!({"code":"invalid_state","conflict":{"stopped":false},"current":"stopped"})),
+            reason("invalid_state")
+        );
+        for (limit, code) in [
+            ("members_per_workspace", "limit_members_per_workspace"),
+            (
+                "invitations_per_workspace",
+                "limit_invitations_per_workspace",
+            ),
+            ("run_log", "limit_run_log"),
+            ("future", "limit_reached"),
+        ] {
+            assert_eq!(
+                read(json!({"code":"limit_reached","limit":limit,"detail":"do not show"})),
+                reason(code)
+            );
+        }
+        assert!(
+            crate::services::guild::refusals::message("limit_invitations_per_workspace")
+                .unwrap()
+                .contains("50")
+        );
+        assert!(name_text("A\u{2028}B".into(), 100).is_err());
+    }
+
+    #[test]
+    fn unknown_review_policy_is_visible_without_copying_the_reviewer() {
+        let mut w = json!({"id":format!("wrk_{:026}",1),"key":"P-1","title":"Title","goal":"Goal","status":"working",
+          "originator":format!("mem_{:026}",1),"holds":[],"blocked_by":[],"acceptance_criteria":[]});
+        w["review"] = json!({"type":"future","reviewer":"private"});
+        let item: Item = serde_json::from_value(w).unwrap();
+        let view = json!(item);
+        assert_eq!(view["unknown_review"], true);
+        assert!(!view.to_string().contains("private"));
     }
 }

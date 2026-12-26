@@ -83,9 +83,85 @@ async fn involved(
         .any(|v| v.workspace_id == a.workspace && v.id == w.id && v.revision == w.revision))
 }
 
+// The holder can read a direct blocker even without workspace-wide read
+// permission. Do not fetch questions, runs or other details on that path.
+async fn related_result(
+    state: &AppState,
+    thread: &AssistantConversation,
+    share: &Share,
+    a: &Access,
+    key: &str,
+    offset: usize,
+) -> AppResult<Value> {
+    let run = contacts::held(&state.db, thread, share)
+        .await?
+        .ok_or_else(invalid)?;
+    let client = a.client.during(&worker::held(&run)?);
+    let held = client
+        .get_work_item(&a.workspace, &run.item)
+        .await
+        .map_err(|e| a.error(e))?;
+    if held.workspace_id != a.workspace
+        || held.id.as_str() != run.item
+        || held.run_id.as_ref().map(|id| id.as_str()) != run.run_id.as_deref()
+        || held.fence.map(|f| f.0 as i64) != run.fence
+    {
+        return Err(unavailable());
+    }
+    let w = client
+        .get_work_item(&a.workspace, key)
+        .await
+        .map_err(|e| a.error(e))?;
+    if w.workspace_id != a.workspace
+        || (w.id.as_str() != key && w.key != key)
+        || !(held.blocked_by.contains(&w.id) || w.parent_id.as_ref() == Some(&held.id))
+    {
+        return Err(unavailable());
+    }
+    let result = w.result.ok_or_else(unavailable)?;
+    if team::looks_secret(&result.summary)
+        || result
+            .output
+            .as_ref()
+            .is_some_and(|v| team::looks_secret(&v.to_string()))
+    {
+        return Ok(json!({"result":"[withheld]"}));
+    }
+    contacts::held(&state.db, thread, share)
+        .await?
+        .ok_or_else(invalid)?;
+    result_page(&json!(result).to_string(), offset)
+}
+
+fn result_page(text: &str, offset: usize) -> AppResult<Value> {
+    // Scan for secrets before splitting. Bound the encoded page including
+    // escaping the JSON a second time in the tool response.
+    let mut chars = text.chars().skip(offset).peekable();
+    if chars.peek().is_none() {
+        return Err(invalid());
+    }
+    let mut remaining = MAX_BYTES - 512;
+    let mut page = String::new();
+    while let Some(&c) = chars.peek() {
+        let cost = match c {
+            '"' | '\\' => 2,
+            _ => c.len_utf8(),
+        };
+        let Some(left) = remaining.checked_sub(cost) else {
+            break;
+        };
+        remaining = left;
+        page.push(c);
+        chars.next();
+    }
+    let next = chars.peek().map(|_| offset + page.chars().count());
+    Ok(json!({"result_json":page,"next_result_offset":next}))
+}
+
 pub(super) async fn read(
     state: &AppState,
     c: &ChatAuthority,
+    thread: &AssistantConversation,
     share: &Share,
     a: &Access,
     name: &str,
@@ -150,6 +226,13 @@ pub(super) async fn read(
         let detail = name == "guild_get_work";
         let items = if detail {
             let key = args["item"].as_str().ok_or_else(invalid)?;
+            if let Some(value) = args.get("result_offset") {
+                let offset = value
+                    .as_u64()
+                    .and_then(|n| usize::try_from(n).ok())
+                    .ok_or_else(invalid)?;
+                return Box::pin(related_result(state, thread, share, a, key, offset)).await;
+            }
             let w = a
                 .client
                 .get_work_item(&a.workspace, key)
@@ -431,6 +514,12 @@ pub(in crate::services::guild) fn work_rows(
         let mut row = json!({"key":w.key,"title":label(&w.title,180,partial),
             "status":w.status,"assigned_to":assigned,"holds":w.holds,"dependencies":dependencies,
             "not_before":w.not_before,"waiting_for":waiting,"asks":questions});
+        if matches!(
+            w.review,
+            guild_client::contract::work::ReviewPolicy::Unknown
+        ) {
+            row["review"] = json!("another kind of review");
+        }
         if owner.is_some() {
             row["id"] = json!(w.id);
             row["root"] = json!(w.root_id);

@@ -15,7 +15,7 @@ use std::sync::Mutex;
 const REQUEST: &str = "Start a goal in Test: compare the two drafts.\n保留原文。";
 const DRAFT: &str = "draft_workspace_share";
 
-async fn enable(c: &mut Case) -> AuthUser {
+pub(super) async fn directory(c: &mut Case) {
     c.state.workspaces = Some(assistant_workspaces::Config::for_test(
         c.state.guild.as_ref().unwrap().url.as_str(),
     ));
@@ -35,6 +35,12 @@ async fn enable(c: &mut Case) -> AuthUser {
         .await
         .unwrap();
     }
+}
+
+async fn enable(c: &mut Case) -> AuthUser {
+    directory(c).await;
+    let db = &c.state.db;
+    let owner = &c.chat.user_id;
     let mut auth = test_auth_user(owner);
     let session = token_service::create_session(db, owner, None, None)
         .await
@@ -239,8 +245,8 @@ async fn sharing_reasons_follow_reinvite_role_organization_archive_and_stop() {
         c.remote.organization_lost.store(false, SeqCst);
         problem(c, "reconnect").await;
         c.remote.viewer.store(true, SeqCst);
-        problem(c, "permission").await;
-        assert_eq!(c.ok(DRAFT, &draft(c)).await["reason"], "permission");
+        problem(c, "viewer").await;
+        assert_eq!(c.ok(DRAFT, &draft(c)).await["reason"], "viewer");
         let save =
             || serde_json::from_value(json!({"workspace_id":id("wsp"),"generation":1})).unwrap();
         assert!(

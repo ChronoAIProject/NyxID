@@ -21,6 +21,8 @@ pub(crate) fn remote(access: Assignment) -> AgentAccess {
 pub(super) enum Refusal {
     Stopped,
     Reviewer,
+    Owner,
+    Values,
     Workspace,
     Giver,
     Requester,
@@ -31,6 +33,8 @@ impl Refusal {
     pub fn message(self) -> &'static str {
         match self {
             Self::Stopped => "This agent is stopped.",
+            Self::Owner => "This agent’s owner cannot work in this workspace.",
+            Self::Values => "This agent returns text only. The work requires values.",
             Self::Reviewer => "This agent reviews the work and cannot also do it.",
             Self::Workspace => "This workspace is stopped or archived.",
             Self::Giver => "This agent does not accept work from the assigning agent.",
@@ -44,7 +48,7 @@ pub(super) fn check(agent: &Agent) -> Result<(), Refusal> {
     let Some(start) = &agent.may_start else {
         return Err(Refusal::Unavailable);
     };
-    if start.allowed {
+    if start.allowed && !start.obstacles.iter().any(|o| o.refuses()) {
         return Ok(());
     }
     Err(start
@@ -55,6 +59,8 @@ pub(super) fn check(agent: &Agent) -> Result<(), Refusal> {
                 StartObstacle::Giver => Refusal::Giver,
                 StartObstacle::Originator => Refusal::Requester,
                 StartObstacle::Archived => Refusal::Stopped,
+                StartObstacle::Owner => Refusal::Owner,
+                StartObstacle::Values => Refusal::Values,
                 StartObstacle::Reviewer => Refusal::Reviewer,
                 StartObstacle::Workspace => Refusal::Workspace,
                 _ => return None,
@@ -72,7 +78,7 @@ pub(super) fn connected(agent: &Agent) -> bool {
 
 pub(super) fn wait(agent: &Agent) -> Option<&'static str> {
     let s = agent.may_start.as_ref()?;
-    if !s.allowed {
+    if check(agent).is_err() {
         return None;
     }
     if s.obstacles.contains(&StartObstacle::Paused) {
@@ -154,6 +160,8 @@ mod tests {
             (true, "paused"),
             (true, "disconnected"),
             (true, "offline"),
+            (false, "owner"),
+            (false, "values"),
             (false, "reviewer"),
             (false, "workspace"),
             (false, "originator"),
@@ -165,8 +173,9 @@ mod tests {
             agent.may_start = Some(
                 serde_json::from_value(json!({"allowed":allowed,"obstacles":[obstacle]})).unwrap(),
             );
-            assert_eq!(check(&agent).is_ok(), allowed);
-            assert_eq!(wait(&agent).is_some(), allowed);
+            let eligible = allowed && obstacle != "future";
+            assert_eq!(check(&agent).is_ok(), eligible);
+            assert_eq!(wait(&agent).is_some(), eligible);
             assert_eq!(
                 wait(&agent).is_some_and(|s| s.contains("offline")),
                 obstacle == "offline"

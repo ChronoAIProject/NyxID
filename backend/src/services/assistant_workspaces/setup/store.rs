@@ -493,6 +493,10 @@ pub(super) async fn draft_share(
         }
         directory =
             super::super::operations::setup_directory(state, Actor::Chat(chat), true).await?;
+        // A missing page can contain another workspace with the same name.
+        if directory["partial"] == true {
+            return Err(Error::Unavailable);
+        }
         let mut matches = directory["workspaces"]
             .as_array()
             .into_iter()

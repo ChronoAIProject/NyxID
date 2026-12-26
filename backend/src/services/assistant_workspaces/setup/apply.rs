@@ -614,6 +614,11 @@ async fn execute(w: &Work<'_>, slot: usize) -> Result<()> {
                 Error::Reason(_, "cma_paused") => "cma_paused",
                 Error::Reason(_, "unknown") => "unknown",
                 _ if !provision::within_window(s) && !local_step(s) => "unknown",
+                Error::Reason(_, code)
+                    if crate::services::guild::refusals::message(code).is_some() =>
+                {
+                    code
+                }
                 Error::Reason(_, "limit_reached") => "limit",
                 Error::Changed | Error::Plan { .. } | Error::Invalid => "changed",
                 Error::Refused | Error::Missing => "access",
