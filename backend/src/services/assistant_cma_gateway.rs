@@ -402,7 +402,7 @@ pub(crate) fn catalog_execution_fingerprint(service: &DownstreamService) -> Stri
     // Bind every catalog input used by this boundary. Publication metadata and
     // timestamps do not participate; changing destination or signed identity
     // policy during one operation must stop before the next outbound request.
-    let projection = json!({
+    let mut projection = json!({
         "service_id":service.id,"base_url":service.base_url,
         "service_type":service.service_type,"service_category":service.service_category,
         "auth_method":service.auth_method,"requires_user_credential":service.requires_user_credential,
@@ -416,6 +416,9 @@ pub(crate) fn catalog_execution_fingerprint(service: &DownstreamService) -> Stri
         "delegation_token_scope":service.delegation_token_scope,
         "proxy_operation_policy":service.proxy_operation_policy,
     });
+    if let Some(issuer) = &service.identity_token_issuer {
+        projection["identity_token_issuer"] = json!(issuer);
+    }
     let mut digest = Sha256::new();
     digest.update(b"nyxid:cma-management-execution:v1\0");
     digest.update(projection.to_string());

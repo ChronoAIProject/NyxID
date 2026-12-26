@@ -116,6 +116,7 @@ describe("feature flag catalog", () => {
       OAUTH_EXACT_REDIRECTS: "auth:oauth-exact-redirects-v1",
       APP_TOKEN_MANAGEMENT: "auth:app-token-management-v1",
       MOBILE_NEW_DOMAINS: "mobile:new-domains",
+      OAUTH_ISSUER_BY_HOST: "oauth:issuer-by-host",
       MOBILE_MFA: "auth:mobile-mfa",
       STAGING_QR_LOGIN: "auth:staging-qr-login",
       AI_ASSISTANT: "experimental:ai-assistant",

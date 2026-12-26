@@ -6,6 +6,7 @@ use axum::{
 };
 
 use crate::AppState;
+use crate::mw::cookie_domain::DiscoveryOrigin;
 use crate::services::oauth_broker_service;
 
 pub(crate) const OPENID_CONFIGURATION_SCOPES_SUPPORTED: &[&str] = &[
@@ -32,11 +33,17 @@ pub(crate) const OAUTH_AUTHORIZATION_SERVER_SCOPES_SUPPORTED: &[&str] = &[
 ///
 /// OpenID Connect Discovery endpoint. Returns the provider metadata
 /// so relying parties can auto-configure themselves.
-pub async fn openid_configuration(State(state): State<AppState>) -> Json<serde_json::Value> {
-    let base = &state.config.base_url;
+pub async fn openid_configuration(
+    State(state): State<AppState>,
+    origin: Option<Extension<DiscoveryOrigin>>,
+) -> Json<serde_json::Value> {
+    let origin = origin.as_ref().map(|Extension(origin)| origin.0.as_str());
+    let base = origin
+        .map(|s| s.trim_end_matches('/'))
+        .unwrap_or(&state.config.base_url);
 
     Json(serde_json::json!({
-        "issuer": state.config.jwt_issuer,
+        "issuer": origin.unwrap_or(&state.config.jwt_issuer),
         "nyxid_api_origins": state.config.accepted_base_urls().collect::<Vec<_>>(),
         "authorization_endpoint": crate::mw::browser_cookies::authorize_url(&state.config),
         "token_endpoint": format!("{base}/oauth/token"),
@@ -78,11 +85,15 @@ pub async fn openid_configuration(State(state): State<AppState>) -> Json<serde_j
 /// endpoint before falling back to `/.well-known/openid-configuration`.
 pub async fn oauth_authorization_server_metadata(
     State(state): State<AppState>,
+    origin: Option<Extension<DiscoveryOrigin>>,
 ) -> Json<serde_json::Value> {
-    let base = &state.config.base_url;
+    let origin = origin.as_ref().map(|Extension(origin)| origin.0.as_str());
+    let base = origin
+        .map(|s| s.trim_end_matches('/'))
+        .unwrap_or(&state.config.base_url);
 
     Json(serde_json::json!({
-        "issuer": state.config.jwt_issuer,
+        "issuer": origin.unwrap_or(&state.config.jwt_issuer),
         "authorization_endpoint": crate::mw::browser_cookies::authorize_url(&state.config),
         "token_endpoint": format!("{base}/oauth/token"),
         "pushed_authorization_request_endpoint": format!("{base}/oauth/par"),
@@ -124,6 +135,7 @@ pub async fn oauth_authorization_server_metadata(
 pub async fn oauth_protected_resource(
     State(state): State<AppState>,
     request_origin: Option<Extension<crate::mw::cookie_domain::McpResourceOrigin>>,
+    origin: Option<Extension<DiscoveryOrigin>>,
 ) -> Json<serde_json::Value> {
     let base = &state.config.base_url;
     // RFC 9728 §3.3: `resource` must be the identifier the client used. A
@@ -135,11 +147,14 @@ pub async fn oauth_protected_resource(
     // An issuer pinned to a configured API alias must still be the discovery
     // identity (RFC 8414), whichever API origin names the resource.
     // Preserve the existing base for unrelated/custom issuers and unset aliases.
-    let authorization_server = state
+    let pinned = state
         .config
         .accepted_base_urls()
         .find(|origin| *origin == state.config.jwt_issuer)
         .unwrap_or(base);
+    let authorization_server = origin
+        .as_ref()
+        .map_or(pinned, |Extension(origin)| &origin.0);
 
     Json(serde_json::json!({
         "resource": format!("{}/mcp", resource_base.trim_end_matches('/')),
@@ -425,7 +440,7 @@ mod tests {
         let mut state = crate::test_utils::test_app_state_no_db().await;
         state.config.base_url = "https://id.example.test".to_string();
 
-        let axum::Json(value) = oauth_protected_resource(State(state), None).await;
+        let axum::Json(value) = oauth_protected_resource(State(state), None, None).await;
         assert_eq!(value["resource"], "https://id.example.test/mcp");
         let scopes: Vec<&str> = value["scopes_supported"]
             .as_array()
@@ -450,21 +465,21 @@ mod tests {
         state.config.jwt_issuer = "https://old.example".into();
         state.config.domain_aliases.base_urls = vec!["https://old.example".into()];
         state.config.domain_aliases.frontend_urls = vec!["https://old-app.example".into()];
-        let axum::Json(value) = openid_configuration(State(state.clone())).await;
+        let axum::Json(value) = openid_configuration(State(state.clone()), None).await;
         assert_eq!(value["issuer"], "https://old.example");
         assert_eq!(value["token_endpoint"], "https://new.example/oauth/token");
         assert_eq!(
             value["nyxid_api_origins"],
             serde_json::json!(["https://new.example", "https://old.example"])
         );
-        let axum::Json(resource) = oauth_protected_resource(State(state.clone()), None).await;
+        let axum::Json(resource) = oauth_protected_resource(State(state.clone()), None, None).await;
         assert_eq!(resource["resource"], "https://new.example/mcp");
         assert_eq!(
             resource["authorization_servers"],
             serde_json::json!(["https://old.example"])
         );
         state.config.domain_aliases.base_urls.clear();
-        let axum::Json(resource) = oauth_protected_resource(State(state), None).await;
+        let axum::Json(resource) = oauth_protected_resource(State(state), None, None).await;
         assert_eq!(
             resource["authorization_servers"],
             serde_json::json!(["https://new.example"])
@@ -478,7 +493,7 @@ mod tests {
         state.config.frontend_url = "https://web.example.test".to_string();
         state.config.jwt_issuer = "nyxid-test".to_string();
 
-        let axum::Json(value) = openid_configuration(State(state)).await;
+        let axum::Json(value) = openid_configuration(State(state), None).await;
 
         assert_eq!(value["issuer"], "nyxid-test");
         assert_eq!(
@@ -549,7 +564,7 @@ mod tests {
         state.config.base_url = "https://authz.example.test".to_string();
         state.config.jwt_issuer = "authz-issuer".to_string();
 
-        let axum::Json(value) = oauth_authorization_server_metadata(State(state)).await;
+        let axum::Json(value) = oauth_authorization_server_metadata(State(state), None).await;
 
         assert_eq!(value["issuer"], "authz-issuer");
         assert_eq!(
@@ -595,7 +610,7 @@ mod tests {
         let mut state = crate::test_utils::test_app_state_no_db().await;
         state.config.base_url = "https://api.example.test".to_string();
 
-        let axum::Json(value) = oauth_protected_resource(State(state), None).await;
+        let axum::Json(value) = oauth_protected_resource(State(state), None, None).await;
 
         assert_eq!(value["resource"], "https://api.example.test/mcp");
         assert_eq!(

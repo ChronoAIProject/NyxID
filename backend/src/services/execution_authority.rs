@@ -37,6 +37,8 @@ pub struct IdentityInjectionProjection {
     pub identity_include_email: bool,
     pub identity_include_name: bool,
     pub identity_jwt_audience: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub identity_token_issuer: Option<String>,
     pub forward_access_token: bool,
     pub inject_delegation_token: bool,
     pub delegation_token_scope: String,
@@ -143,6 +145,7 @@ pub fn build_projection(
             identity_include_email: service.identity_include_email,
             identity_include_name: service.identity_include_name,
             identity_jwt_audience: service.identity_jwt_audience.clone(),
+            identity_token_issuer: service.identity_token_issuer.clone(),
             forward_access_token: service.forward_access_token,
             inject_delegation_token: service.inject_delegation_token,
             delegation_token_scope: service.delegation_token_scope.clone(),
@@ -273,6 +276,7 @@ mod tests {
                 identity_include_email: false,
                 identity_include_name: false,
                 identity_jwt_audience: None,
+                identity_token_issuer: None,
                 forward_access_token: false,
                 inject_delegation_token: false,
                 delegation_token_scope: "llm:proxy".to_string(),
@@ -300,6 +304,23 @@ mod tests {
             panic!("sample projection applies its catalog headers");
         };
         &mut headers[0]
+    }
+
+    #[test]
+    fn two_issuers_preserve_unset_digests_and_bind_explicit_issuer() {
+        let mut projection = sample_projection();
+        let value = serde_json::to_value(&projection).unwrap();
+        assert!(
+            value["identity_injection"]
+                .get("identity_token_issuer")
+                .is_none()
+        );
+        let previous = (legacy_digest(&projection), digest(&projection));
+        projection.identity_injection.identity_token_issuer = Some("https://new.example".into());
+        assert_ne!(legacy_digest(&projection), previous.0);
+        assert_ne!(digest(&projection), previous.1);
+        projection.identity_injection.identity_token_issuer = None;
+        assert_eq!((legacy_digest(&projection), digest(&projection)), previous);
     }
 
     #[test]

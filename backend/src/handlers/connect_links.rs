@@ -1173,6 +1173,7 @@ mod tests {
         let now = chrono::Utc::now();
         let callback_url = "desktop-app://connect/return";
         let app = OauthClient {
+            token_issuer: None,
             id: uuid::Uuid::new_v4().to_string(),
             client_name: "Desktop App".to_string(),
             client_secret_hash: String::new(),

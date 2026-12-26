@@ -9,6 +9,55 @@ use std::{
     },
 };
 
+fn escape(s: &str) -> String {
+    s.replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\n', "\\n")
+}
+
+#[derive(Default)]
+pub(crate) struct Discovery {
+    counters: std::sync::Mutex<BTreeMap<(&'static str, String), u64>>,
+    logs: crate::config::domain_aliases::LogWindow,
+}
+
+impl Discovery {
+    pub(crate) fn record(&self, document: &'static str, origin: &str, agent: &str) {
+        *self
+            .counters
+            .lock()
+            .unwrap()
+            .entry((document, origin.to_owned()))
+            .or_default() += 1;
+        let agent: String = agent
+            .chars()
+            .take(120)
+            .filter(|c| !c.is_control())
+            .collect();
+        if self.logs.admit(origin, &agent, 600) {
+            tracing::info!(document, origin, user_agent = %agent, "OIDC discovery");
+        }
+    }
+
+    pub(super) fn render(&self, text: &mut String) {
+        let name = "nyxid_oidc_discovery_requests_total";
+        writeln!(
+            text,
+            "# HELP {name} Discovery responses by configured API origin."
+        )
+        .unwrap();
+        writeln!(text, "# TYPE {name} counter").unwrap();
+        for ((document, origin), count) in self.counters.lock().unwrap().iter() {
+            writeln!(
+                text,
+                r#"{name}{{document="{document}",origin="{}"}} {count}"#,
+                escape(origin)
+            )
+            .unwrap();
+        }
+    }
+}
+
 const MAX_SERIES: usize = 1_000;
 const EXACT_SERIES: usize = 900;
 const OTHER: &str = "_other";
@@ -54,11 +103,7 @@ impl Requests {
         if let Some(counters) = series.get(route, service) {
             return counters.clone();
         }
-        let escape = |s: &str| {
-            s.replace('\\', "\\\\")
-                .replace('"', "\\\"")
-                .replace('\n', "\\n")
-        };
+
         let counters = Arc::new(Counters {
             labels: format!(r#"route="{}",service="{}""#, escape(route), escape(service)),
             ..Default::default()

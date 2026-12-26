@@ -1613,6 +1613,7 @@ mod tests {
     fn oauth_client(id: &str, secret: &str, delegation_scopes: &str) -> OauthClient {
         let now = Utc::now();
         OauthClient {
+            token_issuer: None,
             id: id.to_string(),
             client_name: id.to_string(),
             client_secret_hash: hash_token(secret),

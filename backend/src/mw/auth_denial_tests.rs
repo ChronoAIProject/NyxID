@@ -226,6 +226,7 @@ async fn channel_routes_keep_human_success_and_agent_denial() {
         crate::models::oauth_client::COLLECTION_NAME,
     )
     .insert_one(crate::models::oauth_client::OauthClient {
+        token_issuer: None,
         id: "private-client-id".into(),
         client_name: "Channel list authority fixture".into(),
         client_secret_hash: String::new(),

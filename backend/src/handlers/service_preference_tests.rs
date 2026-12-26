@@ -315,6 +315,7 @@ async fn service_preference_http_scopes_stale_slug_config_and_validation() {
             crate::models::oauth_client::COLLECTION_NAME,
         )
         .insert_one(crate::models::oauth_client::OauthClient {
+            token_issuer: None,
             id: "app".into(),
             client_name: "Service preference fixture".into(),
             client_secret_hash: String::new(),

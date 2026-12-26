@@ -4028,6 +4028,7 @@ mod tests {
         let oauth_client_hash = "delegated-oauth-client-secret-hash-fixture";
         db.collection::<OauthClient>(OAUTH_CLIENTS)
             .insert_one(OauthClient {
+                token_issuer: None,
                 id: oauth_client_id.clone(),
                 client_name: "Delegated OAuth client fixture".to_string(),
                 client_secret_hash: oauth_client_hash.to_string(),

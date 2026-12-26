@@ -16,12 +16,13 @@ use crate::services::user_service_service::IdentityConfig;
 
 const MAX_CATCH_UP_REVISIONS: usize = 32;
 
-const IDENTITY_FIELDS: [&str; 8] = [
+const IDENTITY_FIELDS: [&str; 9] = [
     "identity_propagation_mode",
     "identity_include_user_id",
     "identity_include_email",
     "identity_include_name",
     "identity_jwt_audience",
+    "identity_token_issuer",
     "forward_access_token",
     "inject_delegation_token",
     "delegation_token_scope",
@@ -31,6 +32,7 @@ const IDENTITY_FIELDS: [&str; 8] = [
 pub struct CatalogIdentityState {
     pub revision: DateTime<Utc>,
     pub config: IdentityConfig,
+    pub identity_token_issuer: Option<String>,
 }
 
 impl CatalogIdentityState {
@@ -38,6 +40,7 @@ impl CatalogIdentityState {
         Self {
             revision: service.updated_at,
             config: effective_identity_config(service),
+            identity_token_issuer: service.identity_token_issuer.clone(),
         }
     }
 }
@@ -429,6 +432,11 @@ async fn reconcile_catalog_revisions(
     let mut aggregate = ReconciliationReport::default();
 
     for _ in 0..MAX_CATCH_UP_REVISIONS {
+        // Connections take the live catalog issuer. Include it in the audit
+        // without copying it to a user-editable connection snapshot.
+        if previous.identity_token_issuer != target.identity_token_issuer {
+            aggregate.ensure_field("identity_token_issuer");
+        }
         match reconcile_transition(db, catalog_service_id, &previous.config, &target.config).await {
             Ok(report) => aggregate.merge(report),
             Err(mut failure) => {

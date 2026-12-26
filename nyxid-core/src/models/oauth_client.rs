@@ -25,6 +25,9 @@ pub struct OauthClient {
     #[serde(rename = "_id")]
     pub id: String,
     pub client_name: String,
+    /// Issuer for tokens minted for this client. Absent follows the server default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_issuer: Option<String>,
     /// Hashed client secret (SHA-256)
     pub client_secret_hash: String,
     /// Allowed redirect URIs
@@ -150,6 +153,7 @@ mod tests {
     #[test]
     fn bson_roundtrip() {
         let client = OauthClient {
+            token_issuer: Some("https://new.example".into()),
             id: "default-client".to_string(),
             client_name: "Test Client".to_string(),
             client_secret_hash: "abc123".to_string(),
@@ -176,6 +180,7 @@ mod tests {
         };
         let doc = bson::to_document(&client).expect("serialize");
         let restored: OauthClient = bson::from_document(doc).expect("deserialize");
+        assert_eq!(client.token_issuer, restored.token_issuer);
         assert_eq!(client.id, restored.id);
         assert_eq!(client.redirect_uris.len(), restored.redirect_uris.len());
         assert_eq!(client.client_type, restored.client_type);
@@ -231,6 +236,7 @@ mod tests {
     #[test]
     fn bson_roundtrip_default_service_catalog_slugs() {
         let mut client = OauthClient {
+            token_issuer: None,
             id: "app-client".to_string(),
             client_name: "App".to_string(),
             client_secret_hash: "abc123".to_string(),
@@ -270,6 +276,7 @@ mod tests {
     #[test]
     fn bson_roundtrip_no_webhook() {
         let client = OauthClient {
+            token_issuer: None,
             id: "default-client".to_string(),
             client_name: "Test Client".to_string(),
             client_secret_hash: "abc123".to_string(),
@@ -303,6 +310,7 @@ mod tests {
     #[test]
     fn debug_redacts_secret_material() {
         let client = OauthClient {
+            token_issuer: None,
             id: "client".to_string(),
             client_name: "Client".to_string(),
             client_secret_hash: "secret-hash-value".to_string(),

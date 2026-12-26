@@ -284,6 +284,26 @@ describe("service editor curation concurrency", () => {
     });
   });
 
+  it.each([
+    [null, "https://new.example (recommended)", "https://new.example"],
+    ["https://new.example", "https://old.example", null],
+  ])("changes only the signed identity issuer from %s", async (current, option, expected) => {
+    source.data = makeService({
+      identity_propagation_mode: "jwt",
+      identity_token_issuer: current,
+      recommended_issuer: "https://new.example",
+      available_issuers: ["https://old.example", "https://new.example"],
+    });
+    const user = userEvent.setup();
+    render(<ServiceEditPage />);
+    await user.click(screen.getByRole("combobox", { name: "Issuer in tokens" }));
+    await user.click(screen.getByRole("option", { name: option! }));
+    await user.click(screen.getByRole("button", { name: "Save Changes" }));
+    await user.click(await screen.findByRole("button", { name: "Confirm changes" }));
+    await waitFor(() => expect(mutate).toHaveBeenCalledTimes(1));
+    expect(mutate.mock.calls[0]![0].data).toEqual({ identity_token_issuer: expected });
+  });
+
   it("saves offering metadata through the existing service form and clears supplier", async () => {
     source.data = makeService({
       supplier: "Vendor",

@@ -15077,6 +15077,7 @@ pub(crate) mod proxy_resolution_integration_tests {
         node_id: &str,
         mut rx: mpsc::Receiver<NodeOutboundMessage>,
         expected_slug: String,
+        expected_issuer: Option<String>,
     ) -> tokio::task::JoinHandle<()> {
         let manager = state.node_ws_manager.clone();
         let node_id = node_id.to_string();
@@ -15090,6 +15091,20 @@ pub(crate) mod proxy_resolution_integration_tests {
                 parsed["service_slug"].as_str(),
                 Some(expected_slug.as_str())
             );
+            if let Some(issuer) = expected_issuer {
+                let token = parsed["headers"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|p| {
+                        p[0].as_str()
+                            .is_some_and(|name| name.eq_ignore_ascii_case("x-nyxid-identity-token"))
+                    })
+                    .unwrap()[1]
+                    .as_str()
+                    .unwrap();
+                crate::test_utils::check_identity_issuer(token, &issuer);
+            }
             let session_id = parsed["session_id"].as_str().expect("session id");
             assert!(
                 manager.deliver_ws_proxy_opened(&node_id, session_id, None),
@@ -16526,7 +16541,21 @@ pub(crate) mod proxy_resolution_integration_tests {
             .await
             .unwrap();
         let state = test_app_state(db.clone());
-        for (slug, server, at_catalog) in [("own", &own, true), ("other", &other, false)] {
+        for (slug, server, at_catalog, selected) in [
+            ("own", &own, true, false),
+            ("other", &other, false, false),
+            ("own-new", &own, true, true),
+            ("other-new", &other, false, true),
+        ] {
+            if selected {
+                db.collection::<bson::Document>(crate::models::downstream_service::COLLECTION_NAME)
+                    .update_one(
+                        doc! {"_id": &catalog.id},
+                        doc! {"$set":{"identity_token_issuer": &state.config.base_url}},
+                    )
+                    .await
+                    .unwrap();
+            }
             let service =
                 insert_user_service(&db, &org_id, slug, &server.uri(), Some(&catalog.id)).await;
             db.collection::<UserService>(USER_SERVICES)
@@ -16555,12 +16584,22 @@ pub(crate) mod proxy_resolution_integration_tests {
             .unwrap();
             assert_eq!(response.status(), StatusCode::OK);
             let received = server.received_requests().await.unwrap();
-            let tokens: Vec<_> = received[0]
+            let tokens: Vec<_> = received
+                .last()
+                .unwrap()
                 .headers
                 .get_all("x-nyxid-identity-token")
                 .iter()
                 .collect();
             assert_eq!(tokens.len(), 1);
+            crate::test_utils::check_identity_issuer(
+                tokens[0].to_str().unwrap(),
+                if selected {
+                    &state.config.base_url
+                } else {
+                    &state.config.jwt_issuer
+                },
+            );
             let claims = jsonwebtoken::dangerous::insecure_decode::<
                 crate::services::identity_service::IdentityAssertionClaims,
             >(tokens[0].as_bytes())
@@ -16611,7 +16650,7 @@ pub(crate) mod proxy_resolution_integration_tests {
 
         let (tx, rx) = mpsc::channel(256);
         crate::test_utils::register_test_node_connection(&state, &node.id, tx).await;
-        let responder = spawn_ws_open_responder(&state, &node.id, rx, service.slug.clone());
+        let responder = spawn_ws_open_responder(&state, &node.id, rx, service.slug.clone(), None);
 
         let written = crate::services::audit_service::notify_on_audit_write_for_user(
             "proxy_ws_upgrade",
@@ -16635,6 +16674,88 @@ pub(crate) mod proxy_resolution_integration_tests {
             data.get("owner_user_id").and_then(|v| v.as_str()),
             Some(org_id.as_str())
         );
+    }
+
+    #[tokio::test]
+    #[allow(clippy::result_large_err)]
+    async fn two_issuers_websocket_direct_and_through_node() {
+        let db = crate::test_utils::connect_transaction_test_database("ws_issuers").await;
+        let owner = Uuid::new_v4().to_string();
+        crate::test_utils::set_test_approval_preference(&db, &owner, false).await;
+        db.collection::<crate::models::user::User>(USERS)
+            .insert_one(test_user(&owner, UserType::Person))
+            .await
+            .unwrap();
+        let state = test_app_state(db.clone());
+        for (index, node_route, selected) in [
+            (0, false, false),
+            (1, false, true),
+            (2, true, false),
+            (3, true, true),
+        ] {
+            let expected = if selected {
+                &state.config.base_url
+            } else {
+                &state.config.jwt_issuer
+            };
+            let slug = format!("ws-target-{index}");
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            let mut catalog = crate::models::downstream_service::test_helpers::dummy_service();
+            catalog.id = Uuid::new_v4().to_string();
+            catalog.slug = slug.clone();
+            catalog.base_url = url.clone();
+            catalog.auth_method = "none".into();
+            catalog.requires_user_credential = false;
+            catalog.identity_token_issuer = selected.then(|| expected.clone());
+            db.collection::<crate::models::downstream_service::DownstreamService>(
+                crate::models::downstream_service::COLLECTION_NAME,
+            )
+            .insert_one(&catalog)
+            .await
+            .unwrap();
+            let service = insert_user_service(&db, &owner, &slug, &url, Some(&catalog.id)).await;
+            let (node_id, responder) = if node_route {
+                let node = insert_online_node(&state, &owner, &slug).await;
+                let (tx, rx) = mpsc::channel(256);
+                crate::test_utils::register_test_node_connection(&state, &node.id, tx).await;
+                let join = spawn_ws_open_responder(
+                    &state,
+                    &node.id,
+                    rx,
+                    slug.clone(),
+                    Some(expected.clone()),
+                );
+                (Some(node.id), join)
+            } else {
+                let issuer = expected.clone();
+                (
+                    None,
+                    tokio::spawn(async move {
+                        let (stream, _) = listener.accept().await.unwrap();
+                        let _socket = tokio_tungstenite::accept_hdr_async(stream,
+                        move |req: &tokio_tungstenite::tungstenite::handshake::server::Request, response| {
+                            crate::test_utils::check_identity_issuer(req.headers()["x-nyxid-identity-token"].to_str().unwrap(), &issuer);
+                            Ok(response)
+                        }).await.unwrap();
+                    }),
+                )
+            };
+            db.collection::<UserService>(USER_SERVICES)
+                .update_one(
+                    doc! {"_id":&service.id},
+                    doc! {"$set":{"node_id":node_id,"identity_propagation_mode":"jwt"}},
+                )
+                .await
+                .unwrap();
+            assert_ws_proxy_upgrade(
+                state.clone(),
+                access_token_auth(&owner),
+                &format!("/proxy/s/{slug}/socket"),
+            )
+            .await;
+            responder.await.unwrap();
+        }
     }
 
     #[tokio::test]
@@ -16672,7 +16793,7 @@ pub(crate) mod proxy_resolution_integration_tests {
 
         let (tx, rx) = mpsc::channel(256);
         crate::test_utils::register_test_node_connection(&state, &node.id, tx).await;
-        let responder = spawn_ws_open_responder(&state, &node.id, rx, service.slug.clone());
+        let responder = spawn_ws_open_responder(&state, &node.id, rx, service.slug.clone(), None);
 
         let written = crate::services::audit_service::notify_on_audit_write_for_user(
             "proxy_ws_upgrade",

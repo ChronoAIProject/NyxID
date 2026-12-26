@@ -67,12 +67,11 @@ BASE_URL_ALIASES=https://api.nyxid.ai
 FRONTEND_URL_ALIASES=https://nyxid.ai
 ```
 
-If the existing issuer is different, use that actual value. OIDC discovery always
-reports `JWT_ISSUER`; accepting aliases inside NyxID does not cause external OIDC
-libraries to accept another issuer. Test discovery and authorization with those
-libraries before cutover. MCP protected-resource metadata also advertises the
-pinned issuer when it matches a configured API origin. The old discovery/JWKS
-endpoints must stay available.
+If the existing issuer is different, use that actual value. NyxID verifies
+tokens against `JWT_ISSUER`, `BASE_URL` and the API aliases. Audiences use
+the same list with the default audience in place of the default issuer.
+The default comes first and duplicates are removed. Keep discovery and
+JWKS reachable on both hosts with the same keys.
 
 Aliases are comma-separated HTTPS **origins**, without paths, userinfo, queries
 or fragments; one trailing slash is allowed and removed. At most 32 entries per
@@ -129,13 +128,77 @@ flows before retiring such routes.
 
 ## 4. Verify and release clients gradually
 
+**Wait for every server to run this release before choosing a new issuer
+for an app or service or enabling `oauth:issuer-by-host`.** Older servers
+may reject tokens bearing the new name. Existing clients keep the default unless explicitly switched.
+
+By default, discovery returns the pinned issuer and canonical API endpoints.
+Use `nyxid_oidc_discovery_requests_total{document,origin}` and the rate-limited
+discovery logs to identify consumers on each host before enabling the flag.
+With this global flag on, OpenID and OAuth discovery name the configured
+request origin as issuer and use it for API endpoints. Only the OAuth
+authorization-server document lists the registration endpoint. The browser
+authorization endpoint stays unchanged. Protected-resource metadata
+names the matching authorization server. New developer apps, admin-created
+clients, catalog services and their OIDC clients use `BASE_URL`. New dynamic
+registrations follow the configured host they used for discovery. Unknown
+hosts get default discovery and the canonical issuer on registration. NyxID
+stores a choice only if the assigned name differs from `JWT_ISSUER`. With the
+flag off all creation routes leave it unset. Existing registrations stay as
+configured. The server caches the flag for ten seconds and keeps its last
+successful value on a failed read,
+starting off until the first successful read. Check both hosts after propagation
+and allow for discovery caches in clients.
+
+The create form has no issuer choice. Copy **Issuer** from the creation
+result or app details. **Edit** lists `BASE_URL` first as recommended. Choosing
+`JWT_ISSUER` clears the override. If a saved alias leaves the trusted list,
+NyxID uses the default and warns at most once per client per hour.
+
+Move one client at a time.
+
+1. Configure the app and every service checking its tokens to accept both
+   issuers (`iss`) and both applicable access audiences (`aud`). The access
+   audience follows the choice when its default equals `JWT_ISSUER`. A distinct
+   audience stays fixed. ID tokens keep the client ID as their audience.
+2. Set **Issuer in tokens** on the app (`token_issuer`) and use the matching
+   issuer in the app's settings. The next client-bound access or ID token
+   uses it, including access tokens obtained by refresh. Sessions, consent
+   and refresh chains survive. Test sign-in, refresh and calls to the app's
+   services. A strict single-issuer library needs overlapping validation
+   configurations while both sets of tokens are in use.
+3. Remove the old values from the app's verifiers only after its old tokens
+   expire and no other clients using those verifiers still need them.
+
+The choice applies to tokens for the OAuth client. NyxID's own sessions,
+including native social exchange and refresh, and internal refresh tokens keep
+the default issuer. Services checking service-account tokens accept the default
+issuer until a later version adds a choice.
+
+To move a service independently, first let it accept both issuers for
+`X-NyxID-Identity-Token`. Keep validating the same destination and audience.
+Then edit **Issuer in tokens** under **Identity Propagation**
+(`identity_token_issuer`). Check the next signed request. All catalog-backed
+connections use the live selection, including WebSocket, node and MCP calls.
+Connections without a catalog keep the default. Retire the old name only
+after old assertions expire and other senders no longer need it. A service
+that also checks OAuth access tokens follows the app steps for those tokens.
+
+To undo a switch, keep both names accepted and clear the client's or service's
+choice (`null`) or select the previous name. Restore the app settings. Turning off
+the flag restores default discovery without resetting registered choices.
+Before reverting to an older release, disable the flag, verify propagation,
+clear the choices including automatic assignments, and wait for
+access tokens issued with the new name to reach the end of their lifetime
+plus clock skew. Keep both API hosts and signing keys available throughout.
+
 Check both API hosts against the same account and pre-cutover credentials:
 
 - Existing access tokens and refresh rotation, CLI/mobile sessions, assistant
   and MCP sessions, service-account tokens and delegated/relay operations.
 - OAuth authorization/code exchange, refresh, introspection, token exchange,
-  discovery/JWKS and client-specific ID-token audiences. Pinned issuer/audience
-  should remain unchanged even though endpoint URLs use the new base.
+  discovery/JWKS and client-specific ID-token audiences. Check the pinned names
+  for untouched clients and the selected names for switched clients.
 - RFC 8707 requests and DPoP proofs naming the old API, including replay rejection.
 - Twilio signed HTTP/WS ingress, Telegram manager readiness, Meta/provider and
   Lago webhook deliveries. Observe status/metadata only; never log credentials.
