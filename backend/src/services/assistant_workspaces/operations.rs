@@ -1298,7 +1298,8 @@ pub(crate) async fn change(state: &AppState, person: Person, change: Change) -> 
             assignee,
         } => {
             let body: CreateWorkItem = serde_json::from_value(json!({
-                "title": text(title, 200)?, "goal": text(goal, 20000)?,
+                "title": text(crate::services::guild::one_line(&title), 200)?,
+                "goal": text(goal, 20000)?,
                 "assignee": assignee.map(Assignee::from),
             }))
             .map_err(|_| Error::Invalid)?;

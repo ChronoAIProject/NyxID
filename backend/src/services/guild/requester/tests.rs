@@ -18,6 +18,29 @@ fn task(operation: Uuid) -> create::Request {
     }
 }
 
+#[test]
+fn a_title_becomes_one_line_before_it_is_checked() {
+    let mut request = task(Uuid::new_v4());
+    for (title, sent) in [
+        ("Research", Some("Research")),
+        (
+            "Research\r\n\tthe  market\u{2029}",
+            Some("Research the  market"),
+        ),
+        ("\n\u{7} ", None),
+    ] {
+        request.title = title.into();
+        assert_eq!(
+            create::body(&request).ok().map(|b| b.title),
+            sent.map(Into::into)
+        );
+    }
+    request.title = format!("{}\n", "a".repeat(200));
+    assert_eq!(create::body(&request).unwrap().title.len(), 200);
+    request.title.push('b');
+    assert!(create::body(&request).is_err());
+}
+
 struct Case {
     state: AppState,
     initial: AssistantConversation,
