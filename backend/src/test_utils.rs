@@ -2489,7 +2489,6 @@ pub(crate) fn test_app_state_with_config(db: mongodb::Database, config: AppConfi
     let execution_enrollment =
         crate::services::execution_permission_enrollment::snapshot::Cache::for_database(&db);
     AppState(Arc::new(crate::AppStateInner {
-        issuer_by_host: Default::default(),
         pools: Default::default(),
         jobs: Arc::new(crate::services::job_health::Jobs::new(&config)),
         app_management_observations: Arc::default(),

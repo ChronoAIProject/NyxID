@@ -54,6 +54,7 @@ pub(super) async fn authorize(
     .unwrap();
     let response = crate::handlers::oauth::introspect(
         State(auth.state.clone()),
+        None,
         Default::default(),
         axum_extra::extract::Form(form),
     )

@@ -225,7 +225,7 @@ fn to_response(
     DeveloperOAuthClientResponse {
         token_issuer: c.token_issuer,
         available_issuers: config.available_issuers(),
-        recommended_issuer: config.base_url.clone(),
+        recommended_issuer: config.recommended_issuer(),
         id: c.id,
         client_name: c.client_name,
         client_type: c.client_type,
@@ -412,7 +412,7 @@ pub(crate) async fn create_my_oauth_client_with_id(
         revocation_webhook_url,
         revocation_webhook_secret,
         &default_service_catalog_slugs,
-        state.issuer_for_new_client(None).await,
+        None,
     )
     .await?;
 
@@ -866,17 +866,10 @@ mod tests {
         ).await.unwrap();
         assert_eq!(app.available_issuers, state.config.available_issuers());
         assert!(app.token_issuer.is_none());
-        use crate::services::feature_flag_service::{self as flags, FlagTarget};
-        flags::set_platform_override(
-            &db,
-            "oauth:issuer-by-host",
-            &FlagTarget::Global,
-            true,
-            &owner,
-        )
-        .await
-        .unwrap();
-        state.issuer_by_host = Default::default();
+        assert_eq!(app.available_issuers, [state.config.jwt_issuer.clone()]);
+        const ISSUER: &str = "https://auth.example";
+        state.config.domain_aliases.base_urls = vec![ISSUER.into()];
+        state.config.domain_aliases.issuer_url = Some(ISSUER.into());
         let Json(new) = create_my_oauth_client(
             State(state.clone()),
             test_auth_user(&owner),
@@ -891,8 +884,13 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(new.token_issuer.as_ref(), Some(&state.config.base_url));
-        assert_eq!(new.recommended_issuer, state.config.base_url);
+        // The address the app uses decides, so nothing is stored for it.
+        assert!(new.token_issuer.is_none());
+        assert_eq!(new.recommended_issuer, ISSUER);
+        assert_eq!(
+            new.available_issuers,
+            [state.config.jwt_issuer.as_str(), ISSUER]
+        );
         assert!(
             oauth_client_service::get_client(&db, &app.id)
                 .await
@@ -908,7 +906,7 @@ mod tests {
                 Json(serde_json::from_value(data).unwrap()),
             )
         };
-        let change = serde_json::json!({"token_issuer":state.config.base_url});
+        let change = serde_json::json!({"token_issuer":ISSUER});
         assert!(patch(&other, change.clone()).await.is_err());
         assert!(
             patch(
@@ -923,7 +921,7 @@ mod tests {
             &owner,
         );
         let Json(saved) = patch(&owner, change).await.unwrap();
-        assert_eq!(saved.token_issuer.as_ref(), Some(&state.config.base_url));
+        assert_eq!(saved.token_issuer.as_deref(), Some(ISSUER));
         tokio::time::timeout(std::time::Duration::from_secs(3), audit)
             .await
             .unwrap()

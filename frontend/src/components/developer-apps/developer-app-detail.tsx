@@ -32,7 +32,7 @@ import {
 } from "@/components/ui/dialog";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Checkbox } from "@/components/ui/checkbox";
-import { displayedIssuer } from "@/lib/token-issuer";
+import { chosenIssuer } from "@/lib/token-issuer";
 import { ClientIssuer, ClientSecretDialog } from "@/components/shared/client-secret-dialog";
 import { PageHeader } from "@/components/shared/page-header";
 import { parseRedirectUris } from "@/lib/oauth";
@@ -239,7 +239,7 @@ export function DeveloperAppDetail({
               {app.id}
             </p>
           </div>
-          <ClientIssuer issuer={displayedIssuer(app)} />
+          <ClientIssuer issuer={chosenIssuer(app)} />
           <div className="space-y-1">
             <p className="text-13 uppercase tracking-wide text-text-tertiary">{translateUi("Created At")}</p>
             <p className="text-14 text-foreground">
@@ -342,6 +342,7 @@ export function DeveloperAppDetail({
               />
             </div>
             <TokenIssuerSelect
+              followsAddress
               issuers={app.available_issuers}
               recommended={app.recommended_issuer}
               value={issuer === undefined ? app.token_issuer : issuer}

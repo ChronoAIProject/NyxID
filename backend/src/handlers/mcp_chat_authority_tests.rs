@@ -3514,7 +3514,9 @@ async fn assistant_skills_card_is_one_use_and_cannot_be_bypassed() {
         Mock, MockServer, ResponseTemplate,
         matchers::{method, path, query_param},
     };
-    let f = fixture("assistant_skills_cards").await;
+    const ISSUER: &str = "https://auth.example";
+    let mut f = fixture("assistant_skills_cards").await;
+    f.state.config.domain_aliases.issuer_url = Some(ISSUER.into());
     let upstream = MockServer::start().await;
     let mut catalog = crate::test_utils::test_auto_connected_catalog_service();
     catalog.slug = "ornn-api".into();
@@ -3729,7 +3731,7 @@ async fn assistant_skills_card_is_one_use_and_cannot_be_bypassed() {
         .collection::<bson::Document>(crate::models::downstream_service::COLLECTION_NAME)
         .update_one(
             doc! {"_id":&catalog.id},
-            doc! {"$set":{"identity_token_issuer":&f.state.config.base_url}},
+            doc! {"$set":{"identity_token_issuer":ISSUER}},
         )
         .await
         .unwrap();
@@ -3745,7 +3747,7 @@ async fn assistant_skills_card_is_one_use_and_cannot_be_bypassed() {
         requests.last().unwrap().headers["x-nyxid-identity-token"]
             .to_str()
             .unwrap(),
-        &f.state.config.base_url,
+        ISSUER,
     );
     // The actual ordinary HTTP proxy ingress cannot borrow the server marker.
     {

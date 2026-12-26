@@ -16608,7 +16608,10 @@ pub(crate) mod proxy_resolution_integration_tests {
             )
             .await
             .unwrap();
-        let state = test_app_state(db.clone());
+        let issuer_address = "https://auth.example".to_owned();
+        let mut state = test_app_state(db.clone());
+        state.config.domain_aliases.base_urls = vec![issuer_address.clone()];
+        state.config.domain_aliases.issuer_url = Some(issuer_address.clone());
         for (slug, server, at_catalog, selected) in [
             ("own", &own, true, false),
             ("other", &other, false, false),
@@ -16619,7 +16622,7 @@ pub(crate) mod proxy_resolution_integration_tests {
                 db.collection::<bson::Document>(crate::models::downstream_service::COLLECTION_NAME)
                     .update_one(
                         doc! {"_id": &catalog.id},
-                        doc! {"$set":{"identity_token_issuer": &state.config.base_url}},
+                        doc! {"$set":{"identity_token_issuer": &issuer_address}},
                     )
                     .await
                     .unwrap();
@@ -16665,7 +16668,7 @@ pub(crate) mod proxy_resolution_integration_tests {
             crate::test_utils::check_identity_issuer(
                 tokens[0].to_str().unwrap(),
                 if selected {
-                    &state.config.base_url
+                    &issuer_address
                 } else {
                     &state.config.jwt_issuer
                 },
@@ -16847,7 +16850,9 @@ pub(crate) mod proxy_resolution_integration_tests {
             .insert_one(test_user(&owner, UserType::Person))
             .await
             .unwrap();
-        let state = test_app_state(db.clone());
+        let issuer_address = "https://auth.example".to_owned();
+        let mut state = test_app_state(db.clone());
+        state.config.domain_aliases.issuer_url = Some(issuer_address.clone());
         for (index, node_route, selected) in [
             (0, false, false),
             (1, false, true),
@@ -16855,7 +16860,7 @@ pub(crate) mod proxy_resolution_integration_tests {
             (3, true, true),
         ] {
             let expected = if selected {
-                &state.config.base_url
+                &issuer_address
             } else {
                 &state.config.jwt_issuer
             };

@@ -1000,16 +1000,13 @@ mod tests {
     #[tokio::test]
     async fn two_issuers_catalog_identity_preserves_audience_and_falls_back() {
         let mut f = Destination::new("identity_issuers").await;
+        let address = "https://auth.example".to_owned();
+        f.config.domain_aliases.issuer_url = Some(address.clone());
         let keys = crate::test_utils::cached_test_jwt_keys();
         let principal = Principal::from(&make_user());
-        for selected in [
-            None,
-            Some(f.config.base_url.clone()),
-            Some("retired".into()),
-            None,
-        ] {
-            let expected = if selected.as_ref() == Some(&f.config.base_url) {
-                &f.config.base_url
+        for selected in [None, Some(address.clone()), Some("retired".into()), None] {
+            let expected = if selected.as_ref() == Some(&address) {
+                &address
             } else {
                 &f.config.jwt_issuer
             };
