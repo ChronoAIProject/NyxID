@@ -1,3 +1,4 @@
+import { workspaceLimit } from "@/lib/assistant/workspace-limit";
 import { useEffect, useRef, useState } from "react";
 import { useNavigate } from "@tanstack/react-router";
 import { useQueryClient } from "@tanstack/react-query";
@@ -28,6 +29,8 @@ function expiry(iso: string) {
 
 function message(error: unknown) {
   if (error instanceof ApiError) {
+    const limit = workspaceLimit(error.errorResponse.error);
+    if (limit) return limit;
     if (error.errorResponse.error === "workspace_stopped") return t("This workspace is stopped by a platform administrator.");
     if (error.status === 404) return t("This invitation is invalid, expired or already used.");
     if (error.status === 403) return t("Your role does not allow this invitation. Ask a workspace administrator for help.");

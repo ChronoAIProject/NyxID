@@ -101,7 +101,7 @@ fn label(text: &str, max: usize) -> bool {
     !text.is_empty()
         && text == text.trim()
         && text.chars().count() <= max
-        && !text.chars().any(char::is_control)
+        && guild_client::contract::common::name_problem(text).is_none()
 }
 
 fn distinct(items: &[String]) -> bool {
@@ -282,7 +282,10 @@ impl Plan {
                 }
                 // Keep older unbound CMA placeholders readable. They cannot be approved.
                 Kind::Cma if a.id.is_none() => {
-                    if !a.name.as_deref().is_some_and(team::valid_name) {
+                    if !a.name.as_deref().is_some_and(|s| {
+                        team::valid_name(s)
+                            && guild_client::contract::common::name_problem(s).is_none()
+                    }) {
                         return Err(bad("name", "invalid_name"));
                     }
                 }

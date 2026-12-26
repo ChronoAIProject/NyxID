@@ -31,6 +31,7 @@ struct Inventory {
     skills: BTreeMap<String, SkillReference>,
     services: BTreeMap<String, mcp_service::McpToolService>,
     models: BTreeMap<String, Value>,
+    partial: bool,
     organizations: Vec<Value>,
     shares: Vec<guild_share::Share>,
     workspace_names: BTreeMap<String, Value>,
@@ -322,7 +323,7 @@ async fn load(state: &AppState, actor: Actor<'_>, with_orgs: bool) -> Result<Inv
             }
         }
     }
-    let (organizations, workspace_names) = if with_orgs {
+    let (organizations, workspace_names, partial) = if with_orgs {
         let names = shares.iter().any(|s| s.desired);
         let mut directory = super::super::operations::setup_directory(state, actor, names).await?;
         let mut rows: Vec<Value> = serde_json::from_value(directory["can_create_for"].take())
@@ -334,7 +335,7 @@ async fn load(state: &AppState, actor: Actor<'_>, with_orgs: bool) -> Result<Inv
             .flatten()
             .filter_map(|w| Some((w["id"].as_str()?.to_owned(), w.clone())))
             .collect();
-        (rows, names)
+        (rows, names, directory["partial"] == true)
     } else {
         Default::default()
     };
@@ -347,6 +348,7 @@ async fn load(state: &AppState, actor: Actor<'_>, with_orgs: bool) -> Result<Inv
         services,
         skills,
         machines,
+        partial,
         organizations,
         models: model_choices(db, owner, model_policy).await?,
         system,
@@ -490,7 +492,7 @@ pub(super) async fn inspect(state: &AppState, actor: Actor<'_>) -> Result<Value>
         }
     }
     Ok(
-        json!({"agents":agents,"cma_available":cma_available,"cma_incomplete":cma_incomplete,"organizations":inv.organizations,"key_request":"nyxid__create_key_request",
+        json!({"agents":agents,"partial":inv.partial,"cma_available":cma_available,"cma_incomplete":cma_incomplete,"organizations":inv.organizations,"key_request":"nyxid__create_key_request",
         "models":inv.models.values().collect::<Vec<_>>(),"skills":inv.skills.values().map(skill).collect::<Vec<_>>(),
         "machines":inv.machines.values().collect::<Vec<_>>(),"services":inv.services.values().map(|s|service(s,None,None)).collect::<Vec<_>>()}),
     )

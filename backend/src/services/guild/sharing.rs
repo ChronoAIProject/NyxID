@@ -16,6 +16,7 @@ pub(crate) enum Reason {
     Confirmation,
     Administrator,
     Membership,
+    Viewer,
     Permission,
     Stopped,
     Archived,
@@ -35,6 +36,9 @@ impl Reason {
             }
             Self::Membership => {
                 "You don’t have an active membership here. Ask a workspace administrator to restore access."
+            }
+            Self::Viewer => {
+                "You can only view this workspace. Your shared agents can work again when you become a member."
             }
             Self::Permission => {
                 "You can’t share agents here. Ask a workspace administrator to allow it."
@@ -146,11 +150,10 @@ pub(crate) async fn check(
     {
         return Err(Reason::Permission);
     }
-    let check = Check::load(state, actor, s).await?;
     if place["role"] == "viewer" {
-        return Err(Reason::Permission);
+        return Err(Reason::Viewer);
     }
-    Ok(check)
+    Check::load(state, actor, s).await
 }
 
 pub(crate) async fn explain(

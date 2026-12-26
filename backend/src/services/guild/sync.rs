@@ -269,7 +269,7 @@ async fn reconcile(state: &AppState, row: &Share) -> Result<Outcome, DirectoryEr
     {
         return Err(Unavailable);
     }
-    if binding.stopped || (!publish && row.organization.is_some()) {
+    if binding.stopped || binding.archive_only || (!publish && row.organization.is_some()) {
         directory.archive(row, &binding).await?;
         return Ok(inactive);
     }

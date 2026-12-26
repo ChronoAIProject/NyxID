@@ -283,6 +283,40 @@ async fn coordinator_asks_use_the_ask_subject_without_routing_to_work() {
 }
 
 #[tokio::test]
+async fn unknown_actors_with_and_without_ids_preserve_the_offer_in_a_signed_batch() {
+    let (db, app) = setup().await;
+    let mut events = vec![];
+    for i in 1..=2 {
+        let mut seen = event(i);
+        seen["actortype"] = json!("future");
+        if i == 1 {
+            seen["actorid"] = json!("future_opaque");
+        }
+        seen["type"] = json!("work_item.unclaimed");
+        seen["dataschema"] = json!(format!("{SCHEMA_BASE}/work_item.unclaimed.json"));
+        seen["data"] = json!({"work_item":seen["data"]["work_item"]});
+        events.push(seen);
+    }
+    events.push(event(3));
+    check(&app, batch(&events), StatusCode::ACCEPTED).await;
+    let rows = db.collection::<Document>(COLLECTION_NAME);
+    assert_eq!(rows.count_documents(doc! {}).await.unwrap(), 3);
+    assert_eq!(
+        rows.count_documents(doc! {"route":{"$ne":null}})
+            .await
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        rows.count_documents(doc! {"event_type":"work_item.offered","route":{"$ne":null}})
+            .await
+            .unwrap(),
+        1
+    );
+    db.drop().await.unwrap();
+}
+
+#[tokio::test]
 async fn rejects_bad_envelopes_and_malformed_known_events_atomically() {
     let (db, app) = setup().await;
     let mut mixed = event(2);

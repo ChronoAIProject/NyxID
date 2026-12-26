@@ -187,6 +187,35 @@ it("does not fetch for a disabled feature or an invalid path", () => {
   expect(seen).toEqual([]);
 });
 
+it("does not claim the workspace list is empty when the directory is partial", async () => {
+  delete location.workspace;
+  globalThis.__nyxidAssistantHttpMock = () => Response.json({ partial: true, workspaces: [], can_create_for: [], organizations: {} });
+  show();
+  expect(await screen.findByText(/Some workspaces may be missing/)).toBeVisible();
+  expect(screen.queryByText("No workspaces yet")).toBeNull();
+});
+
+it.each(["unknown", "review"])("shows an unfamiliar review and open %s ask without approving", async kind => {
+  location.item = item;
+  askKind = kind;
+  status = "in_review";
+  planning = { unknown_review: true };
+  show();
+  expect(await screen.findByText("Another kind of review")).toBeVisible();
+  expect(await screen.findByText(/Taylor · Open/)).toBeVisible();
+  expect(screen.queryByRole("button", { name: /Accept result|Answer question|Request changes/ })).toBeNull();
+});
+
+it("keeps departments with absent and unknown leaders on the page", async () => {
+  const request = globalThis.__nyxidAssistantHttpMock!;
+  globalThis.__nyxidAssistantHttpMock = args => args.endpoint.includes("view=departments")
+    ? Response.json({ items: [{ ...department, leader: undefined }, { ...second, leader: { type: "unknown" } }] })
+    : request(args);
+  show();
+  expect(await screen.findByText("No leader")).toBeVisible();
+  expect(screen.getByText("Lead · Someone else")).toBeVisible();
+});
+
 it("orders entered workspaces newest first before slicing and collapses archived workspaces separately", async () => {
   delete location.workspace;
   const row = (n: number, entered = true, state = "active") => ({
@@ -815,7 +844,7 @@ it("offers settings review without calling a paused organization agent disconnec
   expect(screen.queryByText(/no longer connected/)).toBeNull();
 });
 
-it("explains that a viewer needs permission and never offers reconnection", async () => {
+it("explains when a viewer can share again and never offers reconnection", async () => {
   enableSharing();
   role = "viewer";
   const request = globalThis.__nyxidAssistantHttpMock!;
@@ -823,7 +852,7 @@ it("explains that a viewer needs permission and never offers reconnection", asyn
     ? Response.json({ ...place, sharing_issues: [{ agent_id: "own", generation: 5, reason: "reconnect", name: "Writer" }] })
     : request(args);
   show();
-  expect(await screen.findByText(/You can’t share agents here/)).toBeVisible();
+  expect(await screen.findByText(/Sharing resumes when you become a member again/)).toBeVisible();
   expect(screen.queryByRole("button", { name: /Reconnect/ })).toBeNull();
 });
 
@@ -1308,7 +1337,7 @@ it("uses the service decision for new work and shows the payer and waits", async
   expect(dialog.queryByRole("option", {name:/Private|Reviewer/})).toBeNull();
   expect(dialog.getByRole("option", {name:/Artist.*Paused/})).toBeVisible();
   expect(dialog.getByRole("option", {name:/Research.*Waiting for a workspace connection/})).toBeVisible();
-  expect(dialog.getByRole("option", {name:/Writer.*Work may have to wait/})).toBeVisible();
+  expect(dialog.queryByRole("option", {name:/Writer/})).toBeNull();
   expect(dialog.getByRole("option", {name:/Editor.*Offline.*Last seen 3 hours ago/})).toBeEnabled();
   expect(dialog.queryByRole("option", {name:/My NyxBot.*Offline/})).toBeNull();
   expect(dialog.getByRole("option", {name:/Translator.*Other product/})).toBeVisible();
@@ -1768,14 +1797,22 @@ it("does not request a map snapshot on List or when Work has no goal", async () 
   expect(seen.some(u => /view=(team|waits|work_tree)/.test(u))).toBe(false);
 });
 
-it("labels a historical person lead without adding a person and marks a repeated page cursor", async () => {
+it("shows an unknown lead without inferring the legacy agent on the map", async () => {
+  location.map = "team";
+  mapResponses(view => view === "team" ? { ...mapTeam, coordinator: null, agents: [],
+    departments: [{ ...mapTeam.departments[0], leader: null, unknown_leader: true }] } : undefined);
+  show();
+  expect(await screen.findByText("Lead · Someone else")).toBeVisible();
+});
+
+it("does not infer a lead from a department member and marks a repeated page cursor", async () => {
   location.map = "team";
   const legacy = { ...mapTeam.departments[0], person: true, leader: null };
   mapResponses((view, params) => view === "team" ? {
     ...mapTeam, coordinator: null, agents: [], departments: params.has("cursor") ? [] : [legacy], next_cursor: "again",
   } : undefined);
   show();
-  expect(await screen.findByText("Lead · A person")).toBeVisible();
+  expect(await screen.findByText("No leader")).toBeVisible();
   expect(screen.queryByText("Taylor")).toBeNull();
   await userEvent.click(screen.getByRole("button", { name: "Load more" }));
   await waitFor(() => expect(screen.queryByRole("button", { name: "Load more" })).toBeNull());

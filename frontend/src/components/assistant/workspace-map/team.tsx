@@ -22,7 +22,7 @@ export type TeamData = {
   name: string;
   coordinator?: string | null;
   agents: TeamAgent[];
-  departments: { id: string; name: string; lead?: string | null; person?: boolean; agents: string[] }[];
+  departments: { id: string; name: string; lead?: string | null; person?: boolean; unknown_leader?: boolean; agents: string[] }[];
 };
 type Props = {
   data: TeamData;
@@ -116,8 +116,8 @@ export function TeamDiagram({ data, owners, outline, actions, toolbar, incomplet
   for (const d of groups) {
     const closed = folded.has(d.id);
     const parent = "dept/" + d.id;
-    const legacy = !d.lead && d.person;
-    add({ id: parent, parent: coordinator ? "coordinator" : root, width: 224, height: compactAgent ? 38 : legacy ? 66 : 46 },
+    const leadLabel = d.lead ? undefined : d.unknown_leader ? t("Lead · Someone else") : t("No leader");
+    add({ id: parent, parent: coordinator ? "coordinator" : root, width: 224, height: leadLabel ? 66 : compactAgent ? 38 : 46 },
       <button type="button" aria-expanded={!closed} className={`assistant-ui ${focus} flex h-full w-full cursor-pointer items-center gap-2.5 text-left ${outline ? "border-t border-line py-3" : card + " px-4"}`}
         onClick={() => {
           const next = new Set(folded);
@@ -126,7 +126,7 @@ export function TeamDiagram({ data, owners, outline, actions, toolbar, incomplet
         }}>
         <Folder className="size-4 shrink-0 text-text-tertiary" />
         <span className="min-w-0"><span className="block truncate type-body-strong" title={d.name}>{d.name}</span>
-          {legacy && <span className="block type-secondary text-text-tertiary">{t("Lead · A person")}</span>}</span>
+          {leadLabel && <span className="block type-secondary text-text-tertiary">{leadLabel}</span>}</span>
         <span className="rounded-md bg-quiet px-1.5 type-secondary text-muted-foreground">{d.ids.length}{incomplete && "+"}</span>
         {closed ? <ChevronRight className="ml-auto size-4 shrink-0" /> : <ChevronDown className="ml-auto size-4 shrink-0" />}
       </button>);

@@ -21,7 +21,7 @@ pub(crate) struct Request {
 
 pub(super) fn body(request: &Request) -> AppResult<CreateWorkItem> {
     let title = super::super::one_line(&request.title);
-    if title.is_empty()
+    if guild_client::contract::common::name_problem(&title).is_some()
         || title.chars().count() > 200
         || request.goal.trim().is_empty()
         || request.goal.chars().count() > limits::MAX_SUMMARY_CHARS
@@ -41,6 +41,7 @@ pub(super) fn body(request: &Request) -> AppResult<CreateWorkItem> {
         title,
         goal: request.goal.clone(),
         acceptance_criteria: request.criteria.clone(),
+        expected_values: vec![],
         assignee: Some(Assignee::Agent(request.target.clone())),
         start: true,
         limits: Limits {
@@ -407,8 +408,11 @@ async fn save(
 
 pub(super) fn refusal(reason: Option<&str>) -> Option<&'static str> {
     Some(match reason? {
+        code if let Some(message) = super::super::refusals::message(code) => message,
         "limit_reached" => "This line of workspace work reached its limit. Do not retry.",
         "workspace_stopped" => Refusal::Workspace.message(),
+        "owner_refused" => Refusal::Owner.message(),
+        "values_required" => Refusal::Values.message(),
         "reviewer_refused" => Refusal::Reviewer.message(),
         "target_stopped" => Refusal::Stopped.message(),
         "giver_refused" => Refusal::Giver.message(),
@@ -465,6 +469,8 @@ async fn attempt(
         Err(access::TargetError::Refused(r)) => {
             let reason = match r {
                 Refusal::Workspace => "workspace_stopped",
+                Refusal::Owner => "owner_refused",
+                Refusal::Values => "values_required",
                 Refusal::Reviewer => "reviewer_refused",
                 Refusal::Stopped => "target_stopped",
                 Refusal::Giver => "giver_refused",
@@ -532,13 +538,7 @@ async fn attempt(
             if let Some(wait) = retry {
                 return Ok((Some(wait), None));
             }
-            let reason = if e.code() == Some(guild_client::contract::error::ErrorCode::LimitReached)
-                && row.parent.is_none()
-            {
-                "limit_reached"
-            } else {
-                "create_refused"
-            };
+            let reason = super::super::refusals::remote(&e).unwrap_or("create_refused");
             store::refuse(db, row, reason, inline).await?;
             return Ok((None, None));
         }

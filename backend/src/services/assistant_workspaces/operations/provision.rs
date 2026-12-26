@@ -105,12 +105,16 @@ async fn workspace(w: &Work<'_>, ws: &WorkspaceId) -> Result<(Value, MemberId)> 
     if !v["stopped"].is_null() {
         return Err(Error::Reason(StatusCode::CONFLICT, "workspace_stopped"));
     }
-    let member = me(w)
-        .await?
+    let identity = me(w).await?;
+    let member = identity
         .memberships
         .into_iter()
         .find(|m| m.workspace_id == *ws && matches!(m.role, Some(Role::Owner | Role::Admin)))
-        .ok_or(Error::Refused)?;
+        .ok_or(if identity.partial {
+            Error::Unavailable
+        } else {
+            Error::Refused
+        })?;
     Ok((v, member.member_id))
 }
 
@@ -118,7 +122,11 @@ async fn create(w: &Work<'_>, ticket: &Ticket, s: &Step) -> Result<String> {
     if s.attempted_at.is_some() {
         // Never infer identity from a name, prefix or similarly named resource.
         let mut found = None;
-        for m in me(w).await?.memberships {
+        let identity = me(w).await?;
+        if identity.partial {
+            return Err(Error::Unavailable);
+        }
+        for m in identity.memberships {
             let v = send(
                 w,
                 call(w.state, "getWorkspace", Some(&m.workspace_id), None)?,
@@ -266,6 +274,7 @@ async fn connected(
             Some(ws),
             Some(Resource::Registration(&runtime, &external)),
         )?;
+        require(guild_client::contract::common::name_problem(&personal.name).is_none())?;
         req.request = req
             .request
             .header("Acting-As", runtime.as_str())
@@ -277,6 +286,7 @@ async fn connected(
                 access: Some(crate::services::guild::assignment::remote(access)),
                 state: Some(AgentState::Active),
                 max_concurrent_runs: Some(1),
+                supports: vec![],
                 capabilities: vec![],
                 skills: vec![],
                 resources: vec![],

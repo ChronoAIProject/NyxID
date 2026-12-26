@@ -35,6 +35,15 @@ pub(crate) async fn issues<'a>(
         .flatten()
         .filter_map(|w| Some((w["id"].as_str()?.to_owned(), w.clone())))
         .collect();
+    // An incomplete lookup cannot prove a membership has ended.
+    if directory["partial"] == true
+        && rows
+            .iter()
+            .chain(&organizations)
+            .any(|s| !places.contains_key(&s.workspace_id))
+    {
+        return Err(Error::Unavailable);
+    }
     // An organization seat can lapse while the runtime still sees the
     // underlying workspace member and an active agent.
     rows.extend(organizations.into_iter().filter(|s| {

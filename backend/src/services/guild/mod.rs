@@ -16,6 +16,7 @@ pub const ORG_CONSENT_READINESS: &str = "assistant:workspace-org-consent-v1";
 pub const ORG_EXECUTION_READINESS: &str = "assistant:workspace-org-execution-v1";
 mod receipts;
 pub(crate) mod record;
+pub(crate) mod refusals;
 pub(crate) mod registration;
 pub(crate) mod requester;
 mod routing;
@@ -48,6 +49,34 @@ pub(crate) async fn ensure_indexes(db: &mongodb::Database) -> mongodb::error::Re
 }
 
 use crate::models::assistant_conversation::AssistantConversation;
+
+use guild_client::contract::{
+    common::{Leader, Party},
+    ids::AgentId,
+    view::TeamDepartment,
+};
+
+pub(crate) fn stopped(
+    conflict: Option<&guild_client::contract::error::Conflict>,
+    legacy: Option<&serde_json::Value>,
+) -> bool {
+    conflict.map_or_else(
+        || legacy.and_then(serde_json::Value::as_str) == Some("stopped"),
+        |c| c.stopped,
+    )
+}
+
+// Only a missing recipient permits fallback to the legacy agent ID.
+// No recipient in either form means the current worker.
+pub(crate) fn recipient(recipient: &Option<Party>, to: &Option<AgentId>) -> Option<Party> {
+    recipient.clone().or_else(|| to.clone().map(Party::Agent))
+}
+
+pub(crate) fn team_leader(d: &TeamDepartment) -> Option<Leader> {
+    d.led_by
+        .clone()
+        .or_else(|| d.leader.clone().map(Leader::Agent))
+}
 
 /// A workspace refuses line breaks and other control characters in a title.
 pub(crate) fn one_line(title: &str) -> String {
