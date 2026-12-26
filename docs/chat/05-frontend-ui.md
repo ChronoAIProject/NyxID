@@ -900,12 +900,14 @@ when they differ. No unique match means waiting for CMA. A paused registration
 means the agent is linked but cannot take work yet. Show daily usage,
 end reason, stopping progress and separate stop and unlink controls. Explain
  renewal next to the active expiry. Offer Renew only after permission ends.
- While stopping, show no action. A cancelled link presents as Not linked with
+ While stopping, an active link can still be unlinked. A cancelled link presents as Not linked with
  Link agent even if an earlier grant exists. A replaced agent cannot be linked
  again. A permanently closed link directs the person to choose another agent.
 If the agent was removed from the workspace, explain how to share it again.
-Show **Ended** for an unknown end reason. Unknown share and permission values
-disable actions on that agent only.
+Show **Ended** for an unknown end reason. Allow renewal when an owner-only
+grant has ended and stopping is done. For other unknown values show **Unavailable**.
+On the page and in chat, keep **Unlink** available for an active link and
+**Stop taking work** for a reported active grant, even with unfamiliar access.
 
 A CMA action card loads its review from the signed-in owner's session. Link and
 renewal require explicit agreement to the current preset and show the same

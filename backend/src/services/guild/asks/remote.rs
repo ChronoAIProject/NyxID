@@ -16,7 +16,7 @@ fn code(reason: Reason) -> PassReason {
         Reason::NoModel => PassReason::NoModel,
         Reason::CannotJudge | Reason::NoCandidate => PassReason::CannotJudge,
         Reason::NeedsApproval => PassReason::NeedsPerson,
-        Reason::Interrupted => PassReason::Other,
+        Reason::Other => PassReason::Other,
     }
 }
 

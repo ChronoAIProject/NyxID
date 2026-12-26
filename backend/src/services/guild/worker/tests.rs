@@ -82,6 +82,7 @@ pub(in crate::services::guild) struct Remote {
     fence: AtomicUsize,
     earlier: Mutex<Vec<Value>>,
     reporter: std::sync::atomic::AtomicBool,
+    related: Mutex<Vec<Value>>,
     briefing: Mutex<Vec<Value>>,
     briefing_asks: Mutex<Vec<Value>>,
     live: Mutex<Vec<Value>>,
@@ -89,6 +90,7 @@ pub(in crate::services::guild) struct Remote {
     parent: Mutex<Option<String>>,
     checkpoint: Mutex<Option<Value>>,
     resumes: Mutex<Vec<Value>>,
+    named_limit: std::sync::atomic::AtomicBool,
     status: AtomicUsize,
     finish_unavailable: std::sync::atomic::AtomicBool,
     wrong_finish_item: std::sync::atomic::AtomicBool,
@@ -139,7 +141,7 @@ impl Remote {
             StatusCode::CONFLICT,
             Json(json!({
                 "type":"about:blank","title":"Stopped","status":409,"detail":"",
-                "code":"invalid_state","current":"stopped","request_id":"test"
+                "code":"invalid_state","conflict":{"stopped":true},"request_id":"test"
             })),
         )
             .into_response()
@@ -352,7 +354,7 @@ impl Remote {
             match self.refused.swap(0,SeqCst) {
                 503=>return StatusCode::SERVICE_UNAVAILABLE.into_response(),
                 status @ (403|409)=>return (StatusCode::from_u16(status as u16).unwrap(),Json(json!({
-                    "type":"about:blank","title":"Refused","status":status,"detail":"","code":if status==403{"forbidden"}else{"limit_reached"},"request_id":"test","run_ended":false}))).into_response(),
+                    "type":"about:blank","title":"Refused","status":status,"detail":"","code":if status==403{"forbidden"}else{"limit_reached"},"limit":self.named_limit.swap(false,SeqCst).then_some("messages"),"request_id":"test","run_ended":false}))).into_response(),
                 _=>{}
             }
             if path.ends_with("/guidance") {
@@ -555,7 +557,7 @@ impl Remote {
                 item["created_by"] = actor;
             }
             return (status,Json(json!({"run":active,"work_item":item,"inherited_resources":[],
-                "skills":[],"peers":self.peers.lock().unwrap().clone(),"agent_resources":[],"related":[],"asks":self.briefing_asks.lock().unwrap().clone(),"comments":[],
+                "skills":[],"peers":self.peers.lock().unwrap().clone(),"agent_resources":[],"related":self.related.lock().unwrap().clone(),"asks":self.briefing_asks.lock().unwrap().clone(),"comments":[],
                 "continuation":self.checkpoint.lock().unwrap().clone(),"guidance":self.briefing.lock().unwrap().clone(),"earlier_runs":self.earlier.lock().unwrap().clone()}))).into_response();
         }
         let mut message = json!({"id":id("gdn"),"from":{"type":"member","id":id("mem")},"work_item_id":id("wrk"),

@@ -138,7 +138,11 @@ pub(super) async fn tool(
                         && matches!(p["role"].as_str(), Some("owner" | "admin" | "member"))))
         })
     }) {
-        return Err(Error::Refused);
+        return Err(if directory["partial"] == true {
+            Error::Unavailable
+        } else {
+            Error::Refused
+        });
     }
     let agent = gateway
         .get_agent(&chat.user_id, id)
@@ -359,22 +363,20 @@ pub(crate) async fn review(
     let cancelled = preview["share"]["state"] == "cancelled";
     let closed = preview["share"]["state"] == "closed";
     let stopping = preview["grant"]["end"]["phase"] == "stopping";
-    let valid = preview["known"] == true
-        && !closed
-        && !stopping
-        && match action {
-            "link" => preview["grant"].is_null() || (cancelled && preview["renewable"] == true),
-            "renew" => preview["renewable"] == true,
-            "stop" => preview["grant"]["state"] == "active",
-            "unlink" => preview["share"]["state"] == "active",
-            _ => false,
-        };
+    let valid = match action {
+        "link" => preview["can_give"] == true && (preview["grant"].is_null() || cancelled),
+        "renew" => preview["can_give"] == true && !preview["grant"].is_null(),
+        "stop" => preview["grant"]["state"] == "active",
+        "unlink" => preview["share"]["state"] == "active",
+        _ => false,
+    };
     let Some(accept) = accept else {
         return Ok(
             json!({"conversation":row.conversation_id,"workspace":ws,"agent":agent,"workspace_name":preview["workspace_name"],
           "agent_name":preview["agent_name"],"action":if giving && cancelled{"link"}else{action},"preset":args["preset"],"review":digest,
           "closed":closed,"stopping":stopping,"expires_at":giving.then_some(expires),
-          "active_until":(preview["grant"]["state"]=="active").then_some(&preview["grant"]["expires_at"]),
+          "unavailable":preview["unavailable"],
+          "active_until":(preview["can_use"]==true).then_some(&preview["grant"]["expires_at"]),
           "can_confirm":valid,"button":button}),
         );
     };

@@ -1694,7 +1694,7 @@ async fn execute_authorized_tool_impl(
         // Outline arguments are valid only where discovery advertised them:
         // owner chats with `assistant:skill-runs` on. Ordinary calls skip the
         // flag lookup, and a failed lookup validates as with the flag off.
-        if crate::services::skill_outline::uses_outline_arguments(name, args)
+        let validation = if crate::services::skill_outline::uses_outline_arguments(name, args)
             && !chat.guest
             && Box::pin(crate::services::skill_outline::enabled(
                 &state.db,
@@ -1705,9 +1705,13 @@ async fn execute_authorized_tool_impl(
         {
             let mut schema = assistant_team_tools::schema(name);
             crate::services::skill_outline::extend_schema(name, &mut schema);
-            assistant_team_tools::validate_against(name, args, &schema)?;
-        } else if let Err(error) = assistant_team_tools::validate(name, args) {
+            assistant_team_tools::validate_against(name, args, &schema)
+        } else {
+            assistant_team_tools::validate(name, args)
+        };
+        if let Err(error) = validation {
             use crate::services::assistant_workspaces::setup;
+            let _ = engine::workspace_no_change(&state.db, chat).await;
             if setup::TOOLS.contains(&name) {
                 return Ok((setup::invalid_shape(name, args), true));
             }

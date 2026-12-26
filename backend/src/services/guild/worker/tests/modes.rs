@@ -1380,6 +1380,48 @@ async fn resumed_tools(
 }
 
 #[tokio::test]
+async fn omitted_results_are_read_in_full_only_for_a_direct_dependency() {
+    registration::TEST_READY.scope((),Box::pin(async{
+        use crate::handlers::assistant_team::execute_tool;
+        let (state,_,stub,server)=guild::sync::tests::fixture().await;
+        let db=&state.db;
+        let source=format!("wrk_{:026}",2);
+        let mut item=work();
+        item["blocked_by"]=json!([source]);
+        *stub.returned.lock().unwrap()=Some(item);
+        *stub.related.lock().unwrap()=vec![json!({"work_item_id":source,"key":"T-2","title":"Related","status":"completed","result_left_out":true})];
+        let mut related=work();
+        let result=json!({"summary":"Report","output":{"lines":"一\"\n".repeat(4000)}});
+        related["id"]=json!(source);
+        related["result"]=result.clone();
+        stub.ask_data.lock().unwrap().insert(format!("/v1/workspaces/{}/work-items/{source}",id("wsp")),related);
+        let (held,session)=ready(&state).await;
+        let driver=Driver::default();
+        let (_,thread)=start(&state,&driver,&held,&session).await;
+        assert!(driver.reports.lock().unwrap()[0].contains("result_offset"));
+        response(db,&thread).await;
+        let chat=acks::chat_for_conversation(db,&thread).await.unwrap().unwrap();
+        let (list,error)=Box::pin(execute_tool(&state,&chat,"nyxid__guild_list_workspaces",&json!({}))).await;
+        assert!(!error);
+        let mut args=json!({"workspace":list["workspaces"][0]["workspace"],"item":source,"result_offset":0});
+        let mut all=String::new();
+        for _ in 0..16{
+            let (page,error)=Box::pin(execute_tool(&state,&chat,"nyxid__guild_get_work",&args)).await;
+            assert!(!error && page.to_string().len()<=16384);
+            all.push_str(page["result_json"].as_str().unwrap());
+            if page["next_result_offset"].is_null(){break;}
+            args["result_offset"]=page["next_result_offset"].clone();
+        }
+        assert_ne!(args["result_offset"],0);
+        assert_eq!(serde_json::from_str::<Value>(&all).unwrap(),result);
+        *stub.returned.lock().unwrap()=Some(work());
+        assert!(Box::pin(execute_tool(&state,&chat,"nyxid__guild_get_work",&args)).await.1);
+        server.abort();
+        db.drop().await.unwrap();
+    })).await
+}
+
+#[tokio::test]
 async fn ask_every_time_held_messages_bind_neighbours_and_parent_without_a_card_or_run_loss() {
     registration::TEST_READY.scope((),Box::pin(async{
         use crate::handlers::assistant_team::execute_tool;
@@ -1415,10 +1457,12 @@ async fn ask_every_time_held_messages_bind_neighbours_and_parent_without_a_card_
             assert_eq!(calls[n].1["item"],if n==0{id("wrk")}else{neighbour.clone()});
         }
         stub.refused.store(409,SeqCst);
+        stub.named_limit.store(true,SeqCst);
         let data=json!({"workspace":ws,"contact":contacts["contacts"][0]["contact"],"text":"Any progress?"});
         let (message,error)=Box::pin(execute_tool(&state,&chat,"nyxid__guild_send_message",&data)).await;
         assert!(error);
         assert_eq!(message["error"],"limit_reached");
+        assert_eq!(message["message"],"Agents have sent all the messages allowed for this goal.");
         // A limit after an uncertain write must reach this run too.
         stub.refused.store(503,SeqCst);
         let data=json!({"workspace":ws,"contact":contacts["contacts"][0]["contact"],"text":"Anything else?"});

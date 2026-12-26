@@ -113,7 +113,7 @@ pub(in crate::services::guild) async fn project(
         || id.event_type != "ask.created"
         || !matches!(
             ask.kind,
-            AskKind::Question | AskKind::Review | AskKind::Routing
+            AskKind::Question | AskKind::Review | AskKind::Routing | AskKind::Unknown
         )
     {
         return Ok(());
@@ -409,7 +409,7 @@ async fn admit_in_session(
         return Err(invalid());
     }
     if row.turns.len().saturating_sub(row.unfunded_turns.len()) >= limits::ANSWER_ATTEMPTS {
-        return Ok(Admission::Pass(Reason::Interrupted));
+        return Ok(Admission::Pass(Reason::Other));
     }
     let mut filter = owned(row);
     filter.insert("phase", &row.phase);

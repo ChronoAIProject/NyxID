@@ -27,7 +27,7 @@ fn label(name: &str) -> Option<String> {
     let name = name.trim();
     (!name.is_empty()
         && name.chars().count() <= 100
-        && !name.chars().any(char::is_control)
+        && guild_client::contract::common::name_problem(name).is_none()
         && !crate::services::assistant_team_service::looks_secret(name))
     .then(|| name.to_owned())
 }
@@ -117,6 +117,9 @@ fn project(
 }
 
 pub(super) async fn load(db: &Database, row: &Share, name: String) -> AppResult<Option<Card>> {
+    if guild_client::contract::common::name_problem(&name).is_some() {
+        return Ok(None);
+    }
     if (!row.show_skills && !row.show_model)
         || !super::registration::capability_ready(db, super::CARD_READINESS).await?
     {

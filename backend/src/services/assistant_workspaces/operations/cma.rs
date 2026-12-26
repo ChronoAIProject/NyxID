@@ -115,7 +115,11 @@ async fn membership(
                 && (!publishing || matches!(m.role, Some(Role::Admin | Role::Member | Role::Owner)))
         })
         .map(|m| m.member_id)
-        .ok_or(Error::Refused)
+        .ok_or(if me.partial {
+            Error::Reason(StatusCode::CONFLICT, "partial")
+        } else {
+            Error::Refused
+        })
 }
 
 enum Intent {
@@ -261,7 +265,7 @@ impl<'a> Context<'a> {
             self.member,
             agent,
             share,
-            grant.map(|g| (&g.grant_id, g.state, g.stopping()))
+            grant.map(|g| (&g.grant_id, g.state, g.stopping(), g.unavailable()))
         ]))
     }
 }
@@ -274,13 +278,10 @@ pub(crate) fn preset(agent: &CmaAgent) -> Option<Preset> {
     serde_json::from_value(agent.profile.as_ref()?.get("permission_mode")?.clone()).ok()
 }
 
-fn known(share: Option<&Share>, grant: Option<&Grant>) -> bool {
-    share.is_none_or(|s| s.state != State::Unknown) && grant.is_none_or(|g| g.active() || g.ended())
-}
-
-fn renewable(grant: &Grant) -> bool {
-    // CMA has no uninterrupted extension. Never revoke to renew.
-    grant.ended() && !grant.stopping()
+fn can_give(share: Option<&Share>, grant: Option<&Grant>) -> bool {
+    // CMA has no uninterrupted extension. Only a confirmed end permits renewal.
+    share.is_none_or(|s| matches!(s.state, State::Active | State::Cancelled))
+        && grant.is_none_or(Grant::renewable)
 }
 
 pub(crate) fn label(name: &str) -> String {
@@ -323,7 +324,7 @@ pub(crate) async fn list(state: &AppState, auth: &AuthUser, list: List) -> Resul
                 "preset": preset(&agent),
                 "share": share,
                 "grant": grant,
-                "renewable": share.is_some_and(|s| s.state != State::Closed) && grant.as_ref().is_some_and(renewable),
+                "renewable": grant.is_some() && can_give(share, grant.as_ref()),
                 "replaced": shares.replaced.contains(&agent.id),
                 "review": review,
                 "registration": registration,
@@ -377,7 +378,7 @@ async fn give(
             ctx.links
                 .latest(share)
                 .await?
-                .filter(|g| g.active() && g.expires_at == expires)
+                .filter(|g| g.permits_start(share) && g.expires_at == expires)
                 .ok_or(Error::Unavailable)
         }
         Err(e) => {
@@ -445,8 +446,9 @@ pub(crate) async fn preview(
     Ok(
         json!({"workspace_name":label(&workspace.name), "agent_name":label(agent.name.as_deref().unwrap_or(id)),
         "review":review,"preset":preset(&agent),"share":share,"grant":grant,
-        "known":known(share.as_ref(),grant.as_ref()),
-        "renewable": grant.as_ref().is_some_and(renewable)}),
+        "unavailable":share.as_ref().is_some_and(|s| s.state == State::Unknown) || grant.as_ref().is_some_and(Grant::unavailable),
+        "can_use":share.as_ref().zip(grant.as_ref()).is_some_and(|(s,g)| g.permits_start(s)),
+        "can_give":can_give(share.as_ref(),grant.as_ref())}),
     )
 }
 
@@ -512,9 +514,7 @@ pub(crate) async fn change_from(
         Some(s) => ctx.links.latest(s).await?,
         None => None,
     };
-    if !known(share.as_ref(), last.as_ref())
-        || &ctx.review(agent, share.as_ref(), last.as_ref()) != review
-    {
+    if &ctx.review(agent, share.as_ref(), last.as_ref()) != review {
         return Err(Error::Changed);
     }
     let links = &ctx.links;
@@ -522,18 +522,18 @@ pub(crate) async fn change_from(
         let share = share.ok_or(Error::Changed)?;
         ctx.person.check(state).await?;
         if matches!(decision, Unlink { .. }) {
-            let current = if share.state == State::Active {
-                remap(links, &share, false).await?.1
-            } else {
-                share
+            let current = match share.state {
+                State::Active => remap(links, &share, false).await?.1,
+                State::Cancelled => share,
+                _ => return Err(Error::Changed),
             };
             let grant = links.latest(&current).await?;
             return Ok(json!({"share":current,"grant":grant}));
         }
         let previous = last.ok_or(Error::Changed)?;
-        let grant = if !previous.active() {
+        let grant = if previous.ended() {
             previous
-        } else {
+        } else if previous.reported_active() {
             match links.revoke(&share, &previous.grant_id).await {
                 Err(Error::Unavailable) => links
                     .latest(&share)
@@ -542,12 +542,13 @@ pub(crate) async fn change_from(
                     .ok_or(Error::Unavailable)?,
                 other => other?,
             }
+        } else {
+            return Err(Error::Changed);
         };
         return Ok(json!({"share":share,"grant":grant}));
     };
     if matches!(decision, Renew { .. }) != last.is_some()
-        || last.as_ref().is_some_and(|g| !renewable(g))
-        || share.as_ref().is_some_and(|s| s.state == State::Closed)
+        || !can_give(share.as_ref(), last.as_ref())
     {
         return Err(Error::Changed);
     }

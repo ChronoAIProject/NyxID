@@ -137,6 +137,30 @@ fn sent(c: &Case) -> Vec<Value> {
 }
 
 #[tokio::test]
+async fn unknown_ask_is_passed_once_without_a_turn_or_charge() {
+    scenario(async |mut c| {
+        c.event["kind"] = json!("future");
+        c.ask(json!({"kind":"future","detail":"do not act"}));
+        c.push(1).await;
+        c.run().await;
+        c.push(2).await;
+        assert!(c.take().await.is_none());
+        let writes = sent(&c);
+        assert_eq!(writes.len(), 1);
+        assert_eq!(writes[0]["reason"], "other");
+        assert!(writes[0]["usage"].is_null() && generated().is_empty());
+        let job = store::jobs(&c.state.db)
+            .find_one(doc! {})
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(job.turns.is_empty() && job.starts.is_empty());
+        c.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn sole_lead_routes_once_without_model_then_claims_normally() {
     scenario(async |c| {
         let item = c.stub.ask_data.lock().unwrap()
@@ -352,7 +376,7 @@ async fn coordinator_and_worker_questions_use_authorized_facts_and_distinct_revi
         c.event["work_item_id"] = Value::Null;
         c.ask(json!({"kind":"question","text":"Which departments are there? Who is waiting?","choices":[]}));
         let mut team = c.stub.ask_data.lock().unwrap()[&format!("/v1/workspaces/{}/team",id("wsp"))].clone();
-        team["departments"]=json!([{"id":id("dep"),"revision":1,"name":"Editing","leader":id("agt"),
+        team["departments"]=json!([{"id":id("dep"),"revision":1,"name":"Editing","leader":other(),"led_by":party(),
             "person":false,"member_count":2,"max_concurrent_runs":2}]);
         for agent in team["agents"].as_array_mut().unwrap() {
             agent["department_ids"]=json!([id("dep")]);

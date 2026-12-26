@@ -722,6 +722,10 @@ pub async fn proxy_response(
     }
     let (parts, body) = response.into_parts();
     let status = parts.status;
+    let redirected_failure = parts
+        .extensions
+        .get::<super::proxy_service::RedirectedFailure>()
+        .is_some();
     let db = db.clone();
     let user = chat.user_id.clone();
     let conversation = chat.conversation_id.clone();
@@ -737,9 +741,14 @@ pub async fn proxy_response(
             }
             yield chunk;
         }
+        use super::assistant_nyxagent::ActivityResult;
+        let result = if redirected_failure {
+            ActivityResult::Tool { ok: false, outcome: None }
+        } else {
+            ActivityResult::ProxyResponse(status)
+        };
         let _ = super::assistant_nyxagent::activity_finished_for_turn_with_outcome(
-            &db, &user, &conversation, &turn, &activity,
-            super::assistant_nyxagent::ActivityResult::ProxyResponse(status), None,
+            &db, &user, &conversation, &turn, &activity, result, None,
         ).await;
     };
     Ok(axum::response::Response::from_parts(

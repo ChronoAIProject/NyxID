@@ -74,6 +74,12 @@ The receiver verifies each candidate and returns accessible workspaces,
 effective roles, entry state and organizations eligible for creation. NyxID
 supplies organization names. No browser input selects the subject or candidates.
 
+The directory carries `partial: true` when any page may omit workspaces.
+Show the available entries with a warning. An omitted destination proves
+neither loss of membership nor a unique match by name. Apply the same rule
+to incomplete membership lists from `getMe`. Agent and workspace names
+require a visible character and fit on one line.
+
 All other page calls to the workspace service, including creation and settings, use the
 [person token](../OIDC.md#first-party-workspaces-token) in zeroizing server
 memory. The browser receives only selected fields. The receiver recognizes
@@ -135,10 +141,13 @@ mappings. A prior agent in a mapping's `agent_lineage` is replaced. Display that
  `cma_replaced`. Read the newest launch grant per matching share. A partial share
 inventory cannot establish absence. Check registration separately using the
 workspace's `may_start_for=new` answer for the member and external share ID.
-Require owner-only access to report readiness. An unfamiliar share state,
-grant status, access, phase or end reason leaves that entry visible without
-authorizing a start, a renewal or a card claim. A completed
-`removed_from_workspace` ending permits sharing again.
+Require owner-only access to report readiness. Unknown share state, grant
+status, access or phase prevents granting, renewing and using permission.
+An active share can always be unlinked. A reported active grant can always
+be revoked, including when its access is unfamiliar. These withdrawal rules
+also apply before claiming an ending card. An unfamiliar end reason alone
+never blocks renewal of an ended owner-only grant with phase `done`.
+A completed `removed_from_workspace` ending permits sharing again.
 Display the registered name next to the current CMA name when they differ.
 Zero or multiple matches mean waiting for CMA. A paused registration, missing
 limits or a waiting obstacle cannot establish that a start is possible.
@@ -251,7 +260,9 @@ An administrator stop is independent of lifecycle, membership and consent.
 The receiver permits reads, invitation preview and revocation, withdrawal
 and final run accounting. It refuses new work, comments, invitations,
 answers and changes to settings or registrations. A conflict with code
-`invalid_state` and `current` equal to `stopped` maps to `workspace_stopped`.
+`invalid_state` and `conflict.stopped` set to true maps to `workspace_stopped`.
+Only when the conflict object is absent does the old `current` value
+`stopped` have the same meaning.
 The [page](05-frontend-ui.md#workspaces) rereads on changes and gaps.
 
 A signed `workspace.updated` with `stopped` in its changed fields signals
@@ -339,6 +350,9 @@ historical work without listing removed people under People with access.
 The paged `departments` view exposes only ID, revision, name, description,
 lead, roster, routing and state. Historical person references remain
 readable. The receiver checks the effective role on every change.
+The team map uses `led_by` before the legacy `leader` ID. Missing leadership
+reads **No leader** even if the department includes a person. An unfamiliar
+leader reads **Someone else** and confers no authority.
 Only an admin or owner can manage departments in an active workspace.
 
 `create_department` takes `fields` with a name (1–100 characters), description
@@ -481,6 +495,15 @@ the current status, the chosen assignee and the options of an open decision.
 Starting failed work requires a receiver supporting that transition.
 An unsupported transition leaves the item intact.
 
+An unfamiliar review policy appears as another kind of review. The page
+withholds acceptance, and the automatic reviewer passes the decision on.
+An unfamiliar open question stays visible without answer controls.
+
+A named `limit_reached` response identifies the affected resource or budget.
+The page and tools translate only known reasons. With 50 open invitations,
+revoke one or wait for a link to expire. A full log stops further log entries
+and leaves the run active. Preserve the same key for transient failures.
+
 Administrators list, create and revoke invitations. Only an owner can
 offer admin access and nobody can offer owner access. Preview and acceptance
 require a person, without requiring existing membership. Every request
@@ -517,6 +540,11 @@ Authorization pauses and signed member resumes retain their type only.
 For later requester matching they keep digests of the recipient and opaque
 creator reference. A late input stays eligible until its own event ID is consumed.
 They expire after 90 days. A replay after expiry can create a new receipt.
+Accept a future actor kind with or without an actor ID. Keep the event
+without deriving a name or member authorization from that actor. For a
+message use `recipient` first, then the old `to` agent ID. Both absent means
+the current worker. Never deliver or take another party's directed message.
+
 Receipt alone never authorizes a claim, turn or message. New directory
 events can invalidate registrations in the receipt transaction. Replays
 cannot trigger another refresh. Offers project eligible candidates in the
@@ -527,6 +555,9 @@ route. A question addressed to an agent goes to the answer worker. Only
 questions for the originator enter requester delivery.
 
 ## Answering workspace asks
+
+An open ask of an unfamiliar kind addressed to a local agent passes on
+at its current revision with `other`. It consumes no model turn, slot or usage.
 
 A signed event projects one personal `guild_answers` row per runtime, workspace,
 ask and revision. Push wakes a separate processor. A local sweep recovers
@@ -699,7 +730,7 @@ The service determines this after at least three minutes of failed contact.
 A quiet push runtime can have an old `last_seen_at` while still available.
 Use that timestamp for display only. Read both fields with the team and
 agent lists on page open and on existing refreshes. Never poll for presence.
-Unknown obstacles on allowed targets indicate a possible wait. Explain exclusions on request. Never infer
+An unknown obstacle cannot authorize an assignment. Explain exclusions on request. Never infer
 permission from an incomplete list, ownership or runtime. The assignment
 itself decides.
 Never forward a private conversation, note, permission or connection.
@@ -1078,10 +1109,15 @@ without a known outcome. Check before settlement converts unfinished
 activity to an error. Track unresolved changes on the active turn independently
 of the display history. Use the same classification as action cards. A known
 read never holds the work, even while running or after an error. Treat an
-unknown call as a change until its operation is resolved. Clear a change on
+unknown call as a change until its operation is resolved. A native team
+tool rejected at schema validation or a native call rejected while decoding
+its arguments releases only its own entry before execution. Clear a change on
 confirmed success, refusal before dispatch or a complete downstream 4xx
-response other than 408. A timeout, 5xx, lost body, unknown transport
-outcome, stop or failure without outcome metadata keeps it open.
+response other than 408 from the original request. After following a
+redirect for a change, only a successful final response confirms it.
+A refusal on a later hop, missing provider status without an explicit
+policy refusal, timeout, 5xx, lost body, unknown transport outcome,
+stop or failure without outcome metadata keeps it open.
 A completed action or an earlier continuation can resume
 at the last confirmed step under a fresh matching claim. Keep an
 admitted turn running during a refresh of the same choice. Recheck the
@@ -1121,6 +1157,12 @@ pages. Personal sharing requires the owner's active membership. All sharing
 requires an active workspace with spend unit `credit`, working delivery and the scopes `agents_manage`,
 `work_perform` and `work_create`. Never change scopes or infer the person's
 membership from the service account. No user token is forwarded.
+
+The owner needs an effective role of member or higher. While the owner
+is a viewer, retire the registration and keep the sharing choice blocked.
+Restore it after membership returns. A connection with only `agents_manage`
+can still archive a registration when `listMembers` refuses the read. Use
+that path only to clean up this runtime's own registration.
 
 Serialize consent with retirement and owner erasure in one transaction.
 A durable slot per agent and workspace carries the choice, generation, sync revision,
@@ -1448,7 +1490,7 @@ overrides. Do not publish different agent names to the workspace.
 | `nyxid__guild_list_workspaces` | Read up to 25 desired shares. Return available names, audience, coordinator and a selection tied to the chat, agent, generation and destination. Mark unresolved or omitted choices incomplete. A stopped workspace stays readable and cannot start goals. List recoverable sharing issues separately in private owner chat. |
 | `nyxid__guild_list_agents` | Read eligible public agent labels, capabilities and availability. Set `include_unavailable` to explain exclusions. Never return private resources or key references. |
 | `nyxid__guild_list_open_work` | Read waiting, queued, in-review, working and backlog items with assignments, holds, dependencies and visible open decisions. Show who must act when known. |
-| `nyxid__guild_get_work` | Read one authorized ID or key, including the goal, result or failure. Missing and inaccessible work look alike. |
+| `nyxid__guild_get_work` | Read one authorized ID or key, including the goal, result or failure. Missing and inaccessible work look alike. During a held run use `result_offset` starting at zero for the full result of a direct blocker or child. Follow `next_result_offset` in characters until null. Concatenate `result_json` as data. |
 | `nyxid__guild_create_work` | Change. Supply the workspace selection, title up to 200 characters, sent as one line, goal up to 8,000 and up to ten criteria of 1,000 characters each. Only a worker supplies a child agent ID. Ordinary mode and one-use confirmation rules apply. |
 | `nyxid__guild_list_contacts` | Read opaque contacts for current delegated work, the requester and neighbouring parts from the briefing. |
 | `nyxid__guild_send_message` | Send text to one listed contact. During held work this needs no card in any mode. In private chat and a W19 return this is a Change. Auto and Full access send directly. Ask every time shows the recipient, workspace and exact message on one owner card. A message cannot restart work or change access. |
@@ -1460,6 +1502,11 @@ Other agents see their involved items and can inspect a direct child of
 their held item. Identify the narrower view even when a page is empty.
 Never request `workspace_read`. List pages default to ten with a maximum
 of 25. Bind opaque cursors to the operation, actor, selection and chat.
+The briefing marks incomplete related results with `result_left_out`,
+including those outside the local 24 KiB inline result budget. Recheck
+the run, fence and direct relation before a result read. Read only the
+submission, scan it for secrets before paging, and omit comments, runs
+and questions on this path.
 Keep output within 16 KiB and mark missing details. Never fetch a URL in
 workspace input or propagate credentials.
 

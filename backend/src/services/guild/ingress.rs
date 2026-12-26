@@ -119,7 +119,8 @@ fn validate(
             || e.kind.is_empty()
             || e.subject.is_empty()
             || e.dataschema != format!("{SCHEMA_BASE}/{}.json", e.kind)
-            || (e.actortype == ActorType::System) != e.actorid.is_none()
+            || (e.actortype != ActorType::Unknown
+                && (e.actortype == ActorType::System) != e.actorid.is_none())
             || !e.data.get().starts_with('{')
         {
             return None;

@@ -333,7 +333,7 @@ async fn reply_notices_label_the_actual_agent_and_explain_a_pass_or_cancellation
 #[tokio::test]
 async fn delayed_send_limit_notices_name_the_operation_without_model_instructions() {
     with_notice(async |a,mut row| {
-        let limit = render::Update::Limit;
+        let limit = render::Update::Limit(outgoing::LIMIT_NOTICE);
         row.communication=Some(guild_link::Communication::Requester {item:id("wrk")});
         assert_eq!(limit.notice(a,&row,false).await,"Your message about “Example” could not be sent because the workspace reached its limit.");
         row.communication=Some(guild_link::Communication::Coordinator {agent:id("agt")});

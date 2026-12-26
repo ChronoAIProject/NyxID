@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { cleanup, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, expect, it } from "vitest";
 import { appI18n } from "@/i18n";
@@ -123,7 +123,7 @@ it("shows the current status, including a stopped link and every end reason", as
   expect(screen.queryByText(/May start/)).toBeNull();
 });
 
-it("keeps unknown CMA values inert without hiding other agents", async () => {
+it("allows only proven actions for unknown CMA values without hiding other agents", async () => {
   const future = [
     { ...linked, share: { state: "future" } },
     { ...linked, grant: { ...grant, state: "future" } },
@@ -131,16 +131,35 @@ it("keeps unknown CMA values inert without hiding other agents", async () => {
     { ...linked, grant: { ...grant, state: "ended", end: { phase: "future", reason: "expired" } } },
     { ...linked, grant: { ...grant, state: "ended", end: { phase: "done", reason: "future" } } },
     { ...initial, share: { state: "future" } },
+    { ...linked, grant: { ...grant, state: "ended", access: "future", end: { phase: "done", reason: "future" } } },
   ];
-  items = [...future.map((item, i) => ({ ...item, agent: "unknown" + i, renewable: true })), linked];
+  items = [...future.map((item, i) => ({ ...item, name: "Future " + i, agent: "unknown" + i, renewable: true })), linked];
   const u = show();
   await u.click(screen.getByText("CMA agent"));
-  expect(await screen.findByText("Ended")).toBeVisible();
-  expect(screen.getAllByText("Unavailable")).toHaveLength(5);
-  expect(screen.getByText(/May start work until/)).toBeVisible();
-  expect(screen.getByRole("button", { name: "Stop taking work" })).toBeVisible();
-  expect(screen.getByRole("button", { name: "Unlink" })).toBeVisible();
-  expect(screen.queryByRole("button", { name: /Renew|Link agent/ })).toBeNull();
+  expect(await screen.findByText(/May start work until/)).toBeVisible();
+  const row = (i: number) => within(screen.getByText("Future " + i).closest("section")!);
+  for (const i of [0, 1, 2, 3, 4, 5, 6]) {
+    expect(row(i).getByText(i === 4 ? "Ended" : "Unavailable")).toBeVisible();
+    expect(!!row(i).queryByText("Renew")).toBe(i === 4);
+    expect(!!row(i).queryByText("Stop taking work")).toBe(i === 0 || i === 2);
+    expect(!!row(i).queryByText("Unlink")).toBe(i !== 0 && i !== 5);
+  }
+  expect(screen.queryByText("Link agent")).toBeNull();
+  await u.click(row(4).getByText("Renew"));
+  await u.click(screen.getByRole("checkbox"));
+  await u.click(screen.getByText("Renew"));
+  await waitFor(() => expect(writes[0]).toMatchObject({ action: "renew", agent: "unknown4" }));
+});
+
+it.each(["stop", "unlink"])("allows %s on the page when CMA access is unknown", async action => {
+  items = [{ ...linked, grant: { ...grant, access: "new_scope" } }];
+  const u = show();
+  await u.click(screen.getByText("CMA agent"));
+  expect(await screen.findByText("Unavailable")).toBeVisible();
+  const text = action === "stop" ? "Stop taking work" : "Unlink";
+  await u.click(screen.getByText(text));
+  await u.click(screen.getByText(text));
+  await waitFor(() => expect(writes[0]).toEqual({ action, workspace, agent: initial.agent, review: initial.review }));
 });
 
 it.each([
@@ -209,14 +228,17 @@ it("keeps the choice hidden when disabled", () => {
   expect(screen.queryByText("CMA agent")).toBeNull();
 });
 
-function decision(action: string, button: boolean) {
+function decision(action: string, button: boolean, future = false) {
   useAuthStore.setState({ user: { id: "owner" } as never });
   const view = { ...initial, conversation: "private", agent_name: initial.name, workspace_name: "Studio",
-    action, workspace, button, can_confirm: true, expires_at: grant.expires_at, active_until: null };
+    action, workspace, button, unavailable: future, can_confirm: true, expires_at: grant.expires_at, active_until: null };
   globalThis.__nyxidAssistantHttpMock = ({ endpoint, init }) => {
     expect(endpoint).toBe("/assistant/nyxagent/workspaces/cma-agents/request");
     if (init.method === "POST") {
       writes.push(JSON.parse(String(init.body)));
+      if (future) return Response.json(action === "unlink"
+        ? { share: { state: "cancelled" }, grant: { ...grant, state: "future" } }
+        : { ...linked, grant: { ...grant, access: "future", state: "ended", end: { reason: "revoked", phase: "stopping" } } });
       return Response.json(action === "unlink" ? { share: { state: "cancelled" }, grant: null } : linked);
     }
     return Response.json(view);
@@ -242,6 +264,14 @@ it.each([
   await u.click(screen.getByRole("checkbox"));
   await u.click(confirm);
   await waitFor(() => expect(writes).toEqual([{ review: initial.review }]));
+});
+
+it.each([true, false])("withdraws an unavailable grant in chat (direct button %s)", async button => {
+  const u = decision(button ? "unlink" : "stop", button, true);
+  expect(await screen.findByText("Unavailable")).toBeVisible();
+  await u.click(screen.getByRole("button", { name: button ? "Unlink" : "Stop taking work" }));
+  expect(await screen.findByText(button ? "Not linked" : "Being stopped")).toBeVisible();
+  expect(writes).toEqual([{ review: initial.review }]);
 });
 
 it("shows one direct named button and waits for the unlink response", async () => {

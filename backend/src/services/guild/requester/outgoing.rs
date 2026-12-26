@@ -6,7 +6,6 @@ use crate::models::guild_link::Communication;
 use access::Access;
 use guild_client::contract::{
     ask::{Ask, AskCoordinator, CreateAsk},
-    error::ErrorCode,
     ids::WorkItemId,
 };
 use zeroize::Zeroizing;
@@ -141,6 +140,9 @@ pub(super) const LIMIT_NOTICE: &str =
 fn outcome(row: &Link) -> (Value, bool) {
     match row.reason.as_deref() {
         Some("sent") => (json!({"sent":true,"status":"accepted"}), false),
+        Some(code) if let Some(message) = super::super::refusals::message(code) => {
+            (json!({"error":"limit_reached","message":message}), true)
+        }
         Some("limit_reached") => (
             json!({"error":"limit_reached","message":LIMIT_NOTICE}),
             true,
@@ -396,7 +398,11 @@ async fn operation(
                 Ok(g)
                     if g.work_item_id == item
                         && g.from == Actor::Agent(a.creator.clone())
-                        && g.to.is_some() == (to == Recipient::Requester) =>
+                        && matches!(
+                            (super::super::recipient(&g.recipient, &g.to), to),
+                            (Some(Party::Agent(_)), Recipient::Requester)
+                                | (None, Recipient::Worker)
+                        ) =>
                 {
                     Ok(None)
                 }
@@ -510,8 +516,8 @@ async fn dispatch(state: &AppState, db: &Database, row: &Link) -> AppResult<Opti
             if let Some(wait) = retry {
                 return Ok(Some(wait));
             }
-            if e.code() == Some(ErrorCode::LimitReached) {
-                "limit_reached"
+            if let Some(code) = super::super::refusals::remote(&e) {
+                code
             } else if matches!(edge, Communication::Coordinator { .. }) && worker::denied(&e) {
                 "coordinator_denied"
             } else {
@@ -519,7 +525,10 @@ async fn dispatch(state: &AppState, db: &Database, row: &Link) -> AppResult<Opti
             }
         }
     };
-    if reason == "limit_reached" && row.epoch > 1 && !edge.waiting() {
+    if (reason == "limit_reached" || super::super::refusals::message(reason).is_some())
+        && row.epoch > 1
+        && !edge.waiting()
+    {
         // The tool already returned a pending receipt. Report a later limit
         // through the exact turn or its transcript, never a new model turn.
         // A blocking question instead returns its refusal in synthesis.

@@ -81,7 +81,7 @@ pub(super) async fn decide(
     let remaining = (row.deadline.ok_or(Reason::Timeout)?.to_chrono() - Utc::now())
         .to_std()
         .map_err(|_| Reason::Timeout)?;
-    let turn = row.turns.last().ok_or(Reason::Interrupted)?;
+    let turn = row.turns.last().ok_or(Reason::Other)?;
     let payload = input.payload.to_string();
     #[cfg(test)]
     if let Ok(result) = super::tests::MODEL.try_with(|model| model.generate(&payload)) {

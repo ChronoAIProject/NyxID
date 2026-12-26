@@ -661,19 +661,24 @@ fn tool_response_service_outcome(
         let (stage, code) = sto::classify_policy_refusal_response(policy_text);
         return sto::build(stage, None, Some(code), Some(operation), connection_id);
     }
+    let Some(status) = wire_status else {
+        return sto::build(
+            sto::ServiceToolStage::TransportUnknown,
+            None,
+            Some("provider_outcome_unknown"),
+            Some(operation),
+            connection_id,
+        );
+    };
     if let Some(code) = body_error_code {
         return sto::build(
             sto::ServiceToolStage::ResponseBody,
-            wire_status,
+            Some(status),
             Some(code),
             Some(operation),
             connection_id,
         );
     }
-    let Some(status) = wire_status else {
-        let (stage, code) = sto::classify_policy_refusal_response(policy_text);
-        return sto::build(stage, None, Some(code), Some(operation), connection_id);
-    };
     if resource_materialization_failed && (200..300).contains(&status) {
         return sto::build(
             sto::ServiceToolStage::ResponseBody,
@@ -2088,6 +2093,16 @@ pub(crate) async fn chat_tool_for_test(
     tool: &str,
     arguments: serde_json::Value,
 ) -> serde_json::Value {
+    chat_tool_json_for_test(state, auth, tool, &arguments.to_string()).await
+}
+
+#[cfg(test)]
+pub(crate) async fn chat_tool_json_for_test(
+    state: &AppState,
+    auth: &crate::mw::auth::AuthUser,
+    tool: &str,
+    arguments_json: &str,
+) -> serde_json::Value {
     let response = Box::pin(handle_tools_call(
         state,
         &McpAuthContext::from_watch_auth(auth.clone()),
@@ -2097,7 +2112,7 @@ pub(crate) async fn chat_tool_for_test(
             id: Some(serde_json::json!(1)),
             method: "tools/call".into(),
             params: Some(serde_json::json!({"name":"nyx__call_tool",
-            "arguments":{"tool_name":tool,"arguments_json":arguments.to_string()}})),
+            "arguments":{"tool_name":tool,"arguments_json":arguments_json}})),
         },
         false,
         crate::services::billing::route_inventory::internal_node_dispatch_permit(),
@@ -5068,7 +5083,7 @@ fn dispatch_service_tool<'a>(
         let product_error_code = response.product_error_code();
         let body_error_code = response.response_body_error_code();
         let mut resource_materialization_failed = false;
-        let policy_text;
+        let mut policy_text = String::new();
         let (content, is_error, failure) = if is_policy_refusal {
             if let (Some((row, output)), Some(chat)) = (&resource, auth.chat.as_ref())
                 && let Ok(refusal) = serde_json::from_str::<serde_json::Value>(&response.text)
@@ -5093,11 +5108,6 @@ fn dispatch_service_tool<'a>(
             policy_text = response.text.clone();
             box_tool_future(|| service_tool_content(state, auth, tool_name, response, None)).await
         } else if let Some((row, output)) = &resource {
-            policy_text = if wire_status.is_none() {
-                response.text.clone()
-            } else {
-                String::new()
-            };
             let result = box_tool_future(|| {
                 materialize_resource_content(state, auth, row, *output, response)
             })
@@ -5118,11 +5128,6 @@ fn dispatch_service_tool<'a>(
                 }
             }
         } else {
-            policy_text = if wire_status.is_none() {
-                response.text.clone()
-            } else {
-                String::new()
-            };
             box_tool_future(|| service_tool_content(state, auth, tool_name, response, None)).await
         };
         if !is_error
@@ -6059,8 +6064,7 @@ async fn webhook_service_gate(
     let facts = prepared.action_facts();
     if workspace
         && facts.class == acks::OwnerActionClass::Read
-        && let Some(id) = crate::services::machine_activity_service::activity_id()
-        && crate::services::assistant_nyxagent::workspace_read_resolved(&state.db, chat, &id)
+        && crate::services::assistant_nyxagent::workspace_no_change(&state.db, chat)
             .await
             .is_err()
     {
@@ -6835,6 +6839,10 @@ async fn handle_meta_call_tool(
                     ),
                 );
             }
+            if let Some(chat) = auth.chat.as_ref() {
+                let _ =
+                    crate::services::assistant_nyxagent::workspace_no_change(&state.db, chat).await;
+            }
             return tool_result(request_id, &message, true);
         }
     };
@@ -7487,7 +7495,7 @@ async fn handle_meta_call_tool(
     let wire_status = response.wire_downstream_status();
     let product_error_code = response.product_error_code();
     let body_error_code = response.response_body_error_code();
-    let policy_text = if is_policy_refusal || wire_status.is_none() {
+    let policy_text = if is_policy_refusal {
         response.text.clone()
     } else {
         String::new()

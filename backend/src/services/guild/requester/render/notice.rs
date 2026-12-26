@@ -295,7 +295,7 @@ impl Update {
             match self {
                 Self::Work { title, data } => work(a, title, data).await,
                 Self::Answer(reply) => answer(a, reply, &topic(a, row).await).await,
-                Self::Limit => {
+                Self::Limit(message) => {
                     let kind = if row
                         .communication
                         .as_ref()
@@ -306,8 +306,8 @@ impl Update {
                         "message"
                     };
                     format!(
-                        "Your {kind}{} could not be sent because the workspace reached its limit.",
-                        topic(a, row).await
+                        "Your {kind}{} could not be sent because the workspace reached its limit.{}",
+                        topic(a, row).await, if *message == outgoing::LIMIT_NOTICE {String::new()} else {format!(" {message}")}
                     )
                     .into()
                 }

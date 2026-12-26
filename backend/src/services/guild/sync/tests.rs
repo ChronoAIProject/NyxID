@@ -133,6 +133,7 @@ struct Stub {
     resume: Notify,
     hold: AtomicBool,
     active: AtomicBool,
+    manage_only: AtomicBool,
     manage: AtomicBool,
     enabled: AtomicBool,
     organization: AtomicBool,
@@ -170,7 +171,9 @@ async fn respond(State(stub): State<Arc<Stub>>, req: Request) -> Json<Value> {
     assert!(req.headers().get("authorization").is_some());
     let result = if path == "/v1/people/workspaces" {
         let places = if active && !stub.worker.organization_lost.load(Ordering::SeqCst) {
-            let owner = if stub.worker.organization_owner.load(Ordering::SeqCst) {
+            let owner = if let Some(org) = stub.worker.workspace_org.lock().unwrap().as_deref() {
+                json!({"type":"organization","id":org})
+            } else if stub.worker.organization_owner.load(Ordering::SeqCst) {
                 json!({"type":"organization","id":stub.owner})
             } else {
                 json!({"type":"person","id":stub.owner})
@@ -195,7 +198,11 @@ async fn respond(State(stub): State<Arc<Stub>>, req: Request) -> Json<Value> {
             if !next {
                 return Json(json!({"items":[],"next_cursor":"next"}));
             }
-            let mut scopes = vec!["work_perform", "work_create"];
+            let mut scopes = if stub.manage_only.load(Ordering::SeqCst) {
+                vec![]
+            } else {
+                vec!["work_perform", "work_create"]
+            };
             if stub.manage.load(Ordering::SeqCst) {
                 scopes.push("agents_manage");
             }
@@ -213,7 +220,14 @@ async fn respond(State(stub): State<Arc<Stub>>, req: Request) -> Json<Value> {
                 .stopped
                 .load(Ordering::SeqCst)
                 .then(|| json!({"at":now,"reason":"Maintenance"}));
-            let owner = match stub.worker.workspace_org.lock().unwrap().as_deref() {
+            let owner = match stub
+                .worker
+                .workspace_org
+                .lock()
+                .unwrap()
+                .as_deref()
+                .filter(|_| wsp != other)
+            {
                 Some(id) => json!({"type":"organization","id":id}),
                 None if stub.organization.load(Ordering::SeqCst)
                     || stub.worker.organization_owner.load(Ordering::SeqCst) =>
@@ -237,19 +251,19 @@ async fn respond(State(stub): State<Arc<Stub>>, req: Request) -> Json<Value> {
             }
             let mut items = vec![
                 json!({"id":member,"revision":1,"subject":stub.owner,"display_name":"Test",
-                "role":role,"active":active,"created_at":now}),
+                "role":role,"effective_role":role,"active":active,"created_at":now}),
             ];
             if let Some(subject) = stub.second.lock().unwrap().as_deref() {
-                items.push(json!({"id":format!("mem_{:026}",2),"revision":1,"subject":subject,"display_name":"Second","role":"member","active":true,"created_at":now}));
+                items.push(json!({"id":format!("mem_{:026}",2),"revision":1,"subject":subject,"display_name":"Second","role":"member","effective_role":"member","active":true,"created_at":now}));
             }
             for (index, subject) in stub.worker.reviewers.lock().unwrap().iter().enumerate() {
                 items.push(
                     json!({"id":format!("mem_{:026}",index+3),"revision":1,"subject":subject,
-                    "display_name":"Reviewer","role":"member","active":true,"created_at":now}),
+                    "display_name":"Reviewer","role":"member","effective_role":"member","active":true,"created_at":now}),
                 );
             }
             if let Some(name) = stub.worker.owner_display.lock().unwrap().as_deref() {
-                items.push(json!({"id":format!("mem_{:026}",2),"revision":1,"subject":"other","display_name":name,"role":"member","active":true,"created_at":now}));
+                items.push(json!({"id":format!("mem_{:026}",2),"revision":1,"subject":"other","display_name":name,"role":"member","effective_role":"member","active":true,"created_at":now}));
             }
             json!({"items":items,"next_cursor":stub.worker.fail_member_tail.load(Ordering::SeqCst).then_some("tail")})
         } else {
@@ -344,6 +358,9 @@ async fn serve(state: &mut AppState, owner: &str) -> (Arc<Stub>, tokio::task::Jo
 async fn dispatch(State(stub): State<Arc<Stub>>, req: Request) -> axum::response::Response {
     use axum::response::IntoResponse;
     if req.method() == "GET" {
+        if req.uri().path().ends_with("/members") && stub.manage_only.load(Ordering::SeqCst) {
+            return (axum::http::StatusCode::FORBIDDEN,Json(json!({"type":"about:blank","title":"Forbidden","status":403,"code":"forbidden","detail":"","request_id":"test"}))).into_response();
+        }
         let status = stub.worker.workspace_read_status.load(Ordering::SeqCst);
         if status != 0 && req.uri().path().ends_with(&format!("wsp_{:026}", 3)) {
             stub.worker
@@ -839,6 +856,52 @@ async fn held_publish() {
     }
     server.abort();
     state.db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn manage_only_and_viewer_archive_once_and_republish_when_access_returns() {
+    registration::TEST_READY
+        .scope((), async {
+            let (mut state, owner, agent) = setup().await;
+            let (stub, server) = serve(&mut state, &owner).await;
+            let db = &state.db;
+            let shares = db.collection::<Share>(COLLECTION_NAME);
+            registration::update(&state, &test_auth_user(&owner), &agent.id, Some(choice()))
+                .await
+                .unwrap();
+            assert!(one(&state, &stub.runtime).await.unwrap());
+            for (i, block) in [&stub.manage_only, &stub.worker.viewer]
+                .into_iter()
+                .enumerate()
+            {
+                block.store(true, Ordering::SeqCst);
+                replay(db, &stub.runtime).await.unwrap();
+                assert!(one(&state, &stub.runtime).await.unwrap());
+                let saved = shares.find_one(doc! {}).await.unwrap().unwrap();
+                assert!(saved.desired && !saved.may_be_live && saved.status == Status::Blocked);
+                assert!(saved.due_at.is_none());
+                if i == 1 {
+                    let place = json!({"role":"viewer","state":"active","entered":true});
+                    assert!(matches!(
+                        guild::sharing::check(&state, &owner, &saved, &place).await,
+                        Err(guild::sharing::Reason::Viewer)
+                    ));
+                }
+                replay(db, &stub.runtime).await.unwrap();
+                assert!(one(&state, &stub.runtime).await.unwrap());
+                assert_eq!(stub.archived.lock().unwrap().len(), i + 1);
+                block.store(false, Ordering::SeqCst);
+                replay(db, &stub.runtime).await.unwrap();
+                assert!(one(&state, &stub.runtime).await.unwrap());
+                let restored = shares.find_one(doc! {}).await.unwrap().unwrap();
+                assert!(
+                    restored.status == Status::Active && restored.generation == saved.generation
+                );
+            }
+            server.abort();
+            db.drop().await.unwrap();
+        })
+        .await;
 }
 
 #[tokio::test]
