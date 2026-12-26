@@ -23,6 +23,7 @@ struct Case {
 }
 
 mod reconnect;
+mod retry;
 
 async fn scenario(f: impl AsyncFnOnce(&Case)) {
     scenario_with("Private request", async |c| f(c).await).await;
