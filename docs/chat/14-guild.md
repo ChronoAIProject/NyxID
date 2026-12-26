@@ -455,7 +455,14 @@ The proposal cannot change organization grants, model, memory or direct chat. Th
 12 departments. A lead belongs automatically and may join another department.
 Each agent except the coordinator can appear once in each department.
 Reject cycles between leads. People are outside the hierarchy. The owner
-can originate goals and direct their agents. The card shows assignment access alongside permission mode. A confirmation echoes any wider choice and binds it to that draft version and digest. The agent
+can originate goals and direct their agents. In a personal workspace the
+proposal's default coordinator is the owner's NyxBot, so the owner can ask it
+about all work in chat or in a connected channel. A different coordinator is
+the owner's choice. The card shows assignment access alongside permission mode. A confirmation echoes any wider choice and binds it to that draft version and digest.
+A specialist that coordinates the workspace or leads a department joins with
+the tool choice `read_and_create`, because it has to give parts of its work to
+others. Its card says so before the owner confirms. Every other specialist
+joins with `off`. The agent
 owner pays and assigners receive no grants. Organization destinations come
 only from the same directory decision as the workspace page. An organization
 destination does not authorize sharing someone else's agent.
@@ -1592,7 +1599,7 @@ overrides. Do not publish different agent names to the workspace.
 | --- | --- |
 | `nyxid__guild_list_workspaces` | Read up to 25 desired shares. Return available names, audience, coordinator and a selection tied to the chat, agent, generation and destination. Mark unresolved or omitted choices incomplete. A stopped workspace stays readable and cannot start goals. List recoverable sharing issues separately in private owner chat. |
 | `nyxid__guild_list_agents` | Read eligible public agent labels, capabilities and availability. Set `include_unavailable` to explain exclusions. Never return private resources or key references. |
-| `nyxid__guild_list_open_work` | Read waiting, queued, in-review, working and backlog items with assignments, holds, dependencies and visible open decisions. Show who must act when known. |
+| `nyxid__guild_list_open_work` | Read waiting, queued, in-review, working and backlog items with assignments, holds, dependencies and visible open decisions. Show who must act when known. With `finished`, read completed, failed, canceled and rejected items instead, latest first, with the time and up to 300 characters of the result or failure. This list reads at most 1,000 items per state and reports `older_work_left_out` beyond that. A cursor belongs to one of the two lists. |
 | `nyxid__guild_get_work` | Read one authorized ID or key, including the goal, result or failure. Missing and inaccessible work look alike. During a held run use `result_offset` starting at zero for the full result of a direct blocker or child. Follow `next_result_offset` in characters until null. Concatenate `result_json` as data. |
 | `nyxid__guild_create_work` | Change. Supply the workspace selection, title up to 200 characters, sent as one line, goal up to 8,000 and up to ten criteria of 1,000 characters each. Only a worker supplies a child agent ID. Ordinary mode and one-use confirmation rules apply. |
 | `nyxid__guild_list_contacts` | Read opaque contacts for current delegated work, the requester and neighbouring parts from the briefing. |

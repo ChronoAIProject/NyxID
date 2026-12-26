@@ -364,6 +364,11 @@ impl Plan {
         }
         Ok(())
     }
+
+    /// Whether this agent coordinates the workspace or leads a department.
+    pub(super) fn directs(&self, reference: &str) -> bool {
+        self.coordinator == reference || self.departments.iter().any(|d| d.lead == reference)
+    }
 }
 
 pub(crate) fn tool_schema(name: &str) -> Value {
@@ -377,7 +382,7 @@ pub(crate) fn tool_schema(name: &str) -> Value {
     if name == "draft_workspace_share" {
         let fields = json!({"reconnect":{"type":"boolean","description":"Review the existing share and continue this request after the owner saves. Supply only agent_id and workspace_id with this option."},"access":access,"agent_id":string(64),"workspace_id":string(30),"workspace_name":string(200),
             "description":{"type":"string","maxLength":2000},
-            "tools":{"type":"string","enum":["off","read","read_and_create"]},
+            "tools":{"type":"string","enum":["off","read","read_and_create"],"description":"What the agent can do with the workspace's work. A coordinator or lead needs read_and_create to give work to others. Defaults to off."},
             "mode":{"type":"string","enum":["nyxmode","ask_every_time"]},
             "show_skills":{"type":"boolean"},"show_model":{"type":"boolean"}});
         return object(fields, json!(["agent_id"]));
@@ -412,12 +417,16 @@ pub(crate) fn tool_schema(name: &str) -> Value {
         json!({"name":string(100),"lead":string(40),"agents":strings}),
         json!(["name", "lead", "agents"]),
     );
+    let mut coordinator = string(40);
+    coordinator["description"] = json!(
+        "Ref of the agent that takes the goals and gives out the work. In a personal workspace default to the owner's own NyxBot, kind nyxbot in agents. Then the owner can ask it about all work in chat or in a connected channel. Use another agent only if the owner asks for one."
+    );
     let mut goal = string(2000);
     goal["description"] = json!("Only the owner's stated goal, lightly tidied at most.");
     let plan = object(
         json!({
             "name":string(100),"key_prefix":string(10),"organization_id":{"type":["string","null"],"maxLength":36},"goal":goal,
-            "coordinator":string(40),"agents":{"type":"array","minItems":1,"maxItems":32,"items":agent},
+            "coordinator":coordinator,"agents":{"type":"array","minItems":1,"maxItems":32,"items":agent},
             "departments":{"type":"array","maxItems":12,"items":department}
         }),
         json!([

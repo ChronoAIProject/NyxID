@@ -122,6 +122,9 @@ export function Review({ owner, card, agent, submit, edit, pending, error }: {
       {submit && <Button variant="text" onClick={edit} disabled={pending || changed}><Pencil />{t("Edit")}</Button>}
     </div>
     <Grants access={agent.added} />
+    {agent.sharing?.tools === "read_and_create" && <Fact icon={Users} label={t("Work in this workspace")}>
+      {t("Can read it and give parts of it to other agents")}
+    </Fact>}
     {agent.model && <Fact icon={Brain} label={t("Model")}>{agent.model}</Fact>}
     {(card.can_choose_access || agent.access)
       ? <WorkspaceAssignment department={card.can_choose_department} organization={!!agent.organization} nyxbot={agent.kind === "nyxbot"} value={access} choose={submit && !pending && card.can_choose_access ? value => form.setValue("access", value) : undefined} />

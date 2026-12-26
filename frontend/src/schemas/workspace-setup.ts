@@ -37,6 +37,7 @@ const access = resources.extend({
   account_read: z.boolean().optional(), all_services: z.boolean().optional(),
   all_nodes: z.boolean().optional(), mode: mode.optional(), model: z.string().optional(),
 });
+const tools = z.enum(["off","read","read_and_create"]);
 const availability = z.object({
   note: z.string().optional(), ready: z.boolean(), reason: z.string().nullish(), mode: mode.nullish(), model: z.string().nullish(),
 });
@@ -52,7 +53,7 @@ const resolved = availability.extend({
   ref, kind, organization, name: id, job: id, id: id.nullable(), existing: access, added: access,
   cma_preset: z.enum(["guarded","autonomous"]).nullable().optional(),
   assigners: z.array(ref), payer: id, access: assignment.optional(),
-  sharing: z.object({ description: z.string(), show_model: z.boolean(), show_skills: z.boolean() }).optional(),
+  sharing: z.object({ description: z.string(), show_model: z.boolean(), show_skills: z.boolean(), tools: tools.optional() }).optional(),
 });
 const progress = z.object({
   suggested_prefix: z.string().regex(/^[A-Z][A-Z0-9]{1,9}$/).optional(),
@@ -73,7 +74,7 @@ const sharing = z.object({
   reconnect: z.boolean().optional(),
   unavailable_skills: z.array(z.string()).optional(),
   organization_id: id.optional(), policy_version: id.optional(), restricted_chat: z.boolean().optional(),
-  tools: z.enum(["off","read","read_and_create"]).optional(), mode: mode.optional(),
+  tools: tools.optional(), mode: mode.optional(),
   id: z.uuid(), agent_id: z.uuid(), agent_name: id, workspace_id: id.nullable(), description: z.string().nullable(),
   show_skills: z.boolean().optional(), show_model: z.boolean().optional(), access: assignment.optional(),
   generation: z.number().int().nonnegative(), expires_at: z.iso.datetime({ offset: true }),

@@ -907,6 +907,11 @@ async fn resolve_inner(
         {
             resolved["sharing"] =
                 json!({"description":agent.job,"show_skills":false,"show_model":false});
+            // A coordinator or lead has to read the work and hand parts of it on. The
+            // review shows this. Every NyxBot has it.
+            if agent.kind != Kind::Nyxbot && plan.directs(&agent.reference) {
+                resolved["sharing"]["tools"] = json!(guild_share::Tools::ReadAndCreate);
+            }
         }
         agents.push(resolved);
         revisions.push(revision);

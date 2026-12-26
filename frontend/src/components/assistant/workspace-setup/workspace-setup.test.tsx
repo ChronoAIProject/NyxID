@@ -185,6 +185,8 @@ it("binds the wider assignment choice to the displayed agent and draft", async (
 
 it("confirms the displayed access one agent at a time and requires explicit coordinator approval", async () => {
   current.agents[2]!.sharing = { description: "Write", show_model: false, show_skills: false };
+  const lead = current.agents.find(agent => agent.ref === "lead")!;
+  lead.sharing = { description: "Lead", show_model: false, show_skills: false, tools: "read_and_create" };
   const u = mount();
   await u.click(await screen.findByRole("button", { name: /Writer.*Write/ }));
   const dialog = within(screen.getByRole("dialog"));
@@ -196,8 +198,10 @@ it("confirms the displayed access one agent at a time and requires explicit coor
   await u.click(click("Confirm access"));
   expect(await screen.findByText("Read account information")).toBeVisible();
   expect(screen.getByRole("radio", { name: "Ask every time" })).toBeChecked();
+  expect(screen.queryByText("Work in this workspace")).toBeNull();
   await u.click(click("Confirm access"));
   await screen.findByRole("dialog", { name: /Pixel/ });
+  expect(screen.getByText("Can read it and give parts of it to other agents")).toBeVisible();
   await u.click(click("Confirm access"));
   await u.click(await screen.findByRole("button", { name: "Review approval" }));
   expect(click("Approve draft 1")).toBeDisabled();

@@ -31,10 +31,66 @@ const OPEN: &[Status] = &[
     Status::Working,
     Status::Backlog,
 ];
+const FINISHED: &[Status] = &[
+    Status::Completed,
+    Status::Failed,
+    Status::Canceled,
+    Status::Rejected,
+];
+const FINISHED_PAGES: usize = 5;
 #[derive(Default, Serialize, Deserialize)]
 struct Position {
     state: usize,
     cursor: Option<String>,
+    // An older cursor belongs to the open list.
+    #[serde(default)]
+    finished: bool,
+}
+
+/// The service lists the oldest first. Read a bounded part of the history and
+/// return the latest first. The flag tells whether something was left out.
+async fn finished(a: &Access) -> AppResult<(Vec<WorkItem>, bool)> {
+    let history = async |status: Status| -> AppResult<(Vec<WorkItem>, bool)> {
+        let mut query = WorkItemQuery {
+            status: Some(status),
+            limit: Some(200),
+            involves_id: (a.info.coordinator.as_ref() != Some(&a.creator))
+                .then(|| a.creator.to_string()),
+            ..Default::default()
+        };
+        let mut items: Vec<WorkItem> = Vec::new();
+        for _ in 0..FINISHED_PAGES {
+            let page = a
+                .client
+                .list_work_items(&a.workspace, &query)
+                .await
+                .map_err(|e| a.error(e))?;
+            if page
+                .items
+                .iter()
+                .any(|w| w.workspace_id != a.workspace || w.status != status)
+            {
+                return Err(unavailable());
+            }
+            items.extend(page.items);
+            query.cursor = page.next_cursor;
+            if query.cursor.is_none() {
+                return Ok((items, false));
+            }
+        }
+        Ok((items, true))
+    };
+    let pages = futures::future::try_join_all(FINISHED.iter().map(|s| history(*s))).await?;
+    let left_out = pages.iter().any(|(_, more)| *more);
+    let mut items: Vec<_> = pages.into_iter().flat_map(|(items, _)| items).collect();
+    items.sort_by(|a, b| {
+        let at = |w: &WorkItem| w.closed_at.unwrap_or(w.updated_at);
+        at(b)
+            .cmp(&at(a))
+            .then_with(|| b.id.as_str().cmp(a.id.as_str()))
+    });
+    items.dedup_by(|a, b| a.id == b.id);
+    Ok((items, left_out))
 }
 
 // A runtime can also be connected by an administrator with wider scopes.
@@ -187,7 +243,13 @@ pub(super) async fn read(
         Position::default()
     };
     let limit = args["limit"].as_u64().unwrap_or(10).min(25) as u32;
+    let closed = args["finished"] == true;
+    if args["cursor"].is_string() && pos.finished != closed {
+        return Err(unavailable());
+    }
+    pos.finished = closed;
     let mut more = false;
+    let mut left_out = false;
     let mut data = if name == "guild_list_agents" {
         use crate::services::guild::assignment;
         let work = Box::pin(a.start_for(&state.db, share, c.guild.as_ref())).await?;
@@ -249,6 +311,18 @@ pub(super) async fn read(
                 return Err(unavailable());
             }
             vec![w]
+        } else if closed {
+            let (all, older) = Box::pin(finished(a)).await?;
+            left_out = older;
+            let items: Vec<_> = all
+                .iter()
+                .skip(pos.state)
+                .take(limit as usize)
+                .cloned()
+                .collect();
+            pos.state += items.len();
+            more = pos.state < all.len();
+            items
         } else {
             let mut items = Vec::new();
             while let Some(status) = OPEN.get(pos.state) {
@@ -308,8 +382,12 @@ pub(super) async fn read(
             URL_SAFE_NO_PAD.encode(state.encryption_keys.encrypt_record(&bytes, &ctx).await?)
         );
     }
+    if left_out {
+        data["older_work_left_out"] = json!(true);
+    }
     data["partial"] = json!(
-        more || data["details_incomplete"] == true
+        more || left_out
+            || data["details_incomplete"] == true
             || (name != "guild_list_agents" && a.info.coordinator.as_ref() != Some(&a.creator))
     );
     fit(&mut data)?;
@@ -534,6 +612,16 @@ pub(in crate::services::guild) fn work_rows(
             row["root"] = json!(w.root_id);
             row["parent"] = json!(w.parent_id);
             row["revision"] = json!(w.revision);
+        }
+        if let Some(at) = w.closed_at.filter(|_| owner.is_some() && !detail) {
+            row["finished_at"] = json!(at);
+            // A short answer to "what got done". The detail read has the rest.
+            if let Some(s) = &w.result {
+                row["result"] = json!(text(&s.summary, 300));
+            }
+            if let Some(f) = &w.failure {
+                row["failure"] = json!(text(&f.message, 300));
+            }
         }
         if detail {
             row["goal"] = json!(label(&w.goal, 1000, partial));
