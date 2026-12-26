@@ -1,5 +1,6 @@
 //! Private workspace review and owner-authorized creation.
 pub(crate) mod apply;
+pub(crate) mod cma;
 pub(crate) use apply::spawn;
 pub(super) mod inventory;
 pub(crate) mod reconnect;
@@ -39,6 +40,9 @@ type Result<T> = std::result::Result<T, Error>;
 pub(crate) const CREATE_READY: &str = "assistant:workspace-create-v1";
 pub(crate) const READINESS: &str = "assistant:workspace-setup-v1";
 pub(crate) const TOOLS: &[&str] = &[
+    "workspace_cma_agents",
+    "workspace_cma_link",
+    "workspace_cma_end",
     "inspect_workspace_setup",
     "draft_workspace",
     "draft_workspace_share",
@@ -282,6 +286,9 @@ pub(crate) async fn human(
         Request::List(conversation) => {
             let owner = actor.owner();
             let mut list = store::list(&state.db, &owner, &conversation).await?;
+            if let Some(button) = cma::button(&state.db, &owner, &conversation).await? {
+                list["cma_button"] = json!(button);
+            }
             if let Some(draft) = Box::pin(store::sharing(state, &owner, &conversation)).await? {
                 list["sharing"] = draft;
             }
@@ -548,6 +555,9 @@ async fn propose(
     crate::services::assistant_team_tools::validate(name, args).map_err(|_| Error::Invalid)?;
     let actor = Actor::Chat(chat);
     actor.check(state, true).await?;
+    if cma::owns(name) {
+        return Box::pin(cma::tool(state, chat, name, args)).await;
+    }
     if name == "draft_workspace_share" {
         return Box::pin(store::draft_share(state, chat, args)).await;
     }

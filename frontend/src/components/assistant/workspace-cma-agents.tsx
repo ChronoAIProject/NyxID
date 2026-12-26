@@ -10,26 +10,11 @@ import { NativeSelect } from "@/components/ui/native-select";
 import { accountKey, guard, type Board } from "@/hooks/use-assistant-workspaces";
 import { useFeature } from "@/hooks/use-feature-flag";
 import { translateUi as t } from "@/i18n/use-ui-translation";
-import { ApiError } from "@/lib/api-error";
 import { assistantJson } from "@/lib/assistant/assistant-http";
 import { FEATURE_FLAG } from "@/lib/feature-flags";
-import { getFormattingLocale } from "@/lib/formatting-locale";
+import { date, result, actions, feedback, when } from "./workspace-cma-link";
 
 const path = "/assistant/nyxagent/workspaces/cma-agents";
-const date = z.string().datetime({ offset: true });
-const grant = z.object({
-  state: z.enum(["active", "ended"]), expires_at: date,
-  daily_limit: z.number().nullable(), total_limit: z.number().nullable(),
-  used_today: z.number(), used_total: z.number(), resets_at: date,
-  end: z.object({
-    reason: z.enum(["expired", "revoked", "share_changed", "exhausted"]),
-    phase: z.enum(["stopping", "done"]),
-  }).nullable(),
-});
-const result = z.object({
-  share: z.object({ state: z.enum(["active", "cancelled", "closed"]) }).nullable(),
-  grant: grant.nullable(),
-});
 const row = result.extend({
   agent: z.string().max(256), name: z.string().max(256), review: z.string().length(64),
   preset: z.enum(["guarded", "autonomous"]).nullable(),
@@ -43,10 +28,6 @@ const page = z.object({ items: z.array(row).max(8), next_cursor: z.string().null
 type Agent = z.infer<typeof row>;
 type Action = "link" | "renew" | "stop" | "unlink";
 type Props = { board: Board; name: string; stopped: boolean };
-
-function when(time: string) {
-  return new Date(time).toLocaleString(getFormattingLocale(), { dateStyle: "medium", timeStyle: "short" });
-}
 
 function renewalNotice(grant: NonNullable<Agent["grant"]>) {
   return t("Permission ends {{date}}. You can renew after it ends or after you choose Stop taking work. Stopping interrupts ongoing work.", { date: when(grant.expires_at) });
@@ -81,20 +62,19 @@ function status({ grant, share, registration, replaced }: Agent) {
   return t("May start work until {{date}}", { date: when(grant.expires_at) });
 }
 
-function feedback(error: unknown) {
-  if (error instanceof ApiError) {
-    if (error.errorResponse.error === "cma_not_available" || error.status === 404) return t("Linking CMA agents isn’t available yet.");
-    if (error.errorResponse.error === "cma_replaced") return t("Replaced by another agent in this workspace.");
-    if (error.errorResponse.error === "workspace_stopped") return t("This workspace is stopped.");
-    if (error.status === 403) return t("You don’t have access to this workspace or action.");
-    if (error.status === 412) return t("The agent or its permission changed. Refresh and check again.");
-    if (error.errorResponse.error === "cma_refused") return t("CMA couldn’t complete the request. Try again later.");
-  }
-  return t("Couldn’t confirm the status with CMA. Refresh before trying again.");
-}
-
-function actions() {
-  return { link: t("Link agent"), renew: t("Renew"), stop: t("Stop taking work"), unlink: t("Unlink") };
+export function CmaTerms({ preset }: { preset: Agent["preset"] }) {
+  return <>
+    <div className="space-y-1">
+      <p>{preset === "guarded" ? t("Guarded · Starts read-only and asks when an action needs more.")
+        : preset === "autonomous" ? t("Full access · Never asks.") : t("CMA hasn’t reported this agent’s rules.")}</p>
+      <p className="type-secondary text-text-secondary">{t("Change these rules in the agent’s settings in CMA. Auto and Ask every time aren’t available for CMA agents.")}</p>
+    </div>
+    <p>{t("Only you can give this agent work.")}</p>
+    <div className="space-y-2 rounded-xl border border-line p-3">
+      <p>{t("Earlier chats with this agent can influence its work. Later chats can see it. Consider using a separate agent.")}</p>
+      <p>{t("People in this workspace can read the agent’s final answers.")}</p>
+    </div>
+  </>;
 }
 
 function Review({ agent, now, action, send, pending, back }: {
@@ -110,12 +90,7 @@ function Review({ agent, now, action, send, pending, back }: {
   })}>
     <p className="type-secondary-emphasis [overflow-wrap:anywhere]"><bdi>{agent.name}</bdi></p>
     {giving ? <>
-        <div className="space-y-1">
-          <p>{agent.preset === "guarded" ? t("Guarded · Starts read-only and asks when an action needs more.")
-            : agent.preset === "autonomous" ? t("Full access · Never asks.") : t("CMA hasn’t reported this agent’s rules.")}</p>
-          <p className="type-secondary text-text-secondary">{t("Change these rules in the agent’s settings in CMA. Auto and Ask every time aren’t available for CMA agents.")}</p>
-        </div>
-        <p>{t("Only you can give this agent work.")}</p>
+        <CmaTerms preset={agent.preset} />
         <Label className="block space-y-1">
           <span>{t("Permission lasts for")}</span>
           <NativeSelect {...register("days")}>
@@ -126,10 +101,6 @@ function Review({ agent, now, action, send, pending, back }: {
           </NativeSelect>
         </Label>
         <p>{t("Permission ends {{date}}.", { date: when(expires) })}</p>
-        <div className="space-y-2 rounded-xl border border-line p-3">
-          <p>{t("Earlier chats with this agent can influence its work. Later chats can see it. Consider using a separate agent.")}</p>
-          <p>{t("People in this workspace can read the agent’s final answers.")}</p>
-        </div>
         <Label className="flex items-start gap-2">
           <Checkbox disabled={!agent.preset || pending} checked={watch("accept")}
             onCheckedChange={value => setValue("accept", value === true)} />

@@ -260,7 +260,7 @@ fn digest(value: Value) -> String {
     hex::encode(Sha256::digest(value.to_string().as_bytes()))
 }
 
-fn preset(agent: &CmaAgent) -> Option<Preset> {
+pub(crate) fn preset(agent: &CmaAgent) -> Option<Preset> {
     serde_json::from_value(agent.profile.as_ref()?.get("permission_mode")?.clone()).ok()
 }
 
@@ -269,7 +269,7 @@ fn renewable(grant: &Grant) -> bool {
     !grant.active() && !grant.stopping()
 }
 
-fn label(name: &str) -> String {
+pub(crate) fn label(name: &str) -> String {
     name.chars()
         .filter(|c|!c.is_control() && !matches!(c,'\u{061c}'|'\u{200e}'|'\u{200f}'|'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}'))
         .take(120).collect()
@@ -391,7 +391,54 @@ async fn give(
     }
 }
 
+// Resolve only the proposed agent inside the signed-in request.
+pub(crate) async fn preview(
+    state: &AppState,
+    auth: &AuthUser,
+    ws: &WorkspaceId,
+    id: &str,
+    ending: bool,
+    deployment: &str,
+) -> Result<Value> {
+    let ctx = Context::open(state, auth, ws, ending).await?;
+    if ctx.links.deployment != deployment {
+        return Err(Error::Changed);
+    }
+    let workspace: Workspace = parse(
+        &call(state, "getWorkspace", Some(ws), None)?
+            .send(state, ctx.person)
+            .await?,
+    )?;
+    if &workspace.id != ws || (!ending && workspace.state != Lifecycle::Active) {
+        return Err(Error::Refused);
+    }
+    if !ending && workspace.stopped.is_some() {
+        return Err(Error::Reason(StatusCode::CONFLICT, "workspace_stopped"));
+    }
+    let agent = ctx.links.agent(id).await?;
+    let share = ctx.shares().await?.take(id)?;
+    let grant = match &share {
+        Some(s) => ctx.links.latest(s).await?,
+        None => None,
+    };
+    let review = ctx.review(id, share.as_ref(), grant.as_ref());
+    Ok(
+        json!({"workspace_name":label(&workspace.name), "agent_name":label(agent.name.as_deref().unwrap_or(id)),
+        "review":review,"preset":preset(&agent),"share":share,"grant":grant,
+        "renewable": grant.as_ref().is_some_and(renewable)}),
+    )
+}
+
 pub(crate) async fn change(state: &AppState, auth: &AuthUser, decision: Decision) -> Result<Value> {
+    change_from(state, auth, decision, None).await
+}
+
+pub(crate) async fn change_from(
+    state: &AppState,
+    auth: &AuthUser,
+    decision: Decision,
+    source_id: Option<&str>,
+) -> Result<Value> {
     use Decision::*;
     let (ws, agent, review, grant) = match &decision {
         Link {
@@ -505,8 +552,55 @@ pub(crate) async fn change(state: &AppState, auth: &AuthUser, decision: Decision
         Some(s) => (false, s),
     };
     let grant = give(&ctx, &share, opened, last.as_ref(), review, expires).await?;
+    remember(
+        &state.db,
+        &ctx.person.user.to_string(),
+        &share.share_id,
+        &grant,
+        source_id,
+    )
+    .await?;
     Ok(json!({"share":share,"grant":grant}))
 }
 
+// A delayed response must never replace a newer receipt. These IDs are
+// not used by the grant, revoke or unlink preconditions.
+async fn remember(
+    db: &mongodb::Database,
+    owner: &str,
+    share: &str,
+    grant: &Grant,
+    source: Option<&str>,
+) -> Result<()> {
+    use crate::{
+        models::workspace_cma_link::{COLLECTION_NAME, Receipt},
+        services::{erasure_admission, transaction_service},
+    };
+    use mongodb::bson::{self, doc};
+    let receipt = Receipt {
+        id: uuid::Uuid::new_v4().to_string(),
+        user_id: owner.into(),
+        share_id: share.into(),
+        grant_id: grant.grant_id.clone(),
+        source_id: source.map(String::from),
+        granted_at: bson::DateTime::from_chrono(grant.granted_at),
+    };
+    let inputs = (db, &receipt);
+    transaction_service::run_db_only(db,&inputs,|tx,&(db,row)|Box::pin(async move{
+        erasure_admission::fence_in_session(db,&row.user_id,tx).await?;
+        let rows=db.collection::<Receipt>(COLLECTION_NAME);
+        let key=doc!{"user_id":&row.user_id,"share_id":&row.share_id};
+        if let Some(prior)=rows.find_one(key.clone()).session(&mut *tx).await? {
+            if prior.granted_at<=row.granted_at && prior.grant_id!=row.grant_id {
+                rows.update_one(key,doc!{"$set":{"grant_id":&row.grant_id,"source_id":&row.source_id,"granted_at":row.granted_at}}).session(&mut *tx).await?;
+            }
+        }else{
+            rows.insert_one(row).session(&mut *tx).await?;
+        }
+        Ok(())
+    })).await?;
+    Ok(())
+}
+
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

@@ -5,6 +5,7 @@ import { afterEach, beforeEach, expect, it } from "vitest";
 import { appI18n } from "@/i18n";
 import { getAssistantIdentityRevision, transitionAssistantIdentity } from "@/lib/assistant/identity";
 import { useAuthStore } from "@/stores/auth-store";
+import { CmaDecision } from "./workspace-setup/cma-decision";
 import { WorkspaceCmaAgents } from "./workspace-cma-agents";
 
 const client = new QueryClient();
@@ -173,4 +174,58 @@ it("explains an unavailable deployment and offers no link action", async () => {
 it("keeps the choice hidden when disabled", () => {
   show(false);
   expect(screen.queryByText("CMA agent")).toBeNull();
+});
+
+function decision(action: string, button: boolean) {
+  useAuthStore.setState({ user: { id: "owner" } as never });
+  const view = { ...initial, conversation: "private", agent_name: initial.name, workspace_name: "Studio",
+    action, workspace, button, can_confirm: true, expires_at: grant.expires_at, active_until: null };
+  globalThis.__nyxidAssistantHttpMock = ({ endpoint, init }) => {
+    expect(endpoint).toBe("/assistant/nyxagent/workspaces/cma-agents/request");
+    if (init.method === "POST") {
+      writes.push(JSON.parse(String(init.body)));
+      return Response.json(action === "unlink" ? { share: { state: "cancelled" }, grant: null } : linked);
+    }
+    return Response.json(view);
+  };
+  render(<QueryClientProvider client={client}>
+    <CmaDecision id="request" conversation={button ? "private" : undefined} deny={button ? undefined : async () => writes.push("denied")} />
+  </QueryClientProvider>);
+  return userEvent.setup();
+}
+
+it.each([
+  ["en", "Link agent", "Earlier chats", "final answers"],
+  ["zh-CN", "关联智能体", "此前与此智能体", "最终答复"],
+  ["zh-TW", "連結代理程式", "先前與此代理程式", "最終答覆"],
+])("shows consent before a signed-in CMA chat decision in %s", async (language, link, chats, answers) => {
+  await appI18n.changeLanguage(language);
+  const u = decision("link", false);
+  const confirm = await screen.findByRole("button", { name: link });
+  expect(confirm).toBeDisabled();
+  expect(screen.getByText(new RegExp(chats))).toBeVisible();
+  expect(screen.getByText(new RegExp(answers))).toBeVisible();
+  expect(writes).toEqual([]);
+  await u.click(screen.getByRole("checkbox"));
+  await u.click(confirm);
+  await waitFor(() => expect(writes).toEqual([{ review: initial.review }]));
+});
+
+it("shows one direct named button and waits for the unlink response", async () => {
+  const u = decision("unlink", true);
+  const button = await screen.findByRole("button", { name: "Unlink" });
+  expect(screen.getAllByRole("button")).toHaveLength(1);
+  expect(screen.getByText("<b>Writer</b>")).toBeVisible();
+  expect(screen.getByText("Studio")).toBeVisible();
+  expect(writes).toEqual([]);
+  await u.click(button);
+  expect(await screen.findByText("Not linked")).toBeVisible();
+  expect(writes).toEqual([{ review: initial.review }]);
+});
+
+it("keeps the normal denial on the Ask every time stop card", async () => {
+  const u = decision("stop", false);
+  expect(await screen.findByRole("button", { name: "Stop taking work" })).toBeVisible();
+  await u.click(screen.getByRole("button", { name: "Deny" }));
+  expect(writes).toEqual(["denied"]);
 });

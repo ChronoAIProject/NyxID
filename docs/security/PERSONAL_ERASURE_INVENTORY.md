@@ -321,7 +321,7 @@ Browser SSO stores, crash reports, `billing_wallet_setups`,
 `saved_login_create_receipts`. It also deletes `gemini_call_signatures` by the
 acting person's `user_id` using the owner-first unique index. Account exports
 exclude these private provider signatures as secret material. The effective revision is 16. It includes personal
-`zoho_lark_transfers` receipts, `workspace_proposals`, `guild_answers`, `guild_links`, `guild_shares` and `guild_runs`. Completed jobs below
+`zoho_lark_transfers` receipts, `workspace_cma_links`, `workspace_proposals`, `guild_answers`, `guild_links`, `guild_shares` and `guild_runs`. Completed jobs below
 revision 16 receive combined local inventory repair under their surviving
 admission barrier. Removing a Lark transfer receipt leaves the external Drive
 file with its owner.
@@ -460,6 +460,7 @@ or authority for blanket deletion.
 
 | Group | Ownership / action | Retained or shared state |
 | --- | --- | --- |
+| Personal CMA workspace links | `workspace_cma_links` has a unique owner-first `(user_id, share_id)` index. | Erasure fences receipt writes and removes the grant reference and time. Short-lived encrypted card and button requests expire after ten minutes in `workspace_proposals` and follow its erasure path. CMA controls the external grant. |
 | Workspace setup proposals | `workspace_proposals` uses the person's `user_id` with an owner-first `(user_id, _id)` index. | Erasure fences edits and decisions and removes the pointer and every encrypted revision and sharing draft. Drafts expire after seven days. Creation keeps the approved version and receipts through interruptions and for seven days after completion or an owner stop. |
 | Workspace answers | `guild_answers` uses the person’s `user_id` with an owner-first `(user_id, _id)` index. | Erasure fences admission and removes the sealed reply and retry state. Finished answers expire after 90 days. |
 | Workspace requests | `guild_links` uses the person’s `user_id` with an owner-first `(user_id, _id)` index. | Erasure closes creation and removes private routes, sealed create requests and pending input. Terminal links expire after 90 days. |
@@ -627,6 +628,7 @@ nyxid-core/src/models/assistant_acknowledgement.rs: COLLECTION_NAME=assistant_ac
 nyxid-core/src/models/assistant_action_receipt.rs: COLLECTION_NAME=assistant_action_receipts | user_id
 nyxid-core/src/models/guild_answer.rs: COLLECTION_NAME=guild_answers | user_id
 nyxid-core/src/models/guild_link.rs: COLLECTION_NAME=guild_links | user_id
+nyxid-core/src/models/workspace_cma_link.rs: COLLECTION_NAME=workspace_cma_links | user_id
 nyxid-core/src/models/workspace_proposal.rs: COLLECTION_NAME=workspace_proposals | user_id
 nyxid-core/src/models/guild_run.rs: COLLECTION_NAME=guild_runs | user_id
 nyxid-core/src/models/guild_share.rs: COLLECTION_NAME=guild_shares | user_id

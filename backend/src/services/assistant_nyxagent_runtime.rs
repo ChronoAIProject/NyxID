@@ -2864,6 +2864,22 @@ async fn execute_turn_inner(
     }
     if Box::pin(super::assistant_workspaces::setup::guidance(state, row)).await {
         guidance.push_str(super::assistant_workspaces::setup::GUIDANCE);
+        if super::feature_flag_service::personal_flag_enabled(
+            &state.db,
+            &row.user_id,
+            super::feature_flag_service::WORKSPACE_CMA_FLAG_KEY,
+        )
+        .await
+        .unwrap_or(false)
+            && super::security_readiness_service::require_serving(
+                &state.db,
+                super::assistant_workspaces::setup::cma::READY,
+            )
+            .await
+            .is_ok()
+        {
+            guidance.push_str(super::assistant_workspaces::setup::cma::GUIDANCE);
+        }
         if state.guild.is_some()
             && Box::pin(super::guild::registration::can_draft(
                 &state.db,

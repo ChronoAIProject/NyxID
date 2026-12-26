@@ -353,6 +353,9 @@ pub(crate) fn tool_schema(name: &str) -> Value {
     let string = |max: usize| json!({"type":"string","minLength":1,"maxLength":max});
     let strings = json!({"type":"array","items":string(256),"uniqueItems":true});
     let access = json!({"type":"string","enum":["owner","department","workspace"],"description":"Who can assign work. Default owner. Department includes people with an agent in the same department. Wider audiences can use this agent's access at its owner's expense. Only the owner can confirm."});
+    if super::cma::owns(name) {
+        return super::cma::schema(name);
+    }
     if name == "draft_workspace_share" {
         let fields = json!({"reconnect":{"type":"boolean","description":"Review the existing share and continue this request after the owner saves. Supply only agent_id and workspace_id with this option."},"access":access,"agent_id":string(64),"workspace_id":string(30),"workspace_name":string(200),
             "description":{"type":"string","maxLength":2000},

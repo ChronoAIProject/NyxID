@@ -3286,7 +3286,24 @@ pub(crate) async fn request_in_session(
     AssistantAcknowledgement,
     Option<super::assistant_activity_decision::ActivityBinding>,
 )> {
-    let candidate = prepare_request_candidate(db, chat, request, None, None, None).await?;
+    let confirmation = if super::assistant_workspaces::setup::cma::card_tool(request.tool) {
+        let link = request.tool == Some(super::assistant_workspaces::setup::cma::LINK);
+        Some(
+            crate::models::assistant_acknowledgement::ActionConfirmation {
+                mandatory: None,
+                key_request: None,
+                workspace_label: None,
+                workspace_message: None,
+                image_publication: None,
+                risk: "change".into(),
+                reason: if link { "delegation" } else { "access_mode" }.into(),
+                access_mode: Some(effective_access_mode(db, chat).await?),
+            },
+        )
+    } else {
+        None
+    };
+    let candidate = prepare_request_candidate(db, chat, request, None, confirmation, None).await?;
     let (row, _, binding) =
         request_candidate_in_session(db, chat, &candidate, origin, approval, session).await?;
     Ok((row, binding))
@@ -4288,6 +4305,7 @@ fn choose_reply(
 ) -> Option<AssistantAcknowledgement> {
     let mut matches = pending.into_iter().filter(|ack| {
         mandatory_confirmation(ack).is_none()
+            && !super::assistant_workspaces::setup::cma::card_tool(ack.tool_name.as_deref())
             && ack.machine_context.is_none()
             && match code {
                 Some(code) => confirm_code(&ack.id) == code,
@@ -4581,6 +4599,73 @@ pub(crate) async fn decide_in_session(
     reason: Option<&str>,
     voice: Option<&super::voice::confirmation::DecisionFence>,
 ) -> AppResult<AssistantAcknowledgement> {
+    decide_inner(
+        db,
+        session,
+        user,
+        conversation,
+        id,
+        allow,
+        decider,
+        reason,
+        voice,
+        false,
+    )
+    .await
+}
+
+// The owner decision consumes the card. A model retry can never redeem it.
+pub(crate) async fn claim_cma_card(
+    db: &Database,
+    session: &mut ClientSession,
+    owner: &str,
+    conversation: &str,
+    id: &str,
+    expected: &str,
+) -> AppResult<()> {
+    let row = Box::pin(decide_inner(
+        db,
+        session,
+        owner,
+        Some(conversation),
+        id,
+        true,
+        Decider::User,
+        None,
+        None,
+        true,
+    ))
+    .await?;
+    if row.arguments_digest.as_deref() != Some(expected) || row.status != "allowed" {
+        return Err(not_found());
+    }
+    let used = db
+        .collection::<bson::Document>(ACKS)
+        .update_one(
+            doc! {"_id":id,"user_id":owner,"status":"allowed"},
+            doc! {"$set":{"status":"used"}},
+        )
+        .session(&mut *session)
+        .await?;
+    if used.modified_count != 1 {
+        return Err(not_found());
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn decide_inner(
+    db: &Database,
+    session: &mut ClientSession,
+    user: &str,
+    conversation: Option<&str>,
+    id: &str,
+    allow: bool,
+    decider: Decider,
+    reason: Option<&str>,
+    voice: Option<&super::voice::confirmation::DecisionFence>,
+    cma: bool,
+) -> AppResult<AssistantAcknowledgement> {
     let by_nyxbot = decider != Decider::User;
     let allow_operation_widening = matches!(decider, Decider::User | Decider::NyxbotOwnerConfirmed);
     let reason = reason.map(|reason| super::assistant_nyxagent::excerpt(reason, 300));
@@ -4597,6 +4682,12 @@ pub(crate) async fn decide_in_session(
         .session(&mut *session)
         .await?
         .ok_or_else(not_found)?;
+    if allow && cma != super::assistant_workspaces::setup::cma::card_tool(row.tool_name.as_deref())
+    {
+        return Err(AppError::Forbidden(
+            "Review this action on the CMA agent card".into(),
+        ));
+    }
     if mandatory_confirmation(&row).is_some() && (voice.is_some() || by_nyxbot) {
         return Err(AppError::Forbidden(
             "Review the complete archive request on its owner card".into(),

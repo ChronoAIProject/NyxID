@@ -138,7 +138,28 @@ workspace's `may_start_for=new` answer for the member and external share ID.
 Display the registered name next to the current CMA name when they differ.
 Zero or multiple matches mean waiting for CMA. A paused registration, missing
 limits or a waiting obstacle cannot establish that a start is possible.
-No local profile, grant or usage record is stored.
+For each owner and share, `workspace_cma_links` keeps the latest grant ID and
+grant time observed on a grant made through NyxID and the originating card or
+proposal ID when present. This is an exportable receipt only. The owner can
+issue a newer grant elsewhere. Always inspect CMA before reporting status or
+choosing the grant to revoke. Never store profiles, limits or usage here.
+
+In an owner's private NyxBot message with the CMA and setup features and
+`assistant:workspace-cma-agents-v1` ready, `workspace_cma_agents` lists personal
+agents through ordinary scoped inventory. Names are data. For a new agent use
+the [existing creation flow](12-cma-sessions.md). `workspace_cma_link` creates a
+mandatory action card in every mode for a link or renewal. `workspace_cma_end`
+uses an action card in Ask every time and one direct owner button otherwise.
+Both require the owner's live browser session. The model cannot accept or
+redeem a decision. Do not report a link or an ending from an intent.
+
+Store exact requests and the deployment fingerprint in encrypted proposal
+versions without a creation head, with a ten-minute expiry. Replace the previous
+button in that chat. Bind a card to the matching action and arguments. The
+owner's review includes the live names, preset, share and grant revision. The
+decision transaction consumes the request once before calling CMA outside the
+transaction. If the response is uncertain, refresh current status before a
+fresh decision. Erasure removes the receipt and the encrypted request.
 
 Bind a review to the owner, membership, catalog execution fingerprint, workspace,
 agent, share version and last permission. Verify the live preset and ownership at

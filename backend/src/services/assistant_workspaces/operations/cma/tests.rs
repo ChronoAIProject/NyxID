@@ -136,6 +136,10 @@ impl Stub {
                         self.grants += 1;
                         let mut g = sample("guild-launch-grant-give");
                         g["expires_at"] = body["expires_at"].clone();
+                        if self.grants > 1 {
+                            g["grant_id"] = json!("ggr_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
+                            g["granted_at"] = json!("2026-12-11T08:00:00Z");
+                        }
                         g["guild_workspace_id"] = json!(WS);
                         g["mapping_version"] = s["mapping_version"].clone();
                         self.grant = Some(g.clone());
@@ -172,7 +176,7 @@ fn mapping(case: &str) -> Value {
     share
 }
 
-struct Test {
+pub(crate) struct Test {
     state: AppState,
     auth: AuthUser,
     _ws: MockServer,
@@ -183,8 +187,17 @@ struct Test {
 impl Test {
     async fn new(claim: bool, member: bool) -> Self {
         let ws = MockServer::start().await;
-        let cma = MockServer::start().await;
         let (state, auth) = fixture(&ws.uri()).await;
+        Self::with_session(state, auth, ws, claim, member).await
+    }
+    pub(crate) async fn with_session(
+        state: AppState,
+        auth: AuthUser,
+        ws: MockServer,
+        claim: bool,
+        member: bool,
+    ) -> Self {
+        let cma = MockServer::start().await;
         let user = auth.user_id.to_string();
         let mut catalog = test_auto_connected_catalog_service();
         catalog.slug = "cma".into();
@@ -204,6 +217,10 @@ impl Test {
             json!([])
         };
         for (endpoint, body) in [
+            (
+                "/v1/people/workspaces".into(),
+                json!({"workspaces":[{"id":WS,"state":"active","name":"Team","owner":{"type":"person","id":user},"role":"member","entered":true}],"can_create_for":[]}),
+            ),
             (
                 "/v1/me".into(),
                 json!({"subject":user,"person_present":true,"memberships":memberships}),
@@ -231,6 +248,12 @@ impl Test {
             .respond_with(move |req: &Request| {
                 let claims = verified_assertion(&db, &req.headers, &audience);
                 assert_eq!(claims["sub"], user);
+                if claims["principal_kind"]=="agent" {
+                    assert_eq!(req.method.as_str(),"GET");
+                    assert!(matches!(req.url.path(),"/api/v1/agents"|"/api/v1/agents/agt_one"));
+                    let a=json!({"id":"agt_one","owner_id":user,"title":"Writer","status":"ready","profile":{"permission_level":"guarded"}});
+                    return ResponseTemplate::new(200).set_body_json(if req.url.path().ends_with("/agents"){json!({"items":[a]})}else{a});
+                }
                 assert_eq!(claims["principal_kind"], "person");
                 assert!(!req.headers.contains_key("authorization"));
                 replies.lock().unwrap().answer(req, &user)
@@ -246,6 +269,15 @@ impl Test {
         };
         test.enable(true).await;
         test
+    }
+    pub(crate) fn stopped(&self) {
+        self.stub.lock().unwrap().grant.as_mut().unwrap()["end"]["phase"] = json!("done");
+    }
+    pub(crate) fn grants(&self) -> usize {
+        self.stub.lock().unwrap().grants
+    }
+    pub(crate) fn owner_calls(&self) -> usize {
+        self.stub.lock().unwrap().calls
     }
     async fn enable(&self, on: bool) {
         let user = self.auth.user_id.to_string();
@@ -485,7 +517,41 @@ async fn unlink_in_flight_remains_available_with_the_feature_off() {
     assert_eq!(value["share"]["state"], "cancelled");
     assert_eq!(value["grant"]["end"]["phase"], "stopping");
     t.enable(true).await;
-    t.stub.lock().unwrap().grant.as_mut().unwrap()["end"]["phase"] = json!("done");
+    t.stopped();
     let restored = t.send(t.request("renew").await).await.unwrap();
     assert_eq!(restored["share"]["mapping_version"], 3);
+}
+
+#[tokio::test]
+async fn renewal_replaces_the_id_hint_and_end_uses_a_newer_external_grant() {
+    use crate::models::workspace_cma_link::{COLLECTION_NAME, Receipt};
+    let t = Test::new(true, true).await;
+    let rows = t.state.db.collection::<Receipt>(COLLECTION_NAME);
+    let first = t.send(t.request("link").await).await.unwrap();
+    let hint = rows
+        .find_one(mongodb::bson::doc! {})
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(hint.grant_id, first["grant"]["grant_id"]);
+    assert_eq!(hint.share_id, SHARE);
+    assert!(hint.source_id.is_none());
+    t.send(t.request("stop").await).await.unwrap();
+    t.stub.lock().unwrap().grant.as_mut().unwrap()["end"]["phase"] = json!("done");
+    let renewed = t.send(t.request("renew").await).await.unwrap();
+    let newer = rows
+        .find_one(mongodb::bson::doc! {})
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(newer.id, hint.id);
+    assert_ne!(newer.grant_id, hint.grant_id);
+    assert_eq!(newer.grant_id, renewed["grant"]["grant_id"]);
+    assert_eq!(
+        rows.count_documents(mongodb::bson::doc! {}).await.unwrap(),
+        1
+    );
+    t.stub.lock().unwrap().grant.as_mut().unwrap()["grant_id"] = json!("ggr_external");
+    let stopped = t.send(t.request("stop").await).await.unwrap();
+    assert_eq!(stopped["grant"]["grant_id"], "ggr_external");
 }

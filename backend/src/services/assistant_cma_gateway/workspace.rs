@@ -84,6 +84,7 @@ enum Access {
 #[derive(Deserialize, Serialize)]
 pub(crate) struct Grant {
     pub grant_id: String,
+    pub granted_at: DateTime<Utc>,
     #[serde(skip_serializing)]
     share_id: String,
     #[serde(skip_serializing)]
@@ -169,6 +170,16 @@ fn gateway_error(e: CmaGatewayError) -> Error {
     }
 }
 
+// A chat can check the rollout and read ordinary agent inventory without
+// receiving a Links handle or a personal assertion.
+pub(crate) async fn deployment(gateway: &CatalogCmaGateway, owner: &str) -> Result<String> {
+    let (service, _, _) = gateway.resolve(owner).await.map_err(gateway_error)?;
+    if !service.identity_include_principal {
+        return Err(NOT_READY);
+    }
+    Ok(catalog_execution_fingerprint(&service))
+}
+
 impl<'a> Links<'a> {
     pub async fn open(state: &'a AppState, auth: &AuthUser) -> Result<Self> {
         let person = Person::authenticated(auth)?;
@@ -178,11 +189,7 @@ impl<'a> Links<'a> {
         }
         let gateway = CatalogCmaGateway::new(state);
         let owner = auth.user_id.to_string();
-        let (service, _, _) = gateway.resolve(&owner).await.map_err(gateway_error)?;
-        if !service.identity_include_principal {
-            return Err(NOT_READY);
-        }
-        let deployment = catalog_execution_fingerprint(&service);
+        let deployment = deployment(&gateway, &owner).await?;
         Ok(Self {
             state,
             person,

@@ -73,6 +73,26 @@ pub async fn cma_change(
     reply(Box::pin(cma::change(&state, &auth, decision)).await)
 }
 
+pub async fn cma_review(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path(id): Path<String>,
+) -> Response {
+    reply(Box::pin(setup::cma::review(&state, &auth, &id, None)).await)
+}
+
+pub async fn cma_decide(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path(id): Path<String>,
+    payload: Result<Json<setup::cma::Accept>, JsonRejection>,
+) -> Response {
+    let Ok(Json(accept)) = payload else {
+        return reply(Err(Error::Invalid));
+    };
+    reply(Box::pin(setup::cma::review(&state, &auth, &id, Some(accept))).await)
+}
+
 pub async fn inventory(State(state): State<AppState>, auth: AuthUser) -> Response {
     proposal(state, auth, "", Ok(Request::Inventory)).await
 }

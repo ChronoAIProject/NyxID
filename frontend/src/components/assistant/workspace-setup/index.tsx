@@ -13,6 +13,7 @@ import { Changes, Diagram } from "./diagram";
 import { Editor } from "./edit";
 import { Progress } from "./progress";
 import { Review } from "./review";
+import { CmaDecision } from "./cma-decision";
 import { SharingDraft } from "./sharing";
 
 export default function WorkspaceProposals(scope: Scope) {
@@ -22,7 +23,11 @@ export default function WorkspaceProposals(scope: Scope) {
   if (list.error) return <Problem error={list.error} retry={() => void list.refetch()} />;
   const rows = list.data?.proposals ?? [];
   const draftShare = list.data?.sharing;
-  const sharing = draftShare && <SharingDraft key={draftShare.id} draft={draftShare} scope={scope} />;
+  const button = list.data?.cma_button;
+  const sharing = <>
+    {button && <CmaDecision key={button} id={button} conversation={scope.conversation} />}
+    {draftShare && <SharingDraft key={draftShare.id} draft={draftShare} scope={scope} />}
+  </>;
   const current = rows.find(row => row.proposal_id === selected) ?? rows[0];
   if (!current) return sharing ?? null;
   return <div className="shrink-0 space-y-2 [overflow-wrap:anywhere]">

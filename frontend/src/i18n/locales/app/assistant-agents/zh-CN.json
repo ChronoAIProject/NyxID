@@ -785,6 +785,7 @@
   "Stop sharing with this workspace before sharing with {{workspace}}.": "请先停止共享到此工作区，再将智能体共享到“{{workspace}}”。",
   "Stop sharing {{agent}} with {{workspace}}?": "停止将 {{agent}} 共享到“{{workspace}}”？",
   "Stop taking work": "停止接收工作",
+  "Stopped taking work": "已停止接收工作",
   "Stopped waiting. You can retry when you’re ready.": "已停止等待。准备好后可以重试。",
   "Stops its work, revokes its access and disconnects its channel bots. Its threads stay readable.": "停止其工作，撤销其访问权限并断开其频道机器人。它的对话仍可阅读。",
   "Style": "样式",

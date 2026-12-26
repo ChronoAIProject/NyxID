@@ -2300,6 +2300,20 @@
       "updated_by": "fixture-value"
     }
   ],
+  "workspace_cma_links": [
+    {
+      "_id": "fixture-value",
+      "user_id": "fixture-value",
+      "share_id": "fixture-value",
+      "grant_id": "fixture-value",
+      "source_id": "fixture-value",
+      "granted_at": {
+        "$date": {
+          "$numberLong": "1700000000000"
+        }
+      }
+    }
+  ],
   "workspace_proposals": [
     {
       "_id": "fixture-value",

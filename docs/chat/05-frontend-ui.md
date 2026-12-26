@@ -904,6 +904,13 @@ end reason, stopping progress and separate stop and unlink controls. Explain
  Link agent even if an earlier grant exists. A replaced agent cannot be linked
  again. A permanently closed link directs the person to choose another agent.
 
+A CMA action card loads its review from the signed-in owner's session. Link and
+renewal require explicit agreement to the current preset and show the same
+expiry, owner-only access and two privacy notices as the page. In Ask every
+time, the owner accepts or denies the proposed ending on the card. In Auto
+and Full access, show the named agent and workspace with one Stop taking work
+or Unlink button. Show the current response only after the click succeeds.
+
 ### Proposals in private NyxBot chat
 
 With the personal `assistant:workspace-setup`, Workspaces and NyxAgent

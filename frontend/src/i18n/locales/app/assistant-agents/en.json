@@ -785,6 +785,7 @@
   "Stop sharing with this workspace before sharing with {{workspace}}.": "Stop sharing with this workspace before sharing with {{workspace}}.",
   "Stop sharing {{agent}} with {{workspace}}?": "Stop sharing {{agent}} with {{workspace}}?",
   "Stop taking work": "Stop taking work",
+  "Stopped taking work": "Stopped taking work",
   "Stopped waiting. You can retry when you’re ready.": "Stopped waiting. You can retry when you’re ready.",
   "Stops its work, revokes its access and disconnects its channel bots. Its threads stay readable.": "Stops its work, revokes its access and disconnects its channel bots. Its threads stay readable.",
   "Style": "Style",
