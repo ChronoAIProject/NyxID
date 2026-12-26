@@ -884,6 +884,8 @@ by those events waits until the last directory snapshot is ten seconds old.
 A gap requests both immediately. Each connection has 15 seconds to receive
 its first live notice. A silent stream closes and shows Reconnecting while
 the browser retries from the last position. A live stream can stay idle.
+At the [live update limit](14-guild.md#assistant-workspaces) the page
+explains the 30-second refresh interval until it reconnects.
 Changes follow the [request key rules](14-guild.md#planning-and-invitations)
 and refresh the board on success or a stale revision.
 
@@ -896,7 +898,8 @@ Full access never asks. Guarded starts read-only and asks when an action needs
 more access. Change rules in CMA. Before confirmation explain that prior chats
 can influence work, later chats can see it and workspace participants can read
 final answers. Distinguish a grant from workspace readiness. Show both names
-when they differ. No unique match means waiting for CMA. A paused registration
+when they differ. A successful lookup with no unique match means waiting
+for CMA. A failed lookup shows the error. A paused registration
 means the agent is linked but cannot take work yet. Show daily usage,
 end reason, stopping progress and separate stop and unlink controls. Explain
  renewal next to the active expiry. Offer Renew only after permission ends.
@@ -1012,7 +1015,8 @@ An open ask addressed to the signed-in person says **Waiting for you**.
 
 Work connects a goal to its parts with solid arrows. Dashed arrows point
 from waiting work to its blockers, including outside work. Cards identify
-handoffs, asks and reviewers. The tree view lists dependencies in words.
+handoffs, asks and reviewers. Summarize the newest 20 questions per item
+and show how many older questions remain open. The tree view lists dependencies in words.
 Desktop supports pan, zoom and fit. Phones use the indented tree.
 Departments and finished parts can collapse. Status changes preserve the
 layout. Incomplete or unavailable pages are marked, with loading or retry

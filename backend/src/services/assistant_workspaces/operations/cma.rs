@@ -297,7 +297,7 @@ pub(crate) async fn list(state: &AppState, auth: &AuthUser, list: List) -> Resul
     let registrations = if shares.current.is_empty() {
         HashMap::new()
     } else {
-        ctx.registrations().await.unwrap_or_default()
+        ctx.registrations().await?
     };
     let ctx = &ctx;
     let shares = &shares;

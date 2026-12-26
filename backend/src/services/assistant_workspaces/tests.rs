@@ -1288,7 +1288,7 @@ async fn connecting_requires_worker_support_and_never_edits_a_listed_runtime() {
     let root = format!("/v1/workspaces/{WS}");
     let scopes = json!(["agents_manage", "work_perform", "work_create"]);
     let connection = json!({"runtime_id":runtime,"delivery_state":"healthy","scopes":scopes});
-    for exists in [true, false] {
+    for (exists, matches) in [(true, true), (true, false), (false, true)] {
         server.reset().await;
         Mock::given(method("GET"))
             .and(path(root.clone()))
@@ -1299,7 +1299,11 @@ async fn connecting_requires_worker_support_and_never_edits_a_listed_runtime() {
             .mount(&server)
             .await;
         let items = if exists {
-            vec![connection.clone()]
+            let mut row = connection.clone();
+            if !matches {
+                row["scopes"] = json!(["agents_manage"]);
+            }
+            vec![row]
         } else {
             vec![]
         };
@@ -1327,7 +1331,11 @@ async fn connecting_requires_worker_support_and_never_edits_a_listed_runtime() {
         let result = operations::change(&state, person, connect()).await;
         let requests = server.received_requests().await.unwrap();
         if exists {
-            assert_eq!(result, Err(Error::Conflict));
+            if matches {
+                assert_eq!(result, Ok(json!({"ok":true})));
+            } else {
+                assert_eq!(result, Err(Error::Conflict));
+            }
             assert_eq!(requests.len(), 3);
         } else {
             assert_eq!(result, Ok(json!({"ok":true})));
@@ -1746,12 +1754,20 @@ async fn work_tree_accepts_a_child_and_keeps_hidden_blockers_and_omissions_expli
     let root = format!("wrk_{:026}", 1);
     let blocker = format!("wrk_{:026}", 2);
     let now = "2026-12-24T00:00:00Z";
-    let tree = json!({"root_id":root,"left_out":1,"partial":false,"next_cursor":"next","as_of":"0000000000000000003",
+    let mut tree = json!({"root_id":root,"left_out":1,"partial":false,"next_cursor":"next","as_of":"0000000000000000003",
       "items":[{"id":ITEM,"parent_id":root,"key":"T-2","revision":2,"title":"Plan","status":"waiting",
       "goal":"private","holds":[],"assignee":{"type":"agent","id":AGENT},"department_id":DEP,"blocked_by":[blocker],
       "asks":[{"id":ASK,"kind":"decision","to":{"type":"member","id":MEMBER},"pass_reason":"no_credit","detail":"private"}],
       "created_at":now,"updated_at":now,"handoffs":2}],
       "outside":[{"id":blocker}],"agents":[{"id":AGENT,"name":"Writer","runtime_id":"rtm_00000000000000000000000000","external_id":"private","state":"active"}]});
+    for n in 1..=21 {
+        let mut ask = json!({"id":format!("ask_{n:026}"),"kind":"question",
+            "to":{"type":"member","id":format!("mem_{n:026}")},"detail":"private"});
+        if n == 21 {
+            ask["pass_reason"] = json!("no_credit");
+        }
+        tree["items"][0]["asks"].as_array_mut().unwrap().push(ask);
+    }
     Mock::given(path(format!("/v1/workspaces/{WS}/work-items/{ITEM}/tree")))
         .and(wiremock::matchers::query_param("cursor", "a+b"))
         .respond_with(ResponseTemplate::new(200).set_body_json(tree))
@@ -1763,8 +1779,12 @@ async fn work_tree_accepts_a_child_and_keeps_hidden_blockers_and_omissions_expli
     .unwrap();
     let result = operations::read(&state, person, read).await.unwrap();
     assert_eq!(result["root_id"], root);
-    assert_eq!(result["items"][0]["asks"][0]["to"]["id"], MEMBER);
-    assert_eq!(result["items"][0]["asks"][0]["pass_reason"], "no_credit");
+    let asks = result["items"][0]["asks"].as_array().unwrap();
+    assert_eq!(asks.len(), 20);
+    assert_eq!(asks[0]["pass_reason"], "no_credit");
+    assert_eq!(result["items"][0]["asks_left_out"], 2);
+    assert_eq!(asks[0]["to"]["id"], format!("mem_{:026}", 21));
+    assert_eq!(asks[19]["to"]["id"], format!("mem_{:026}", 2));
     assert_eq!(result["items"][0]["handoffs"], 2);
     assert!(result["outside"][0]["title"].is_null());
     assert_eq!(result["left_out"], 1);

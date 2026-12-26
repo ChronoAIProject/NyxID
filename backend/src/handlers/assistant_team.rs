@@ -2000,7 +2000,11 @@ async fn execute_authorized_tool_impl(
         }
         let features = engine::require_enabled_features(&state.db, &chat.user_id).await?;
         let mut outcome = if let Some(prepared)=goal {
-            Box::pin(prepared.execute(state,chat,name,args,approved_message)).await?
+            let (mut data, error) = Box::pin(prepared.execute(state,chat,name,args,approved_message)).await?;
+            if name == "guild_list_workspaces" && !error && data["communication"].is_string() {
+                data["communication"] = json!("For messages about current work use nyxid__guild_list_contacts then nyxid__guild_send_message. Never share private chats, notes or credentials.");
+            }
+            (data, error)
         } else if let Some(part) = recovery {
             Box::pin(memory_recovery::run(
                 state, chat, args, part, approved_memory,

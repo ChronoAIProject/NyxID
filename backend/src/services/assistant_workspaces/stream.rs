@@ -33,7 +33,7 @@ impl Slot {
         if open.get(&id).copied().unwrap_or_default() >= PER_PERSON
             || open.values().sum::<usize>() >= PER_REPLICA
         {
-            return Err(Error::Busy);
+            return Err(Error::Reason(StatusCode::TOO_MANY_REQUESTS, "stream_limit"));
         }
         *open.entry(id).or_default() += 1;
         Ok(Self(id))
@@ -92,6 +92,26 @@ impl Query {
             Some(Notice::Gap(Some(next)))
         } else {
             Some(Notice::Changed(next))
+        }
+    }
+
+    // A chunk is one invalidation. Keep the strongest refresh signal even
+    // when later frames advance the cursor normally.
+    fn chunk(&mut self, decoder: &mut BoundedEventDecoder, bytes: &[u8]) -> Option<Notice> {
+        let start = self.after;
+        let mut gap = false;
+        for frame in decoder.push(bytes) {
+            match frame {
+                Err(_) => gap = true,
+                Ok(frame) => gap |= matches!(self.advance(&frame.data), Some(Notice::Gap(_))),
+            }
+        }
+        if gap {
+            Some(Notice::Gap(self.after))
+        } else {
+            self.after
+                .filter(|&pos| Some(pos) != start)
+                .map(Notice::Changed)
         }
     }
 
@@ -192,14 +212,11 @@ async fn start(
                             }
                             chunk = response.chunk() => {
                                 let Ok(Some(bytes)) = chunk else { break };
-                                for frame in decoder.push(&bytes) {
-                                    let notice = match frame {
-                                        Ok(frame) => query.advance(&frame.data),
-                                        Err(_) => Some(Notice::Gap(query.after)),
-                                    };
-                                    if let Some(change) = notice {
-                                        sender.try_send(change).map_err(|_| Error::Unavailable)?;
-                                    }
+                                if let Some(change) = query.chunk(&mut decoder, &bytes) {
+                                    // Bound backpressure from a slow tab, even across chunks.
+                                    tokio::time::timeout_at(verify, sender.send(change)).await
+                                        .map_err(|_| Error::Unavailable)?
+                                        .map_err(|_| Error::Unavailable)?;
                                 }
                             }
                         }
@@ -255,7 +272,10 @@ mod tests {
         let slots: Vec<_> = (0..PER_PERSON)
             .map(|_| Slot::claim(user).unwrap())
             .collect();
-        assert!(Slot::claim(user).is_err());
+        assert!(matches!(
+            Slot::claim(user),
+            Err(Error::Reason(StatusCode::TOO_MANY_REQUESTS, "stream_limit"))
+        ));
         drop(slots);
         assert!(Slot::claim(user).is_ok());
         let mut q = query();
@@ -267,6 +287,26 @@ mod tests {
         );
         assert_eq!(q.advance(&message(8)), Some(Notice::Gap(Sequence::new(8))));
         assert_eq!(q.advance("bad"), Some(Notice::Gap(Sequence::new(8))));
+    }
+
+    #[test]
+    fn event_burst_advances_once_and_preserves_an_early_gap() {
+        for first in [5, 6] {
+            let events: String = (first..106)
+                .map(|n| format!("data: {{\"workspaceid\":\"{WS}\",\"sequence\":\"{n:019}\"}}\n\n"))
+                .collect();
+            let mut decoder = BoundedEventDecoder::with_max_bytes(4 << 20);
+            let mut q = query();
+            let last = Sequence::new(105).unwrap();
+            let expected = if first == 5 {
+                Notice::Changed(last)
+            } else {
+                Notice::Gap(Some(last))
+            };
+            assert_eq!(q.chunk(&mut decoder, events.as_bytes()), Some(expected));
+            assert_eq!(q.after, Some(last));
+            assert_eq!(q.chunk(&mut decoder, events.as_bytes()), None);
+        }
     }
 
     #[tokio::test]

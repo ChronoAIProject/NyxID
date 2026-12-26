@@ -159,11 +159,12 @@ export default function WorkspaceMap({ board, workspace, organization, work, rol
       }} />;
   }
   return <>
-    <div className="flex items-center justify-between gap-3">
+    <div className="flex flex-wrap items-center justify-between gap-3">
       {back}
       <span role="status" className="flex items-center gap-2 type-secondary text-text-tertiary">
         <span className={`size-1.5 rounded-full ${live === "live" ? "bg-success" : "bg-warning"}`} />
-        {live === "live" ? t("Live") : live === "connecting" ? t("Connecting…") : t("Reconnecting")}
+        {live === "limited" ? t("Live update limit reached. Refreshing every 30 seconds.") :
+          live === "live" ? t("Live") : live === "connecting" ? t("Connecting…") : t("Reconnecting")}
       </span>
     </div>
     <WorkspaceStop stopped={workspace.stopped} />

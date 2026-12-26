@@ -523,6 +523,37 @@ it("shows the organization payer and keeps a single action key on retry", async 
   expect(keys[1]).toBe(keys[0]);
 });
 
+it("explains the live stream limit and refreshes on a timer until a slot opens", async () => {
+  const request = globalThis.__nyxidAssistantHttpMock!;
+  let attempts = 0;
+  globalThis.__nyxidAssistantHttpMock = args => {
+    if (args.endpoint.includes("/events?") && ++attempts <= 2) {
+      return Response.json({ error: "stream_limit" }, { status: 429 });
+    }
+    return request(args);
+  };
+  vi.useFakeTimers();
+  try {
+    const view = show();
+    const tick = (ms: number) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
+    await tick(500);
+    expect(screen.getByText(/Live update limit reached/)).toBeVisible();
+    expect(screen.queryByText("Reconnecting")).toBeNull();
+    await tick(30_000);
+    expect(attempts).toBe(2);
+    expect(seen.filter(url => url.includes("view=work&"))).toHaveLength(2);
+    expect(seen.filter(url => url.includes("view=mine"))).toHaveLength(2);
+    await tick(30_000);
+    expect(screen.getByText("Live")).toBeVisible();
+    await tick(60_000);
+    expect(attempts).toBe(3);
+    expect(seen.filter(url => url.includes("view=work&"))).toHaveLength(3);
+    view.unmount();
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
 it("closes a silent stream after 15 seconds and resumes without timing out an idle live stream", async () => {
   const request = globalThis.__nyxidAssistantHttpMock!;
   const attempts: string[] = [];
@@ -2002,6 +2033,21 @@ it("marks missing team pages, keeps the cursor after a failure and handles a liv
   act(() => event("refused"));
   expect(await screen.findByRole("alert")).toHaveTextContent(/don’t have access/);
   expect(screen.queryByText("Atlas")).toBeNull();
+});
+
+it.each([0, 2])("shows the newest 20 questions and counts extras with %i already omitted", async omitted => {
+  location.map = "work";
+  location.item = item;
+  location.tree = true;
+  const asks = Array.from({ length: 22 - omitted }, (_, n) => ({ kind: "question", to: n < 2 - omitted ? person : lead }));
+  mapResponses(view => view === "work_tree" ? { as_of: position, partial: false, left_out: 0,
+    root_id: item, agents: [mapLead], outside: [], items: [
+      { ...entry, asks, asks_left_out: omitted || undefined, handoffs: 0 },
+    ] } : undefined);
+  show();
+  expect(await screen.findByText(/2 more questions/)).toBeVisible();
+  expect(screen.getByText(/Waiting for Pixel/)).toBeVisible();
+  expect(screen.queryByText(/Waiting for you/)).toBeNull();
 });
 
 it("shows the goal from a child, hidden outside blockers, named waits and historical people without graph actions", async () => {

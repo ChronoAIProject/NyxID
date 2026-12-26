@@ -128,14 +128,11 @@ async fn me(w: &Work<'_>) -> Result<Me> {
 fn verify_workspace(w: &Work<'_>, v: &Value) -> Result<()> {
     require(
         v["state"] == "active"
-            && v["name"] == w.plan.name
             && v["key_prefix"] == w.plan.key_prefix
             && v["owner"] == json!(owner(w))
             && v["spend_unit"] == "credit"
-            && marked(v, &w.run.steps[0])
-            && (w.plan.organization_id.is_none() || v["organization_access"] == "members"),
-    )?;
-    limits(w, v)
+            && marked(v, &w.run.steps[0]),
+    )
 }
 
 async fn workspace(w: &Work<'_>, ws: &WorkspaceId) -> Result<(Value, MemberId)> {
@@ -207,6 +204,7 @@ async fn create(w: &Work<'_>, ticket: &Ticket, s: &Step) -> Result<String> {
     req.request = req.request.json(&input);
     let v = keyed(w, ticket, s, req).await?;
     verify_workspace(w, &v)?;
+    limits(w, &v)?;
     Ok(id::<WorkspaceId>(&v["id"])?.to_string())
 }
 
@@ -512,13 +510,13 @@ async fn goal(
 ) -> Result<String> {
     let target = agent(w, &w.plan.coordinator)?;
     require(place["coordinator"] == target.as_str() && w.run.start_goal)?;
-    limits(w, place)?;
     if s.attempted_at.is_some() {
         let rows = pages(w, "listWorkItems", Some(ws)).await?;
         if let Some(row) = unique(&rows, s)? {
             return goal_id(row, w, s);
         }
     }
+    limits(w, place)?;
     if !w.plan.departments.is_empty() {
         let rows = pages(w, "listDepartments", Some(ws)).await?;
         for dept in w.run.steps.iter().filter(|s| s.kind == "department") {
@@ -601,7 +599,9 @@ pub(in crate::services::assistant_workspaces) async fn execute(
             Ok(target.to_string())
         }
         "limits" => {
-            limits(w, &place)?;
+            if w.run.start_goal {
+                limits(w, &place)?;
+            }
             Ok(ws.to_string())
         }
         "goal" => Box::pin(goal(w, ticket, &ws, s, &place)).await,

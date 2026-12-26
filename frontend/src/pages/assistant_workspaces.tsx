@@ -393,11 +393,12 @@ function BoardView({ board, work, item, initial, workspace, role, places, activi
   };
   if (live === "refused") return <><Back>{translateUi("Workspaces")}</Back><p role="alert">{translateUi("You don’t have access to this workspace or action.")}</p></>;
   return <>
-    <div className="flex items-center justify-between gap-3">
+    <div className="flex flex-wrap items-center justify-between gap-3">
       {item ? <Back workspace={board.workspace}>{name}</Back> : <Back>{translateUi("Workspaces")}</Back>}
-      <span role="status" className={`flex shrink-0 items-center gap-2 ${secondary}`}>
+      <span role="status" className={`flex items-center gap-2 ${secondary}`}>
         <span className={`size-1.5 rounded-full ${live === "live" ? "bg-success" : "bg-warning"}`} />
-        {live === "live" ? translateUi("Live") : live === "connecting" ? translateUi("Connecting…") : translateUi("Reconnecting")}
+        {live === "limited" ? translateUi("Live update limit reached. Refreshing every 30 seconds.") :
+          live === "live" ? translateUi("Live") : live === "connecting" ? translateUi("Connecting…") : translateUi("Reconnecting")}
       </span>
     </div>
     <WorkspaceStop stopped={workspace.stopped} />

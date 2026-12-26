@@ -68,7 +68,9 @@ export function WorkDiagram({ pages, owners, board, workspace, outline, incomple
         {out.status && <p>{label(out.status)}</p>}
       </article>;
     }
-    const { assignee, holder, department_id: dept, status, asks, handoffs } = item;
+    const { assignee, holder, department_id: dept, status, handoffs } = item;
+    const asks = item.asks.slice(-20);
+    const omitted = (item.asks_left_out ?? 0) + item.asks.length - asks.length;
     const working = status === "working" && holder?.type === "agent" ? holder : undefined;
     const worker = working ?? assignee;
     const agent = worker?.type === "agent" && worker.id ? agents.get(worker.id) : undefined;
@@ -115,6 +117,7 @@ export function WorkDiagram({ pages, owners, board, workspace, outline, incomple
       </div>
       {markers && <div className="flex min-w-0 items-center gap-1.5 border-t border-line pt-1.5 type-secondary text-text-tertiary">
         <Mark className="size-3.5 shrink-0" /><span className={outline ? "" : "truncate"} title={markers}>{markers}</span>
+        {omitted > 0 && <span className="shrink-0">{omitted === 1 ? t("1 more question") : t("{{number}} more questions", { number: omitted })}</span>}
       </div>}
       <Capacity wait={item.local_wait} />
       {outline && item.parent_id && <p className="type-secondary text-text-tertiary">

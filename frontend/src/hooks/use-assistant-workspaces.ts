@@ -215,7 +215,7 @@ export function useWorkspaceChange(board: Session & { workspace?: string }, leav
   });
 }
 
-type LiveState = "connecting" | "live" | "reconnecting" | "refused";
+type LiveState = "connecting" | "live" | "reconnecting" | "limited" | "refused";
 export function useWorkspaceStream({ user, revision, workspace }: Board, initial?: string | null) {
   const client = useQueryClient();
   const [state, setState] = useState<LiveState>("connecting");
@@ -307,6 +307,15 @@ export function useWorkspaceStream({ user, revision, workspace }: Board, initial
         if (signal.aborted) return;
         if (error instanceof ApiError && [401, 403, 404].includes(error.status)) {
           setState("refused");
+          return;
+        }
+        if (error instanceof ApiError && error.status === 429 && error.errorResponse.error === "stream_limit") {
+          setState("limited");
+          retry = window.setTimeout(() => {
+            refreshBoard();
+            refreshDirectory(true);
+            void connect();
+          }, 30_000);
           return;
         }
         if (error instanceof ApiError && error.retryAfter) delay = Math.max(delay, error.retryAfter * 1000);

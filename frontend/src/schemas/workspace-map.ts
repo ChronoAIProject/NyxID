@@ -30,7 +30,7 @@ const item = z.object({
   id: itemId, key: z.string(), title: z.string(), status: z.string(),
   parent_id: itemId.nullish(), department_id: id("dep").nullish(),
   assignee: actor.nullish(), holder: actor.nullish(), holds: z.array(z.string()),
-  blocked_by: z.array(itemId).max(50), asks: z.array(ask).max(20), handoffs: count,
+  blocked_by: z.array(itemId).max(50), asks: z.array(ask), asks_left_out: count.optional(), handoffs: count,
 });
 export const workTree = z.object({
   ...page, root_id: itemId, items: z.array(item).max(30), agents: z.array(named), left_out: count,

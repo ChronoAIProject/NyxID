@@ -123,14 +123,18 @@ pub(super) async fn snapshot(
     bytes: &[u8],
 ) -> Result<Value> {
     if tree {
-        let page: WorkTree = parse(bytes)?;
+        const QUESTIONS: usize = 20;
+        let mut page: WorkTree = parse(bytes)?;
         check_page(page.items.len(), page.next_cursor.as_deref(), after)?;
-        if page
+        // The directory can also name recipients of omitted questions.
+        let extra = page
             .items
             .iter()
-            .any(|row| row.asks.len() > 20 || row.blocked_by.len() > 50)
+            .map(|i| i.asks.len().saturating_sub(QUESTIONS))
+            .sum::<usize>();
+        if page.items.iter().any(|row| row.blocked_by.len() > 50)
             || page.outside.len() > 50 * PAGE_SIZE
-            || page.agents.len() > 22 * PAGE_SIZE
+            || page.agents.len() > (2 + QUESTIONS) * PAGE_SIZE + extra
         {
             return Err(Error::Unavailable);
         }
@@ -148,8 +152,9 @@ pub(super) async fn snapshot(
             .iter()
             .map(|a| json!({"id":a.id,"name":a.name,"chat":chats.get(a.id.as_str())}))
             .collect();
-        let items:Vec<_> = page.items.iter().map(|i| {
-            let asks:Vec<_> = i.asks.iter().map(|a| {
+        let items:Vec<_> = page.items.iter_mut().map(|i| {
+            i.asks.sort_unstable_by(|a, b| b.id.as_str().cmp(a.id.as_str()));
+            let asks:Vec<_> = i.asks.iter().take(QUESTIONS).map(|a| {
                 let mut ask = json!({"kind":a.kind,"to":a.to});
                 if let Some(reason) = a.pass_reason {
                     ask["pass_reason"] = json!(reason);
@@ -159,7 +164,7 @@ pub(super) async fn snapshot(
             json!({"id":i.id,"title":i.title,"key":i.key,"parent_id":i.parent_id,
                 "assignee":i.assignee,"department_id":i.department_id,"status":i.status,"holds":i.holds,
                 "holder":i.last_run.as_ref().map(|r|&r.holder),"blocked_by":i.blocked_by,
-                "asks":asks,"handoffs":i.handoffs})
+                "asks":asks,"asks_left_out":i.asks.len()-asks.len(),"handoffs":i.handoffs})
         }).collect();
         let outside: Vec<_> = page
             .outside

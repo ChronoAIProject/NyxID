@@ -114,7 +114,11 @@ A new connection or an interrupted handshake during drain returns 503.
 Reads start with the board snapshot position. The browser reconnects after
 503 or disconnection and resumes after the last sequence. A jump,
 undecodable frame or expired cursor triggers a fresh read.
-The page receives no upstream event bodies and does no periodic list reads.
+Each chunk advances to its last position in one notice, preserving any gap.
+The page receives no upstream event bodies. At the per-person or replica
+limit the stream returns 429 `stream_limit`. The page explains the limit
+and refreshes the board and directory every 30 seconds while retrying the
+stream. A live page does no periodic list reads.
 A local capacity change sends a workspace-scoped `capacity` hint without
 a position. Refresh the board without moving the cursor or rereading the
 directory. Refresh again on reconnection to recover missed local hints.
@@ -188,7 +192,8 @@ also apply before claiming an ending card. An unfamiliar end reason alone
 never blocks renewal of an ended owner-only grant with phase `done`.
 A completed `removed_from_workspace` ending permits sharing again.
 Display the registered name next to the current CMA name when they differ.
-Zero or multiple matches mean waiting for CMA. A paused registration, missing
+Only a successful lookup with zero or multiple matches means waiting for CMA.
+A failed registration lookup returns an error. A paused registration, missing
 limits or a waiting obstacle cannot establish that a start is possible.
 For each owner and share, `workspace_cma_links` keeps the latest grant ID and
 grant time observed on a grant made through NyxID and the originating card or
@@ -370,8 +375,9 @@ it on. It supplies the waiting person or reviewer without a lookup per agent.
 The `work_tree` view takes an item in the workspace and calls `getWorkTree`
 once per page. It returns the goal ID, parent and blocker links, assignment,
 last holder, open ask recipients, handoff counts, named agents and visible
-outside blockers. Show the reason for passing on a question only when
-the tree page includes `pass_reason`. Never infer it from earlier receipts.
+outside blockers. Project the newest 20 open questions per item in descending
+ask ID order and count older questions in `asks_left_out`. Show the reason
+for passing on a question only when the tree page includes `pass_reason`. Never infer it from earlier receipts.
 An outside ID alone conveys no right to open its details.
 Pages carry the initial position, continuation cursor, partial flag and
 any omitted item count. A short or empty page can have a continuation.
@@ -508,7 +514,10 @@ Only identifiers are stored for authority. Use a freshly minted credential
 per request. The owner can resume with another live session. Connect NyxID,
 configure the approved personal agents, use ordinary Share and wait for
 publication, bind connected agents, create departments, appoint the coordinator,
-verify limits and optionally start one goal last. Independent steps continue
+verify limits and optionally start one goal last. Match an existing workspace
+by setup marker, owner and prefix. Renaming it or changing organization access
+or limits leaves that identity intact. Keep the current settings and check
+the approved daily limit before starting a goal. Independent steps continue
 past a blocked agent. Never undo by deletion. Keep the resource marker
 stable. After a definitive refusal of a keyed write, the next attempt uses a
 new key. Read failures never rotate a write key. For uncertain outcomes and
@@ -1001,7 +1010,9 @@ runtime before anyone shares an agent. The page requests only
 `agents_manage`, `work_perform` and `work_create`. It explains these
 permissions separately from personal sharing consent. The server checks
 the worker flag, engine and readiness, scans connections with the person's
-token and declines to edit an existing connection. A disabled worker or
+token and declines to edit an existing connection. A healthy or retrying
+connection with exactly the requested scopes counts as success, including
+after a lost reply. Other existing settings return a conflict. A disabled worker or
 engine flag for the person gives 403 `agents_disabled` before any receiver
 call. Other access refusals retain their usual error. The receiver enforces
 administrative rights. Its PUT is an upsert without a conditional-create
@@ -1587,12 +1598,13 @@ overrides. Do not publish different agent names to the workspace.
 | `nyxid__guild_list_contacts` | Read opaque contacts for current delegated work, the requester and neighbouring parts from the briefing. |
 | `nyxid__guild_send_message` | Send text to one listed contact. During held work this needs no card in any mode. In private chat and a W19 return this is a Change. Auto and Full access send directly. Ask every time shows the recipient, workspace and exact message on one owner card. A message cannot restart work or change access. |
 | `nyxid__guild_ask_agent` | Change. On a held item ask an eligible agent. Set wait only if blocked. |
-| `nyxid__guild_ask_coordinator` | Change. One outstanding question per workspace and conversation. Ask as the agent with workspace-wide read access. Otherwise suggest asking the agent that gave the work. |
+| `nyxid__guild_ask_coordinator` | Change. One outstanding question per workspace and conversation. NyxID connections omit `workspace_read`, so discovery and workspace lists omit this tool. A direct call denied for missing scope points to the assigning agent through workspace contacts. |
 
 Read work as the agent. The appointed coordinator has a workspace view.
 Other agents see their involved items and can inspect a direct child of
 their held item. Identify the narrower view even when a page is empty.
-Never request `workspace_read`. List pages default to ten with a maximum
+Never request `workspace_read`. Tool listing and search make no calls to
+the workspace service. List pages default to ten with a maximum
 of 25. Bind opaque cursors to the operation, actor, selection and chat.
 The briefing marks incomplete related results with `result_left_out`,
 including those outside the local 24 KiB inline result budget. Recheck

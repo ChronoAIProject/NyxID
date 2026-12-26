@@ -441,6 +441,18 @@ async fn replaced_agent_is_not_a_fresh_link_or_a_way_to_change_its_successor() {
 }
 
 #[tokio::test]
+async fn registration_read_failure_is_not_a_pending_cma_link() {
+    let t = Test::new(true, true).await;
+    t.send(t.request("link").await).await.unwrap();
+    let _guard = Mock::given(path(format!("/v1/workspaces/{WS}/agents")))
+        .respond_with(ResponseTemplate::new(503))
+        .with_priority(1)
+        .mount_as_scoped(&t._ws)
+        .await;
+    assert_eq!(t.read().await, Err(Error::Unavailable));
+}
+
+#[tokio::test]
 async fn registration_requires_one_matching_share_and_person() {
     let t = Test::new(true, true).await;
     t.send(t.request("link").await).await.unwrap();

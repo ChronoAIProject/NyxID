@@ -419,7 +419,15 @@ async fn creation_crash_after_every_receipt_two_replicas_share_and_goal_once() {
                 plan: &plan,
                 run,
             };
+            if matches!(step.kind.as_str(), "workspace" | "goal") {
+                let mut data = records.lock().unwrap();
+                data.place["name"] = json!("Renamed");
+                data.place["limits"]["max_runs_per_period"] = json!(12);
+            }
             Box::pin(execute(&proof, slot)).await.unwrap();
+            if matches!(step.kind.as_str(), "workspace" | "goal") {
+                records.lock().unwrap().place["limits"]["max_runs_per_period"] = json!(30);
+            }
             let restored = store::current(db, &f.owner, id).await.unwrap();
             assert_eq!(
                 restored.creation.unwrap().steps[slot].result,
