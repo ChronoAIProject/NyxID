@@ -68,6 +68,11 @@ export const OAUTH_SCOPE_META: Readonly<Record<string, OAuthScopeMeta>> = {
     get description() { return translateUi("Lets the app see which groups you belong to."); },
     risk: "medium",
   },
+  "org_memberships:read": {
+    get title() { return translateUi("See your organizations"); },
+    get description() { return translateUi("Lets the app see your role in your organizations. Some apps see only the organizations that are set up for them."); },
+    risk: "medium",
+  },
   proxy: {
     get title() { return translateUi("Use your connected services"); },
     get description() { return translateUi("Lets the app send requests through NyxID to the services you authorize below."); },
