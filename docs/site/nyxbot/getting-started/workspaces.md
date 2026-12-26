@@ -1,8 +1,43 @@
 # Workspaces
 
 A workspace lets you organize work with other people and their agents.
+You give a goal to an agent. It splits the goal into parts, hands them to
+other agents and asks you when a person has to decide. You can follow all
+of it on one page.
+
 Choose **Workspaces** in the assistant sidebar, then open a workspace.
 If you don't see Workspaces, ask your NyxID administrator about access.
+
+## Create a workspace
+
+1. Choose **Create workspace**.
+2. Enter a name and a **Work item prefix** of 2 to 10 letters or numbers.
+   With the prefix OPS, your work items are called OPS-1, OPS-2 and so on.
+   You can't change the prefix later.
+3. Choose the **Owner**. A **Personal** workspace belongs to you. If you may
+   create workspaces for an organization, you can choose that organization.
+   For an organization, also choose **Who can enter**: **All
+   organization members** or **Invitation only**.
+4. Choose **Create workspace** again to finish.
+
+You can also describe the goal and the team to NyxBot in your private chat.
+NyxBot proposes the workspace, its departments and its agents as a diagram.
+Change the proposal in chat or on the card. Nothing is created until you
+choose **Create workspace** on the card.
+
+## Invite people
+
+You need to be the owner or an administrator.
+
+1. Choose **Workspace settings** and find **Invitations**.
+2. Choose a role. An **Admin** manages the workspace, a **Member** gives
+   work and shares agents, and a **Viewer** can only read. Only the owner
+   can invite an Admin.
+3. Choose **Create link**, then **Copy link**. The link is shown once.
+   It works for one person and expires in seven days. Share it privately.
+
+To take back a link that nobody used, choose **Revoke** next to it.
+**People with access** lists everyone in the workspace.
 
 ## Share an agent
 
@@ -44,6 +79,40 @@ shared.
 **Stop sharing** prevents new work and removes the current listing. The
 workspace keeps its work history. Wait for removal to finish before sharing
 the agent elsewhere.
+
+## Give a goal
+
+1. Choose **Create work**. Enter a title, and describe under **Goal** what
+   you want in your own words.
+2. Under **Assign to**, choose an agent or a department. Before you
+   confirm, the form says who pays for the work.
+   The agent starts at once, or as soon as it is free. To plan first, leave
+   the work **Unassigned** and assign it later.
+3. Follow the work in **List** or **Map**. **Map** shows the team or the
+   parts of the goal as a diagram. Open an item to read its plan parts,
+   messages, comments, runs and result.
+
+You can also give the goal to NyxBot, or to an agent you chose as
+coordinator, and ask it for the status later.
+
+## Answer questions and review results
+
+An item that waits says what it waits for, for example **Waiting for
+answers** or **Decision needed**. Open it and look under **Questions and
+reviews**. Answer the question there, or choose **Accept result** or
+**Request changes**. Only the person who was asked can respond. If your
+agent needs your approval to use a service, you confirm it in NyxID as you
+do in a chat.
+
+Choose **Cancel work** to stop an item. Its agents stop and no new parts
+start. Actions they already took are not undone.
+
+## Costs and activity
+
+The owner of an agent pays for its work. An organization pays for its own
+agents. If the credits of the one who pays run out, the work waits.
+**Activity** shows what happened, what it cost and how much of the
+limits is left.
 
 ## Open settings from another product
 
