@@ -6105,7 +6105,7 @@ pub enum DeveloperAppCommands {
         /// Exact token issuer from developer-app show.
         #[arg(long, conflicts_with = "clear_token_issuer")]
         token_issuer: Option<String>,
-        /// Follow the server's default issuer again.
+        /// Follow the app's sign-in address again.
         #[arg(long)]
         clear_token_issuer: bool,
         /// Clear the declared default-service list.

@@ -520,7 +520,8 @@ async fn authenticated_introspection_rejects_missing_secret_and_disabled_feature
         ])
         .unwrap();
         let body = serde_urlencoded::from_str(&encoded).unwrap();
-        let response = crate::handlers::oauth::introspect(State(f.state.clone()), Form(body)).await;
+        let response =
+            crate::handlers::oauth::introspect(State(f.state.clone()), None, Form(body)).await;
         assert_eq!(response.status(), axum::http::StatusCode::OK);
         let value: serde_json::Value =
             serde_json::from_slice(&to_bytes(response.into_body(), 32768).await.unwrap()).unwrap();

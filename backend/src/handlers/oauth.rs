@@ -19,6 +19,7 @@ use crate::AppState;
 use crate::errors::{AppError, AppResult};
 use crate::handlers::admin_helpers::extract_user_agent;
 use crate::models::authorization_code::{ExternalSubjectRef, validate_external_subject_params};
+use crate::mw::cookie_domain::IssuerAddress;
 use crate::mw::rate_limit::AuditIp;
 // Keep both import surfaces: this handler resolves consent-scoped resources and
 // service-account principals in the OAuth endpoints.
@@ -2723,6 +2724,19 @@ pub async fn pushed_authorization_request(
     ))
 }
 
+/// An app chooses its issuer by the address it uses. The discovery document
+/// at that address names the same issuer, so the two always agree. An explicit
+/// choice on the client still wins.
+fn follow_issuer_address(
+    mut state: AppState,
+    address: Option<axum::Extension<IssuerAddress>>,
+) -> AppState {
+    if let Some(axum::Extension(IssuerAddress(issuer))) = address {
+        state.config.domain_aliases.request_issuer = Some(issuer);
+    }
+    state
+}
+
 /// POST /oauth/token
 ///
 /// OAuth 2.0 Token Endpoint (RFC 6749 §5).
@@ -2733,10 +2747,12 @@ pub async fn pushed_authorization_request(
 pub async fn token(
     AuditIp(ip): AuditIp,
     State(state): State<AppState>,
+    address: Option<axum::Extension<IssuerAddress>>,
     tele: TelemetryContext,
     headers: HeaderMap,
     Form(body): Form<TokenRequest>,
 ) -> Response {
+    let state = follow_issuer_address(state, address);
     if let Some(id) = body.client_id.as_deref()
         && browser_sso_provider::is_configured(&state.config, id)
     {
@@ -3518,8 +3534,10 @@ async fn ordinary_userinfo(
 /// or unauthorized callers.
 pub async fn introspect(
     State(state): State<AppState>,
+    address: Option<axum::Extension<IssuerAddress>>,
     Form(body): Form<IntrospectRequest>,
 ) -> Response {
+    let state = follow_issuer_address(state, address);
     let inactive = IntrospectResponse {
         active: false,
         aud: None,
@@ -4143,7 +4161,6 @@ pub struct RegisterClientResponse {
 // developer_apps path only.
 pub async fn register_client(
     State(state): State<AppState>,
-    origin: Option<axum::Extension<crate::mw::cookie_domain::DiscoveryOrigin>>,
     payload: Result<Json<RegisterClientRequest>, JsonRejection>,
 ) -> Response {
     let body = match payload {
@@ -4175,14 +4192,7 @@ pub async fn register_client(
         }
     };
     let diagnostics = DcrDiagnostics::new(&body);
-    let issuer = state
-        .issuer_for_new_client(
-            origin
-                .as_ref()
-                .map(|axum::Extension(origin)| origin.0.as_str()),
-        )
-        .await;
-    match register_client_inner(&state, issuer, body).await {
+    match register_client_inner(&state, body).await {
         Ok((status, Json(response))) => {
             diagnostics.log(
                 "registered",
@@ -4403,7 +4413,6 @@ impl DcrDiagnostics {
 
 async fn register_client_inner(
     state: &AppState,
-    token_issuer: Option<String>,
     body: RegisterClientRequest,
 ) -> Result<(StatusCode, Json<RegisterClientResponse>), DcrError> {
     if !matches!(
@@ -4467,7 +4476,7 @@ async fn register_client_inner(
         None,
         None,
         &[],
-        token_issuer,
+        None,
     )
     .await?;
     Ok((
@@ -6002,7 +6011,6 @@ mod tests {
 
         let (status, Json(response)) = register_client_inner(
             &state,
-            None,
             RegisterClientRequest {
                 client_name: Some("Aevatar".to_string()),
                 redirect_uris: Some(vec!["http://localhost/callback".to_string()]),
@@ -6044,7 +6052,6 @@ mod tests {
 
         let (status, Json(response)) = register_client_inner(
             &state,
-            None,
             RegisterClientRequest {
                 client_name: Some("MCP Client".to_string()),
                 redirect_uris: Some(vec!["http://localhost/callback".to_string()]),
@@ -6093,7 +6100,6 @@ mod tests {
 
         let (status, Json(response)) = register_client_inner(
             &state,
-            None,
             RegisterClientRequest {
                 client_name: Some("Narrow Client".to_string()),
                 redirect_uris: Some(vec!["http://localhost/callback".to_string()]),
@@ -6141,7 +6147,6 @@ mod tests {
 
         let err = register_client_inner(
             &state,
-            None,
             RegisterClientRequest {
                 client_name: Some("Aevatar".to_string()),
                 redirect_uris: Some(vec!["http://localhost/callback".to_string()]),
@@ -6167,7 +6172,6 @@ mod tests {
 
         let (status, Json(response)) = register_client_inner(
             &state,
-            None,
             RegisterClientRequest {
                 client_name: Some("Aevatar".to_string()),
                 redirect_uris: Some(vec!["http://localhost/callback".to_string()]),
@@ -6314,6 +6318,7 @@ mod tests {
             token(
                 AuditIp(None),
                 State(self.state.clone()),
+                None,
                 TelemetryContext::default(),
                 headers,
                 Form(request),
@@ -6941,7 +6946,6 @@ mod tests {
 
         let result = register_client_inner(
             &state,
-            None,
             RegisterClientRequest {
                 client_name: Some("Bad Scope".to_string()),
                 redirect_uris: Some(vec!["http://localhost/callback".to_string()]),
@@ -6966,7 +6970,6 @@ mod tests {
 
         let (_status, Json(response)) = register_client_inner(
             &state,
-            None,
             RegisterClientRequest {
                 client_name: Some("Default Scope".to_string()),
                 redirect_uris: Some(vec!["http://localhost/callback".to_string()]),
@@ -7281,6 +7284,7 @@ mod tests {
             let response = token(
                 AuditIp(None),
                 State(state.clone()),
+                None,
                 TelemetryContext::default(),
                 HeaderMap::new(),
                 Form(request),
@@ -7397,6 +7401,7 @@ mod tests {
         let response = token(
             AuditIp(None),
             State(state.clone()),
+            None,
             TelemetryContext::default(),
             HeaderMap::new(),
             Form(request),

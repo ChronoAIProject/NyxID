@@ -515,7 +515,7 @@ impl<'a> From<&'a AppConfig> for TokenIssuer<'a> {
     fn from(config: &'a AppConfig) -> Self {
         Self {
             config,
-            issuer: &config.jwt_issuer,
+            issuer: config.default_token_issuer(),
         }
     }
 }
@@ -1409,6 +1409,7 @@ pub fn generate_service_account_token(
     ttl_secs: i64,
     credential_generation: i64,
 ) -> Result<(String, String), AppError> {
+    let selected = TokenIssuer::from(config);
     let now = Utc::now().timestamp();
     let jti = Uuid::new_v4().to_string();
 
@@ -1416,8 +1417,8 @@ pub fn generate_service_account_token(
         delegation_origin: None,
         oauth_lineage: None,
         sub: service_account_id.to_string(),
-        iss: config.jwt_issuer.clone(),
-        aud: config.jwt_audience().to_owned(),
+        iss: selected.issuer.to_owned(),
+        aud: selected.audience().to_owned(),
         exp: now + ttl_secs,
         iat: now,
         jti: jti.clone(),

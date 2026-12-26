@@ -61,7 +61,7 @@ describe("OrgDeveloperAppsTab", () => {
       ...oauthClient,
       id: "client-2",
       available_issuers: ["https://old.example", "https://new.example"],
-      token_issuer: "https://new.example",
+      recommended_issuer: "https://new.example",
       client_name: "Portal App",
       client_type: "public",
     });

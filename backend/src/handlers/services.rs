@@ -1491,7 +1491,7 @@ async fn create_service_inner(
     let now = Utc::now();
     let user_id_str = auth_user.user_id.to_string();
 
-    let new_issuer = state.issuer_for_new_client(None).await;
+    let new_issuer = state.config.issuer_url().map(str::to_owned);
     let (
         base_url,
         auth_method,
@@ -4044,7 +4044,18 @@ pub async fn get_oidc_credentials(
     // CR-7: redirect_uris is now Vec<String> on the model, no deserialization needed
     let redirect_uris = oauth_client.redirect_uris;
 
-    let base = state.config.base_url.trim_end_matches('/');
+    let issuer = state.config.token_issuer(
+        "oauth_client",
+        &oauth_client.id,
+        oauth_client.token_issuer.as_deref(),
+    );
+    // The endpoints belong to the address that announces this issuer.
+    let base = state
+        .config
+        .issuer_url()
+        .filter(|address| *address == issuer)
+        .unwrap_or(&state.config.base_url)
+        .trim_end_matches('/');
 
     tracing::info!(
         service_id = %service_id,
@@ -4067,14 +4078,7 @@ pub async fn get_oidc_credentials(
         allowed_scopes: oauth_client.allowed_scopes,
         delegation_scopes: oauth_client.delegation_scopes,
         broker_capability_enabled: oauth_client.broker_capability_enabled,
-        issuer: state
-            .config
-            .token_issuer(
-                "oauth_client",
-                &oauth_client.id,
-                oauth_client.token_issuer.as_deref(),
-            )
-            .to_owned(),
+        issuer: issuer.to_owned(),
         authorization_endpoint: crate::mw::browser_cookies::authorize_url(&state.config),
         token_endpoint: format!("{base}/oauth/token"),
         userinfo_endpoint: format!("{base}/oauth/userinfo"),
@@ -5008,28 +5012,17 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn two_issuers_admin_and_service_registrations_follow_global_switch() {
-        use crate::services::feature_flag_service::{self as flags, FlagTarget};
+    async fn two_issuers_new_services_use_the_issuer_address() {
         let db = crate::test_utils::connect_transaction_test_database("issuer_create").await;
         let admin = seed_user(&db, true).await;
         let (url, server) = spawn_empty_docs_server().await;
-        for (index, enabled, single) in [(0, false, false), (1, true, false), (2, true, true)] {
+        for (index, issuer) in [None, Some("https://auth.example")].into_iter().enumerate() {
             let mut state = test_app_state(db.clone());
-            if single {
-                state.config.jwt_issuer = state.config.base_url.clone();
+            if let Some(issuer) = issuer {
+                state.config.domain_aliases.base_urls = vec![issuer.into()];
+                state.config.domain_aliases.issuer_url = Some(issuer.into());
             }
-            if index == 1 {
-                flags::set_platform_override(
-                    &db,
-                    "oauth:issuer-by-host",
-                    &FlagTarget::Global,
-                    true,
-                    &admin,
-                )
-                .await
-                .unwrap();
-            }
-            let expected = (enabled && !single).then(|| state.config.base_url.clone());
+            let expected = issuer.map(str::to_owned);
             let body = serde_json::json!({"name":"Example","client_type":"public",
                 "redirect_uris":["https://app.example/callback"],"token_issuer":"ignored"});
             let Json(app) = crate::handlers::admin::create_oauth_client(
@@ -5040,12 +5033,12 @@ mod tests {
             )
             .await
             .unwrap();
-            assert_eq!(app.token_issuer, expected);
+            assert!(app.token_issuer.is_none());
             let mut request =
                 create_http_service_request("Service", &format!("oidc-{index}"), url.clone());
             request.auth_method = Some("oidc".into());
             let Json(created) = Box::pin(create_service(
-                State(state),
+                State(state.clone()),
                 test_auth_user(&admin),
                 Default::default(),
                 Json(request),
@@ -5062,6 +5055,16 @@ mod tests {
             assert_eq!(created.identity_token_issuer, expected);
             assert_eq!(created.available_issuers, app.available_issuers);
             assert_eq!(created.recommended_issuer, app.recommended_issuer);
+            let Json(shown) = super::get_oidc_credentials(
+                State(state.clone()),
+                test_auth_user(&admin),
+                Path(created.id.clone()),
+            )
+            .await
+            .unwrap();
+            assert_eq!(shown.issuer, issuer.unwrap_or(&state.config.jwt_issuer));
+            let base = issuer.unwrap_or(state.config.base_url.trim_end_matches('/'));
+            assert_eq!(shown.token_endpoint, format!("{base}/oauth/token"));
         }
         server.abort();
     }
@@ -5565,7 +5568,9 @@ mod tests {
     #[tokio::test]
     async fn two_issuers_service_authority_validation_audit_and_resync() {
         let db = crate::test_utils::connect_transaction_test_database("service_issuer").await;
-        let state = test_app_state(db.clone());
+        let new = "https://auth.example";
+        let mut state = test_app_state(db.clone());
+        state.config.domain_aliases.issuer_url = Some(new.into());
         let admin = seed_user(&db, true).await;
         let creator = seed_user(&db, false).await;
         let manager = seed_operator(&db, true).await;
@@ -5587,7 +5592,6 @@ mod tests {
                 Json(body),
             )
         };
-        let new = state.config.base_url.as_str();
         for (id, actor) in [
             ("managed", &manager),
             ("legacy", &manager),
