@@ -725,14 +725,17 @@ async fn separate_report_stores_plain_text_and_keeps_the_model_wrapper() {
 #[tokio::test]
 async fn pending_receipt_survives_lost_reply_without_a_second_intent() {
     scenario(async |c| {
+        *c.remote.coordinator.lock().unwrap() = Some(other());
         let args = c.goal().await;
-        c.remote.uncertain.store(true, SeqCst);
+        c.remote.create_status.store(201, SeqCst);
         let reply = c.ok(CREATE, &args).await;
         assert_eq!(reply["pending"], true);
         assert!(reply["key"].is_null());
         let retry = c.ok(CREATE, &args).await;
         assert_eq!(retry["receipt"], reply["receipt"]);
         assert_eq!(c.remote.created.lock().unwrap().len(), 1);
+        assert_eq!(c.remote.stored.lock().unwrap().len(), 1);
+        c.remote.stopped_target.store(true, SeqCst);
         let db = &c.state.db;
         let link = links(db).find_one(doc! {}).await.unwrap().unwrap();
         links(db)

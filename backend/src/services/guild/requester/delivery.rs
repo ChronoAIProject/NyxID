@@ -123,7 +123,10 @@ pub(crate) async fn admit(
     verify(&row, &a.input)?;
     access::fence(db, tx, &row, thread).await?;
     let d = &row.pending[0];
-    if !matches!(d.kind.as_str(), "terminal" | "wait" | "message") || stale(&row, d) {
+    if !matches!(d.kind.as_str(), "terminal" | "wait" | "message")
+        || stale(&row, d)
+        || notice_only(&row, d)
+    {
         return Err(invalid());
     }
     if at_limit(db, thread).await? {
@@ -157,11 +160,13 @@ pub(crate) async fn admit(
     Ok(event)
 }
 
+fn notice_only(row: &Link, d: &Delivery) -> bool {
+    d.kind == "wait" && row.waits >= limits::WAIT_STARTS
+}
+
 fn stale(row: &Link, d: &Delivery) -> bool {
     (row.communication.is_none() && d.item != row.item.as_deref().unwrap_or_default())
-        || (d.kind == "wait"
-            && (row.waits >= limits::WAIT_STARTS
-                || row.pending.iter().any(|p| p.kind == "terminal")))
+        || (d.kind == "wait" && row.pending.iter().any(|p| p.kind == "terminal"))
         || (d.kind != "terminal" && d.ask.is_none() && d.revision.is_some_and(|r| r < row.revision))
 }
 
@@ -202,6 +207,7 @@ pub(crate) async fn steering(
     let turn = thread.active_turn.as_ref().ok_or_else(invalid)?;
     if steering_target(&row, thread).is_none()
         || stale(&row, &row.pending[0])
+        || notice_only(&row, &row.pending[0])
         || row.pending[0].receipt != i.receipt_id
     {
         return Err(invalid());
@@ -292,7 +298,7 @@ async fn complete(
     if d.kind == "terminal" {
         set.insert("terminal", true);
     }
-    let mut update = doc! {"$set":set,"$inc":{"waits":i32::from(d.kind=="wait" && (admitted || d.steering || taken))}};
+    let mut update = doc! {"$set":set,"$inc":{"waits":i32::from(d.kind=="wait" && !notice_only(row,d) && (admitted || d.steering || taken))}};
     if !admitted {
         update.insert("$pop", doc! {"pending":-1});
     }
@@ -514,13 +520,15 @@ pub(super) async fn process(
         return Ok(None);
     }
     let active = thread.active_turn.as_ref();
+    let plain = notice_only(row, d);
     let target = steering_target(row, &thread).filter(|id| {
-        !d.queued
+        !plain
+            && !d.queued
             && !d.boundary_only
             && assistant_steering::unavailable_for(&thread, id, true).is_none()
     });
     let child = row.parent.is_some();
-    let wakes = matches!(d.kind.as_str(), "terminal" | "wait" | "message");
+    let wakes = !plain && matches!(d.kind.as_str(), "terminal" | "wait" | "message");
     if child && d.kind == "message" && active.is_none() {
         return Ok(None);
     }

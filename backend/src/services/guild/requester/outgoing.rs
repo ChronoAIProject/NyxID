@@ -73,7 +73,7 @@ pub(super) async fn tool(
                 .ok_or_else(invalid)?;
             let wait = args["wait"].as_bool().unwrap_or(false);
             if wait && parent.round >= limits::SYNTHESIS_ROUNDS {
-                return Err(invalid());
+                return Err(AppError::ValidationError(create::FINAL_ROUND.into()));
             }
             Communication::Question {
                 agent: id.to_owned(),
@@ -334,28 +334,28 @@ async fn operation(
             if id == a.creator {
                 return Err(invalid());
             }
-            match Box::pin(a.eligible_target(&id, work)).await {
-                Ok(_) => (),
-                Err(access::TargetError::Retry(after)) => {
-                    return Err(AppError::RateLimitedWithRetry {
-                        retry_after: after.as_secs(),
-                    });
+            if !row.dispatched {
+                match Box::pin(a.eligible_target(&id, work)).await {
+                    Ok(_) => (),
+                    Err(access::TargetError::Retry(after)) => {
+                        return Err(AppError::RateLimitedWithRetry {
+                            retry_after: after.as_secs(),
+                        });
+                    }
+                    Err(error) => return Err(error.into()),
                 }
-                Err(error) => return Err(error.into()),
             }
             Some(id)
         }
         _ => None,
     };
-    if links(db).find_one(owned(row)).await?.is_none() {
-        return Err(invalid());
-    }
     Ok(match edge {
         Communication::Question { item, .. } => {
             let id = WorkItemId::try_from(item.clone()).map_err(|_| invalid())?;
             if !run.is_some_and(|r| r.item == *item) {
                 return Err(invalid());
             }
+            store::dispatch(db, row).await?;
             client
                 .create_ask(
                     &a.workspace,
@@ -375,6 +375,7 @@ async fn operation(
             if target != a.info.coordinator {
                 return Err(invalid());
             }
+            store::dispatch(db, row).await?;
             a.client
                 .ask_coordinator(&a.workspace, &AskCoordinator { text }, &row.id)
                 .await
@@ -382,6 +383,7 @@ async fn operation(
         }
         _ => {
             let (item, to) = Box::pin(contacts::destination(db, a, row, run, edge)).await?;
+            store::dispatch(db, row).await?;
             let result = client
                 .send_guidance(
                     &a.workspace,

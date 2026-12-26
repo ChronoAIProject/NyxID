@@ -684,7 +684,14 @@ async fn questions_wait_twice_then_terminal_and_capped_message_is_a_notice() {
             assert!(c.driver.reports.lock().unwrap().last().unwrap().contains("Which option?"));
             c.settle().await;
         }
+        let notices=async || c.state.db.collection::<Document>(assistant_message::COLLECTION_NAME)
+            .count_documents(doc!{"conversation_id":&c.initial.id,"role":"event","text":{"$regex":"Which option"}}).await.unwrap();
+        let before=notices().await;
         c.moved(5,"waiting").await;
+        c.step().await;
+        assert_eq!(notices().await,before+1);
+        assert_eq!(c.driver.starts.load(SeqCst),2);
+        assert_eq!(c.row().await.waits,2);
         assert!(c.row().await.pending.is_empty());
         c.guidance(6).await;
         c.step().await;
@@ -1253,4 +1260,59 @@ async fn owner_chat_requires_a_destination_and_never_replays_an_operation_across
             }),
         )
         .await;
+}
+
+#[tokio::test]
+async fn workspace_description_save_preserves_chat_goal() {
+    registration::TEST_READY.scope((),Box::pin(async {
+        let c=Case::open().await;
+        c.step().await;
+        c.settle().await;
+        let row=c.row().await;
+        let choice=serde_json::from_value(json!({"workspace_id":row.workspace_id,"description":"New description","generation":row.generation})).unwrap();
+        registration::update(&c.state,&crate::test_utils::test_auth_user(&row.user_id),&row.agent_id,Some(choice)).await.unwrap();
+        assert_eq!(c.row().await.generation,row.generation+1);
+        super::super::sync::one(&c.state,&row.runtime_id).await.unwrap();
+        c.moved(3,"completed").await;
+        c.step().await;
+        assert!(c.driver.reports.lock().unwrap()[0].contains("Verified result"));
+        c.close().await;
+    })).await
+}
+
+#[tokio::test]
+async fn workspace_refresh_delays_the_same_return_until_reactivation() {
+    registration::TEST_READY
+        .scope(
+            (),
+            Box::pin(async {
+                let c = Case::open().await;
+                c.step().await;
+                c.settle().await;
+                c.moved(3, "completed").await;
+                let collection = c.state.db.collection::<Share>(guild_share::COLLECTION_NAME);
+                for status in ["pending", "retrying", "disabled", "active"] {
+                    collection
+                        .update_one(doc! {}, doc! {"$set":{"status":status}})
+                        .await
+                        .unwrap();
+                    c.due().await;
+                    c.step().await;
+                    if status != "active" {
+                        assert_eq!(c.row().await.phase, "linked");
+                        assert_eq!(c.row().await.pending.len(), 1);
+                        assert_eq!(c.driver.starts.load(SeqCst), 0);
+                        assert!(
+                            acquire(&c.state.db, &c.row().await.runtime_id)
+                                .await
+                                .unwrap()
+                                .is_none()
+                        );
+                    }
+                }
+                assert!(c.driver.reports.lock().unwrap()[0].contains("Verified result"));
+                c.close().await;
+            }),
+        )
+        .await
 }

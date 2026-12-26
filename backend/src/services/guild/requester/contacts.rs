@@ -159,24 +159,8 @@ async fn requester(a: &Access, run: &Run) -> AppResult<Option<WorkItem>> {
 // The service resolves a requester to the current parent holder. A
 // missing optional label must not remove the relationship or change it.
 async fn requester_label(a: &Access, held: &WorkItem) -> Option<Label> {
-    let id = if let Some(parent) = &held.parent_id {
-        let item = a
-            .client
-            .get_work_item(&a.workspace, parent.as_str())
-            .await
-            .ok()?;
-        if item.workspace_id != a.workspace || item.id != *parent {
-            return None;
-        }
-        let Some(Assignee::Agent(id)) = item.assignee else {
-            return None;
-        };
-        id
-    } else {
-        let Actor::Agent(id) = &held.created_by else {
-            return None;
-        };
-        id.clone()
+    let Actor::Agent(id) = &held.created_by else {
+        return None;
     };
     agent_label(a, id.as_str()).await.ok()
 }
@@ -325,7 +309,7 @@ pub(super) async fn destination(
 ) -> AppResult<(WorkItemId, Recipient)> {
     let (item, to) = match edge {
         Communication::Requester { item } if run.is_some_and(|r| r.item == *item) => {
-            if requester(a, run.ok_or_else(invalid)?).await?.is_none() {
+            if !row.dispatched && requester(a, run.ok_or_else(invalid)?).await?.is_none() {
                 return Err(invalid());
             }
             (item, Recipient::Requester)
@@ -342,12 +326,16 @@ pub(super) async fn destination(
                 "agent_id":&row.agent_id,"generation":row.generation,"item":item,"terminal":false})
                 .await?
                 .ok_or_else(invalid)?;
-            let current = a.read(&origin).await?;
-            if origin.parent.as_ref().map(|p| &p.run) != run.map(|r| &r.id)
-                || current.status.is_terminal()
-                || matches!(current.assignee, Some(Assignee::Agent(id)) if id == a.creator)
-            {
+            if origin.parent.as_ref().map(|p| &p.run) != run.map(|r| &r.id) {
                 return Err(invalid());
+            }
+            if !row.dispatched {
+                let current = a.read(&origin).await?;
+                if current.status.is_terminal()
+                    || matches!(current.assignee, Some(Assignee::Agent(id)) if id == a.creator)
+                {
+                    return Err(invalid());
+                }
             }
             (item, Recipient::Worker)
         }

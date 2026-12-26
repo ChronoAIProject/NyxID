@@ -163,6 +163,49 @@ impl Directory {
         Ok(directory)
     }
 
+    pub(super) async fn resume_suspended(state: &AppState) -> Result<(), DirectoryError> {
+        let directory = Self::connect(state).await?;
+        let mut query = PageQuery {
+            limit: Some(200),
+            cursor: None,
+        };
+        let mut seen = std::collections::HashSet::new();
+        loop {
+            let page = directory
+                .client
+                .list_runtime_connections(&directory.runtime, &query)
+                .await
+                .map_err(|e| directory.rejected(&e))?;
+            for c in page.items {
+                if c.runtime_id != directory.runtime {
+                    return Err(Unavailable);
+                }
+                if !matches!(c.delivery_state, DeliveryState::Suspended)
+                    || !seen.insert(c.workspace_id.clone())
+                {
+                    continue;
+                }
+                if state.shutdown.is_draining() || state.pools.locally_stalled() {
+                    return Ok(());
+                }
+                let key = uuid::Uuid::new_v4().to_string();
+                let result = directory
+                    .client
+                    .resume_connection(&c.workspace_id, &directory.runtime, &key)
+                    .await;
+                if let Err(e) = result {
+                    directory.rejected(&e);
+                    tracing::warn!("Suspended workspace connection could not be resumed");
+                } else {
+                    tracing::warn!("Resumed a suspended workspace connection");
+                }
+            }
+            if !advance(&mut query, page.next_cursor)? {
+                return Ok(());
+            }
+        }
+    }
+
     /// Minimum wait before replaying the same operation. A fresh credential
     /// can resolve a 401. An unreadable success may already have committed.
     /// The caller adds backoff and keeps the original idempotency key.

@@ -96,6 +96,10 @@ pub(crate) enum Pool<'a> {
         owner: &'a str,
         limit: u32,
     },
+    /// Finish an already admitted workspace run even with a full team pool.
+    WorkspaceSynthesis {
+        run: &'a str,
+    },
     /// Channel turns for one owner.
     Channel {
         owner: &'a str,
@@ -125,6 +129,12 @@ pub(crate) async fn acquire(
             state
                 .direct_chat_limiter
                 .try_acquire_pool("assistant_team", owner, limit)
+                .await
+        }
+        Pool::WorkspaceSynthesis { run } => {
+            state
+                .direct_chat_limiter
+                .try_acquire_pool("workspace_synthesis", run, 1)
                 .await
         }
         Pool::ChannelGuest { owner } => {

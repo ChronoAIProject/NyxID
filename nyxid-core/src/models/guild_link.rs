@@ -94,6 +94,9 @@ pub struct Link {
     pub root: Option<String>,
     #[serde(default)]
     pub sealed: Option<Binary>,
+    /// The first dispatch may have committed, even after a local crash.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub dispatched: bool,
     #[serde(default)]
     pub item: Option<String>,
     #[serde(default)]

@@ -43,9 +43,9 @@ use mongodb::{
 };
 pub(super) use remote::{ends as denied, held};
 use std::{sync::Arc, time::Duration};
-pub(crate) use store::ensure_indexes;
-pub(super) use store::live;
 use store::{change, defer, end, jobs};
+pub(crate) use store::{ensure_indexes, slots_raised, wake_after_settlement};
+pub(super) use store::{live, schedule};
 use tokio::sync::broadcast;
 pub(crate) use turn::{
     admit, authorize, bind_model, bind_organization_route, check_turn, response_started, settled,
@@ -260,6 +260,12 @@ async fn process(
     engine: &dyn Engine,
     mut wake: broadcast::Receiver<()>,
 ) {
+    if row.phase == "ended" {
+        if authorization::resume_lost(state, db, &row).await.is_err() {
+            tracing::warn!("Workspace approval cleanup deferred");
+        }
+        return;
+    }
     let renewal = async {
         loop {
             tokio::time::sleep(Duration::from_secs(limits::LOCAL_RENEW_SECONDS)).await;
@@ -382,16 +388,31 @@ fn delivery_expired(row: &Run) -> bool {
         .is_some_and(|at| Utc::now() - at.to_chrono() >= chrono::TimeDelta::hours(24))
 }
 
+// Keep the lease and parent-return checks in step with expired(). Both
+// callers already require a run with no stop reason.
+pub(super) fn before_deadline() -> Document {
+    doc! {"$gt":[{"$cond":[{"$and":[{"$eq":["$phase","settled"]},"$has_children","$deadline"]},
+    {"$max":["$deadline",{"$add":["$sent_at",limits::CHILD_WAIT.num_milliseconds()]}]},
+    "$deadline"]},"$$NOW"]}
+}
+
 fn expired(row: &Run) -> Option<&'static str> {
     if completed_organization_turn(row) {
         return delivery_expired(row).then_some("delivery_timeout");
     }
-    let limit = chrono::TimeDelta::minutes(limits::RUN_MINUTES.into());
-    (row.deadline.is_some_and(|at| at <= DateTime::now())
-        || row
-            .sent_at
-            .is_some_and(|at| Utc::now() - at.to_chrono() >= limit))
-    .then_some("timeout")
+    let Some(at) = row.deadline else {
+        return Some("timeout");
+    };
+    let deadline = at.to_chrono();
+    let deadline = if row.phase == "settled" && row.has_children && row.reason.is_none() {
+        // A parent settled before rollout still has its first round's deadline.
+        row.sent_at.map_or(deadline, |at| {
+            deadline.max(at.to_chrono() + limits::CHILD_WAIT)
+        })
+    } else {
+        deadline
+    };
+    (Utc::now() >= deadline).then_some("timeout")
 }
 
 async fn execute(
@@ -524,6 +545,9 @@ async fn execute(
                 continue;
             }
             Some("capacity")
+        } else if store::owned(db, &row).await?.generation != row.generation {
+            // A compatible save raced the share read. Repeat all checks.
+            continue;
         } else {
             Some("access_lost")
         };

@@ -1562,3 +1562,18 @@ async fn workspace_question_discovery_generation_reuses_decision_after_meter_rea
         .scope((), MODEL.scope(model, Box::pin(check)))
         .await;
 }
+
+#[tokio::test]
+async fn workspace_description_save_keeps_a_pending_question() {
+    scenario(async |c|{
+        c.push(1).await;
+        let job=store::jobs(&c.state.db).find_one(doc!{}).await.unwrap().unwrap();
+        let choice=serde_json::from_value(json!({"workspace_id":job.workspace_id,"generation":job.generation,"description":"Updated"})).unwrap();
+        Box::pin(registration::update(&c.state,&crate::test_utils::test_auth_user(&job.user_id),&job.agent_id,Some(choice))).await.unwrap();
+        assert_eq!(store::jobs(&c.state.db).find_one(doc!{}).await.unwrap().unwrap().generation,job.generation+1);
+        sync::one(&c.state,c.runtime()).await.unwrap();
+        c.run().await;
+        assert_eq!(sent(&c)[0]["answer"]["assignee"],party());
+        c.close().await;
+    }).await;
+}

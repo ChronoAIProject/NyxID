@@ -18,7 +18,7 @@ async fn connection(db: &Database, row: &Run) {
         .unwrap();
 }
 
-async fn complete(db: &Database, thread: &AssistantConversation) {
+pub(super) async fn complete(db: &Database, thread: &AssistantConversation) {
     Box::pin(engine::finish_turn(
         db,
         thread,
@@ -180,7 +180,7 @@ async fn exercise(event: Event, withdraw: bool, org: bool) {
         if withdraw {
             assert_eq!(attempts.len(), 1);
             if replay == 0 {
-                assert_eq!(attempts[0].1["failure"]["code"], "access_lost");
+                assert_eq!(attempts[0].1["counts"], false);
             } else {
                 assert_eq!(last.reason.as_deref(), Some("authority_lost"));
             }

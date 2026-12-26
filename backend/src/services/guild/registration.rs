@@ -2,6 +2,7 @@
 //! committed choice can cause publication, and only the worker publishes.
 mod continuation;
 pub(crate) mod governance;
+mod personal;
 use chrono::Utc;
 use futures::TryStreamExt;
 pub(in crate::services::guild) use governance::{actor_enabled, manager};
@@ -411,6 +412,7 @@ struct Change<'a> {
 }
 
 struct Target {
+    narrower: Option<personal::Audience>,
     versioned: bool,
     runtime_id: String,
     workspace_id: String,
@@ -727,7 +729,26 @@ async fn update_as(
         {
             return Err(changed());
         }
+        let narrower = if let Some(old) = same.filter(|_| kind.is_person()) {
+            tokio::time::timeout(
+                limits::DIRECTORY_TIMEOUT,
+                Box::pin(personal::narrower(state, old, access)),
+            )
+            .await
+            .map_err(|_| changed())??
+        } else {
+            None
+        };
         Some(Target {
+            narrower,
+            tools: if kind.is_person()
+                && agent.kind == AgentKind::Specialist
+                && choice.tools.is_none()
+            {
+                same.map_or(tools, |s| s.tools)
+            } else {
+                tools
+            },
             versioned: choice.generation.is_some(),
             access,
             description,
@@ -740,7 +761,6 @@ async fn update_as(
             runtime_id: config.runtime_id.clone(),
             workspace_id: choice.workspace_id.into(),
             member_id: member,
-            tools,
         })
     } else {
         None
@@ -899,6 +919,19 @@ async fn apply(tx: &mut ClientSession, change: &Change<'_>) -> AppResult<()> {
             && row.member_id.is_empty()
         {
             continuation::transfer(db, tx, &row, Some((target.tools, change.keys))).await?;
+        } else if row.desired
+            && same_identity
+            && row.organization.is_none()
+            && row.ended_generation != Some(row.generation)
+            && row.observed_generation == Some(row.generation)
+            && matches!(
+                row.status,
+                Status::Active | Status::Pending | Status::Retrying | Status::Disabled
+            )
+        {
+            Box::pin(personal::transfer(db, tx, &row, target)).await?;
+            row.observed_generation = Some(row.generation + 1);
+            row.sync_revision += 1;
         } else if row.desired {
             super::worker::authorization::invalidate(
                 db,

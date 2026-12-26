@@ -91,7 +91,7 @@ pub(crate) async fn request(
     filter.extend(doc! {"agent_id":&chat.agent_id,"card":null});
     let mut run = jobs(db)
         .find_one_and_update(filter, doc! {"$set":{"card":&card.id,"reason":WAIT,
-            "pending_arguments":arguments,"arguments_until":DateTime::from_chrono(card.expires_at),
+            "card_generation":m.share_generation,"pending_arguments":arguments,"arguments_until":DateTime::from_chrono(card.expires_at),
             "arguments_too_large":too_large,"pending_call":CALL.try_with(|c| c.identity.clone()).ok()},"$currentDate":{"card_at":true}})
         .session(&mut *tx)
         .await?
@@ -108,6 +108,15 @@ pub(crate) async fn request(
     }
     card.continuation_receipt_id = Some(run.id);
     Ok(())
+}
+
+async fn reviewable(db: &Database, row: &Run) -> AppResult<bool> {
+    let share = if row.owner_kind.is_person() {
+        store::observed(db, row).await?
+    } else {
+        store::share(db, row).await?
+    };
+    Ok(share.is_some() && !store::revoked(db, row).await?)
 }
 
 pub(crate) async fn decide(
@@ -132,7 +141,7 @@ pub(crate) async fn decide(
         "phase":{"$in":["running","settled","finishing","waiting"]}
     },vec![doc!{"$set":{"answered":true,"pending_arguments":{"$cond":[card.status=="allowed","$pending_arguments",null]},"due_at":{"$cond":[{"$eq":["$phase","waiting"]},"$$NOW","$due_at"]}}}])
         .session(&mut *tx).await?.ok_or_else(invalid)?;
-    if store::share(db, &row).await?.is_none() || store::revoked(db, &row).await? {
+    if !reviewable(db, &row).await? {
         return Err(invalid());
     }
     Ok(id.clone())
@@ -203,6 +212,41 @@ fn card_filter(prior: &Run) -> AppResult<Document> {
         "creation_turn_id":&prior.turn_id,"requester_agent_id":&prior.agent_id,
         "continuation_receipt_id":&prior.id,"decider":"user","decided_by":"user"
     })
+}
+
+/// This is a release of a remote wait, never a decision or a restart
+/// authorization. The runtime still owns the fence after agent archival.
+pub(super) async fn resume_lost(state: &AppState, db: &Database, row: &Run) -> AppResult<()> {
+    let held = remote::held(row)?;
+    let item = WorkItemId::try_from(row.item.clone()).map_err(|_| invalid())?;
+    let directory = Directory::connect(state).await.map_err(|_| invalid())?;
+    let key = format!("lost-{}", held.run_id);
+    let request = Resume {
+        run_id: Some(held.run_id),
+        note: "The approval is no longer available.".into(),
+    };
+    let retry = match directory
+        .client
+        .resume_work_item(&held.workspace_id, &item, &request, &key)
+        .await
+    {
+        Ok(work) if work.id == item && work.workspace_id == held.workspace_id => None,
+        Ok(_) => return Err(invalid()),
+        Err(error) if super::super::directory::stopped_conflict(&error) => Some(limits::SYNC_SWEEP),
+        Err(error) => remote::delay(&directory, &error),
+    };
+    let set = if let Some(delay) = retry {
+        doc! {"resume_due_at":DateTime::from_chrono(Utc::now()+chrono::TimeDelta::from_std(delay).map_err(|_|invalid())?)}
+    } else {
+        doc! {"resume_due_at":null,"expires_at":DateTime::from_chrono(Utc::now()+limits::RECEIPT_TTL)}
+    };
+    jobs(db)
+        .update_one(
+            doc! {"_id":&row.id,"phase":"ended","epoch":row.epoch,"resume_due_at":{"$type":"date"}},
+            doc! {"$set":set},
+        )
+        .await?;
+    Ok(())
 }
 
 pub(super) async fn resume(state: &AppState, db: &Database, row: &Run) -> AppResult<()> {
@@ -567,7 +611,7 @@ pub(super) async fn admit(
         child_turns.push(prior.turn_id.ok_or_else(invalid)?);
     }
     reconfirm.retain(|call| pending.as_ref() != Some(call) && !refused.contains(call));
-    let mut fields = doc! {"refused_calls":&refused,"approved_call":&pending,
+    let mut fields = doc! {"approved_generation":prior.card_generation.or(prior.record_generation).unwrap_or(prior.generation),"refused_calls":&refused,"approved_call":&pending,
     "approval_receipt":receipt,"reconfirm_calls":reconfirm,"child_turns":child_turns};
     fields.extend(doc!{"pending_arguments":sealed,"arguments_until":until,"fresh_card_call":fresh,"communication_revision":prior.communication_revision});
     if credit && pending.is_some() {
@@ -690,7 +734,7 @@ pub(crate) async fn review(
     let Some(row) = jobs(db).find_one(filter).await? else {
         return Ok(None);
     };
-    if store::share(db, &row).await?.is_none() || store::revoked(db, &row).await? {
+    if !reviewable(db, &row).await? {
         return Ok(None);
     }
     Ok(Some(card))
@@ -703,6 +747,7 @@ pub(crate) struct Call {
     identity: String,
     retry: bool,
     fresh: bool,
+    selection_generation: Option<i64>,
     arguments: Option<Arc<arguments::Arguments>>,
     request: Option<(AppState, serde_json::Value)>,
     proof: Option<crate::models::guild_review::Decision>,
@@ -714,6 +759,12 @@ tokio::task_local! {
 
 pub(crate) fn retrying() -> bool {
     CALL.try_with(|c| c.retry).unwrap_or(false)
+}
+
+pub(in crate::services::guild) fn selection_generation() -> Option<i64> {
+    CALL.try_with(|c| c.selection_generation.filter(|_| c.retry))
+        .ok()
+        .flatten()
 }
 
 pub(crate) fn needs_card() -> bool {
@@ -747,7 +798,7 @@ pub(crate) async fn dispatch(
         .clone_with_type::<Document>()
         .find_one(filter)
         .projection(
-            doc! {"approved_call":1,"resumed_card":1,"fresh_card_call":1,"reconfirm_calls":1},
+            doc! {"approved_generation":1,"approved_call":1,"resumed_card":1,"fresh_card_call":1,"reconfirm_calls":1},
         )
         .await?
         .ok_or_else(refused)?;
@@ -789,6 +840,10 @@ pub(crate) async fn dispatch(
         ));
     }
     Ok(Call {
+        selection_generation: row
+            .get_i64("approved_generation")
+            .ok()
+            .filter(|_| m.owner_kind.is_person()),
         retry,
         fresh: reconfirm || row.get_str("fresh_card_call").ok() == Some(identity.as_str()),
         arguments: None,

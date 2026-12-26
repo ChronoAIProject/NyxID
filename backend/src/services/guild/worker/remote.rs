@@ -3,7 +3,7 @@ use guild_client::contract::runtime::AgentState;
 use tokio::time::Instant;
 
 // The first admission freezes the name. Only a freshly checked share
-// authorizes disclosure, even after reopening a sealed retry.
+// authorizes a new disclosure. Retries replay the same submission.
 async fn report_model(db: &Database, row: &Run, share: Option<&Share>) -> Option<String> {
     if row.model_label.is_some()
         && share.is_some_and(|s| s.show_model)
@@ -203,6 +203,7 @@ pub(super) async fn claim(
             "live_messages":live_messages,"peers":bson::to_bson(&peers).map_err(|_|invalid())?,
             "expects_values":!w.expected_values.is_empty(),
             "creator_hash":input::creator_hash(&w.created_by),
+            "originator_hash":super::super::routing::digest(w.originator.as_str()),
             "parent_hash":w.parent_id.as_ref().map(|id|super::super::routing::digest(id.as_str())),
             "sealed":sealed,"remote_until":DateTime::from_chrono(initial)},
         )
@@ -308,7 +309,7 @@ impl Session {
         let sent = Instant::now();
         // Database time is sampled BEFORE the call. A slow response cannot
         // extend authorization on this process or on another replica.
-        let mut filter = store::local(row);
+        let mut filter = store::lease(row);
         filter.insert("revoked", doc! {"$ne":true});
         if jobs(db)
             .update_one(filter, doc! {"$currentDate":{"heartbeat_sent":true}})
@@ -335,7 +336,7 @@ impl Session {
                 }
                 let result = jobs(db)
                     .update_one(
-                        store::local(row),
+                        store::lease(row),
                         vec![doc! {"$set":{
                         "remote_until":{"$add":["$heartbeat_sent",lease as i64*1000]}}}],
                     )
@@ -386,7 +387,7 @@ enum Finish {
     Pause(Pause),
 }
 
-fn failure(code: &str, usage: Option<Usage>) -> Finish {
+fn failure(code: &str, usage: Option<Usage>, retryable: bool) -> Finish {
     let message = match code {
         "cannot_complete" => "The agent could not provide the requested result fields.",
         "confirmation_required" => "This work needed confirmation. The action was not taken.",
@@ -401,7 +402,7 @@ fn failure(code: &str, usage: Option<Usage>) -> Finish {
             code: code.into(),
             message: message.into(),
         },
-        retryable: false,
+        retryable,
         usage,
     })
 }
@@ -455,7 +456,7 @@ pub(super) async fn settle(
     };
     let usage = usage::snapshot(db, row).await?;
     let stop = match reason {
-        Some("turn_lost" | "shutdown") if row.admitted_at.is_some() => {
+        Some("turn_lost" | "shutdown" | "access_lost") if row.admitted_at.is_some() => {
             recovery::guarded(db, row).await?
         }
         Some(authorization::WAIT) if row.credit_reason.as_deref() == Some("publication") => {
@@ -474,7 +475,7 @@ pub(super) async fn settle(
         Some(recovery::LIMIT) => Some(recovery::LIMIT),
         _ => None,
     };
-    let intent = if let Some(stop) = stop {
+    let mut intent = if let Some(stop) = stop {
         recovery::require_ready(db).await?;
         // Permanent failure would close the item. Only the person can
         // authorize a fresh attempt here. This runtime never sends Resume.
@@ -493,14 +494,16 @@ pub(super) async fn settle(
         })
     } else {
         match reason {
-            Some("shutdown" | "capacity" | "turn_lost") => Finish::Release(Release {
-                reason: "Worker unavailable".into(),
-                counts: false,
-                continuation: None,
-                usage,
-            }),
+            Some("shutdown" | "capacity" | "turn_lost" | "access_lost") => {
+                Finish::Release(Release {
+                    reason: "Worker unavailable".into(),
+                    counts: false,
+                    continuation: None,
+                    usage,
+                })
+            }
             Some(authorization::WAIT) => Finish::Pause(authorization::pause(state, row, usage)?),
-            Some(code) => failure(code, usage),
+            Some(code) => failure(code, usage, false),
             None => {
                 let result = engine::post_turn_reply(
                     db,
@@ -509,6 +512,9 @@ pub(super) async fn settle(
                     row.turn_id.as_deref().ok_or_else(invalid)?,
                 )
                 .await?;
+                let interrupted = result
+                    .as_ref()
+                    .is_none_or(|r| r.status != "completed" || r.text.trim().is_empty());
                 if let Some(reply) = result.filter(|r| {
                     r.status == "completed"
                         && !r.text.trim().is_empty()
@@ -545,11 +551,21 @@ pub(super) async fn settle(
                         })
                     }
                 } else {
-                    failure("turn_failed", usage)
+                    let retryable = interrupted && recovery::guarded(db, row).await?.is_none();
+                    failure("turn_failed", usage, retryable)
                 }
             }
         }
     };
+    // Older replicas reconstruct the label at send time. Use their format
+    // during overlap. Once activated, seal even an omitted label.
+    let mut submit_fixed = false;
+    if let Finish::Submit(submit) = &mut intent
+        && registration::capability_ready(db, super::super::REPLAY_READINESS).await?
+    {
+        submit.model = report_model(db, row, store::share(db, row).await?.as_ref()).await;
+        submit_fixed = true;
+    }
     let sealed = store::seal(state, row, "finish", &intent).await?;
     let mut filter = store::local(row);
     filter.insert("revoked", doc! {"$ne":true});
@@ -560,7 +576,7 @@ pub(super) async fn settle(
     let stored = jobs(db)
         .find_one_and_update(
             filter,
-            doc! {"$set":{"phase":"finishing","sealed":sealed,"restart_pause":stop.is_some()}},
+            doc! {"$set":{"phase":"finishing","sealed":sealed,"submit_fixed":submit_fixed,"restart_pause":stop.is_some()}},
         )
         .return_document(mongodb::options::ReturnDocument::After)
         .await?
@@ -612,12 +628,7 @@ async fn send_finish(state: &AppState, db: &Database, row: &Run, first: bool) ->
                 }
                 // No background heartbeat on a sealed retry. Preserve the
                 // original key and result across an uncertain submission.
-                if !organization
-                    && row.sent_at.is_none_or(|at| {
-                        Utc::now() - at.to_chrono()
-                            >= chrono::TimeDelta::minutes(limits::RUN_MINUTES.into())
-                    })
-                {
+                if !organization && expired(row).is_some() {
                     return end(db, row, "finish_unknown").await;
                 }
                 if let Some(session) = Session::resume(state, db, row).await? {
@@ -634,7 +645,13 @@ async fn send_finish(state: &AppState, db: &Database, row: &Run, first: bool) ->
                 }
                 return Ok(());
             };
-            submit.model = report_model(db, row, Some(&share)).await;
+            if !row.submit_fixed {
+                submit.model = report_model(db, row, Some(&share)).await;
+            } else if submit.model.is_some()
+                && !registration::capability_ready(db, super::super::CARD_READINESS).await?
+            {
+                return defer(db, row, limits::SYNC_SWEEP).await;
+            }
             client.submit_run(&held, submit, &key).await
         }
         Finish::Pause(pause) => client.pause_run(&held, pause, &key).await,
@@ -655,6 +672,8 @@ async fn send_finish(state: &AppState, db: &Database, row: &Run, first: bool) ->
                     return authorization::parked(db, row).await;
                 }
                 Finish::Pause(_) => "restart_required",
+                // Keep the automatic repeat budget across a retryable failure.
+                Finish::Fail(f) if f.retryable => "released",
                 Finish::Fail(f) => &f.failure.code,
             };
             end(db, row, reason).await
@@ -708,7 +727,7 @@ pub(super) async fn children_closed(
     row: &Run,
     session: &Session,
 ) -> AppResult<bool> {
-    if row.finish_attempt > limits::CHILDREN_PER_PARENT {
+    if row.finish_attempt > limits::OPEN_CHILDREN_ATTEMPTS {
         turn::latch(db, row, "child_unavailable").await?;
         return Ok(false);
     }

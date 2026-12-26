@@ -105,13 +105,14 @@ pub(crate) enum Authority {
 
 #[derive(Clone)]
 pub(crate) enum Start {
-    Worker(worker::ClaimInput),
+    Worker(Box<worker::ClaimInput>),
     Return(Box<requester::Admission>),
     Reconnect(Box<crate::services::assistant_workspaces::setup::reconnect::Resume>),
 }
 
 pub const MULTI_SHARE_READINESS: &str = "assistant:workspace-multi-share-v1";
 pub const VALUES_READINESS: &str = "assistant:workspace-expected-values-v1";
+pub const REPLAY_READINESS: &str = "assistant:workspace-replay-v1";
 pub const CARD_READINESS: &str = "assistant:workspace-agent-card-v1";
 pub const READINESS: &str = "assistant:guild-v1";
 pub const ANSWERS_READINESS: &str = "assistant:guild-answers-v1";

@@ -155,8 +155,8 @@ pub(in crate::services::guild) async fn project(
     };
     if !kind.is_person() {
         fields.insert("owner_kind", "organization");
-        fields.insert("requester_hash", worker::creator_hash(&ask.from));
     }
+    fields.insert("requester_hash", worker::creator_hash(&ask.from));
     jobs(db)
         .update_one(key, doc! {"$setOnInsert":fields})
         .upsert(true)
@@ -209,8 +209,19 @@ fn owned(row: &Job) -> Document {
     "$expr":{"$gt":["$lease_until","$$NOW"]}}
 }
 
+// Follow a compatible personal save only for lease maintenance and
+// sealing the answer already in progress. Publication rechecks the share.
+fn continued(row: &Job) -> Document {
+    let mut filter = owned(row);
+    if row.owner_kind.is_person() {
+        filter.remove("generation");
+        filter.insert("$or",vec![doc!{"generation":row.generation},doc!{"generation":{"$gt":row.generation},"record_generation":{"$lte":row.generation},"owner_kind":{"$ne":"organization"}}]);
+    }
+    filter
+}
+
 pub(super) async fn check(db: &Database, row: &Job) -> AppResult<Job> {
-    jobs(db).find_one(owned(row)).await?.ok_or_else(invalid)
+    jobs(db).find_one(continued(row)).await?.ok_or_else(invalid)
 }
 
 pub(super) async fn unchanged(db: &Database, row: &Job) -> AppResult<()> {
@@ -246,7 +257,7 @@ pub(super) async fn renew(db: &Database, row: &Job) -> AppResult<Job> {
     let until = doc! {"$add":["$$NOW",limits::LOCAL_LEASE_MS]};
     jobs(db)
         .find_one_and_update(
-            owned(row),
+            continued(row),
             vec![doc! {"$set":{"lease_until":&until,"due_at":until}}],
         )
         .await?
@@ -529,7 +540,7 @@ pub(super) async fn seal(
             .encrypt_record(&bytes, &context)
             .await?,
     };
-    let mut filter = owned(row);
+    let mut filter = continued(row);
     filter.insert("phase", &row.phase);
     let saved = jobs(db)
         .find_one_and_update(

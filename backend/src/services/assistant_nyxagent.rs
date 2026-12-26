@@ -3254,7 +3254,7 @@ async fn begin_owner_turn_with_handoff(
     let now = Utc::now();
     let collection = db.collection::<AssistantConversation>(CONVERSATIONS);
     let worker = match &start.guild {
-        Some(super::guild::Start::Worker(claim)) => Some(claim),
+        Some(super::guild::Start::Worker(claim)) => Some(claim.as_ref()),
         _ => None,
     };
     let returning = match &start.guild {
@@ -7225,6 +7225,12 @@ artifact_recovery_target: None,
         .await
         .map_err(transactions::map_transaction_error)?;
     if let Some(turn) = settled.as_ref() {
+        if let Some(marker) = &turn.guild {
+            Box::pin(super::guild::worker::wake_after_settlement(
+                health_db, marker,
+            ))
+            .await;
+        }
         if let Some(capacity) = capacity
             && error
                 .as_ref()

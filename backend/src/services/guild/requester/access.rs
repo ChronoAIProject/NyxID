@@ -81,6 +81,30 @@ pub(super) fn share_filter(row: &Link) -> Document {
     filter
 }
 
+// Read publication state and the binding together. A refresh may finish
+// between two reads, and is never authority to deliver the pending content.
+async fn current(db: &Database, row: &Link) -> AppResult<Share> {
+    let mut filter = share_filter(row);
+    filter.remove("observed_generation");
+    filter.insert(
+        "status",
+        doc! {"$in":["active","pending","retrying","disabled"]},
+    );
+    filter.insert("ended_generation", doc! {"$ne":row.generation});
+    let share = db
+        .collection::<Share>(guild_share::COLLECTION_NAME)
+        .find_one(filter)
+        .await?
+        .ok_or_else(invalid)?;
+    if share.status != guild_share::Status::Active {
+        return Err(deferred());
+    }
+    if share.observed_generation != Some(row.generation) {
+        return Err(invalid());
+    }
+    Ok(share)
+}
+
 /// Execution threads are private even while the parent is between turns.
 /// Recheck the held parent separately from the ordinary chat reader.
 pub(super) async fn thread(db: &Database, row: &Link) -> AppResult<AssistantConversation> {
@@ -107,11 +131,7 @@ pub(super) async fn local(
     {
         return Err(invalid());
     }
-    let share = db
-        .collection::<Share>(guild_share::COLLECTION_NAME)
-        .find_one(share_filter(row))
-        .await?
-        .ok_or_else(invalid)?;
+    let share = current(db, row).await?;
     if !super::super::organization::eligible(db, &share).await? {
         return Err(invalid());
     }
@@ -196,7 +216,7 @@ pub(super) async fn parent(db: &Database, row: &Link) -> AppResult<Run> {
         "item":&p.item,"user_id":&row.user_id,"workspace_id":&row.workspace_id,"runtime_id":&row.runtime_id,
         "agent_id":&row.agent_id,"generation":row.generation,"active":true,"reason":null,"revoked":{"$ne":true},
         "conversation_id":&row.conversation_id,"$expr":{"$and":[{"$gt":["$lease_until","$$NOW"]},
-        {"$gt":["$remote_until","$$NOW"]},{"$gt":["$deadline","$$NOW"]}]}}).await?.ok_or_else(deferred)?;
+        {"$gt":["$remote_until","$$NOW"]},worker::before_deadline()]}}).await?.ok_or_else(deferred)?;
     if run.owner_kind != row.owner_kind {
         return Err(invalid());
     }
@@ -260,12 +280,7 @@ impl Access {
         Self::read_link(state, row, false).await
     }
     pub async fn read_link(state: &AppState, row: &Link, labels: bool) -> AppResult<Self> {
-        let share = state
-            .db
-            .collection::<Share>(guild_share::COLLECTION_NAME)
-            .find_one(share_filter(row))
-            .await?
-            .ok_or_else(invalid)?;
+        let share = current(&state.db, row).await?;
         Self::resolve(state, &share, labels).await
     }
 

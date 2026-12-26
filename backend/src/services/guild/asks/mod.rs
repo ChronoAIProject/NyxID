@@ -128,6 +128,14 @@ impl Access {
             }
             return Ok(None);
         };
+        if share.organization.is_none()
+            && matches!(
+                share.status,
+                guild_share::Status::Pending | guild_share::Status::Retrying
+            )
+        {
+            return Err(invalid());
+        }
         if !super::organization::eligible(db, &share).await? {
             if !row.owner_kind.is_person()
                 && super::organization::pending(db, store::share(row)).await?

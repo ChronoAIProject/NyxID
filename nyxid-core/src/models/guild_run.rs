@@ -77,6 +77,9 @@ pub struct Run {
     pub reason: Option<String>,
     #[serde(default)]
     pub sealed: Option<Binary>,
+    /// Includes a deliberate omission of the optional model.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub submit_fixed: bool,
     #[serde(default)]
     pub inputs: Vec<String>,
     #[serde(default)]
@@ -114,6 +117,9 @@ pub struct Run {
     /// Owner card and durable wake. The run ID is the continuation receipt.
     #[serde(default)]
     pub card: Option<String>,
+    /// Selection on the original one-use workspace request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub card_generation: Option<i64>,
     #[serde(default)]
     pub card_at: Option<DateTime>,
     /// Requests explicitly denied by a person, at most one per prior authorization pause.
