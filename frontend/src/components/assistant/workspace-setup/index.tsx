@@ -13,6 +13,7 @@ import { Changes, Diagram } from "./diagram";
 import { Editor } from "./edit";
 import { Progress } from "./progress";
 import { Review } from "./review";
+import { ComputerDecision } from "../workspace-computer";
 import { LeaveDecision } from "../workspace-leave";
 import { CmaDecision } from "./cma-decision";
 import { SharingDraft } from "./sharing";
@@ -27,6 +28,7 @@ export default function WorkspaceProposals(scope: Scope) {
   const button = list.data?.cma_button;
   const leave = list.data?.leave_button;
   const sharing = <>
+    {list.data?.computer_button && <ComputerDecision key={list.data.computer_button} proposal={list.data.computer_button} conversation={scope.conversation} />}
     {leave && <LeaveDecision key={leave} proposal={leave} conversation={scope.conversation} />}
     {button && <CmaDecision key={button} id={button} conversation={scope.conversation} />}
     {draftShare && <SharingDraft key={draftShare.id} draft={draftShare} scope={scope} />}

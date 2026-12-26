@@ -17,6 +17,7 @@ const NOW: &str = "2026-12-22T10:00:00Z";
 #[derive(Default)]
 struct Receiver {
     place: Value,
+    member_role: Option<String>,
     runtime: Value,
     connections: Vec<Value>,
     agents: Vec<Value>,
@@ -70,7 +71,7 @@ fn respond(
     assert!(req.headers.get("authorization").is_some());
     if method != "GET" {
         r.writes.push(path.into());
-        if method == "POST" || method == "PATCH" {
+        if (method == "POST" && path != "/v1/people/workspaces") || method == "PATCH" {
             let key = req.headers["idempotency-key"].to_str().unwrap().to_string();
             r.attempts.push((key, canonical_digest(&body)));
         }
@@ -94,13 +95,16 @@ fn respond(
                 let memberships = if r.place.is_null() {
                     vec![]
                 } else {
-                    vec![json!({"workspace_id":WS,"member_id":MEMBER,"role":"owner"})]
+                    vec![
+                        json!({"workspace_id":WS,"member_id":MEMBER,"role":r.member_role.as_deref().unwrap_or("owner")}),
+                    ]
                 };
                 json!({"subject":owner,"person_present":true,"memberships":memberships})
             } else {
                 json!({"subject":principal,"person_present":false,"memberships":[],"runtimes":[runtime]})
             }
         }
+        ("POST", "/v1/people/workspaces") => json!({"workspaces":[r.place],"can_create_for":[]}),
         ("POST", "/v1/workspaces") => {
             if let Some(code) = r.refusal {
                 let status = if code == "person_required" { 403 } else { 409 };
@@ -155,15 +159,35 @@ fn respond(
         ("PUT", p) if p.contains("/runtimes/") && !p.contains("/agents/") => {
             let v = json!({"runtime_id":p.rsplit('/').next().unwrap(),"scopes":body["scopes"],"delivery_state":"healthy",
                     "workspace_id":WS,"revision":1,"acknowledged":"0000000000000000000","created_at":NOW});
+            r.connections.retain(|c| c["runtime_id"] != v["runtime_id"]);
             r.connections.push(v.clone());
             v
         }
         ("GET", p) if p.ends_with("/agents") => json!({"items":r.agents}),
+        ("GET", p) if p.contains("/agents/") => {
+            let mut row = r
+                .agents
+                .iter()
+                .find(|a| p.ends_with(a["id"].as_str().unwrap()))
+                .unwrap()
+                .clone();
+            if !req
+                .url
+                .query_pairs()
+                .any(|(k, v)| k == "may_start_for" && v == "new")
+            {
+                row.as_object_mut().unwrap().remove("last_seen_at");
+            }
+            row
+        }
         ("PUT", p) if p.contains("/agents/") && p.contains("/runtimes/") => {
             assert!(body.get("model").is_none());
             assert_eq!(body["skills"], json!([]));
             let rt = req.headers["acting-as"].to_str().unwrap();
             assert!(p.contains(rt));
+            if rt == PRIVATE {
+                assert_eq!(body["owner"], json!({"type":"person","id":owner}));
+            }
             let v = json!({"id":format!("agt_{:026}",r.agents.len()+1),"revision":1,"runtime_id":rt,"external_id":p.rsplit('/').next().unwrap(),
                     "name":body["name"],"description":body["description"],"owner":{"type":"member","id":MEMBER},
                     "access":body["access"],"state":"active","enabled":true,"max_concurrent_runs":1,"active_runs":0,
@@ -297,6 +321,7 @@ async fn creation_crash_after_every_receipt_two_replicas_share_and_goal_once() {
     };
     let (mut f, person) = fixture().await;
     let (_server, records) = serve(&mut f).await;
+    computer::enable(&mut f);
     let db = &f.state.db;
     set_agent_operation_scopes_enabled(db, &f.owner, true).await;
     let catalog = crate::test_utils::test_auto_connected_catalog_service();
@@ -451,6 +476,26 @@ async fn creation_crash_after_every_receipt_two_replicas_share_and_goal_once() {
         .await
         .unwrap();
     assert_eq!(card["progress"]["status"], "complete");
+    let step = card["progress"]["steps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["kind"] == "register")
+        .unwrap();
+    let file = computer::settings(&f, person, &step["computer_agent"])
+        .await
+        .unwrap();
+    let parsed: toml::Value = toml::from_str(file["codex"]["read"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        parsed["agents"][0]["id"].as_str(),
+        head.creation
+            .as_ref()
+            .unwrap()
+            .steps
+            .iter()
+            .find(|s| s.kind == "register")
+            .map(|s| s.key.as_str())
+    );
     assert!(claim(db, Some(id)).await.unwrap().is_none());
     assert_eq!(
         human(&f.state, person, id, creation(&reviewed, false))
@@ -523,6 +568,15 @@ async fn creation_crash_after_every_receipt_two_replicas_share_and_goal_once() {
     let data = records.lock().unwrap();
     assert_eq!(data.place["limits"]["max_runs_per_period"], 30);
     assert_eq!(data.connections.len(), 2);
+    let private = data
+        .connections
+        .iter()
+        .find(|c| c["runtime_id"] == PRIVATE)
+        .unwrap();
+    assert_eq!(
+        private["scopes"],
+        json!(["agents_manage", "work_perform", "work_create"])
+    );
     assert_eq!(data.agents.len(), 3);
     for index in [0, 1] {
         let agent = data
@@ -1225,3 +1279,5 @@ async fn creation_idle_sweep_skips_readiness_and_worker_waits_for_share_without_
     );
     sweep(&f.state).await.unwrap();
 }
+
+mod computer;

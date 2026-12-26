@@ -2868,6 +2868,9 @@ async fn execute_turn_inner(
     }
     if Box::pin(super::assistant_workspaces::setup::guidance(state, row)).await {
         guidance.push_str(super::assistant_workspaces::setup::GUIDANCE);
+        if super::assistant_workspaces::setup::runner_client(state).is_ok() {
+            guidance.push_str("Use workspace_computer for runner settings or workspace_add_computer to add an agent.\n");
+        }
         if super::feature_flag_service::personal_flag_enabled(
             &state.db,
             &row.user_id,

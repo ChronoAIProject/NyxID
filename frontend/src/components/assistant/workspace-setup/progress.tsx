@@ -8,6 +8,7 @@ import { translateUi as t } from "@/i18n/use-ui-translation";
 import type { Proposal, Reference } from "@/schemas/workspace-setup";
 import { usePendingSetups, useProposal, useProposalChange, type Scope } from "@/hooks/use-workspace-setup";
 import { AssistantButton as Button } from "../ui/button";
+import { ConnectComputer } from "../workspace-computer";
 import { CmaSetupDecision } from "./cma-setup-decision";
 import { Problem } from "./common";
 
@@ -91,7 +92,13 @@ export function Progress({ card, scope, onStopped }: { card: Proposal; scope: Sc
     </> : <StepList card={card} />}
     {status === "paused" && workspace && permissions.map(step => step.index !== null &&
       <CmaSetupDecision key={step.index} card={card} scope={scope} index={step.index} />)}
-    {!stopped && card.agents.some(a => a.kind === "connected") && <p>{t("Connect your runner with the personal agent key selected for this workspace. Keep the key on your device.")}</p>}
+    {!stopped && card.agents.some(a => a.kind === "connected") && <p>{t("Keep Heca open for Heca agents. For command-line agents, sign in with NyxID on your computer.")}</p>}
+    {status === "complete" && workspace && steps.map(step => {
+      const agent = step.index === null ? undefined : card.agents[step.index];
+      return step.kind === "register" && step.status === "done" && step.computer_agent && agent?.kind === "connected" &&
+        <ConnectComputer key={step.computer_agent} board={{ user: scope.owner, revision: scope.revision, workspace }}
+          agent={step.computer_agent} name={agent.name} showName />;
+    })}
     {!card.progress.start_goal && <p>{t("The goal will not start automatically.")}</p>}
     {status === "paused" && needsReview && <p>{t("Stop setup to finish the remaining steps yourself or with NyxBot.")}</p>}
     {replacePrefix && !card.progress.suggested_prefix && <p>{t("This draft has 32 versions. Ask NyxBot for a new proposal.")}</p>}

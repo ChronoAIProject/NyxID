@@ -457,7 +457,7 @@ async fn workspace_setup_is_private_live_owner_only_and_gated_at_dispatch() {
         assert!(!assistant_team_tools::is_agent_tool(name));
         assert_eq!(
             tools.endpoints.iter().any(|e| e.name == name),
-            !cma::owns(name)
+            !cma::owns(name) && !matches!(name, "workspace_computer" | "workspace_add_computer")
         );
     }
     assert!(guidance(&f.state, &f.row).await);
@@ -544,7 +544,9 @@ async fn workspace_setup_works_with_execution_permissions_on() {
     assert!(
         TOOLS
             .iter()
-            .all(|name| tools.endpoints.iter().any(|e| e.name == *name) != cma::owns(name))
+            .all(|name| tools.endpoints.iter().any(|e| e.name == *name)
+                == (!cma::owns(name)
+                    && !matches!(*name, "workspace_computer" | "workspace_add_computer")))
     );
     let (inventory, error) = tool(&f.state, &f.chat, "inspect_workspace_setup", &json!({}))
         .await

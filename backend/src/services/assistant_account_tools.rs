@@ -371,9 +371,18 @@ pub fn virtual_service(chat: &acks::ChatAuthority) -> McpToolService {
     service
 }
 
+#[cfg(test)]
 pub async fn virtual_service_for(
     db: &mongodb::Database,
     chat: &acks::ChatAuthority,
+) -> McpToolService {
+    virtual_service_with_computer(db, chat, false).await
+}
+
+pub async fn virtual_service_with_computer(
+    db: &mongodb::Database,
+    chat: &acks::ChatAuthority,
+    computer: bool,
 ) -> McpToolService {
     let mut service = virtual_service(chat);
     if super::assistant_everyday::visible(db, chat)
@@ -415,6 +424,9 @@ pub async fn virtual_service_for(
             .iter()
             .copied()
             .filter(|name| !super::assistant_workspaces::setup::cma::owns(name) || cma)
+            .filter(|name| {
+                computer || !matches!(*name, "workspace_computer" | "workspace_add_computer")
+            })
             .filter(|name| *name != "draft_workspace_share" || sharing)
             .collect();
         service

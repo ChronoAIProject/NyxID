@@ -15,6 +15,8 @@ pub(super) enum Kind {
     Link,
     End,
     Leave,
+    Computer,
+    AddComputer,
 }
 impl Kind {
     fn tool(self) -> &'static str {
@@ -22,6 +24,8 @@ impl Kind {
             Self::Link => cma::LINK,
             Self::End => cma::END,
             Self::Leave => LEAVE,
+            Self::Computer => "nyxid__workspace_computer",
+            Self::AddComputer => ADD_COMPUTER,
         }
     }
     fn summary(self) -> &'static str {
@@ -29,10 +33,14 @@ impl Kind {
             Self::Link => "Review permission for a CMA agent in a workspace",
             Self::End => "Review ending a CMA agent’s workspace permission",
             Self::Leave => "Review leaving a workspace",
+            Self::Computer => "Connect your computer",
+            Self::AddComputer => "Add an agent from your computer",
         }
     }
     fn prefix(self) -> &'static str {
-        if self == Self::Leave {
+        if matches!(self, Self::Computer | Self::AddComputer) {
+            "computer-"
+        } else if self == Self::Leave {
             "leave-"
         } else {
             "cma-"
@@ -40,7 +48,8 @@ impl Kind {
     }
     fn card(self, mode: AccessMode) -> bool {
         match self {
-            Self::Link => true,
+            Self::Computer => false,
+            Self::Link | Self::AddComputer => true,
             Self::End => mode == AccessMode::AskEveryTime,
             Self::Leave => {
                 acks::owner_confirmation_required(mode, acks::OwnerActionClass::Destructive)
@@ -89,8 +98,8 @@ pub(super) async fn prepare(
     row.generation = 1;
     row.expires_at = row.created_at + chrono::Duration::minutes(10);
     let mut payload = json!({"args":args,"deployment":target});
-    if action == Kind::Leave {
-        payload["tool"] = json!(LEAVE);
+    if matches!(action, Kind::Leave | Kind::Computer | Kind::AddComputer) {
+        payload["tool"] = json!(action.tool());
     }
     // Encrypt outside the retryable transaction. Only the proposal ID depends
     // on deduplication. The immutable record ID binds the ciphertext.
@@ -151,7 +160,9 @@ pub(super) async fn prepare(
                     db,
                     actor,
                     &stored,
-                    if action == Kind::Leave {
+                    if matches!(action, Kind::Computer | Kind::AddComputer) {
+                        "workspace_computer_requested"
+                    } else if action == Kind::Leave {
                         "workspace_leave_requested"
                     } else {
                         "workspace_cma_requested"
@@ -165,6 +176,15 @@ pub(super) async fn prepare(
     .await?;
     if let Some(binding) = binding {
         binding.publish_after_commit();
+    }
+    if action == Kind::Computer {
+        return Ok(json!({"button_id":id,"status":"settings_card",
+            "guide":"https://github.com/ChronoAIProject/chrono-guild/blob/main/docs/runner.md#get-the-runner",
+            "instructions":"The signed-in owner can choose their agent in the chat card. For Heca, open Settings, Share an agent and pick its key on the card when adding. Keep Heca open. For Claude Code or Codex get the runner, copy guild-runner.toml there, replace the repository path, then run guild-runner sign-in, guild-runner --check and guild-runner. Never guess a file, an ID or a key."}));
+    }
+    if action == Kind::AddComputer {
+        return Ok(json!({"acknowledgement_id":id,"status":"pending",
+            "instructions":"Ask the owner to confirm the card. In Heca open Settings and Share an agent, then select its key on the card. Keep Heca open. For Claude Code or Codex use the settings file after adding. Agents on this computer can also give work. Never request a key value or claim completion. End the turn."}));
     }
     if action == Kind::Leave {
         let mut response = if card {
@@ -197,8 +217,23 @@ pub(super) async fn open(
     id: &str,
     leave: bool,
 ) -> Result<Intent> {
+    open_for(
+        state,
+        person,
+        id,
+        if leave { Kind::Leave } else { Kind::End },
+    )
+    .await
+}
+
+pub(super) async fn open_for(
+    state: &AppState,
+    person: Person,
+    id: &str,
+    kind: Kind,
+) -> Result<Intent> {
     let actor = Actor::Human(person);
-    let prefix = (if leave { Kind::Leave } else { Kind::End }).prefix();
+    let prefix = kind.prefix();
     let owner = actor.owner();
     let db = &state.db;
     let button = id.starts_with(prefix);
@@ -218,9 +253,15 @@ pub(super) async fn open(
     let payload = store::open_intent(state, &row).await?;
 
     let action = match payload["args"].get("action").and_then(Value::as_str) {
-        Some("link" | "renew") if !leave => Kind::Link,
-        Some("stop" | "unlink") if !leave => Kind::End,
-        None if leave && payload["tool"] == LEAVE => Kind::Leave,
+        Some("link" | "renew") if kind == Kind::End => Kind::Link,
+        Some("stop" | "unlink") if kind == Kind::End => Kind::End,
+        None if kind == Kind::Leave && payload["tool"] == LEAVE => Kind::Leave,
+        None if kind == Kind::Computer && button && payload["tool"] == Kind::Computer.tool() => {
+            Kind::Computer
+        }
+        None if kind == Kind::Computer && !button && payload["tool"] == ADD_COMPUTER => {
+            Kind::AddComputer
+        }
         _ => return Err(Error::Missing),
     };
     let expected = acks::arguments_digest(&payload["args"]);
@@ -271,7 +312,9 @@ impl Intent {
         let row = &self.row;
         let expected = acks::arguments_digest(&self.payload["args"]);
         let button = self.button;
-        let event = if self.action == Kind::Leave {
+        let event = if self.action == Kind::AddComputer {
+            "workspace_computer_confirmed"
+        } else if self.action == Kind::Leave {
             "workspace_leave_confirmed"
         } else {
             "workspace_cma_confirmed"

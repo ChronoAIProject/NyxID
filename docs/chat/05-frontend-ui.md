@@ -977,7 +977,15 @@ while running or paused. Explain that created work stays and remaining
 steps will not run. Show the stopped result with completed and outstanding
 steps, including how to finish on the workspace page or with NyxBot.
 A connected agent needs its runner to start work.
-Show connection instructions there without requesting any key value.
+Show **Connect your computer** on the finished setup card and the owner's
+agent row when [computer setup](14-guild.md#connect-a-computer) is configured.
+Show the runner guide, a copyable file, the repository placeholder, sign-in,
+check and start commands. Default to read access. Offer edit, never full.
+Show last contact or **Not connected yet** without polling. Offer Heca and the command line.
+For Heca show the signed-in person's eligible keys and instructions to keep
+the app open instead of a file. For the command line ask only for a name.
+Explain that agents on this computer can also give work. Explain when an administrator needs to connect it.
+Private chat uses the same owner controls. Never ask for an agent key value.
 Invalid edits keep the form open. Show localized reasons beside the affected
 field, selecting the agent and expanding access when needed. Only schema
 paths and known reason codes determine these messages.

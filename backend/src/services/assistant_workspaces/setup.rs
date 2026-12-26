@@ -2,6 +2,7 @@
 pub(crate) mod apply;
 pub(crate) mod cma;
 pub(crate) use apply::spawn;
+pub(super) mod computer;
 #[cfg(test)]
 mod departure_tests;
 mod intent;
@@ -43,12 +44,23 @@ pub(crate) use store::ensure_indexes;
 type Result<T> = std::result::Result<T, Error>;
 pub(crate) const CREATE_READY: &str = "assistant:workspace-create-v1";
 pub(crate) const READINESS: &str = "assistant:workspace-setup-v1";
+pub(crate) fn runner_client(state: &AppState) -> Result<&str> {
+    state.workspaces.as_ref().ok_or(Error::Refused)?;
+    state
+        .guild
+        .as_ref()
+        .and_then(|c| c.runner_client_id.as_deref())
+        .ok_or(Error::Refused)
+}
+pub(crate) const ADD_COMPUTER: &str = "nyxid__workspace_add_computer";
 pub(crate) const LEAVE: &str = "nyxid__workspace_leave";
 pub(crate) fn signed_card_tool(name: Option<&str>) -> bool {
-    matches!(name, Some(cma::LINK | cma::END | LEAVE))
+    matches!(name, Some(cma::LINK | cma::END | LEAVE | ADD_COMPUTER))
 }
 pub(crate) const TOOLS: &[&str] = &[
     "workspace_leave",
+    "workspace_computer",
+    "workspace_add_computer",
     "workspace_cma_agents",
     "workspace_cma_link",
     "workspace_cma_end",
@@ -297,6 +309,12 @@ pub(crate) async fn human(
         Request::List(conversation) => {
             let owner = actor.owner();
             let mut list = store::list(&state.db, &owner, &conversation).await?;
+            if runner_client(state).is_ok()
+                && let Some(button) =
+                    intent::button(&state.db, &owner, &conversation, intent::Kind::Computer).await?
+            {
+                list["computer_button"] = json!(button);
+            }
             if let Some(button) =
                 intent::button(&state.db, &owner, &conversation, intent::Kind::Leave).await?
             {
@@ -452,6 +470,20 @@ async fn card(state: &AppState, actor: Actor<'_>, id: &str, request: Request) ->
         json!(current && ready && payload["create_ready"] == true && head.approved_at.is_none());
     if current && let Some(run) = &head.creation {
         card["progress"] = apply::progress(&head);
+        if run.complete
+            && !run.stopped
+            && runner_client(state).is_ok()
+            && matches!(actor, Actor::Human(_))
+        {
+            for (i, step) in run
+                .steps
+                .iter()
+                .enumerate()
+                .filter(|(_, s)| s.kind == "register")
+            {
+                card["progress"]["steps"][i]["computer_agent"] = json!(step.result);
+            }
+        }
         if let Some(prefix) = apply::suggestion(&head, run, &payload) {
             card["progress"]["suggested_prefix"] = json!(prefix);
         }
@@ -588,6 +620,9 @@ async fn propose(
     crate::services::assistant_team_tools::validate(name, args).map_err(|_| Error::Invalid)?;
     let actor = Actor::Chat(chat);
     actor.check(state, true).await?;
+    if matches!(name, "workspace_computer" | "workspace_add_computer") {
+        return Box::pin(computer::prepare(state, chat, name, args)).await;
+    }
     if name == "workspace_leave" {
         return Box::pin(leave::prepare(state, chat, args)).await;
     }

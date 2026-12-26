@@ -2650,3 +2650,148 @@ it.each([
   show();
   expect(await screen.findByText(new RegExp(text + " The agent can continue around"))).toBeVisible();
 });
+
+function computerPage(configured = true, heca = false) {
+  login("first", true, true);
+  const user = useAuthStore.getState().user!;
+  useAuthStore.setState({ user: { ...user, capabilities: { ...user.capabilities!, enabled_features: [
+    "assistant:workspaces", "assistant:nyxagent-engine", "assistant:workspace-setup",
+  ] } } });
+  const previous = globalThis.__nyxidAssistantHttpMock!;
+  globalThis.__nyxidAssistantHttpMock = args => {
+    if (args.endpoint.endsWith("/proposals/pending")) return Response.json({ proposals: [] });
+    if (args.init.method === "POST") {
+      const sent = JSON.parse(String(args.init.body));
+      expect(sent.workspace).toBe(sent.action.proposal ? undefined : workspace);
+      actions.push(sent.action);
+      return Response.json({ workspace, id: agent.id });
+    }
+    return previous(args);
+  };
+  mapResponses((view, params) => {
+    if (view === "workspace") return { ...place, spend_unit: "credit", computer_runtimes: configured ? [agent.runtime_id] : undefined };
+    if (view === "agents") return { items: [
+      { ...agent, owner: person }, { ...pixel, owner: { type: "member", id: member.slice(0, -1) + "2" } },
+    ] };
+    if (view !== "computer") return;
+    if (!params.get("agent")) return { keys: [{ id: "12345678-1234-4321-8765-123456789abc", name: "Heca desktop" }] };
+    expect(params.get("agent")).toBe(agent.id);
+    return heca ? { id: agent.id, heca: true } : {
+      id: agent.id, name: agent.name, last_seen_at: actions.length ? "2026-12-25T00:00:00Z" : null,
+      claude: { read: "claude-read", edit: "claude-edit" }, codex: { read: "codex-read", edit: "codex-edit" },
+    };
+  });
+}
+
+it("shows settings only for my agent, opens read only and copies the selected file without polling", async () => {
+  const u = userEvent.setup();
+  computerPage();
+  show();
+  expect(await screen.findByText(/Ask a workspace owner or administrator to connect/)).toBeVisible();
+  expect(screen.queryByText("Add an agent from your computer")).toBeNull();
+  await u.click(await screen.findByRole("button", { name: /Connect your computer.*Editor/ }));
+  const dialog = within(screen.getByRole("dialog"));
+  expect(await dialog.findByText("Not connected yet")).toBeVisible();
+  expect(dialog.getByLabelText("guild-runner.toml")).toHaveTextContent("claude-read");
+  expect(dialog.getByRole("link", { name: "Get the runner" })).toHaveAttribute("href", expect.stringContaining("docs/runner.md#get-the-runner"));
+  expect(dialog.queryByRole("option", { name: "Full access" })).toBeNull();
+  await u.selectOptions(dialog.getByRole("combobox", { name: "Coding tool" }), "codex");
+  await u.selectOptions(dialog.getByRole("combobox", { name: "Repository access" }), "edit");
+  await u.click(dialog.getByRole("button", { name: "Copy settings" }));
+  expect(await navigator.clipboard.readText()).toBe("codex-edit");
+  expect(dialog.getByText(/guild-runner sign-in/)).toHaveTextContent("guild-runner sign-in guild-runner --check guild-runner");
+  expect(seen.filter(path => path.includes("view=computer"))).toHaveLength(1);
+  await u.keyboard("{Escape}");
+  expect(screen.queryByRole("button", { name: /Connect your computer.*Pixel/ })).toBeNull();
+});
+
+it("hides computer setup and addition when no runner client is configured", async () => {
+  role = "owner";
+  computerPage(false);
+  show();
+  expect(await screen.findByText("Editor")).toBeVisible();
+  expect(screen.queryByText("Connect your computer")).toBeNull();
+  expect(screen.queryByText("Add an agent from your computer")).toBeNull();
+});
+
+it("adds a command-line agent with only a name and opens its settings", async () => {
+  role = "admin";
+  computerPage();
+  const u = userEvent.setup();
+  show();
+  await u.click(await screen.findByRole("button", { name: "Add an agent from your computer" }));
+  await u.click(screen.getByText(/I use Claude Code/));
+  await u.type(screen.getByLabelText("Agent name"), "Editor");
+  await u.click(screen.getByRole("button", { name: "Add agent" }));
+  expect(await screen.findByText(/Last seen /)).toBeVisible();
+  expect(screen.getByLabelText("guild-runner.toml")).toBeVisible();
+  expect(actions).toEqual([{ kind: "add_computer", name: "Editor" }]);
+});
+
+it("offers Heca keys by ID and shows no settings file to a Heca user", async () => {
+  role = "owner";
+  computerPage(true, true);
+  const u = userEvent.setup();
+  show();
+  await u.click(await screen.findByRole("button", { name: "Add an agent from your computer" }));
+  await u.click(screen.getByText("I use the Heca app"));
+  const option = await screen.findByRole("option", { name: "Heca desktop" });
+  await u.selectOptions(screen.getByRole("combobox", { name: "Heca agent key" }), option);
+  await u.click(screen.getByRole("button", { name: "Add agent" }));
+  expect(await screen.findByText("Heca runs this agent. Keep Heca open on that computer.")).toBeVisible();
+  expect(screen.queryByLabelText("guild-runner.toml")).toBeNull();
+  expect(actions).toEqual([{ kind: "add_computer", heca_key: "12345678-1234-4321-8765-123456789abc" }]);
+});
+
+it.each([["zh-CN", "连接你的电脑", "尚未连接"], ["zh-TW", "連接你的電腦", "尚未連線"]])(
+  "localizes computer setup and status in %s", async (language, label, status) => {
+    computerPage();
+    await appI18n.changeLanguage(language);
+    try {
+      show();
+      await userEvent.click(await screen.findByRole("button", { name: new RegExp(label) }));
+      expect(await screen.findByText(status)).toBeVisible();
+    } finally {
+      cleanup();
+      await appI18n.changeLanguage("en");
+    }
+  });
+
+it.each(["add", "deny", "heca"])("confirms a private computer proposal in chat with the owner's choice (%s)", async choice => {
+  computerPage(true, choice === "heca");
+  const decide = vi.fn();
+  mapResponses((view, params) => view === "computer" && params.get("proposal") === "request"
+    ? { workspace, name: "Team North", conversation: "private",
+      ...(choice === "heca" ? { heca: true } : { add: "Desk" }) } : undefined);
+  render(<QueryClientProvider client={client}>
+    <NyxAgentAcknowledgementCard deciding={false} onDecision={decide} acknowledgement={{
+      id: "request", kind: "action", status: "pending", summary: "Add an agent from your computer",
+      decider: "user", decided_by: null, reason: null, service_slug: null, service_name: null,
+      tool_name: "nyxid__workspace_add_computer", created_at: "2026-12-26T00:00:00Z", decided_at: null,
+      expires_at: "2099-12-26T00:00:00Z",
+    }} />
+  </QueryClientProvider>);
+  expect(await screen.findByText("Team North")).toBeVisible();
+  expect(actions).toEqual([]);
+  if (choice === "deny") {
+    await userEvent.click(screen.getByRole("button", { name: "Deny" }));
+    expect(decide).toHaveBeenCalledWith("deny");
+    expect(actions).toEqual([]);
+    return;
+  }
+  if (choice === "heca") {
+    const key = await screen.findByRole("option", { name: "Heca desktop" });
+    await userEvent.selectOptions(screen.getByRole("combobox", { name: "Heca agent key" }), key);
+  } else {
+    expect(screen.getByText("Desk")).toBeVisible();
+  }
+  await userEvent.click(screen.getByRole("button", { name: "Add agent" }));
+  if (choice === "heca") {
+    expect(await screen.findByText("Heca runs this agent. Keep Heca open on that computer.")).toBeVisible();
+  } else {
+    expect(await screen.findByLabelText("guild-runner.toml")).toBeVisible();
+  }
+  expect(decide).not.toHaveBeenCalled();
+  expect(actions).toEqual([{ kind: "add_computer", proposal: "request",
+    ...(choice === "heca" ? { heca_key: "12345678-1234-4321-8765-123456789abc" } : {}) }]);
+});

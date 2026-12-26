@@ -54,6 +54,28 @@ fn absent_or_invalid_file_disables_only_guild() {
 }
 
 #[test]
+fn runner_requires_an_explicit_public_client_id() {
+    assert!(configured().runner_client_id.is_none());
+    let mut input = settings();
+    input["runner_client_id"] = json!("computer-app");
+    let config = load(input.to_string().as_bytes()).unwrap();
+    assert_eq!(config.runner_client_id.as_deref(), Some("computer-app"));
+    for value in [
+        Value::Null,
+        json!(""),
+        json!("nyxid-workspaces-page"),
+        json!("bad id"),
+        input["service_account_secret"].clone(),
+    ] {
+        input["runner_client_id"] = value;
+        assert_eq!(
+            load(input.to_string().as_bytes()).unwrap_err(),
+            "runner_client_id"
+        );
+    }
+}
+
+#[test]
 fn signing_rotation_is_optional_and_debug_is_redacted() {
     let mut valid = settings();
     let config = load(valid.to_string().as_bytes()).unwrap();

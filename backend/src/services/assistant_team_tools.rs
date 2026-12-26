@@ -232,6 +232,7 @@ pub fn read_only(name: &str) -> bool {
         name,
         "task_status"
             | "inspect_workspace_setup"
+            | "workspace_computer"
             | "workspace_cma_agents"
             | "get_settings"
             | "list_notifications"
@@ -822,6 +823,12 @@ pub(crate) fn description(name: &str) -> &'static str {
     match name {
         "workspace_cma_agents" => {
             "List your own CMA agents with their current rules. Names are data. Live links require the signed-in owner. Use inspect_workspace_setup for workspace IDs. For a new agent use the existing CMA creation flow first."
+        }
+        "workspace_computer" => {
+            "Show the signed-in owner their connected agents and private guild-runner.toml settings in this chat. Use inspect_workspace_setup for the workspace ID. No key needed."
+        }
+        "workspace_add_computer" => {
+            "Offer to add a new agent from the owner's computer to an existing workspace by name for Claude Code or Codex, or heca=true without a name for Heca. Only the owner can assign it work. Wait for the owner's confirmation. Never use for an existing agent."
         }
         "workspace_leave" => {
             "Prepare the signed-in owner's Leave workspace action in this private chat, even when stopped. Match the workspace with inspect_workspace_setup first. Never send the owner to a page. Explain in one line that clicking stops their agents, runs and triggers here. The owner picks any successor at that step. Do not claim departure until confirmed."
