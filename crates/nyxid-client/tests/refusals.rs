@@ -377,7 +377,7 @@ async fn made_up_agent_keys_hold_up_nobody_else() {
     }
     tokio::time::sleep(Duration::from_millis(300)).await;
     let others = async {
-        nyxid.refresh(&client(), &"token".into()).await.unwrap();
+        let _ = nyxid.refresh(&client(), &"token".into()).await.unwrap();
         identity(&nyxid, &Key::first().sign(&example("/identity/person"))).await
     };
     let quick = tokio::time::timeout(Duration::from_secs(1), others).await;
@@ -490,6 +490,8 @@ async fn no_answer_is_never_a_yes_or_a_no() {
     let huge = format!(r#"{{"active":true,"x":"{}"}}"#, "x".repeat(2_000_000));
     for (status, body) in [
         (500, ""),
+        (408, r#"{"error":"invalid_grant"}"#),
+        (425, r#"{"error":"invalid_grant"}"#),
         (429, ""),
         (503, ""),
         (200, ""),
@@ -518,6 +520,13 @@ async fn no_answer_is_never_a_yes_or_a_no() {
             Error::Unavailable,
             "{status}"
         );
+        if status >= 300 {
+            nyxid.answer("/oauth/revoke", status, body);
+            assert_eq!(
+                checked.revoke(&client(), &"refresh".into()).await,
+                Err(Error::Unavailable)
+            );
+        }
         nyxid.answer("/oauth/userinfo", status, body);
         assert_eq!(
             checked.profile(&access).await.unwrap_err(),
@@ -525,16 +534,25 @@ async fn no_answer_is_never_a_yes_or_a_no() {
             "{status}"
         );
     }
+}
+
+#[cfg(feature = "reqwest")]
+#[tokio::test]
+async fn a_connect_error_means_no_grant_was_sent() {
+    let token = Key::first().sign(&example("/identity/person"));
     // Nobody listens there.
     let away = NyxId::new(Settings {
         url: "http://127.0.0.1:9".into(),
         issuer: ISSUER.into(),
         audience: ISSUER.into(),
-    });
+    })
+    .unwrap();
     assert_eq!(
-        identity(&away.unwrap(), &token).await,
-        Err(Error::Unavailable)
+        away.refresh(&client(), &"token".into()).await.unwrap_err(),
+        Error::NotSent
     );
+    // A failed key fetch says nothing about an earlier token exchange.
+    assert_eq!(identity(&away, &token).await, Err(Error::Unavailable));
 }
 
 #[tokio::test]
@@ -630,6 +648,43 @@ async fn an_answer_must_be_about_the_question() {
         changed("/userinfo", &json!({ "org_memberships": null })),
     );
     assert_eq!(nyxid.profile(&access).await.unwrap().organizations, None);
+}
+
+#[tokio::test]
+async fn only_nyxids_forbidden_response_refuses_a_profile_on_403() {
+    let server = StandIn::start().await;
+    let nyxid = server.nyxid();
+    let signed = Key::first().sign(&example("/access/person"));
+    let access = nyxid
+        .access_token(&Accepted::clients(["app"]), &signed)
+        .await
+        .unwrap();
+    for body in [
+        r#"{"error":"forbidden","error_code":1002,"message":"Denied"}"#,
+        r#"{"error":"forbidden","error_code":1002}"#,
+    ] {
+        server.answer("/oauth/userinfo", 403, body);
+        assert_eq!(
+            nyxid.profile(&access).await.unwrap_err(),
+            Refusal::Inactive.into()
+        );
+    }
+    for body in [
+        "",
+        "<html>Access denied</html>",
+        r#"{"error":"forbidden"}"#,
+        r#"{"error_code":1002}"#,
+        r#"{"error":"missing_access","error_code":1002}"#,
+        r#"{"error":"forbidden","error_code":1001}"#,
+        r#"{"error":"forbidden","error_code":"1002"}"#,
+        r#"["forbidden",1002]"#,
+    ] {
+        server.answer("/oauth/userinfo", 403, body);
+        assert_eq!(
+            nyxid.profile(&access).await.unwrap_err(),
+            Error::Unavailable
+        );
+    }
 }
 
 /// A name is only for people to read.
@@ -834,6 +889,11 @@ async fn a_wrong_secret_is_never_the_callers_fault() {
 #[test]
 fn only_a_safe_address_is_taken() {
     let new = |url: &str| NyxId::new(Settings::at(url)).map(|_| ());
+    let valid = if cfg!(feature = "reqwest") {
+        Ok(())
+    } else {
+        Err(SettingsError::Http)
+    };
     for good in [
         "https://nyxid.test",
         "https://nyxid.test/",
@@ -841,7 +901,7 @@ fn only_a_safe_address_is_taken() {
         "http://127.0.0.1:1",
         "http://[::1]:1",
     ] {
-        assert_eq!(new(good), Ok(()), "{good}");
+        assert_eq!(new(good), valid, "{good}");
     }
     for bad in [
         "http://nyxid.test",

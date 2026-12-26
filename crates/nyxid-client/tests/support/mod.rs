@@ -16,7 +16,9 @@ use axum::{
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use jsonwebtoken::{Algorithm, EncodingKey, Header};
-use nyxid_client::{Client, NyxId, Service, Settings};
+use nyxid_client::{
+    Aliases, Client, NyxId, ResponseFuture, Service, Settings, Transport, TransportError,
+};
 use serde_json::{Value, json};
 
 pub const ISSUER: &str = "https://nyxid.test";
@@ -74,6 +76,10 @@ impl Key {
         KEY.get_or_init(|| Self::new("second")).clone()
     }
 
+    pub fn jwks(&self) -> Vec<u8> {
+        serde_json::to_vec(&json!({"keys": [&self.public]})).unwrap()
+    }
+
     pub fn sign(&self, claims: &Value) -> String {
         self.sign_as(Some("JWT"), claims)
     }
@@ -94,9 +100,10 @@ impl Key {
 }
 
 /// One request that the stand-in got.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct Asked {
     pub path: String,
+    pub uri: Uri,
     pub form: BTreeMap<String, String>,
     pub json: Value,
     pub authorization: Option<String>,
@@ -130,12 +137,25 @@ impl StandIn {
     }
 
     pub fn nyxid(&self) -> NyxId {
-        NyxId::new(Settings {
-            url: self.url.clone(),
-            issuer: ISSUER.into(),
-            audience: ISSUER.into(),
-        })
-        .unwrap()
+        self.configured(
+            Settings {
+                url: self.url.clone(),
+                issuer: ISSUER.into(),
+                audience: ISSUER.into(),
+            },
+            Aliases::default(),
+        )
+    }
+
+    pub fn configured(&self, settings: Settings, aliases: Aliases) -> NyxId {
+        #[cfg(feature = "reqwest")]
+        let result = NyxId::with_aliases(settings, aliases);
+        #[cfg(not(feature = "reqwest"))]
+        let result = NyxId::builder(settings)
+            .aliases(aliases)
+            .transport(self.clone())
+            .build();
+        result.unwrap()
     }
 
     /// From now on, this path gets this answer.
@@ -172,6 +192,31 @@ impl StandIn {
     }
 }
 
+// The same handler serves real HTTP with reqwest and in-process requests without it.
+impl Transport for StandIn {
+    fn send(&self, request: http::Request<Vec<u8>>, limit: usize) -> ResponseFuture<'_> {
+        assert_eq!(limit, 1024 * 1024);
+        Box::pin(async move {
+            let (parts, body) = request.into_parts();
+            if let Some(value) = parts.headers.get("authorization") {
+                assert!(value.is_sensitive());
+            }
+            let response = answer(
+                State(self.known.clone()),
+                parts.uri,
+                parts.headers,
+                body.into(),
+            )
+            .await;
+            let (parts, body) = response.into_parts();
+            let bytes = axum::body::to_bytes(body, limit)
+                .await
+                .map_err(|_| TransportError::Unknown)?;
+            Ok(http::Response::from_parts(parts, bytes.to_vec()))
+        })
+    }
+}
+
 async fn answer(
     State(known): State<Arc<Mutex<Known>>>,
     uri: Uri,
@@ -189,6 +234,7 @@ async fn answer(
         let form = text("content-type").is_some_and(|kind| kind.contains("form"));
         known.asked.push(Asked {
             path: uri.path().into(),
+            uri: uri.clone(),
             form: if form {
                 serde_urlencoded::from_bytes(&body).unwrap()
             } else {

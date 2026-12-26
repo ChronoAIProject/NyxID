@@ -4,7 +4,11 @@ pub enum Error {
     /// What the caller sent does not count. Answer 401.
     #[error("NyxID does not vouch for this caller: {0}")]
     Refused(Refusal),
-    /// NyxID did not say. It is neither a yes nor a no. Answer 503, and sign nobody out.
+    /// The transport knows the request was never sent. It is safe to try again.
+    #[error("the request to NyxID was not sent")]
+    NotSent,
+    /// NyxID may have processed the request. Answer 503 and sign nobody out.
+    /// See [`NyxId::refresh`](crate::NyxId::refresh) for the retry window.
     #[error("NyxID does not answer")]
     Unavailable,
     /// NyxID was not asked, because too many questions of this server are open already. It says nothing
@@ -87,7 +91,7 @@ pub enum SettingsError {
     /// A value that must be there is empty.
     #[error("an issuer and an audience must not be empty")]
     Empty,
-    /// The HTTP client cannot start.
+    /// The HTTP client cannot start, or no transport was supplied without the `reqwest` feature.
     #[error("the HTTP client cannot start")]
     Http,
 }

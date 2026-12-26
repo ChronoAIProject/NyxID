@@ -406,7 +406,11 @@ jobs:
       - run: cargo +1.100.1 clippy --all-targets --locked -- -D warnings
       - run: cargo +1.100.1 test --locked
       - name: Test with the other signature library
-        run: cargo +1.100.1 test --locked --no-default-features --features rust-crypto
+        run: cargo +1.100.1 test --locked --no-default-features --features rust-crypto,reqwest
+      - name: Check and test without reqwest
+        run: |
+          cargo +1.100.1 clippy --all-targets --locked --no-default-features --features rust-crypto -- -D warnings
+          cargo +1.100.1 test --locked --no-default-features --features rust-crypto
       - name: Build with the oldest supported Rust
         run: |
           rustup toolchain install 1.93.0 --profile minimal

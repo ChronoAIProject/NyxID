@@ -135,6 +135,10 @@ pub(crate) fn in_time(not_before: Option<f64>, expires: i64, now: i64) -> Result
     if expires <= now {
         return Err(Refusal::Expired);
     }
+    started(not_before, now)
+}
+
+pub(crate) fn started(not_before: Option<f64>, now: i64) -> Result<(), Refusal> {
     if not_before.is_some_and(|start| start.is_nan() || start > now as f64 + AHEAD) {
         return Err(Refusal::NotYet);
     }

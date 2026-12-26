@@ -1,7 +1,7 @@
 # nyxid-client
 
 Sign people in with [NyxID](https://github.com/ChronoAIProject/NyxID) and check who is calling, for
-Rust servers.
+Rust servers and desktop apps.
 
 ```rust,ignore
 use nyxid_client::{InMemory, NyxId, Service, Settings, identity_token};

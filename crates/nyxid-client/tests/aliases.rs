@@ -20,7 +20,7 @@ fn both(stand_in: &StandIn) -> NyxId {
         issuers: vec![OTHER.into()],
         audiences: vec![OTHER.into()],
     };
-    NyxId::with_aliases(settings, aliases).unwrap()
+    stand_in.configured(settings, aliases)
 }
 
 fn app() -> Accepted {
@@ -108,7 +108,7 @@ async fn an_identity_counts_once_on_all_replicas_together() {
             issuers,
             ..Aliases::default()
         };
-        NyxId::with_aliases(settings, aliases).unwrap()
+        stand_in.configured(settings, aliases)
     };
     let (old, new) = (knows(&[ISSUER]), knows(&[OTHER]));
     let (old_first, new_first) = (knows(&[ISSUER, OTHER]), knows(&[OTHER, ISSUER]));
@@ -153,7 +153,10 @@ async fn somebody_signs_in_under_each_name() {
         let back = serde_urlencoded::to_string(back).unwrap();
         let back: Callback = serde_urlencoded::from_str(&back).unwrap();
         let signed_in = nyxid.finish_sign_in(&client(), sign_in.memory, back).await;
-        let signed_in = signed_in.map(|signed_in| signed_in.person.subject);
+        let signed_in = signed_in.map(|signed_in| {
+            assert_eq!(signed_in.issuer, issuer);
+            signed_in.person.subject
+        });
         assert_eq!(signed_in, expected, "{issuer}");
     }
 }
@@ -183,7 +186,10 @@ fn an_empty_name_is_refused() {
         let settings = Settings::at("https://nyxid.test");
         NyxId::with_aliases(settings, aliases).map(|_| ())
     };
+    #[cfg(feature = "reqwest")]
     assert_eq!(new(Aliases::default()), Ok(()));
+    #[cfg(not(feature = "reqwest"))]
+    assert_eq!(new(Aliases::default()), Err(SettingsError::Http));
     let empty = || vec![OTHER.to_owned(), String::new()];
     for aliases in [
         Aliases {

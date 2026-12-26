@@ -1,4 +1,4 @@
-//! Sign people in with NyxID and check who is calling, for Rust servers.
+//! Sign people in with NyxID and check who is calling, for Rust servers and desktop apps.
 //!
 //! A server meets NyxID in up to four ways. Use the ones that you need.
 //!
@@ -24,7 +24,7 @@
 //! 2. **An agent is never taken for its owner.** For an agent, `subject` is the person whose account it
 //!    uses. Only [`Identity::person`] and [`AccessToken::person`] say that a person called.
 //! 3. **No answer is not a no, and never a yes.** [`Error::Unavailable`] means that NyxID did not say, and
-//!    [`Error::Busy`] that it was not asked. Answer 503 and keep the person signed in.
+//!    [`Error::Busy`] or [`Error::NotSent`] that it was not asked. Answer 503 and keep the person signed in.
 
 #[cfg(not(any(feature = "aws-lc-rs", feature = "rust-crypto")))]
 compile_error!("choose one of the features `aws-lc-rs` and `rust-crypto` to check signatures with");
@@ -42,13 +42,19 @@ mod rules;
 mod secret;
 mod sign_in;
 mod tokens;
+mod transport;
 
 pub use ask::{AgentKeyAnswer, Check, LiveToken, Membership, Profile, Role};
 pub use error::{Error, Refusal, SettingsError};
 pub use headers::{IDENTITY_HEADER, bearer, identity_token, is_agent_key};
-pub use nyxid::{Aliases, Client, NyxId, Service, Settings};
+pub use keys::Jwks;
+pub use nyxid::{Aliases, Builder, Client, Endpoint, NyxId, Service, Settings};
 pub use once::{InMemory, SeenOnce, StoreUnavailable};
 pub use rules::{Agent, AgentKey, Caller, Holder};
 pub use secret::Secret;
-pub use sign_in::{Callback, Person, SignIn, SignInMemory, SignInRequest, SignedIn, Tokens};
+pub use sign_in::{
+    Callback, Person, Refreshed, SignIn, SignInMemory, SignInRequest, SignedIn, Tokens, VerifiedId,
+    verify_id_token,
+};
 pub use tokens::{Accepted, AccessToken, Assertion, Identity};
+pub use transport::{ResponseFuture, Transport, TransportError};
