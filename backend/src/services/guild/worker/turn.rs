@@ -15,7 +15,7 @@ pub(crate) async fn admit(
     let m = &claim.marker;
     let mut filter = store::live(&m.run_id, m.worker_epoch, m.share_generation);
     filter.extend(doc! {"agent_id":agent,"user_id":owner,"stop_check":null});
-    let mut update = doc! {"$set":{"phase":"running","conversation_id":thread,"turn_id":turn,"sealed":null,
+    let mut update = doc! {"$set":{"phase":"running","turn_generation":m.share_generation,"conversation_id":thread,"turn_id":turn,"sealed":null,
     "child_receipts":bson::to_bson(&claim.directed).map_err(|_|invalid())?,"delivered":&claim.guidance,"inputs":&claim.events,"round":m.round,"has_children":false,"response_started":null}};
     if let Some(prior) = &claim.checkpoint {
         filter.extend(
@@ -70,7 +70,8 @@ pub(crate) async fn admit(
         update
             .get_document_mut("$set")
             .map_err(|_| invalid())?
-            .insert("child_receipts", receipts);
+            .extend(doc! {"child_receipts":receipts,
+                "deadline":DateTime::from_chrono(Utc::now()+chrono::TimeDelta::minutes(limits::RUN_MINUTES.into()))});
         update.insert(
             "$push",
             doc! {"previous_turns":prior.turn_id.ok_or_else(invalid)?},
@@ -196,6 +197,10 @@ pub(crate) async fn bind_model(
 
 pub(super) fn execution(m: &Execution, owner: &str, thread: &str, turn: &str) -> Document {
     let mut filter = store::live(&m.run_id, m.worker_epoch, m.share_generation);
+    if m.owner_kind.is_person() {
+        filter.remove("generation");
+        filter.insert("$or",vec![doc!{"generation":m.share_generation},doc!{"turn_generation":m.share_generation,"generation":{"$gt":m.share_generation},"owner_kind":{"$ne":"organization"}}]);
+    }
     filter.extend(doc! {"user_id":owner,"phase":"running","conversation_id":thread,"turn_id":turn});
     filter
 }
@@ -373,7 +378,10 @@ pub(crate) async fn settled(
     filter.insert("reason", doc! {"$in":[null,authorization::WAIT]});
     let current = jobs(db)
         .find_one_and_update(filter, vec![doc! {"$set":{"phase":"settled",
-        "pending_arguments":{"$cond":[{"$eq":["$reason",authorization::WAIT]},"$pending_arguments",null]}}}])
+        "deadline":{"$cond":[{"$and":["$has_children",{"$not":["$reason"]}]},
+            {"$add":["$$NOW",limits::CHILD_WAIT.num_milliseconds()]},"$deadline"]},
+        "due_at":"$lease_until",
+        "pending_arguments":{"$cond":[{"$eq":["$reason",authorization::WAIT]},"$pending_arguments",null]}}}, store::schedule()])
         .session(&mut *tx)
         .await?;
     let Some(row) = current else { return Ok(false) };
@@ -470,14 +478,15 @@ pub(in crate::services::guild) async fn lost(db: &Database, row: &Run) -> AppRes
     let latest = jobs(db)
         .find_one_and_update(
             store::local(row),
-            doc! {"$set":{"reason":"lost","revoked":true,"pending_arguments":null}},
+            vec![doc! {"$set":{"reason":{"$cond":[{"$eq":["$reason",authorization::WAIT]},authorization::WAIT,"lost"]},
+                "revoked":true,"pending_arguments":null}}],
         )
         .return_document(mongodb::options::ReturnDocument::After)
         .await?
         .ok_or_else(invalid)?;
-    if row.reason.as_deref() == Some(authorization::WAIT) {
-        authorization::retire(db, &latest).await?;
-    } else {
+    // Keep the authorization marker through cleanup. A crash here must
+    // leave enough evidence for finish() to queue the fenced resume.
+    if latest.reason.as_deref() != Some(authorization::WAIT) {
         cleanup(db, &latest).await?;
     }
     end(db, &latest, "lost").await

@@ -45,9 +45,12 @@ pub(super) async fn transfer(
         "due_at":{"$cond":[{"$and":[{"$eq":["$phase","waiting"]},
             {"$or":["$resume_sent",{"$and":[{"$not":["$answered"]},{"$not":["$credit_wait"]}]}]}]},"$due_at","$$NOW"]}
     });
-    runs.update_many(filter.clone(), vec![doc! {"$set":fields}])
-        .session(&mut *tx)
-        .await?;
+    runs.update_many(
+        filter.clone(),
+        vec![doc! {"$set":fields}, super::super::worker::schedule()],
+    )
+    .session(&mut *tx)
+    .await?;
     db.collection::<Document>(guild_answer::COLLECTION_NAME)
         .update_many(filter.clone(), vec![doc! {"$set":common}])
         .session(&mut *tx)
@@ -117,9 +120,10 @@ pub(super) async fn transfer(
                     if pending.is_none() || pending == Some(id) {
                         fields.extend(doc! {"pending_arguments":null,"arguments_until":null});
                     }
+                    fields.insert("due_at", "$$NOW");
                     runs.update_one(
                         doc! {"_id":&job.id},
-                        doc! {"$set":fields,"$currentDate":{"due_at":true}},
+                        vec![doc! {"$set":fields}, super::super::worker::schedule()],
                     )
                     .session(&mut *tx)
                     .await?;

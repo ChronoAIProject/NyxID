@@ -141,10 +141,13 @@ async fn narrowing_assignment_stops_the_live_turn_and_closes_outstanding_cards()
         registration::update(&state,&auth,&agent,Some(choice(1,"workspace"))).await.unwrap();
         assert!(guild::publish_one(&state).await.unwrap());
         remote.shared.store(true,SeqCst);
+        let coworker=format!("mem_{:026}",2);
+        *remote.creator.lock().unwrap()=Some(json!({"type":"member","id":coworker}));
         let (held,session)=ready(&state).await;
         let (row,thread)=start(&state,&Driver::default(),&held,&session).await;
         check_turn(db,&thread).await.unwrap();
         db.collection::<Document>(COLLECTION_NAME).insert_one(doc!{"_id":"waiting","user_id":&owner,
+                "runtime_id":&row.runtime_id,"creator_hash":guild::routing::digest(&coworker),
                 "agent_id":&agent,"workspace_id":&row.workspace_id,"item":"waiting","offer":2,"remote_id":&row.remote_id,
                 "phase":"waiting","reason":authorization::WAIT,"generation":row.generation}).await.unwrap();
         assert!(registration::update(&state,&auth,&agent,Some(choice(1,"owner"))).await.is_err());
@@ -272,7 +275,7 @@ async fn reservations_rotate_waiting_workspaces_and_keep_owner_budgets() {
     registration::TEST_READY.scope((), Box::pin(work)).await;
 }
 
-async fn offered(workspaces: &[&str]) -> Database {
+pub(super) async fn offered(workspaces: &[&str]) -> Database {
     let db = crate::test_utils::connect_transaction_test_database("workspace_queue").await;
     store::ensure_indexes(&db).await.unwrap();
     let queue = db.collection::<Document>(COLLECTION_NAME);
@@ -287,7 +290,7 @@ async fn offered(workspaces: &[&str]) -> Database {
     db
 }
 
-async fn next_offer(db: &Database) -> Run {
+pub(super) async fn next_offer(db: &Database) -> Run {
     store::acquire(db, "runtime").await.unwrap().unwrap()
 }
 

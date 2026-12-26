@@ -341,7 +341,9 @@ fn selector([user, agent, conversation]: Chat, share: &Share) -> String {
         .to_owned()
 }
 fn selection(chat: Chat, a: &Access) -> String {
-    let id = selector(chat, &a.share);
+    route(selector(chat, &a.share), a)
+}
+fn route(id: String, a: &Access) -> String {
     let route = digest(&json!([id, a.info.coordinator, a.info.owner, a.info.name]).to_string());
     format!("{id}{}", &route[..32])
 }
@@ -518,12 +520,22 @@ pub(crate) async fn prepare(
         return Ok(prepared);
     }
     let key = args["workspace"].as_str().ok_or_else(unavailable)?;
+    // Only dispatch of the exact one-use approval can present its
+    // original generation. Recheck the current route and grants below.
+    let approved = worker::authorization::selection_generation();
+    let selected = |share: &Share| {
+        let mut selected = share.clone();
+        if let Some(generation) = approved {
+            selected.generation = generation;
+        }
+        selector(chat_of(c), &selected)
+    };
     let (i, share) = prepared
         .scope
         .shares
         .iter()
         .enumerate()
-        .find(|(_, s)| key.starts_with(&selector(chat_of(c), s)))
+        .find(|(_, s)| key.starts_with(&selected(s)))
         .ok_or_else(unavailable)?;
     let a = Access::resolve(
         state,
@@ -535,7 +547,7 @@ pub(crate) async fn prepare(
     )
     .await
     .map_err(|_| unavailable())?;
-    if key != selection(chat_of(c), &a) {
+    if key != route(selected(share), &a) {
         return Err(unavailable());
     }
     if a.info.stopped.is_some() && writes(name) {
@@ -544,6 +556,12 @@ pub(crate) async fn prepare(
                 .message()
                 .into(),
         ));
+    }
+    if let Some(Authority::Worker(m)) = &c.guild
+        && m.round >= limits::SYNTHESIS_ROUNDS
+        && (name == CREATE || (name == ASK && args["wait"] == true))
+    {
+        return Err(AppError::ValidationError(create::FINAL_ROUND.into()));
     }
     if collaboration(name) {
         if !live(&state.db).await?
@@ -594,11 +612,9 @@ pub(crate) async fn prepare(
         }
         let target = match (&c.guild,args["agent_id"].as_str()) {
             (None|Some(Authority::Report),None) if c.is_orchestrator() || a.info.coordinator.is_some() => a.info.coordinator.as_ref().unwrap_or(&a.creator).clone(),
-            (Some(Authority::Worker(m)),Some(id)) if m.round < limits::SYNTHESIS_ROUNDS && id!=a.creator.as_str() => AgentId::try_from(id.to_owned()).map_err(|_|unavailable())?,
+            (Some(Authority::Worker(_)),Some(id)) if id!=a.creator.as_str() => AgentId::try_from(id.to_owned()).map_err(|_|unavailable())?,
             _ => return Err(AppError::ValidationError("Omit the agent in chat. Only assigned work can give a part to another workspace agent.".into())),
         };
-        let work = Box::pin(a.start_for(&state.db, share, c.guild.as_ref())).await?;
-        let agent = Box::pin(a.eligible_target(&target, work)).await?.agent;
         let expected_values = args
             .get("expected_values")
             .cloned()
@@ -606,7 +622,6 @@ pub(crate) async fn prepare(
             .transpose()
             .map_err(|_| AppError::ValidationError("Check the expected result fields.".into()))?
             .unwrap_or_default();
-        create::check_values(&state.db, &expected_values, &agent).await?;
         let request = create::Request {
             workspace: Some(a.workspace.clone()),
             operation: Uuid::new_v4(),
@@ -623,9 +638,19 @@ pub(crate) async fn prepare(
                 .map(str::to_owned)
                 .collect(),
         };
-        create::body(&request).map_err(|_| {
+        let body = create::body(&request).map_err(|_| {
             AppError::ValidationError("Check the goal and result fields. Use unique field names and leave out credentials.".into())
         })?;
+        if let Some(run) =
+            Box::pin(contacts::held(&state.db, &prepared.scope.thread, share)).await?
+        {
+            create::check_parts(&state.db, &run, body).await?;
+        }
+        let work = Box::pin(a.start_for(&state.db, share, c.guild.as_ref())).await?;
+        let agent = Box::pin(a.eligible_target(&request.target, work))
+            .await?
+            .agent;
+        create::check_values(&state.db, &request.expected_values, &agent).await?;
         let name = facts::text(&agent.name, 80);
         prepared.label = a.label(&agent.owner, "Give ", &name);
         prepared.summary = Some(format!(

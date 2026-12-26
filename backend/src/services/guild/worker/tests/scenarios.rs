@@ -943,3 +943,60 @@ async fn directed_input_without_a_creator_link_uses_the_exact_agent_and_no_run_t
         })).await;
     }
 }
+
+#[tokio::test]
+async fn workspace_interrupted_turn_retries_only_with_a_clean_ledger() {
+    registration::TEST_READY
+        .scope(
+            (),
+            Box::pin(async {
+                for acted in [false, true] {
+                    let (state, _, stub, server) = guild::sync::tests::fixture().await;
+                    let db = &state.db;
+                    let (held, session) = ready(&state).await;
+                    let driver = Driver::default();
+                    let (row, thread) = start(&state, &driver, &held, &session).await;
+                    if acted {
+                        record_tool(db, &row).await;
+                    }
+                    Box::pin(engine::finish_turn(
+                        db,
+                        &thread,
+                        &thread.credential_api_key_id,
+                        &Uuid::new_v4().to_string(),
+                        &engine::TurnResult {
+                            text: "Interrupted".into(),
+                            session_id: None,
+                            response_id: None,
+                            error: Some(engine::TurnError::new("turn_interrupted")),
+                        },
+                    ))
+                    .await
+                    .unwrap();
+                    remote::settle(&state, db, &store::owned(db, &row).await.unwrap(), None)
+                        .await
+                        .unwrap();
+                    let body = stub.finishes.lock().unwrap()[0].1.clone();
+                    assert_eq!(body["failure"]["code"], "turn_failed");
+                    assert_eq!(body["retryable"], !acted);
+                    assert!(driver.reports.lock().unwrap()[0].contains("15,000 characters"));
+                    if !acted {
+                        reoffer(&state, &stub, 2, 2).await;
+                        complete_offer(&state, &driver, false).await;
+                        assert_eq!(
+                            jobs(db)
+                                .find_one(doc! {"fence":2})
+                                .await
+                                .unwrap()
+                                .unwrap()
+                                .repeats,
+                            1
+                        );
+                    }
+                    server.abort();
+                    db.drop().await.unwrap();
+                }
+            }),
+        )
+        .await
+}

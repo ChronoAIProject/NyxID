@@ -3,7 +3,10 @@ pub(in crate::services::guild) mod execution;
 mod modes;
 pub(in crate::services::guild) mod organization;
 mod refresh;
+mod rounds;
+mod saves;
 mod scenarios;
+mod slots;
 mod workspaces;
 use crate::services::{
     assistant_acknowledgement_service as acks, assistant_steering as steering, guild,
@@ -93,6 +96,10 @@ pub(in crate::services::guild) struct Remote {
     parent: Mutex<Option<String>>,
     checkpoint: Mutex<Option<Value>>,
     resumes: Mutex<Vec<Value>>,
+    resume_keys: Mutex<Vec<String>>,
+    resume_status: AtomicUsize,
+    ancestor: Mutex<Option<Value>>,
+    ancestor_reads: AtomicUsize,
     named_limit: std::sync::atomic::AtomicBool,
     status: AtomicUsize,
     finish_unavailable: std::sync::atomic::AtomicBool,
@@ -326,14 +333,34 @@ impl Remote {
                 "max_concurrent_runs":1,"active_runs":0,"capabilities":[],"skills":[],"created_at":now,"updated_at":now})).into_response();
         }
         if path.ends_with("/resume") {
-            assert!(headers.contains_key("idempotency-key"));
+            assert_eq!(headers["acting-as"], runtime);
+            self.resume_keys
+                .lock()
+                .unwrap()
+                .push(headers["idempotency-key"].to_str().unwrap().to_owned());
             let request: Value =
                 serde_json::from_slice(&axum::body::to_bytes(req.into_body(), 4096).await.unwrap())
                     .unwrap();
             self.resumes.lock().unwrap().push(request);
+            match self.resume_status.swap(0,SeqCst) {
+                503 => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+                409 => return (StatusCode::CONFLICT,Json(json!({"type":"about:blank","title":"Stale","status":409,"detail":"","code":"stale_fence","request_id":"test"}))).into_response(),
+                _ => {}
+            }
             let mut item = work();
             item["status"] = json!("queued");
             return Json(item).into_response();
+        }
+        if req.method() == reqwest::Method::GET
+            && path.ends_with(&format!("wrk_{:026}", 3))
+            && self.ancestor.lock().unwrap().is_some()
+        {
+            let ancestor = self.ancestor.lock().unwrap().clone().unwrap();
+            if headers["acting-as"] != runtime || ancestor.is_null() {
+                return StatusCode::NOT_FOUND.into_response();
+            }
+            self.ancestor_reads.fetch_add(1, SeqCst);
+            return Json(ancestor).into_response();
         }
         assert_eq!(headers["acting-as"], id("agt"));
         let key = headers
@@ -382,6 +409,9 @@ impl Remote {
                 format!("/v1/workspaces/{}/asks/{}", id("wsp"), id("ask")),
                 question.clone(),
             );
+            if self.uncertain.swap(false, SeqCst) {
+                return (StatusCode::CREATED, "{").into_response();
+            }
             return (StatusCode::CREATED, Json(question)).into_response();
         }
         if path.ends_with("/work-items") && req.method() == reqwest::Method::GET {
@@ -456,9 +486,14 @@ impl Remote {
             item["status"] = json!("queued");
             if let Some(parent) = request.get("parent_id").filter(|v| !v.is_null()) {
                 assert_eq!(acting_run.unwrap(), run_id);
-                item["id"] = json!(format!("wrk_{:026}", 2));
+                let n = self.stored.lock().unwrap().len() + 2;
+                item["id"] = json!(format!("wrk_{n:026}"));
                 item["parent_id"] = parent.clone();
                 item["depth"] = json!(1);
+                if self.ancestor.lock().unwrap().is_some() {
+                    item["root_id"] = json!(format!("wrk_{:026}", 3));
+                    item["depth"] = json!(2);
+                }
             }
             if request.get("parent_id").is_none_or(Value::is_null) {
                 self.returned
@@ -826,10 +861,13 @@ impl Engine for Driver {
         start.conversation_id = row.conversation_id.clone();
         start.agent_id = Some(row.agent_id.clone());
         self.reports.lock().unwrap().push(text.clone());
-        start.note = claim.decision.clone();
+        start.note = claim
+            .decision
+            .clone()
+            .or_else(|| claim.part_notice.map(str::to_owned));
         start.title = Some("Workspace task".into());
         start.text = text;
-        start.guild = Some(crate::services::guild::Start::Worker(claim));
+        start.guild = Some(crate::services::guild::Start::Worker(Box::new(claim)));
         let thread = Box::pin(engine::begin_turn(
             &state.db,
             &row.user_id,
@@ -1458,6 +1496,7 @@ async fn child_result_and_directed_message_resume_only_the_held_parent() {
             let driver = Driver::default();
             let (row, thread) = start(&state, &driver, &held, &session).await;
             response(db, &thread).await;
+            slots::limit(db,&row.user_id,1).await;
             let operation = Uuid::new_v4();
             stub.disconnected_target.store(true, SeqCst);
             let request = || requester::create::Request {
@@ -1494,6 +1533,8 @@ async fn child_result_and_directed_message_resume_only_the_held_parent() {
                 .unwrap()
                 .unwrap();
             assert_eq!(child.phase, "linked");
+            // The child's offer is already in backoff when its lead settles.
+            slots::queue_part(db,&row,child.item.as_deref().unwrap()).await;
             assert_eq!(stub.created.lock().unwrap()[0].1["parent_id"], id("wrk"));
             assert!(
                 stub.start_queries
@@ -1524,6 +1565,17 @@ async fn child_result_and_directed_message_resume_only_the_held_parent() {
                 .unwrap()
                 .unwrap();
             assert!(draft.has_children);
+            let part=acquire(&state).await;
+            assert_eq!(part.item,child.item.clone().unwrap());
+            let part=store::reserve(db,&part).await.unwrap().unwrap();
+            store::end(db,&part,"submitted").await.unwrap();
+            assert_eq!((draft.deadline.unwrap().to_chrono()-Utc::now()).num_minutes(),1439);
+            // Upgrade a parent that settled under the previous deadline rule.
+            let earlier=DateTime::from_chrono(Utc::now()-chrono::TimeDelta::hours(2));
+            jobs(db).update_one(store::local(&draft),doc!{"$set":{"sent_at":earlier,"deadline":earlier}}).await.unwrap();
+            let draft=store::owned(db,&draft).await.unwrap();
+            assert_eq!(expired(&draft),None);
+            assert!(jobs(db).find_one(store::live(&draft.id,draft.epoch,draft.generation)).await.unwrap().is_some());
             assert!(
                 !Box::pin(requester::resume(&state, db, &draft, &driver))
                     .await
@@ -1561,6 +1613,11 @@ async fn child_result_and_directed_message_resume_only_the_held_parent() {
             )
             .await;
             step().await;
+            // Fresh work has taken the released place. Synthesis still starts.
+            let other=format!("wrk_{:026}",3);
+            slots::offer(db,&row,&other,&other).await;
+            let fresh=store::reserve(db,&acquire(&state).await).await.unwrap().unwrap();
+            change(db,&fresh,doc!{"phase":"running","admitted_at":DateTime::now()}).await.unwrap();
             assert!(
                 Box::pin(requester::resume(&state, db, &draft, &driver))
                     .await
@@ -1572,6 +1629,11 @@ async fn child_result_and_directed_message_resume_only_the_held_parent() {
                 .unwrap()
                 .unwrap();
             assert_eq!(resumed.round, 1);
+            assert_eq!(jobs(db).count_documents(doc!{"active":true,"phase":"running"}).await.unwrap(),2);
+            assert_eq!(resumed.sent_at,Some(earlier));
+            assert_eq!(expired(&resumed),None);
+            let left=resumed.deadline.unwrap().to_chrono()-Utc::now();
+            assert!((29..=30).contains(&left.num_minutes()));
             assert_eq!(resumed.admitted_at, row.admitted_at);
             assert_eq!(jobs(db).count_documents(doc!{"item":&row.item,"admitted_at":{"$type":"date"},"continuation":{"$ne":true}}).await.unwrap(),1);
             assert!(!resumed.has_children);
@@ -1594,6 +1656,10 @@ async fn child_result_and_directed_message_resume_only_the_held_parent() {
                 .unwrap();
             input::acknowledge(db, &resumed, &session).await.unwrap();
             assert_eq!(stub.taken.load(SeqCst), 1);
+            modes::finish_model(db,&active,"Combined result").await;
+            let done=store::owned(db,&row).await.unwrap();
+            remote::settle(&state,db,&done,None).await.unwrap();
+            assert_eq!(jobs(db).count_documents(doc!{"reason":"submitted","phase":"ended"}).await.unwrap(),2);
             server.abort();
             db.drop().await.unwrap();
         })
@@ -1925,7 +1991,7 @@ async fn ask_every_time_overrides_child_consent_before_dispatch() {
 }
 
 #[tokio::test]
-async fn run_label_is_frozen_once_and_requires_current_exact_consent() {
+async fn run_label_is_frozen_with_the_submitted_result() {
     registration::TEST_READY
         .scope((), async {
             let (state, _, stub, server) = guild::sync::tests::fixture().await;
@@ -1987,8 +2053,7 @@ async fn run_label_is_frozen_once_and_requires_current_exact_consent() {
             remote::settle(&state, db, &row, None).await.unwrap();
             assert_eq!(stub.finishes.lock().unwrap()[0].1["model"], "Default model");
 
-            // Even before the generation changes, never replay a label from
-            // sealed state after a withdrawal.
+            // A later visibility change must not mutate an already sent body.
             shares
                 .update_one(doc! {}, doc! {"$set":{"show_model":false}})
                 .await
@@ -2002,9 +2067,7 @@ async fn run_label_is_frozen_once_and_requires_current_exact_consent() {
             {
                 let attempts = stub.finishes.lock().unwrap();
                 assert_eq!(attempts.len(), 2);
-                assert_eq!(attempts[0].0, attempts[1].0);
-                assert!(attempts[1].1.get("model").is_none());
-                assert_eq!(attempts[0].1["usage"], attempts[1].1["usage"]);
+                assert_eq!(attempts[0], attempts[1]);
             }
             server.abort();
             db.drop().await.unwrap();

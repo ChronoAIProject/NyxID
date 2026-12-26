@@ -124,6 +124,7 @@ pub(super) async fn start(
         return Err(invalid());
     }
     let claim = ClaimInput {
+        part_notice: requester::create::part_notice(db, row, row.round + 1).await?,
         marker: Execution {
             run_id: row.id.clone(),
             worker_epoch: row.epoch,

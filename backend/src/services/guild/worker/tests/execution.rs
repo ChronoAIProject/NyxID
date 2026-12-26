@@ -2301,7 +2301,7 @@ async fn settled_after_deadline(personal: bool, children: bool, minutes: i64) {
     let old = DateTime::from_chrono(Utc::now() - chrono::Duration::minutes(minutes));
     let past = DateTime::from_chrono(Utc::now() + chrono::Duration::minutes(30 - minutes));
     let mut set = doc! {"sent_at":old,"deadline":past};
-    let expired = minutes > 1440;
+    let expired = !children && minutes > 1440;
     if expired {
         set.insert("delivery_wait_at", old);
     }
@@ -2421,7 +2421,7 @@ async fn settled_after_deadline_result_organization() {
     settled_after_deadline(false, false, 31).await;
     settled_after_deadline(false, false, 29).await;
     settled_after_deadline(false, false, 1441).await;
-    settled_after_deadline(false, true, 40).await;
+    settled_after_deadline(false, true, 1441).await;
 }
 
 #[tokio::test]
@@ -2432,7 +2432,7 @@ async fn settled_after_deadline_result_personal() {
 
 #[tokio::test]
 async fn settled_after_deadline_result_personal_with_children() {
-    settled_after_deadline(true, true, 31).await;
+    settled_after_deadline(true, true, 1441).await;
 }
 
 #[tokio::test]

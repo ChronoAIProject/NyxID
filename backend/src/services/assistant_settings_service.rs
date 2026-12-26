@@ -315,6 +315,9 @@ pub async fn update(db: &Database, user_id: &str, update: Update) -> AppResult<A
         user_id,
         updated.notifications.push,
     );
+    if updated.max_concurrent_subagent_turns > current.max_concurrent_subagent_turns {
+        Box::pin(super::guild::worker::slots_raised(db, user_id)).await;
+    }
     if updated.access_mode == AccessMode::Autopilot && current.access_mode != updated.access_mode {
         super::assistant_acknowledgement_service::retire_full_access_confirmations(
             db,

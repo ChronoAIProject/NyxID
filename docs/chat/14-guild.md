@@ -785,8 +785,14 @@ does not change a personal agent's payer. An external workspace-owned worker use
 Require `assistant:workspace-assignment-v1` across serving replicas for the
 new choices and cross-owner starts. A proposal may suggest a wider choice.
 The signed-in owner must approve it for that destination and generation.
-Preserve omitted fields on edits of the same share. A changed choice fences
-the old share and closes its outstanding action cards. Publish promptly.
+Preserve omitted fields on edits of the same share. Each personal save moves
+eligible open work, questions and approval checkpoints to the new generation
+in the consent transaction. Keep the claim, worker epoch, original encryption
+context and turn. A change of member or runtime never carries work across.
+When assignment access narrows, check both the giver and the beneficiary.
+A reduction in tools invalidates approvals that require the removed grant.
+Only the exact one-use request can use its original workspace selection,
+subject to the current route and permissions. Publish promptly.
 Honor a revoked lease immediately. Department changes affect future starts.
 
 For both the giver and the original beneficiary require permission from the
@@ -833,20 +839,26 @@ Skill names and the model label require separate, initially off choices.
 Resolve enabled pins and effective built-ins after shadowing and inheritance.
 Only names may leave. Automatic choices use “Default model”. Explicit
 choices use the public display name, never a connection ID or backing route.
-Bind the permitted label at first run admission and check the active share
-and exact generation again before every heartbeat and result, including
-retries. Withdrawal stops further disclosure. History can retain previously
-reported values. A full agent replacement omits a hidden `model` and sends
-an empty skills list when hidden. Send up to 50 distinct skill names without
+Bind the permitted label at first run admission. Check the active share
+and generation on every heartbeat and before sealing a new submission.
+Seal the selected label or its omission with the answer. Replaying the same
+key after a visibility change sends the identical body. Each attempt still
+requires the current share and run authority. Withdrawal stops delivery.
+History can retain previously reported values. A full agent replacement
+omits a hidden `model` and sends an empty skills list when hidden. Send up to 50 distinct skill names without
 a URI or version. Omit names and model labels that cannot be resolved safely
 or exceed 100 characters. A heartbeat or submission carries the run's `model`
 beside `usage`. Omission preserves the last reported run label. Never put a
-label into spend, usage totals, a routing decision or sealed retry contents.
+label into spend, usage totals or a routing decision.
 
 Require `assistant:workspace-agent-card-v1` across the serving fleet at
 publication and before reporting a model. Recheck after a retry or restart.
-If an old replica joins, omit the labels and skill names until readiness
-returns. Do not change the owner's stored choices.
+Require `assistant:workspace-replay-v1` across serving replicas before
+fixing the label in a new sealed submission. Earlier submissions have no
+record of the first send's disclosure and retain the previous share check.
+While agent card support is unavailable, omit new labels and skill names
+and defer any fixed submission that already includes a label. Do not
+change the owner's stored choices.
 
 Upgrade every workspace reader to support skills without a URI before
 publishing names. Upgrade the receiver before publishing a model. Older
@@ -986,6 +998,11 @@ redemption or termination. Older cards have only a digest. A call above 32 KiB
 of UTF-8 JSON receives no replay grant. Tell the agent to prepare a smaller
 call for a fresh card and never infer the missing arguments.
 
+Ask for a final answer of at most 15,000 characters in each round. Reject
+results over 20,000 characters or containing suspected secrets. An interrupted
+or empty turn can be retried only with positive evidence that the turn took
+no actions and has an automatic repeat left.
+
 A completed model turn can report a blocked task. When a required step cannot
 be completed or resolved by asking, return only the JSON object
 `{"nyxid_work":"blocked","reason":"brief public reason"}`. The worker accepts
@@ -996,7 +1013,12 @@ Use a generic reason for malformed objects, blank, oversized or unsafe reasons.
 Ordinary prose mentioning the field remains a result.
 
 Revoke the checkpoint on withdrawal, reassignment, closure or a refused
-claim. Unanswered and queued cards retain the work receipt's 90-day lifetime.
+claim. When an approval wait ends without continuation, record a pending
+resume on the ended run in the same write. The runtime calls `resumeWorkItem`
+with that run ID and one stable key even after archive. Retry temporary
+failures, including a stop, across restarts. A definitive refusal such as
+`stale_fence` completes cleanup. This grants no approval and never resumes
+an interruption pause. Unanswered and queued cards retain the work receipt's 90-day lifetime.
 A temporary administrator stop is exempt from claim refusal cleanup.
 Start the ten-minute action window in the transaction that admits the resumed
 turn. The owner can still review a decision in Approvals history against the
@@ -1253,6 +1275,10 @@ replica checks personal eligibility once a minute under a renewed cluster
 lease, reading at most 100 shares per page and batching membership, flag,
 person and agent lookups. A digest of the disclosed fields detects missed
 renames, skill and model changes without storing another copy of the names.
+On startup and hourly the same lease holder checks the configured runtime's
+connections. When local readiness permits, it calls `resumeConnection`
+once for each suspended connection. It skips healthy and retrying connections
+and logs the outcome at warning level without identifiers.
 Replay choices on startup and refresh after renames,
 connection, membership, workspace or enabled-switch changes. Directory
 events require a fresh check regardless of delivery order. NyxID's
@@ -1277,8 +1303,12 @@ Transfer, destruction, account disable and erasure revoke every affected
 choice. A rename updates all desired registrations. A private edit republishes
 only if it changes what the owner has chosen to show in that workspace.
 Refreshing the same observed generation (`pending` or `retrying`) keeps
-an admitted turn and its local result. A new generation, withdrawal,
-disablement, lost access, deletion, block or archive ends that protection.
+an admitted turn and its local result. On a personal save the same protection
+covers transferred work during publication. With creation still granted,
+move the chat’s linked goals and pending returns with the share. Withdrawal,
+disablement, lost access, deletion, block or archive ends execution authority.
+On loss of access, return the work without counting an attempt. Apply the
+interruption guard first and pause if it cannot safely repeat. Keep open parts.
 A transferred agent starts with no choice. Lost feature access pauses sharing and requires archive. Mark every
 attempt before sending. Serialize archive behind an in-flight PUT and
 compensate stale activation without adopting it. Archive needs no agent
@@ -1303,8 +1333,11 @@ claim waits for a new offer.
 Serialize reservations by owner and recheck all limits at reservation.
 Across all workspaces allow one active run per agent. Use the owner's
 assistant concurrency setting (`max_concurrent_subagent_turns`, default
-three, range one to eight) for active workspace runs and same-owner child
-capacity. Lowering it lets active runs finish. Allow 120 new starts per
+three, range one to eight) for new reservations across all workspaces of
+a person or organization. A settled run waiting for parts with no stop
+reason releases its owner's place. It keeps its item, agent and lease.
+The agent remains busy. A single place can serve a lead and its parts in
+turn. Lowering the setting lets active runs finish. Allow 120 new starts per
 person in the preceding hour and 1,000 in the preceding 24 hours. For an
 organization allow 480 and 4,000 respectively. Of those, at most
 48 may be for the same workspace root in 24 hours. A start leaves a window
@@ -1319,7 +1352,11 @@ An approval or answer, a synthesis round after children finish, a result
 correction and a safe return from interruption continue the same work.
 Require the same owner, agent, runtime, share generation, workspace, item
 and root for a reoffer.
-A continuation still needs an active slot and all normal authority checks.
+A reoffer needs an active slot. Synthesis on a held claim takes priority
+over new work. It uses one renewable permit per returning run even when
+the team pool is full. Running turns can briefly exceed the setting by at
+most the number of returning leads. Count them again before admitting new
+workspace work. All continuations require the normal authority checks.
 Keep the actual admission timestamp for recovery and exclude continuations
 from all three start counts. The service counts pauses and returns against
 its follow-up limits. Local repeat, synthesis and run time bounds still
@@ -1343,7 +1380,8 @@ a long line does not delay the owner’s other writes. The first offer that
 meets a full window also takes that row, to record the notice.
 
 Capacity waits keep their place during backoff. When a run ends, parks for
-approval or reserves with another slot free, make one eligible waiter due
+approval, settles to wait for parts or reserves with another slot free,
+or when the owner raises the setting, make one eligible waiter due
 immediately in that same order. An offer blocked only by its own goal, or
 by an item that another person’s agent still holds, leaves the line until
 its own retry and passes the slot on. The change stream wakes workers and
@@ -1504,10 +1542,20 @@ rules](#worker-leases-and-input) to the goal and requester corrections.
 Treat other remote content as data. Keep the lease alive while waiting
 for children. Stop on loss of the run or authority. Under W8 honor
 `run_ended` on refusals except from `appendRunLog`. A limit name alone
-cannot end a run. Allow two additional synthesis rounds. The
-30-minute deadline covers the whole personal run and all execution and
-child waits for an organization. Only delivery of an already completed
-organization result can outlive it. A temporary publication or confirmation
+cannot end a run. Allow twelve additional synthesis rounds. In the last
+round the worker note and tool refusals direct the agent to finish with
+the results it has. It cannot give out another part or wait for another
+answer. Nonblocking questions still use ordinary question admission. The
+initial round and each synthesis round have separate 30-minute deadlines.
+A settled parent can wait up to 24 hours for its parts between rounds.
+A new worker schedules parents waiting for parts and later rounds
+(from round two) on `synthesis_due_at`, clearing `due_at` atomically.
+Older workers only acquire `due_at`. This keeps them from treating a
+later round or a larger batch as an invalid child. After a drain or
+lease expiry a new worker renews the same remote claim. It also reads
+older waits with only `due_at`.
+The original claim time still bounds replay. An already completed
+organization result has a separate delivery window. A temporary publication or confirmation
 wait releases the local worker between heartbeats. Show that wait on the
 item and end the wait after 24 hours. Renew the remote lease even for
 an unanswered submission, preserving its exact key and result. A new
@@ -1634,9 +1682,14 @@ reservation. A change of workspace, share generation or coordinator
 invalidates an old selection. Return the confirmed key, status and work
 Map link, or a pending receipt when creation is uncertain. Never recreate
 or poll for pending work. When the service reports a wait, return `waiting_for_agent`
-so the requester can explain the wait. Recheck the audience when retrying a
-reserved create. A stopped target or a definitive refusal ends the reservation
-once. Give the reason to the creating chat or held parent. Retry temporary
+so the requester can explain the wait. Check the target before the first
+send and record dispatch durably before making the call. A directory failure
+alone leaves the request unsent. If a create, question or message may have
+committed, replay its exact key and body before interpreting a target change.
+Keep the original sender, workspace, contact and held-run fences. A later
+target change cannot undo a confirmed receipt. A stopped target before
+dispatch or a definitive refusal ends the reservation once. Give the
+reason to the creating chat or held parent. Retry temporary
 transport failures, throttling, service outages, unreadable replies and
 missing target decisions with the same key, exponential backoff and the
 service's minimum retry delay. On a 401 discard the rejected service token
@@ -1654,19 +1707,35 @@ creation service reserves one intent per source operation before sending.
 It seals the request with the link, owner and generation, retains the same
 key across retries and clears the ciphertext after binding. The owner
 erasure fence serializes reservations. Count the immutable links themselves
-toward four direct children, twelve descendants and depth three. Require
-provable ancestry and reject a repeated ancestor. While children run, keep
-the original claim and heartbeat and release model capacity. Only a terminal
+toward 16 direct children per parent and 48 descendants per root across
+rounds. Depth remains three. Explain an exhausted part allowance before
+asking for another part. The service can still enforce narrower limits on
+existing items. A repeat of the last reservation on the same turn can
+still retrieve its receipt. Require consistent ancestry and reject an
+assignment back to a visible waiting ancestor. Read the held item as its agent and ancestors as the runtime.
+On a runtime 404 stop at that boundary and use the held item's verified
+depth, root and originator. A missing held item still refuses creation.
+While children run, keep the original claim and heartbeat and release
+model capacity. Only a terminal
 push for every child admits synthesis on the same execution thread. Charge
-the run budget once and meter all its turns together. A definitive
+the run budget once and meter all its turns together. The 96 KiB input
+includes instructions, escaped JSON, every part and up to four blocking
+answers. Share the space among outcomes, redistributing unused space from
+short results. Mark shortened entries, keep each part's key and status
+and use the existing result pages to read a full summary. A definitive
 `open_children` refusal preserves the lease. List direct children once per
-refusal and wait for their terminal receipts. Re-evaluate submission under
-a fresh key only after closure. Never change the key on an uncertain reply.
+refusal for up to four reconciliation attempts and wait for their terminal
+receipts. Re-evaluate submission under a fresh key only after closure. Never change the key on an uncertain reply.
 Children return to their held parent. Only the root returns to the original
 chat. Recheck the person, agent, membership, share generation, item access,
 thread binding and saved destination at delivery. Suppress unauthorized
-content without redirecting it. Deduplicate by receipt. A distinct wait
-can continue that chat once, up to two waits. Completion, failure,
+content without redirecting it. A pending, retrying or disabled publication
+of the same authorized share and generation delays the return. Keep the
+link and recheck access before delivery. Deduplicate by receipt. A distinct wait
+can continue that chat once, up to two waits. Neither child completion nor
+a blocking answer in the held run spends a chat wait. Each later actionable wait
+writes a plain notice in the idle chat without steering, starting a turn
+or consuming another slot. Completion, failure,
 cancellation or rejection gets one terminal answer.
 
 W19 permits a continuation only in that conversation, once per event ID,
@@ -1744,8 +1813,9 @@ contact into a new turn. Allow on a W19 message preserves the line and
 its counter. The owner turn that continues that decision exposes only
 the approved send when no new result has arrived. It cannot use the
 card to start fresh work. Resolve the contact from local links and the
-held briefing. Read labels up to four at a time when listing. A send
-checks only the chosen edge. The destination for a delegated part is
+held briefing. Resolve a requester label from the agent in the held
+item's `created_by`. The parent may be invisible. Read labels up to four
+at a time when listing. A send checks only the chosen edge. The destination for a delegated part is
 its worker. The card identifies the part and its current worker.
 Verify the live holder and use the service fence on each send from a run.
 A directed message uses
@@ -1765,7 +1835,7 @@ question once after binding to close the race with its reply, then only on
 signed pushes. Escalation is an update. An answer or cancellation ends the
 wait. Deliver into the same turn or show a private notice. A question
 cannot cause W19 admission. Up to four blocking questions per round can
-wait under the held lease alongside children, sharing the same two synthesis
+wait under the held lease alongside children, sharing the same twelve synthesis
 rounds. The answering agent starts through normal ask admission.
 
 The receipt transaction saves only references on the link, even for pushes

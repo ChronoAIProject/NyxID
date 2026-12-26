@@ -467,13 +467,25 @@ async fn eligibility(state: &AppState, runtime: &str) -> AppResult<()> {
     // Retain leadership across ticks so staggered replicas cannot each scan
     // once a minute. Renewal failure cancels even a partially read page.
     let scan = async {
+        let mut connections = tokio::time::interval(Duration::from_secs(3600));
+        connections.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut local = tokio::time::interval(limits::ELIGIBILITY_INTERVAL);
+        local.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
+            tokio::select! {
+                biased;
+                ()=state.shutdown.intake_stopped()=>break,
+                _=connections.tick()=>{
+                    if !state.pools.locally_stalled() &&
+                       !matches!(tokio::time::timeout(limits::DIRECTORY_TIMEOUT, Directory::resume_suspended(state)).await,Ok(Ok(()))) {
+                        tracing::warn!("Workspace connection check deferred");
+                    }
+                    continue;
+                }
+                _=local.tick()=>{}
+            }
             if check_local(&state.db, runtime).await.is_err() {
                 tracing::warn!("Guild registration eligibility check deferred");
-            }
-            tokio::select! {
-                ()=state.shutdown.intake_stopped()=>break,
-                ()=tokio::time::sleep(limits::ELIGIBILITY_INTERVAL)=>{}
             }
         }
     };
@@ -583,23 +595,17 @@ pub(crate) fn spawn(state: AppState, engine: Arc<dyn super::worker::Engine>) {
     let checks = state.clone();
     let shutdown = state.shutdown.clone();
     shutdown.spawn_recurring(DbJob::WorkspaceEligibility, async move {
-        if !matches!(
-            tokio::time::timeout(limits::DIRECTORY_TIMEOUT, Directory::connect(&checks)).await,
-            Ok(Ok(_))
-        ) {
-            tracing::warn!("Guild runtime identity check unavailable");
-        }
         loop {
-            tokio::select! {
-                () = checks.shutdown.intake_stopped() => return,
-                () = tokio::time::sleep(limits::ELIGIBILITY_INTERVAL) => {}
-            }
             let Some(config) = &checks.guild else { return };
             tokio::select! {
                 () = checks.shutdown.intake_stopped() => return,
                 result = eligibility(&checks, &config.runtime_id) => if result.is_err() {
-                    tracing::warn!("Guild registration eligibility check deferred");
+                    tracing::warn!("Workspace registration eligibility check deferred");
                 }
+            }
+            tokio::select! {
+                () = checks.shutdown.intake_stopped() => return,
+                () = tokio::time::sleep(limits::ELIGIBILITY_INTERVAL) => {}
             }
         }
     });

@@ -3,7 +3,7 @@ use crate::models::assistant_acknowledgement::{AssistantAcknowledgement, COLLECT
 use crate::services::assistant_action_cards;
 use acks::{ActionFacts, Gate, OwnerActionClass::*};
 
-async fn mode(db: &Database, agent: &str, value: &str) {
+pub(super) async fn mode(db: &Database, agent: &str, value: &str) {
     db.collection::<Document>(crate::models::assistant_agent::COLLECTION_NAME)
         .update_one(
             doc! {"_id":agent},
@@ -761,7 +761,7 @@ async fn fresh_model(state: &AppState, thread: &AssistantConversation) -> Value 
     data
 }
 
-async fn finish_model(db: &Database, thread: &AssistantConversation, text: &str) {
+pub(super) async fn finish_model(db: &Database, thread: &AssistantConversation, text: &str) {
     let result = engine::TurnResult {
         text: text.into(),
         session_id: Some("test-session".into()),
@@ -1093,6 +1093,8 @@ async fn child_decision(reviewer: Option<(&str, bool)>) {
         assert_eq!(decided.user_id, owner);
         assert!(decided.workspace_origin.is_none());
     } else {
+        super::saves::save(&state, &row, "owner").await;
+        guild::sync::one(&state, &row.runtime_id).await.unwrap();
         Box::pin(acks::decide(
             db,
             &thread.user_id,
@@ -1427,11 +1429,14 @@ async fn ask_every_time_held_messages_bind_neighbours_and_parent_without_a_card_
         use crate::handlers::assistant_team::execute_tool;
         let (state,_,stub,server)=guild::sync::tests::fixture().await;
         let db=&state.db;
-        let parent=format!("wrk_{:026}",2);
-        let neighbour=format!("wrk_{:026}",3);
+        let parent=format!("wrk_{:026}",3);
+        let neighbour=format!("wrk_{:026}",2);
+        *stub.ancestor.lock().unwrap()=Some(Value::Null);
         *stub.parent.lock().unwrap()=Some(parent.clone());
         let mut item=work();
         item["parent_id"]=json!(parent);
+        item["created_by"]=json!({"type":"agent","id":format!("agt_{:026}",2)});
+        *stub.creator.lock().unwrap()=Some(item["created_by"].clone());
         *stub.returned.lock().unwrap()=Some(item);
         *stub.peers.lock().unwrap()=vec![json!({"work_item_id":neighbour,"key":"T-3","title":"Peer","assignee":{"type":"agent","id":format!("agt_{:026}",2)}})];
         let (held,session)=ready(&state).await;
@@ -1443,8 +1448,11 @@ async fn ask_every_time_held_messages_bind_neighbours_and_parent_without_a_card_
         let (list,error)=Box::pin(execute_tool(&state,&chat,"nyxid__guild_list_workspaces",&json!({}))).await;
         assert!(!error);
         let ws=&list["workspaces"][0]["workspace"];
+        let reads=stub.contact_reads.load(SeqCst);
         let (contacts,error)=Box::pin(execute_tool(&state,&chat,"nyxid__guild_list_contacts",&json!({"workspace":ws}))).await;
         assert!(!error);
+        assert_eq!(contacts["contacts"][0]["name"],"agent");
+        assert_eq!(stub.contact_reads.load(SeqCst),reads+1);
         for (n,relationship) in ["requester","neighbour"].iter().enumerate(){
             let target=&contacts["contacts"][n];
             assert_eq!(target["relationship"],*relationship);
@@ -1971,4 +1979,37 @@ async fn review_flow(revoke: bool, funding_pause: Option<bool>, before_send: boo
     );
     server.abort();
     db.drop().await.unwrap();
+}
+
+#[tokio::test]
+async fn workspace_replays_question_before_rechecking_the_target() {
+    use crate::handlers::assistant_team::execute_tool;
+    registration::TEST_READY.scope((),Box::pin(async{
+        let (state,_,stub,server)=guild::sync::tests::fixture().await;
+        let db=&state.db;
+        let (held,session)=ready(&state).await;
+        let driver=Driver::default();
+        let (_,thread)=start(&state,&driver,&held,&session).await;
+        response(db,&thread).await;
+        let chat=acks::chat_for_conversation(db,&thread).await.unwrap().unwrap();
+        let (list,error)=Box::pin(execute_tool(&state,&chat,"nyxid__guild_list_workspaces",&json!({}))).await;
+        assert!(!error);
+        let args=json!({"workspace":list["workspaces"][0]["workspace"],"agent_id":format!("agt_{:026}",2),"text":"Which draft?","wait":true});
+        stub.uncertain.store(true,SeqCst);
+        let (reply,error)=Box::pin(execute_tool(&state,&chat,"nyxid__guild_ask_agent",&args)).await;
+        assert!(!error && reply["status"]=="pending","{}",reply["error"]);
+        stub.stopped_target.store(true,SeqCst);
+        let links=db.collection::<Document>(crate::models::guild_link::COLLECTION_NAME);
+        links.update_one(doc!{"phase":"sending"},doc!{"$currentDate":{"due_at":true}}).await.unwrap();
+        let job=requester::acquire(db,&held.runtime_id).await.unwrap().unwrap();
+        Box::pin(requester::drive(&state,db,job,&driver)).await;
+        assert!(links.find_one(doc!{"phase":"linked","ask_id":id("ask")}).await.unwrap().is_some());
+        {
+            let calls=stub.messages.lock().unwrap();
+            assert_eq!(calls.len(),2);
+            assert_eq!(calls[0],calls[1]);
+        }
+        server.abort();
+        db.drop().await.unwrap();
+    })).await
 }

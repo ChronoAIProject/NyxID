@@ -115,7 +115,6 @@ pub(in crate::services::guild) async fn signal(
         || row.in_flight.as_ref().is_some_and(|d| {
             d.kind == "terminal" || (d.kind == "wait" && kind == "wait" && d.revision >= r.revision)
         })
-        || (kind == "wait" && row.waits >= limits::WAIT_STARTS)
     {
         return Ok(());
     }
@@ -202,6 +201,22 @@ pub(in crate::services::guild) async fn signal(
         )
         .session(tx)
         .await?;
+    Ok(())
+}
+
+// Commit the intent before I/O, after all checks for a first send. A
+// directory retry alone never turns an unsent operation into a replay.
+pub(super) async fn dispatch(db: &Database, row: &Link) -> AppResult<()> {
+    let mut filter = owned(row);
+    filter.insert("generation", row.generation);
+    if links(db)
+        .update_one(filter, doc! {"$set":{"dispatched":true}})
+        .await?
+        .matched_count
+        != 1
+    {
+        return Err(deferred());
+    }
     Ok(())
 }
 

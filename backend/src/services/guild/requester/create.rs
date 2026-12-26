@@ -10,6 +10,49 @@ use guild_client::contract::common::Limits;
 use guild_client::contract::values::{ExpectedValue, ValueType};
 use zeroize::Zeroizing;
 
+pub(crate) const FINAL_ROUND: &str = "This is the last round. You cannot give out more parts or wait for an answer. Finish with the results you have.";
+pub(super) const PARTS_FULL: &str = "You cannot give out more parts. The part limit has been reached. Finish with the results you have.";
+
+fn budgets(owner: &str, workspace: &str, root: &str, item: &str) -> [(Document, u32); 2] {
+    let tree = doc! {"user_id":owner,"workspace_id":workspace,"root":root,"parent":{"$ne":null},"communication":null};
+    let mut direct = tree.clone();
+    direct.insert("parent.item", item);
+    [
+        (direct, limits::CHILDREN_PER_PARENT),
+        (tree, limits::DESCENDANTS_PER_ROOT),
+    ]
+}
+
+// The note is advisory. save rechecks the immutable links after deduplication
+// under the owner fence, including reservations made during this turn.
+async fn parts_full(db: &Database, run: &Run) -> AppResult<bool> {
+    for (filter, max) in budgets(&run.user_id, &run.workspace_id, &run.root, &run.item) {
+        if links(db)
+            .count_documents(filter)
+            .limit(u64::from(max))
+            .await?
+            >= u64::from(max)
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+pub(in crate::services::guild) async fn part_notice(
+    db: &Database,
+    run: &Run,
+    round: i32,
+) -> AppResult<Option<&'static str>> {
+    Ok(if round >= limits::SYNTHESIS_ROUNDS {
+        Some(FINAL_ROUND)
+    } else if parts_full(db, run).await? {
+        Some(PARTS_FULL)
+    } else {
+        None
+    })
+}
+
 pub(crate) struct Request {
     pub workspace: Option<WorkspaceId>,
     pub operation: Uuid,
@@ -113,20 +156,61 @@ pub(super) fn body(request: &Request) -> AppResult<CreateWorkItem> {
     })
 }
 
+async fn fingerprint(db: &Database, body: &mut CreateWorkItem) -> AppResult<String> {
+    if live(db).await? {
+        body.limits.max_follow_ups = Some(limits::FOLLOW_UPS);
+    }
+    Ok(digest(&serde_json::to_string(body).map_err(|_| invalid())?))
+}
+
+// Explain the limit before requesting approval. A repeated tool call can
+// still retrieve the last reservation, subject to the checks in save.
+pub(super) async fn check_parts(
+    db: &Database,
+    run: &Run,
+    mut body: CreateWorkItem,
+) -> AppResult<()> {
+    if parts_full(db, run).await? {
+        let hash = fingerprint(db, &mut body).await?;
+        let same = doc! {"user_id":&run.user_id,"workspace_id":&run.workspace_id,
+        "conversation_id":&run.conversation_id,"turn_id":&run.turn_id,
+        "communication":null,"digest":hash};
+        if links(db).find_one(same).await?.is_none() {
+            return Err(AppError::ValidationError(PARTS_FULL.into()));
+        }
+    }
+    Ok(())
+}
+
 async fn ancestry(access: &Access, row: &Link, run: &Run) -> AppResult<(u32, String)> {
     let mut id = run.item.clone();
     let mut depth = None;
     let mut original = row.originator.clone();
     for steps in 0..limits::MAX_DEPTH {
-        let w = access
-            .client
-            .get_work_item(&access.workspace, &id)
-            .await
-            .map_err(|e| access.error(e))?;
+        // The agent sees its own assignment. Only the runtime may see
+        // ancestors held by its other agents. A foreign root can be hidden.
+        let client = if steps == 0 {
+            &access.client
+        } else {
+            &access.directory.client
+        };
+        let w = match client.get_work_item(&access.workspace, &id).await {
+            Ok(item) => item,
+            Err(e)
+                if steps > 0
+                    && (matches!(&e,guild_client::Error::Refused(r) if r.problem.status==404)
+                        || matches!(&e,guild_client::Error::Status{status,..} if status.as_u16()==404)) =>
+            {
+                return Ok((depth.ok_or_else(invalid)?, original.ok_or_else(invalid)?));
+            }
+            Err(e) => return Err(access.error(e)),
+        };
         if w.id.as_str() != id
             || w.workspace_id != access.workspace
             || w.root_id.as_str() != run.root
             || w.originator.as_str() != original.get_or_insert_with(|| w.originator.to_string())
+            || w.depth >= limits::MAX_DEPTH
+            || (w.depth == 0) != (id == run.root)
             || w.depth.checked_add(steps) != Some(*depth.get_or_insert(w.depth))
             || w.limits
                 .max_depth
@@ -142,7 +226,9 @@ async fn ancestry(access: &Access, row: &Link, run: &Run) -> AppResult<(u32, Str
         }
         match w.parent_id {
             None if id == run.root && w.depth == 0 => return Ok((steps, w.originator.to_string())),
-            Some(p) => id = p.to_string(),
+            Some(p) if w.depth > 0 && p != w.id && (w.depth == 1) == (p.as_str() == run.root) => {
+                id = p.to_string()
+            }
             _ => return Err(invalid()),
         }
     }
@@ -168,9 +254,7 @@ pub(super) async fn reserve_for(
 ) -> AppResult<(String, Option<Link>)> {
     let db = &state.db;
     let mut body = body(&request)?;
-    if live(db).await? {
-        body.limits.max_follow_ups = Some(limits::FOLLOW_UPS)
-    }
+    let hash = fingerprint(db, &mut body).await?;
     let turn = chat::live_turn(thread, Utc::now())
         .filter(|t| !t.stop_requested)
         .ok_or_else(invalid)?;
@@ -200,7 +284,6 @@ pub(super) async fn reserve_for(
         return Err(invalid());
     }
     let id = Uuid::new_v4().to_string();
-    let hash = digest(&serde_json::to_string(&body).map_err(|_| invalid())?);
     let mut link:Link=bson::from_document(doc!{"_id":&id,"user_id":&thread.user_id,"agent_id":&share.agent_id,
         "runtime_id":&share.runtime_id,"workspace_id":&share.workspace_id,"remote_id":remote,
         "member_id":&share.member_id,"generation":share.generation,"creator_ref":Uuid::new_v4().to_string(),
@@ -213,10 +296,10 @@ pub(super) async fn reserve_for(
     }
     let access = Access::load(state, &link).await?;
     if let Some(m) = &turn.guild {
-        if request.coordination
-            || m.round >= limits::SYNTHESIS_ROUNDS
-            || turn.origin != TurnOrigin::Trigger
-        {
+        if m.round >= limits::SYNTHESIS_ROUNDS {
+            return Err(AppError::ValidationError(FINAL_ROUND.into()));
+        }
+        if request.coordination || turn.origin != TurnOrigin::Trigger {
             return Err(invalid());
         }
         worker::check_turn(db, thread).await?;
@@ -249,10 +332,6 @@ pub(super) async fn reserve_for(
         link.root = Some(run.root);
         let target = Box::pin(access.target(&link)).await?.agent;
         check_values(db, &body.expected_values, &target).await?;
-        let local = target.runtime_id.as_str() == link.runtime_id && target.owner == access.giver;
-        if local && depth + 1 >= super::super::capacity::slots(db, &link.user_id, None).await? {
-            return Err(invalid());
-        }
     } else {
         let target = Box::pin(access.target(&link)).await?.agent;
         check_values(db, &body.expected_values, &target).await?;
@@ -406,15 +485,14 @@ async fn save(
         {
             return Err(invalid());
         }
-        let tree = doc! {"user_id":&row.user_id,"workspace_id":&row.workspace_id,"root":&row.root,"parent":{"$ne":null},"communication":null};
-        let mut direct = tree.clone();
-        direct.insert("parent.item", &parent.item);
-        for (filter, max) in [
-            (tree, limits::DESCENDANTS_PER_ROOT),
-            (direct, limits::CHILDREN_PER_PARENT),
-        ] {
+        for (filter, max) in budgets(
+            &row.user_id,
+            &row.workspace_id,
+            row.root.as_deref().ok_or_else(invalid)?,
+            &parent.item,
+        ) {
             if links(db).count_documents(filter).session(&mut *tx).await? >= u64::from(max) {
-                return Err(invalid());
+                return Err(AppError::ValidationError(PARTS_FULL.into()));
             }
         }
     }
@@ -454,6 +532,7 @@ async fn save(
 
 pub(super) fn refusal(reason: Option<&str>) -> Option<&'static str> {
     Some(match reason? {
+        "limit_children" | "limit_descendants" => PARTS_FULL,
         code if let Some(message) = super::super::refusals::message(code) => message,
         "limit_reached" => "This line of workspace work reached its limit. Do not retry.",
         "workspace_stopped" => Refusal::Workspace.message(),
@@ -509,22 +588,26 @@ async fn attempt(
     let thread = access::thread(db, row).await?;
     access::local(db, row, &thread).await?;
     let access = Access::load(state, row).await?;
-    let target = match Box::pin(access.target(row)).await {
-        Ok(t) => t,
-        Err(access::TargetError::Retry(after)) => return Ok((Some(after), None)),
-        Err(access::TargetError::Refused(r)) => {
-            let reason = match r {
-                Refusal::Workspace => "workspace_stopped",
-                Refusal::Owner => "owner_refused",
-                Refusal::Values => "values_required",
-                Refusal::Reviewer => "reviewer_refused",
-                Refusal::Stopped => "target_stopped",
-                Refusal::Giver => "giver_refused",
-                Refusal::Requester => "requester_refused",
-                Refusal::Unavailable => "target_unavailable",
-            };
-            store::refuse(db, row, reason, inline).await?;
-            return Ok((None, None));
+    let target = if row.dispatched {
+        None
+    } else {
+        match Box::pin(access.target(row)).await {
+            Ok(t) => Some(t),
+            Err(access::TargetError::Retry(after)) => return Ok((Some(after), None)),
+            Err(access::TargetError::Refused(r)) => {
+                let reason = match r {
+                    Refusal::Workspace => "workspace_stopped",
+                    Refusal::Owner => "owner_refused",
+                    Refusal::Values => "values_required",
+                    Refusal::Reviewer => "reviewer_refused",
+                    Refusal::Stopped => "target_stopped",
+                    Refusal::Giver => "giver_refused",
+                    Refusal::Requester => "requester_refused",
+                    Refusal::Unavailable => "target_unavailable",
+                };
+                store::refuse(db, row, reason, inline).await?;
+                return Ok((None, None));
+            }
         }
     };
     let generation = row.generation.to_string();
@@ -539,12 +622,12 @@ async fn attempt(
         if !registration::capability_ready(db, super::super::VALUES_READINESS).await? {
             return Ok((Some(retry(row, Duration::ZERO)), None));
         }
-        if !target.agent.returns_values() {
+        if target.as_ref().is_some_and(|t| !t.agent.returns_values()) {
             store::refuse(db, row, "values_required", inline).await?;
             return Ok((None, None));
         }
     }
-    let wait = target.wait;
+    let wait = target.and_then(|t| t.wait);
     if body.follows_id.as_ref().map(|i| i.as_str()) != row.follows_id.as_deref()
         || (row.follows_id.is_some() && !live(db).await?)
     {
@@ -574,10 +657,10 @@ async fn attempt(
         .active_turn
         .as_ref()
         .is_some_and(|t| t.turn_id == row.turn_id && t.stop_requested)
-        || links(db).find_one(owned(row)).await?.is_none()
     {
         return Err(invalid());
     }
+    store::dispatch(db, row).await?;
     let w = match client
         .create_work_item(&access.workspace, &body, &row.id)
         .await
@@ -603,6 +686,13 @@ async fn attempt(
     if !matches!(&w.assignee,Some(Assignee::Agent(a)) if a.as_str()==row.target) {
         return Err(invalid());
     }
+    // A replayed receipt is authoritative even if the target is now
+    // stopped. Its current status can only supply a waiting hint.
+    let wait = if row.dispatched {
+        Box::pin(access.target(row)).await.ok().and_then(|t| t.wait)
+    } else {
+        wait
+    };
     let result = links(db)
         .update_one(
             owned(row),

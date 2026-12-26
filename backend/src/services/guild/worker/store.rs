@@ -36,6 +36,22 @@ pub(crate) async fn ensure_indexes(db: &Database) -> mongodb::error::Result<()> 
             super::super::credit::index(),
             index(doc! {"user_id":1,"_id":1}),
             index(doc! {"runtime_id":1,"due_at":1}),
+            IndexModel::builder()
+                .keys(doc! {"runtime_id":1,"synthesis_due_at":1})
+                .options(
+                    IndexOptions::builder()
+                        .partial_filter_expression(doc! {"synthesis_due_at":{"$type":"date"}})
+                        .build(),
+                )
+                .build(),
+            IndexModel::builder()
+                .keys(doc! {"runtime_id":1,"resume_due_at":1})
+                .options(
+                    IndexOptions::builder()
+                        .partial_filter_expression(doc! {"resume_due_at":{"$type":"date"}})
+                        .build(),
+                )
+                .build(),
             index(doc! {"user_id":1,"admitted_at":1}),
             index(doc! {"user_id":1,"workspace_id":1,"root":1,"admitted_at":1}),
             index(doc! {"user_id":1,"active":1}),
@@ -64,22 +80,70 @@ pub(super) fn jobs(db: &Database) -> mongodb::Collection<Run> {
     db.collection(COLLECTION_NAME)
 }
 
-pub(super) async fn acquire(db: &Database, runtime: &str) -> AppResult<Option<Run>> {
-    Ok(jobs(db)
-        .find_one_and_update(
-            doc! {"runtime_id":runtime,"due_at":{"$lte":DateTime::now()},
-            "$expr":{"$lte":[{"$ifNull":["$lease_until",null]},"$$NOW"]}},
-            vec![doc! {"$set":{"epoch":{"$add":["$epoch",1_i64]},
-            "lease_until":{"$add":["$$NOW",limits::LOCAL_LEASE_MS]},
-            "due_at":{"$add":["$$NOW",limits::LOCAL_LEASE_MS]}}}],
-        )
-        .sort(doc! {"due_at":1})
-        .return_document(ReturnDocument::After)
-        .await?)
+// Older workers would permanently fail round 2 or a large batch. Route
+// parents by a separate date in the same lease update. Use the stored
+// phase because a lease renewal can race either turn transition.
+pub(in crate::services::guild) fn schedule() -> Document {
+    let synthesis = doc! {"$and":[{"$not":["$reason"]},
+    {"$in":["$phase",["running","settled"]]},
+    {"$or":["$has_children",{"$gte":["$round",2]}]}]};
+    doc! {"$set":{
+        "synthesis_due_at":{"$cond":[&synthesis,"$due_at","$$REMOVE"]},
+        "due_at":{"$cond":[&synthesis,null,"$due_at"]}
+    }}
 }
 
+pub(super) async fn acquire(db: &Database, runtime: &str) -> AppResult<Option<Run>> {
+    // Older workers never acquire this queue. The finish transaction
+    // frees capacity and records the obligation on the same receipt.
+    if let Some(job)=jobs(db).find_one_and_update(
+        doc!{"runtime_id":runtime,"phase":"ended","resume_due_at":{"$type":"date","$lte":DateTime::now()}},
+        vec![doc!{"$set":{"epoch":{"$add":["$epoch",1_i64]},"resume_due_at":{"$add":["$$NOW",limits::LOCAL_LEASE_MS]}}}])
+        .sort(doc!{"resume_due_at":1}).return_document(ReturnDocument::After).await? {
+        return Ok(Some(job));
+    }
+    for field in ["synthesis_due_at", "due_at"] {
+        let mut filter = doc! {"runtime_id":runtime,
+        "$expr":{"$lte":[{"$ifNull":["$lease_until",null]},"$$NOW"]}};
+        filter.insert(field, doc! {"$type":"date","$lte":DateTime::now()});
+        if field == "synthesis_due_at" {
+            filter.insert("active", true);
+        }
+        if let Some(job) = jobs(db)
+            .find_one_and_update(
+                filter,
+                vec![
+                    doc! {"$set":{"epoch":{"$add":["$epoch",1_i64]},
+                    "lease_until":{"$add":["$$NOW",limits::LOCAL_LEASE_MS]},
+                    "due_at":{"$add":["$$NOW",limits::LOCAL_LEASE_MS]}}},
+                    schedule(),
+                ],
+            )
+            .sort(doc! {field:1})
+            .return_document(ReturnDocument::After)
+            .await?
+        {
+            return Ok(Some(job));
+        }
+    }
+    Ok(None)
+}
+
+// A personal save can move the same live lease. Only renewal and a
+// fresh read can follow it. Writes still check the exact generation.
+pub(super) fn lease(row: &Run) -> Document {
+    let mut filter = local(row);
+    if row.owner_kind.is_person() {
+        filter.remove("generation");
+        filter.insert("$or",vec![
+            doc!{"generation":row.generation},
+            doc!{"generation":{"$gt":row.generation},"record_generation":{"$lte":row.generation},"owner_kind":{"$ne":"organization"}}
+        ]);
+    }
+    filter
+}
 pub(super) async fn owned(db: &Database, row: &Run) -> AppResult<Run> {
-    jobs(db).find_one(local(row)).await?.ok_or_else(invalid)
+    jobs(db).find_one(lease(row)).await?.ok_or_else(invalid)
 }
 
 pub(super) fn local(row: &Run) -> Document {
@@ -97,7 +161,7 @@ fn leased(id: &str, epoch: i64, generation: i64, timed: bool) -> Document {
         doc! {"$gt":["$remote_until","$$NOW"]},
     ];
     if timed {
-        fences.push(doc! {"$gt":["$deadline","$$NOW"]});
+        fences.push(before_deadline());
     }
     doc! {"_id":id,"epoch":epoch,"generation":generation,"active":true,"revoked":{"$ne":true},"reason":null,
     "$expr":{"$and":fences}}
@@ -133,7 +197,7 @@ pub(super) async fn wait_to_deliver(db: &Database, row: &Run) -> AppResult<()> {
         "due_at":{"$add":["$$NOW",{"$min":[delay,half_lease]}]}
     }};
     if jobs(db)
-        .update_one(filter, vec![update])
+        .update_one(filter, vec![update, schedule()])
         .await?
         .matched_count
         != 1
@@ -157,10 +221,10 @@ pub(super) async fn renew(db: &Database, row: &Run) -> AppResult<()> {
     let next = doc! {"$add":["$$NOW",limits::LOCAL_LEASE_MS]};
     let result = jobs(db)
         .update_one(
-            local(row),
+            lease(row),
             vec![doc! {"$set":{"lease_until":&next,"due_at":&next,
             // A busy model need not dispatch another call for its approval to expire.
-            "pending_arguments":{"$cond":[{"$lte":["$arguments_until","$$NOW"]},"$$REMOVE","$pending_arguments"]}}}],
+            "pending_arguments":{"$cond":[{"$lte":["$arguments_until","$$NOW"]},"$$REMOVE","$pending_arguments"]}}}, schedule()],
         )
         .await?;
     if result.matched_count != 1 {
@@ -176,6 +240,7 @@ pub(super) async fn defer(db: &Database, row: &Run, delay: Duration) -> AppResul
             vec![
                 doc! {"$set":{"lease_until":null,"capacity_wait":false,"local_wait":null,"wait_signal":Wait::clear_signal(),
                 "due_at":{"$add":["$$NOW",delay.as_millis().min(i64::MAX as u128) as i64]}}},
+                schedule(),
             ],
         )
         .await?;
@@ -196,8 +261,17 @@ async fn finish(db: &Database, row: &Run, reason: &str) -> AppResult<()> {
     if row.reason.as_deref() == Some(authorization::WAIT) {
         authorization::retire(db, row).await?;
     }
-    let set = doc! {"active":false,"phase":"ended","credit_wait":false,"credit_need":null,"local_wait":null,"reason":reason,"sealed":null,"pending_arguments":null,
+    let mut set = doc! {"synthesis_due_at":null,"active":false,"phase":"ended","credit_wait":false,"credit_need":null,"local_wait":null,"reason":reason,"sealed":null,"pending_arguments":null,
     "expires_at":DateTime::from_chrono(Utc::now()+limits::RECEIPT_TTL),"lease_until":null,"due_at":null};
+    if row.reason.as_deref() == Some(authorization::WAIT)
+        && row.card.is_some()
+        && !row.restart_pause
+        && !row.resume_sent
+        && matches!(row.phase.as_str(), "waiting" | "finishing")
+    {
+        set.insert("resume_due_at", DateTime::now());
+        set.insert("expires_at", bson::Bson::Null);
+    }
     if row.phase == "offered" {
         let mut filter = local(row);
         filter.insert("phase", "offered");
@@ -468,6 +542,26 @@ pub(super) async fn wake_next(db: &Database, row: &Run) {
     }
 }
 
+// Run only after the transition commits. Failed hints leave the original
+// retry intact and cannot roll back a paid response or an owner's setting.
+pub(crate) async fn wake_after_settlement(db: &Database, marker: &Execution) {
+    let filter = doc! {"_id":&marker.run_id,"phase":"settled","has_children":true,"reason":null,"round":marker.round};
+    wake_matching(db, filter).await;
+}
+
+pub(crate) async fn slots_raised(db: &Database, owner: &str) {
+    let filter = doc! {"user_id":owner,"phase":"offered","capacity_wait":true,"lease_until":null,"revoked":{"$ne":true}};
+    wake_matching(db, filter).await;
+}
+
+async fn wake_matching(db: &Database, filter: Document) {
+    match jobs(db).find_one(filter).await {
+        Ok(Some(row)) => wake_next(db, &row).await,
+        Ok(None) => {}
+        Err(_) => tracing::warn!("Workspace capacity wake deferred"),
+    }
+}
+
 async fn wake_waiter(db: &Database, row: &Run) -> AppResult<()> {
     let offers = eligible(
         row,
@@ -631,10 +725,18 @@ async fn follow(db: &Database, row: &Run, line: Line) {
     }
 }
 
+// Waiting for parts keeps both uniqueness locks and the remote lease.
+// Only owner concurrency ignores the parent, never the agent or item checks.
+fn occupying(owner: &str) -> Document {
+    doc! {"user_id":owner,"active":true,
+    "$nor":[{"phase":"settled","has_children":true,"reason":null}]}
+}
+
 async fn released(db: &Database, row: &Run) -> AppResult<()> {
     let slots = capacity::slots(db, &row.user_id, None).await?;
     let active = jobs(db)
-        .count_documents(doc! {"user_id":&row.user_id,"active":true})
+        .count_documents(occupying(&row.user_id))
+        .limit(u64::from(slots))
         .await?;
     if active < u64::from(slots) {
         wake_waiter(db, row).await?;
@@ -655,23 +757,17 @@ async fn attempt_in_session(
     let slots = capacity::slots(db, &row.user_id, Some(&mut *tx)).await?;
     let mut active = db
         .collection::<Document>(COLLECTION_NAME)
-        .find(doc! {"user_id":&row.user_id,"active":true})
-        .projection(
-            doc! {"admitted_at":1,"continuation":1,"agent_id":1,"workspace_id":1,"root":1,"item":1},
-        )
+        .find(occupying(&row.user_id))
+        .projection(doc! {"admitted_at":1,"continuation":1,"workspace_id":1,"root":1})
         .limit(i64::from(slots))
         .session(&mut *tx)
         .await?;
     let mut free = slots;
     let mut pending = 0;
     let mut pending_root = 0;
-    let mut running = 0;
-    let mut busy = false;
     while let Some(r) = active.next(&mut *tx).await.transpose()? {
         free -= 1;
         let here = r.get_str("workspace_id").ok() == Some(row.workspace_id.as_str());
-        running += u32::from(r.get_str("agent_id").ok() == Some(row.agent_id.as_str()));
-        busy |= here && r.get_str("item").ok() == Some(row.item.as_str());
         if r.get_datetime("admitted_at").is_err() && r.get_bool("continuation").ok() != Some(true) {
             pending += 1;
             if here && r.get_str("root").ok() == Some(row.root.as_str()) {
@@ -680,18 +776,25 @@ async fn attempt_in_session(
         }
     }
     let continuing = continuing(db, tx, row).await?;
-    if free == 0 || busy || running >= limits::active_per_agent() {
+    if free == 0 {
         return wait_for_capacity(db, tx, row, Wait::BUSY, continuing, Line::Busy).await;
     }
-    // Another person's agent can still hold the item after a reassignment.
-    if jobs
-        .count_documents(doc! {"active":true,"workspace_id":&row.workspace_id,"item":&row.item})
-        .limit(1)
+    // Check both active indexes independently of owner capacity. Another
+    // person's agent can still hold the item after a reassignment.
+    if let Some(holder) = db
+        .collection::<Document>(COLLECTION_NAME)
+        .find_one(doc! {"active":true,"$or":[{"agent_id":&row.agent_id},
+        {"workspace_id":&row.workspace_id,"item":&row.item}]})
+        .projection(doc! {"user_id":1})
         .session(&mut *tx)
         .await?
-        > 0
     {
-        return wait_for_capacity(db, tx, row, Wait::BUSY, continuing, Line::Pass).await;
+        let line = if holder.get_str("user_id").ok() == Some(row.user_id.as_str()) {
+            Line::Busy
+        } else {
+            Line::Pass
+        };
+        return wait_for_capacity(db, tx, row, Wait::BUSY, continuing, line).await;
     }
     let windows = Budget::Work
         .windows(

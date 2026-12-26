@@ -142,6 +142,8 @@ struct Stub {
     members_read: AtomicBool,
     wrong_identity: AtomicBool,
     lose_reply: AtomicBool,
+    suspended: AtomicBool,
+    resumed: Mutex<Vec<String>>,
 }
 
 // Use the pinned kit over loopback. The stub accepts locally issued test
@@ -211,7 +213,8 @@ async fn respond(State(stub): State<Arc<Stub>>, req: Request) -> Json<Value> {
                 .into_iter()
                 .map(|ws| {
                     json!({"workspace_id":ws,"runtime_id":runtime,"revision":1,"scopes":scopes,
-                "delivery_state":"healthy","acknowledged":"0000000000000000000","created_at":now})
+                "delivery_state":if ws==workspace() && stub.suspended.load(Ordering::SeqCst) {"suspended"}else{"healthy"},
+                "acknowledged":"0000000000000000000","created_at":now})
                 })
                 .collect();
             json!({"items":items})
@@ -387,6 +390,24 @@ async fn dispatch(State(stub): State<Arc<Stub>>, req: Request) -> axum::response
                 .unwrap()
                 .into_response();
         }
+    }
+    if req.method() == "POST"
+        && req.uri().path().ends_with("/resume")
+        && req.uri().path().contains(&stub.runtime)
+    {
+        assert_eq!(req.headers()["acting-as"], stub.runtime);
+        assert!(req.headers().contains_key("idempotency-key"));
+        stub.resumed
+            .lock()
+            .unwrap()
+            .push(req.uri().path().to_owned());
+        stub.resume.notify_one();
+        return Json(
+            json!({"workspace_id":workspace(),"runtime_id":stub.runtime,"revision":2,
+            "scopes":["work_perform","work_create"],"delivery_state":"healthy",
+            "acknowledged":"0000000000000000000","created_at":"2026-12-22T10:00:00Z"}),
+        )
+        .into_response();
     }
     if stub.worker.handles(&req) {
         return stub.worker.respond(req, &stub.runtime).await;
@@ -1984,4 +2005,35 @@ async fn publication_change(change: &str) {
         assert_eq!(stub.archived.lock().unwrap().len(),2);
         server.abort();db.drop().await.unwrap();
     })).await;
+}
+
+#[tokio::test]
+async fn workspace_eligibility_resumes_only_suspended_connections_at_startup() {
+    registration::TEST_READY
+        .scope(
+            (),
+            Box::pin(async {
+                let (mut state, owner, _) = setup().await;
+                let (stub, server) = serve(&mut state, &owner).await;
+                assert!(Directory::resume_suspended(&state).await.is_ok());
+                assert!(stub.resumed.lock().unwrap().is_empty());
+                stub.suspended.store(true, Ordering::SeqCst);
+                let observe = async {
+                    let _ =
+                        tokio::time::timeout(Duration::from_secs(3), stub.resume.notified()).await;
+                    state.shutdown.begin_drain().unwrap();
+                };
+                let (check, ()) = tokio::join!(eligibility(&state, &stub.runtime), observe);
+                check.unwrap();
+                assert!(Directory::resume_suspended(&state).await.is_ok());
+                {
+                    let calls = stub.resumed.lock().unwrap();
+                    assert_eq!(calls.len(), 1);
+                    assert!(calls[0].contains(&workspace()));
+                }
+                server.abort();
+                state.db.drop().await.unwrap();
+            }),
+        )
+        .await
 }
