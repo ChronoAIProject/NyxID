@@ -27,6 +27,7 @@ export const FEATURE_FLAG = {
   APP_TOKEN_MANAGEMENT: "auth:app-token-management-v1",
   // Global only: mobile builds with both domain sets read it at launch.
   MOBILE_NEW_DOMAINS: "mobile:new-domains",
+  OAUTH_ISSUER_BY_HOST: "oauth:issuer-by-host",
   AI_ASSISTANT: "experimental:ai-assistant",
   BILLING: "experimental:billing",
   ORG_CREDIT_FUNDING: "experimental:org-credit-funding",
@@ -114,6 +115,7 @@ const GLOBAL_ONLY_FLAGS: readonly string[] = [
   FEATURE_FLAG.OAUTH_EXACT_REDIRECTS,
   FEATURE_FLAG.APP_TOKEN_MANAGEMENT,
   FEATURE_FLAG.MOBILE_NEW_DOMAINS,
+  FEATURE_FLAG.OAUTH_ISSUER_BY_HOST,
   FEATURE_FLAG.CMA_SANDBOX_RATE_SYNC,
 ];
 

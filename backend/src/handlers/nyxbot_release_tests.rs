@@ -495,7 +495,10 @@ async fn release_recovery_identity_destination_owner_and_live_reference_fail_clo
                     .await
                     .unwrap();
             }
-            "issuer_drift" => state.config.jwt_issuer = "https://changed-issuer.example".into(),
+            "issuer_drift" => {
+                state.config.jwt_issuer = "https://changed-issuer.example".into();
+                state.config.base_url = "https://changed-issuer.example".into();
+            }
             "live" => {
                 state.db.collection::<NyxbotChannel>(CHANNELS).update_one(doc! {"_id":&row.id},doc! {"$set":{"status":"active","agent_api_key_id":&reserved.agent_api_key_id}}).await.unwrap();
             }

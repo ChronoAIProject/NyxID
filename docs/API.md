@@ -1954,6 +1954,12 @@ curl http://localhost:3001/api/v1/services/d1e2f3a4-b5c6-7890-1234-567890abcdef 
 
 #### PUT /api/v1/services/{service_id}
 
+Service reads include the optional `identity_token_issuer`, `available_issuers`
+(default first) and `recommended_issuer` (canonical API). Service creation
+assigns the issuer automatically under the same switch as client creation.
+Use `nyxid service update <catalog-id> --identity-token-issuer <issuer>` or
+`--clear-identity-token-issuer` to edit the catalog setting.
+
 Update a downstream service. Only the provided fields are updated (partial update). HTTP services accept the existing `base_url`, docs, and identity propagation fields; SSH services accept a replacement `ssh_config` object. If the service is an OIDC service and `base_url` is changed, the default redirect URI on the associated OAuth client is automatically updated.
 
 **Auth:** Admin (or service creator)
@@ -1982,6 +1988,7 @@ Update a downstream service. Only the provided fields are updated (partial updat
 | `identity_include_name`     | boolean | No | Include `X-NyxID-User-Name` header when propagating identity |
 | `identity_include_principal` | boolean | No | Admin only, HTTP catalog service. Enable [signed principal claims and ordinary key introspection fields](SECURITY.md#principal-claims). Defaults to false. This setting is read from the catalog and is excluded from connection identity resync. |
 | `identity_jwt_audience`     | string  | No | Custom JWT `aud` claim for identity assertions (defaults to service `base_url`) |
+| `identity_token_issuer` | string or null | No | HTTP catalog service assertion `iss`. Use an exact entry from `available_issuers`. Omit to preserve, send null to restore the default. Same write permissions as `identity_jwt_audience`. |
 
 At least one field must be provided.
 
@@ -2061,7 +2068,9 @@ including connections whose settings were customized. The fields are
 `identity_propagation_mode`, `identity_include_user_id`,
 `identity_include_email`, `identity_include_name`, `identity_jwt_audience`,
 `forward_access_token`, `inject_delegation_token` and `delegation_token_scope`.
-Connections whose stored values already match are not rewritten, so their
+The same authority and audit include `identity_token_issuer`. It is always read
+from the live catalog, so no connection copy or resync is needed for an issuer
+change. Connections whose stored values already match are not rewritten, so their
 `updated_at` and history are unchanged. It also clears a pending or failed
 identity propagation marker on the service. It does not touch stored
 credentials or anyone's sign-in with the downstream service.
@@ -5268,7 +5277,7 @@ user/client refresh tokens. Missing required request parameters return
 | Claim            | Type    | Description                        |
 |------------------|---------|------------------------------------|
 | `sub`            | string  | User ID (UUID)                     |
-| `iss`            | string  | Issuer (matches `JWT_ISSUER`)      |
+| `iss`            | string  | Issuer selected for the OAuth client |
 | `aud`            | string  | Client ID                          |
 | `exp`            | integer | Expiration (Unix timestamp)        |
 | `iat`            | integer | Issued at (Unix timestamp)         |
@@ -5387,6 +5396,10 @@ The shared limit is 60 requests per client per second. A 429 includes
 deny access until an authoritative check succeeds.
 
 #### POST /oauth/introspect
+
+An active JWT reports its signed `iss` even after a client switch. An agent
+key has no signed issuer. Its evidence uses the authenticated verifier
+client's effective issuer and keeps the registered service ID as `aud`.
 
 Token introspection endpoint per [RFC 7662](https://tools.ietf.org/html/rfc7662). Validates a token and returns its active status with associated claims. The request body is `application/x-www-form-urlencoded`.
 
@@ -6267,6 +6280,14 @@ curl -X DELETE http://localhost:3001/api/v1/users/me/consents/client-uuid-here \
 These endpoints are public and do not require authentication. They allow relying parties (downstream services using OIDC) to automatically discover NyxID's provider configuration and verify JWT signatures.
 
 #### GET /.well-known/openid-configuration
+
+With global `oauth:issuer-by-host` enabled, this document and
+`/.well-known/oauth-authorization-server` name the configured request
+origin for the issuer and API endpoints. The browser authorization URL stays
+fixed. Only the latter document publishes `registration_endpoint`.
+`/.well-known/oauth-protected-resource` names the matching authorization
+server. The default is off. See [Domain migration](DOMAIN_MIGRATION.md#4-verify-and-release-clients-gradually)
+for request authority, unknown hosts, caching and rollout.
 
 Returns the OpenID Connect Provider metadata document. Relying parties use this to auto-configure authorization, token, and userinfo endpoint URLs.
 
@@ -7361,6 +7382,26 @@ curl "http://localhost:3001/api/v1/admin/audit-log?user_id=550e8400-e29b-41d4-a7
 
 ---
 
+#### OAuth client issuers
+
+Admin and developer OAuth client reads and creation results include
+`token_issuer` (string or null), `available_issuers` (distinct trusted
+names, default first) and `recommended_issuer` (`BASE_URL`).
+Creation chooses automatically and ignores a supplied `token_issuer`.
+With `oauth:issuer-by-host` off, new clients use the default. When enabled,
+developer, admin and service-created OIDC clients use the canonical API.
+`POST /oauth/register` uses the matched configured API origin or, for an
+unknown host, the canonical API. A default assignment needs no stored value.
+
+`PATCH /api/v1/developer/oauth-clients/{client_id}` accepts `token_issuer`
+under the same owner or organization edit authority as other client fields.
+The admin PATCH below uses the same semantics. Send an exact trusted string,
+null to clear, or omit to preserve. An unknown string is a validation error.
+A retired alias falls back to the default without revoking grants. Changes
+apply on the next issuance, including refresh, token exchange and broker
+issuance. First-party sessions, refresh tokens themselves and service
+accounts keep the default. See [OIDC](OIDC.md) for validation rules.
+
 #### POST /api/v1/admin/oauth-clients
 
 Create a new OAuth client. Returns the client secret only at creation time -- it cannot be retrieved again.
@@ -7690,6 +7731,7 @@ Update an OAuth client by `_id` as a platform admin, including ownerless Dynamic
 |-----------------------------|----------|--------------------------------------------------------------|
 | `organization_directory_enabled` | boolean | First-party platform-admin approval for [membership checks](#post-oauthorganization-memberships) and [extended UserInfo](OIDC.md#organization-memberships). Defaults to false. |
 | `identity_event_url` | string | A first-party platform admin sets the full public HTTPS [identity event](SECURITY.md#identity-events) endpoint (up to 2,048 bytes, without credentials, query or fragment). Setting it generates a fresh signing secret, including for the same address. Send an empty string to disable and erase the secret. Omit to preserve. |
+| `token_issuer` | string or null | Exact trusted issuer for client access and ID tokens. Null clears the choice. |
 | `first_party_management`    | boolean  | A first-party platform-admin session can designate the client for management access. Defaults to false. |
 | `broker_capability_enabled` | boolean  | Grants or removes admin-provisioned OAuth broker capability  |
 | `is_active`                 | boolean  | Activates or deactivates the client                          |
@@ -8869,8 +8911,8 @@ All JWTs are signed with RS256 (RSA SHA-256) using a 4096-bit key pair.
 | Claim         | Type     | Description                                       |
 |---------------|----------|---------------------------------------------------|
 | `sub`         | string   | User ID (UUID)                                    |
-| `iss`         | string   | Issuer (matches `JWT_ISSUER`)                     |
-| `aud`         | string   | Audience (matches `BASE_URL`)                     |
+| `iss`         | string   | Client issuer or default issuer |
+| `aud`         | string   | Follows the client issuer when the default audience equals the default issuer, otherwise the configured audience |
 | `exp`         | number   | Expiration (Unix timestamp)                       |
 | `iat`         | number   | Issued at (Unix timestamp)                        |
 | `jti`         | string   | Unique token ID (UUID)                            |
@@ -8902,7 +8944,7 @@ Service account access tokens include:
 |--------------|--------|----------------------------------------------------|
 | `sub`        | string | Service account ID (UUID)                          |
 | `iss`        | string | Issuer (matches `JWT_ISSUER`)                      |
-| `aud`        | string | Audience (matches `BASE_URL`)                      |
+| `aud`        | string | Default audience (`JWT_AUDIENCE`) |
 | `exp`        | number | Expiration (Unix timestamp)                        |
 | `iat`        | number | Issued at (Unix timestamp)                         |
 | `jti`        | string | Unique token ID (UUID, used for revocation)        |

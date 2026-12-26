@@ -72,6 +72,7 @@ pub(crate) fn render(jobs: &Jobs, draining: bool) -> String {
     jobs.mongodb.render(&mut text);
     jobs.requests.render(&mut text);
     jobs.analytics.render(&mut text);
+    jobs.discovery.render(&mut text);
     text
 }
 

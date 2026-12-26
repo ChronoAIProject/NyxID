@@ -686,6 +686,7 @@ fn service_update_denied_fields(body: &UpdateServiceRequest) -> Vec<&'static str
         identity_include_name,
         identity_include_principal,
         identity_jwt_audience,
+        identity_token_issuer,
         forward_access_token,
         inject_delegation_token,
         delegation_token_scope,
@@ -742,6 +743,9 @@ fn service_update_denied_fields(body: &UpdateServiceRequest) -> Vec<&'static str
         identity_jwt_audience
             .as_ref()
             .map(|_| "identity_jwt_audience"),
+        identity_token_issuer
+            .as_ref()
+            .map(|_| "identity_token_issuer"),
         forward_access_token.map(|_| "forward_access_token"),
         inject_delegation_token.map(|_| "inject_delegation_token"),
         delegation_token_scope

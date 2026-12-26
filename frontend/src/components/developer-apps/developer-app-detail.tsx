@@ -1,3 +1,4 @@
+import { TokenIssuerSelect } from "@/components/shared/token-issuer-select";
 import { useUiTranslation } from "@/i18n/use-ui-translation";
 import { translateUi } from "@/i18n/use-ui-translation";
 import { translateErrorMessage } from "@/lib/error-messages";
@@ -31,7 +32,8 @@ import {
 } from "@/components/ui/dialog";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Checkbox } from "@/components/ui/checkbox";
-import { ClientSecretDialog } from "@/components/shared/client-secret-dialog";
+import { displayedIssuer } from "@/lib/token-issuer";
+import { ClientIssuer, ClientSecretDialog } from "@/components/shared/client-secret-dialog";
 import { PageHeader } from "@/components/shared/page-header";
 import { parseRedirectUris } from "@/lib/oauth";
 import { ApiError } from "@/lib/api-client";
@@ -89,6 +91,7 @@ export function DeveloperAppDetail({
 
   const { data: catalog } = useCatalog({ includeAll: true });
 
+  const [issuer, setIssuer] = useState<string | null | undefined>();
   const [editOpen, setEditOpen] = useState(false);
   const [deleteOpen, setDeleteOpen] = useState(false);
   const [rotateOpen, setRotateOpen] = useState(false);
@@ -104,6 +107,7 @@ export function DeveloperAppDetail({
 
   function openEditDialog() {
     if (!app) return;
+    setIssuer(undefined);
     setName(app.client_name);
     setRedirectUrisText(app.redirect_uris.join("\n"));
     setEditScopes(app.allowed_scopes.split(/\s+/).filter(Boolean));
@@ -133,9 +137,12 @@ export function DeveloperAppDetail({
       await updateMutation.mutateAsync({
         clientId: app.id,
         data: {
+          ...(issuer !== undefined && { token_issuer: issuer }),
           name: name.trim(),
-          redirect_uris: parsedUris.uris,
-          allowed_scopes: editScopes,
+          ...(issuer === undefined || JSON.stringify(parsedUris.uris) !== JSON.stringify(app.redirect_uris)
+            ? { redirect_uris: parsedUris.uris } : {}),
+          ...(issuer === undefined || editScopes.join(" ") !== app.allowed_scopes
+            ? { allowed_scopes: editScopes } : {}),
           default_service_catalog_slugs: editDefaultSlugs,
         },
       });
@@ -232,6 +239,7 @@ export function DeveloperAppDetail({
               {app.id}
             </p>
           </div>
+          <ClientIssuer issuer={displayedIssuer(app)} />
           <div className="space-y-1">
             <p className="text-13 uppercase tracking-wide text-text-tertiary">{translateUi("Created At")}</p>
             <p className="text-14 text-foreground">
@@ -333,6 +341,12 @@ export function DeveloperAppDetail({
                 className="flex min-h-[120px] w-full rounded-lg border border-input bg-transparent px-3 py-2 text-14 placeholder:text-muted-foreground focus-visible:outline-none focus-visible:border-input-focus"
               />
             </div>
+            <TokenIssuerSelect
+              issuers={app.available_issuers}
+              recommended={app.recommended_issuer}
+              value={issuer === undefined ? app.token_issuer : issuer}
+              onChange={setIssuer}
+            />
             <div className="space-y-3">
               <Label>{translateUi("Allowed Scopes")}</Label>
               <div className="space-y-2">
