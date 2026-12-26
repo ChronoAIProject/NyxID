@@ -13,7 +13,7 @@ the fixture-based tests.
    `nyxid provider connect-codex --help`; the published initial `v0.15.0` did not
    have this command. Upgrade to a supporting release or use AI Services for
    separate provider authorization when it is unavailable.
-2. Select the NyxID API instance. Hosted: `https://nyx-api.chrono-ai.fun`.
+2. Select the NyxID API instance. Hosted: `https://api.nyxid.ai`.
    For authorized agent-assisted login, run
    `nyxid login --no-wait --output json --base-url <URL>`, present the human code
    and bare verification URL, then `nyxid login resume <REQUEST_ID> --output json`.

@@ -22,7 +22,7 @@ CI runs the repository check on every PR as **Claude Plugin Validate**, and the 
 
 Submit from the Claude organization that should own the listing (on Team or Enterprise plans an Owner submits), at <https://claude.ai/directory/manage> → **Submit new**:
 
-1. **MCP connector**: `https://nyx-api.chrono-ai.fun/mcp`, OAuth via dynamic client registration.
+1. **MCP connector**: `https://api.nyxid.ai/mcp`, OAuth via dynamic client registration.
 2. **Plugin**: this repository and the `integrations/claude-plugin` folder.
 
 Before submitting, connect the server as a custom connector in Claude and run the example prompts from the README end to end.

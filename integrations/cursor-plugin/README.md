@@ -12,7 +12,7 @@ In Cursor, open **Settings -> Plugins -> Marketplace**, search for **nyxid**, an
 
 This repository keeps the plugin source at `integrations/cursor-plugin/`. Clone the public repository and add that directory through Cursor's local plugin/development install flow. The plugin root is the directory containing `.cursor-plugin/plugin.json`; do not select the monorepo root.
 
-If the Cursor build in use does not support local plugin loading, copy `integrations/cursor-plugin/mcp.json` to the project's `.cursor/mcp.json`, replace `${NYXID_BASE_URL}` with the API origin for the NyxID deployment, and copy the bundled `rules/`, `skills/`, and `commands/` content into the corresponding Cursor project directories. The hosted default is `https://nyx-api.chrono-ai.fun`.
+If the Cursor build in use does not support local plugin loading, copy `integrations/cursor-plugin/mcp.json` to the project's `.cursor/mcp.json`, replace `${NYXID_BASE_URL}` with the API origin for the NyxID deployment, and copy the bundled `rules/`, `skills/`, and `commands/` content into the corresponding Cursor project directories. The hosted default is `https://api.nyxid.ai`.
 
 ## Configuration
 
@@ -20,7 +20,7 @@ The plugin declares one Cursor variable:
 
 | Variable | Default | Purpose |
 | --- | --- | --- |
-| `NYXID_BASE_URL` | `https://nyx-api.chrono-ai.fun` | API origin where NyxID serves `/mcp` |
+| `NYXID_BASE_URL` | `https://api.nyxid.ai` | API origin where NyxID serves `/mcp` |
 
 Change it in **Settings -> Plugins -> nyxid -> Configure** for a self-hosted deployment, for example `http://localhost:3001`. The resulting MCP URL is `${NYXID_BASE_URL}/mcp`.
 
@@ -45,7 +45,7 @@ When a shell is available, the CLI is an optional fallback:
 
 ```bash
 nyxid mcp config --tool cursor
-nyxid login --base-url https://nyx-api.chrono-ai.fun
+nyxid login --base-url https://api.nyxid.ai
 ```
 
 The first command prints the same `.cursor/mcp.json` shape used by this plugin. The CLI can also manage services and proxy requests; see the repository's [NyxID skill](../../skills/nyxid/SKILL.md).

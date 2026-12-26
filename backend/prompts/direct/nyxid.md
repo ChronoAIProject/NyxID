@@ -49,7 +49,7 @@ bash -c "$(curl -fsSL https://raw.githubusercontent.com/ChronoAIProject/NyxID/ma
 The installer downloads an attested prebuilt release binary (verified against the GitHub release workflow's Sigstore attestation), installs it into a versioned layout under `~/.local/share/nyxid/versions/`, links `~/.local/bin/nyxid` to the active version, and configures your shell PATH. No Rust toolchain is required on published targets: macOS x64/arm64 and Linux x64/arm64. Linux arm64 binaries target the Ubuntu 20.04 / `glibc 2.31` baseline. The installer falls back to a Cargo source build only on platforms with no compatible published binary; on Linux arm64 source fallback it uses `CC=clang` when available and otherwise tells the user to install `clang` if it detects the `aws-lc-sys` GCC compiler guard. Open a new terminal afterwards, then log in:
 
 ```bash
-nyxid login --base-url https://nyx-api.chrono-ai.fun
+nyxid login --base-url https://api.nyxid.ai
 ```
 
 The CLI stores tokens at `~/.nyxid/` and auto-refreshes them. The base URL is saved on login -- all subsequent commands use it automatically.
@@ -57,7 +57,7 @@ The CLI stores tokens at `~/.nyxid/` and auto-refreshes them. The base URL is sa
 > **Registration may require an invite code.** The global `auth:invitation-code` feature flag defaults to enabled and can be toggled by a platform admin. When enabled, users need a code from an admin and can register via the web UI or the CLI:
 >
 > ```bash
-> nyxid register --base-url https://nyx-api.chrono-ai.fun \
+> nyxid register --base-url https://api.nyxid.ai \
 >   --email you@example.com --name "Your Name" \
 >   --invite-code NYX-XXXXXXXX
 > ```

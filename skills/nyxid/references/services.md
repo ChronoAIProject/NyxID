@@ -266,9 +266,9 @@ Running `nyxid service add <slug>` with no scripted flags on an interactive TTY 
    ```
    ✓ Service 'OpenAI' created.
      Slug:      llm-openai
-     Proxy URL: https://nyx-api.chrono-ai.fun/api/v1/proxy/s/llm-openai/
+     Proxy URL: https://api.nyxid.ai/api/v1/proxy/s/llm-openai/
      Next:
-       curl https://nyx-api.chrono-ai.fun/api/v1/proxy/s/llm-openai/<api-path> -H "Authorization: Bearer $NYX_KEY"
+       curl https://api.nyxid.ai/api/v1/proxy/s/llm-openai/<api-path> -H "Authorization: Bearer $NYX_KEY"
    ```
 6. User closes the browser tab (or the tab says "You can close this tab and return to your terminal").
 

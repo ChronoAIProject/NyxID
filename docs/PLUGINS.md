@@ -1,6 +1,6 @@
 # Agent plugins: maintenance guide
 
-NyxID ships to agent stores as thin plugin packages around one hosted MCP server, `https://nyx-api.chrono-ai.fun/mcp`. Every behavior lives on that server: tools, OAuth sign-in, consent, tool annotations, connection flows. A package holds only a manifest, a pointer to the server, one MCP-first skill, and icons. It runs no local code.
+NyxID ships to agent stores as thin plugin packages around one hosted MCP server, `https://api.nyxid.ai/mcp`. Every behavior lives on that server: tools, OAuth sign-in, consent, tool annotations, connection flows. A package holds only a manifest, a pointer to the server, one MCP-first skill, and icons. It runs no local code.
 
 Server changes therefore reach every installed plugin when the backend deploys. A package only changes when its listing metadata or skill changes.
 

@@ -68,7 +68,7 @@ or a GitHub token in the request.
 **Raw HTTP** (any runtime that holds a NyxID bearer):
 
 ```
-{METHOD} https://nyx-api.chrono-ai.fun/api/v1/proxy/s/api-github/{path}
+{METHOD} https://api.nyxid.ai/api/v1/proxy/s/api-github/{path}
 Authorization: Bearer <NYXID_TOKEN>
 Content-Type: application/json          # for write bodies
 ```

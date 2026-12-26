@@ -8,7 +8,7 @@
     {
       "name": "nyxid",
       "description": "Connect services through NyxID's credential broker and call their APIs without exposing API keys or OAuth tokens to Claude.",
-      "version": "0.9.0",
+      "version": "0.10.0",
       "source": "./integrations/claude-plugin",
       "author": {
         "name": "ChronoAI"
@@ -18,7 +18,7 @@
     {
       "name": "nyxid-cli",
       "description": "CLI edition: NyxID skills for agents that drive the nyxid CLI or the authenticated Web API. For the hosted MCP connection, install the `nyxid` plugin.",
-      "version": "0.8.11",
+      "version": "0.8.12",
       "source": "./",
       "author": {
         "name": "ChronoAI"
