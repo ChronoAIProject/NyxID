@@ -360,7 +360,7 @@ function BoardView({ board, work, item, initial, workspace, role, places, activi
   const noAgents = agents.isSuccess && !agents.hasNextPage && !agents.rows.length;
   const empty = noAgents && !work.rows.length && !work.hasNextPage;
   const [shareFrom, setShareFrom] = useState<HTMLButtonElement | null>(null);
-  const setup = (emptyPicker: boolean) => participant && <PersonalWorkspaceAgents onShare={setShareFrom} workspace={workspace}
+  const setup = (emptyPicker: boolean) => participant && <PersonalWorkspaceAgents board={board} onShare={setShareFrom} workspace={workspace}
     manage={manage} connections={connections.rows} complete={connections.isSuccess && !connections.hasNextPage}
     connect={connect} empty={noAgents || emptyPicker} />;
   const labels = workspaceLabels(agents.rows, members.rows, identity.data, organization);

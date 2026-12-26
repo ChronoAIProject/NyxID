@@ -49,6 +49,30 @@ async fn proposal(
     reply(Box::pin(setup::human(&state, person, id, request)).await)
 }
 
+use operations::cma;
+
+pub async fn cma_agents(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    params: Result<Query<cma::List>, QueryRejection>,
+) -> Response {
+    let Ok(Query(list)) = params else {
+        return reply(Err(Error::Invalid));
+    };
+    reply(Box::pin(cma::list(&state, &auth, list)).await)
+}
+
+pub async fn cma_change(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    payload: Result<Json<cma::Decision>, JsonRejection>,
+) -> Response {
+    let Ok(Json(decision)) = payload else {
+        return reply(Err(Error::Invalid));
+    };
+    reply(Box::pin(cma::change(&state, &auth, decision)).await)
+}
+
 pub async fn inventory(State(state): State<AppState>, auth: AuthUser) -> Response {
     proposal(state, auth, "", Ok(Request::Inventory)).await
 }

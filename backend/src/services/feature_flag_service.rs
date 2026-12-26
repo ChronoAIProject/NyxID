@@ -443,6 +443,14 @@ const WORKSPACE_SETUP_FLAG: FeatureFlagDef = FeatureFlagDef {
     default_enabled: false,
 };
 
+// Independent rollout. CMA must accept signed personal principals first.
+pub const WORKSPACE_CMA_FLAG_KEY: &str = "assistant:workspace-cma-agents";
+const WORKSPACE_CMA_FLAG: FeatureFlagDef = FeatureFlagDef {
+    key: WORKSPACE_CMA_FLAG_KEY,
+    description: "Let people link their own CMA agents to Workspaces.",
+    default_enabled: false,
+};
+
 pub const WORKSPACES_FLAG_KEY: &str = "assistant:workspaces";
 const WORKSPACES_FLAG: FeatureFlagDef = FeatureFlagDef {
     key: WORKSPACES_FLAG_KEY,
@@ -678,6 +686,7 @@ pub const FEATURE_FLAGS: &[FeatureFlagDef] = &[
     ASSISTANT_GUILD_FLAG,
     WORKSPACES_FLAG,
     WORKSPACE_SETUP_FLAG,
+    WORKSPACE_CMA_FLAG,
     ORG_AGENTS_FLAG,
     ORG_AGENT_ACCESS_FLAG,
     COMBINED_OFFER_FLAG,
@@ -774,6 +783,7 @@ pub const FEATURE_FLAGS: &[FeatureFlagDef] = &[
     ASSISTANT_GUILD_FLAG,
     WORKSPACES_FLAG,
     WORKSPACE_SETUP_FLAG,
+    WORKSPACE_CMA_FLAG,
     ORG_AGENTS_FLAG,
     ORG_AGENT_ACCESS_FLAG,
     COMBINED_OFFER_FLAG,
@@ -3514,11 +3524,17 @@ mod tests {
 
     #[test]
     fn every_workspace_flag_follows_guild_and_no_chain_exists() {
-        // Previews of Activity and Artifacts, which belong to the chat.
+        // Chat previews and the separate CMA principal rollout are independent.
         let others = [
             ASSISTANT_GUILD_FLAG_KEY,
             ASSISTANT_WORKSPACE_PREVIEW_FLAG_KEY,
+            WORKSPACE_CMA_FLAG_KEY,
         ];
+        assert!(!find_flag(WORKSPACE_CMA_FLAG_KEY).unwrap().default_enabled);
+        assert_eq!(
+            with_followed(&[WORKSPACE_CMA_FLAG_KEY]),
+            [WORKSPACE_CMA_FLAG_KEY]
+        );
         for flag in FEATURE_FLAGS.iter().filter(|flag| {
             flag.key.starts_with("assistant:workspace") || flag.key.starts_with("assistant:guild")
         }) {
@@ -4367,6 +4383,7 @@ mod tests {
                 "assistant:guild",
                 "assistant:workspaces",
                 "assistant:workspace-setup",
+                "assistant:workspace-cma-agents",
                 "assistant:org-agents",
                 "assistant:org-agent-access-lists-v1",
                 "handovers:combined-offer",

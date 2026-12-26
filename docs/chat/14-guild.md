@@ -27,13 +27,13 @@ and consent are independent requirements. Ordinary turns use the existing
 personal feature snapshot. Reading a conversation without workspace markers adds
 no database commands.
 
-Every other workspace flag takes its default from `assistant:guild`, person by
-person. Whoever has that flag also has the workspace page and setup in chat,
-and gets later parts without another switch. A global, organization or personal
+The page and chat setup take their defaults from `assistant:guild`, person by
+person. A global, organization or personal
 override of one of these flags wins over that default, so a global off still
 turns one part off for everyone without an override of their own. Add a new
-workspace flag to `FOLLOWED_FLAGS` in `feature_flag_service.rs`. A test
-enforces this. A followed flag never replaces the readiness or configuration
+workspace flag to `FOLLOWED_FLAGS` in `feature_flag_service.rs`. The independent
+[CMA link switch](#personal-cma-agents) stays outside this list until CMA supports
+the required identity in the target environment. A followed flag never replaces the readiness or configuration
 that a part needs.
 
 [Readiness](../SECURITY_ROLLOUT_READINESS.md) advertises `assistant:guild-v1`
@@ -74,7 +74,7 @@ The receiver verifies each candidate and returns accessible workspaces,
 effective roles, entry state and organizations eligible for creation. NyxID
 supplies organization names. No browser input selects the subject or candidates.
 
-All other page operations, including workspace creation and settings, use the
+All other page calls to the workspace service, including creation and settings, use the
 [person token](../OIDC.md#first-party-workspaces-token) in zeroizing server
 memory. The browser receives only selected fields. The receiver recognizes
 the reserved client as a first-party people client and uses the verified
@@ -111,6 +111,48 @@ The page receives no upstream event bodies and does no periodic list reads.
 A local capacity change sends a workspace-scoped `capacity` hint without
 a position. Refresh the board without moving the cursor or rereading the
 directory. Refresh again on reconnection to recover missed local hints.
+
+### Personal CMA agents
+
+`assistant:workspace-cma-agents` is an independent personal switch, off by default.
+Enable it only after all serving replicas have these routes and the target CMA
+deployment accepts [principal claims](../SECURITY.md#principal-claims). This feature
+never changes the catalog. CMA runs its own agents, registers them and archives
+them on withdrawal. NyxID issues no work, lease or launch command for these links.
+It ignores CMA run and workspace headers for billing.
+
+[Owner requests](../API.md#nyxbot-notifications) require the live
+Workspaces session and an active membership for the same subject. Only the resolved
+personal CMA catalog deployment receives a fresh signed assertion with the owner's
+`sub` and `principal_kind=person`. The owner's bearer is never sent. Reject keys,
+delegations, automation and service identities before any CMA request. If the
+catalog lacks `identity_include_principal`, send nothing. A missing route or
+`guild_share_owner_session_required` also means linking is unavailable.
+
+Read the owner's current agents and shares, including cancelled and closed
+mappings. A prior agent in a mapping's `agent_lineage` is replaced. Display that
+ fact without disclosing its successor. A stale write for it returns 409
+ `cma_replaced`. Read the newest launch grant per matching share. A partial share
+inventory cannot establish absence. Check registration separately using the
+workspace's `may_start_for=new` answer for the member and external share ID.
+Display the registered name next to the current CMA name when they differ.
+Zero or multiple matches mean waiting for CMA. A paused registration, missing
+limits or a waiting obstacle cannot establish that a start is possible.
+No local profile, grant or usage record is stored.
+
+Bind a review to the owner, membership, catalog execution fingerprint, workspace,
+agent, share version and last permission. Verify the live preset and ownership at
+confirmation. Only a member with more than viewer access can grant permission.
+Create a missing mapping once, or restore a cancelled one at its reviewed version.
+Issue only `owner` access with the returned mapping version, fixed UTC expiry
+within 30 days and a stable idempotency key. CMA permits one active grant.
+Renew only after the previous one ends and any stopping work settles.
+Read back uncertain writes. On a definite refusal, undo only a confirmed create
+or restore after verifying the mapping version and that no new grant appeared.
+Never cancel a previously active link as compensation. Revoke the exact
+grant to stop, or cancel the versioned share to unlink. These two actions still
+accept existing reviews when the link switch is off. Display `stopping` until
+CMA reports `done`.
 
 ### Waiting for an agent
 

@@ -193,6 +193,10 @@ impl Person {
             .ok_or_else(refused)
     }
 
+    pub(super) async fn revalidate(self, state: &AppState) -> AppResult<()> {
+        self.check(state).await.map(|_| ())
+    }
+
     async fn mint(self, state: &AppState) -> AppResult<Zeroizing<String>> {
         let DisplayName(name) = self.check(state).await?;
         let config = state.workspaces.as_ref().ok_or_else(refused)?;

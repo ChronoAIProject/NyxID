@@ -7,6 +7,7 @@ import { useOverlayLayer } from "@/lib/overlay-layer";
 import { restorePanelFocus } from "@/lib/assistant/panel-focus";
 import type { Sharing } from "@/schemas/workspace-setup";
 import { GuildAgentDialog } from "./guild-agent-dialog";
+import { WorkspaceCmaAgents } from "./workspace-cma-agents";
 import { useFeature } from "@/hooks/use-feature-flag";
 import { accountKey, guard, type useWorkspaceChange, type Board } from "@/hooks/use-assistant-workspaces";
 import { translateUi as t } from "@/i18n/use-ui-translation";
@@ -17,6 +18,7 @@ import type { AssistantAgent } from "@/schemas/assistant-nyxagent";
 import type * as schema from "@/schemas/assistant_workspaces";
 
 type Props = {
+  board: Board;
   onShare: (opener: HTMLButtonElement) => void;
   workspace: ReturnType<typeof schema.workspace.parse>;
   manage: boolean;
@@ -33,13 +35,16 @@ function sharingStatus(workspace: Props["workspace"], connections: Props["connec
   return { connection, ready };
 }
 
-export function PersonalWorkspaceAgents({ onShare, workspace, manage, connections, complete, connect, empty }: Props) {
+export function PersonalWorkspaceAgents({ board, onShare, workspace, manage, connections, complete, connect, empty }: Props) {
   const enabled = useFeature(FEATURE_FLAG.ASSISTANT_GUILD);
   const engine = useFeature(FEATURE_FLAG.NYXAGENT_ENGINE);
   const disabled = !enabled || !engine ||
     (connect.error instanceof ApiError && connect.error.errorResponse.error === "agents_disabled");
-  if (workspace.stopped) return disabled ? null : <Button className="mb-3" size="sm" data-workspace-share=""
+  const cma = useFeature(FEATURE_FLAG.ASSISTANT_WORKSPACE_CMA_AGENTS);
+  const cmaOnly = <WorkspaceCmaAgents board={board} name={workspace.name} stopped={!!workspace.stopped} />;
+  if (workspace.stopped) return disabled ? cmaOnly : <Button className="mb-3" size="sm" data-workspace-share=""
     aria-haspopup="dialog" onClick={event => onShare(event.currentTarget)}>{t("Manage sharing")}</Button>;
+  if (disabled && cma) return cmaOnly;
   if (disabled) return empty || connect.isError ? <p className="type-secondary text-text-secondary">
     {t("Agent sharing isn’t enabled for your account. Ask a NyxID administrator to enable it.")}
   </p> : null;
@@ -50,13 +55,14 @@ export function PersonalWorkspaceAgents({ onShare, workspace, manage, connection
     : manage ? t("Check the workspace’s agent permissions before sharing.")
     : t("Ask a workspace administrator to turn on agents.");
   if (workspace.spend_unit === "credit" && workspace.nyxid_runtime && manage && complete && !connection) {
-    return <TurnOnAgents connect={connect} name={workspace.name} />;
+    return <>{cmaOnly}<TurnOnAgents connect={connect} name={workspace.name} /></>;
   }
   return <div className="mb-3 space-y-2">
+    {!ready && cmaOnly}
     {ready
       ? <>
         {empty && <p className="type-secondary text-text-secondary">{t("Share your NyxBot or a personal specialist to give it work here.")}</p>}
-        <Button data-workspace-share="" aria-haspopup="dialog" size="sm" onClick={(event) => onShare(event.currentTarget)}>{t("Share my agent")}</Button>
+        <Button data-workspace-share="" aria-haspopup="dialog" size="sm" onClick={(event) => onShare(event.currentTarget)}>{cma ? t("Add an agent") : t("Share my agent")}</Button>
       </>
       : <p className="type-secondary text-text-secondary">{reason}</p>}
   </div>;
@@ -65,7 +71,6 @@ export function PersonalWorkspaceAgents({ onShare, workspace, manage, connection
 // The sharing address opens the same picker without a button press. Keep the
 // return link in the active surface, including the full-screen phone dialog.
 export function WorkspaceShareActions({ board, places, returnLink, more, ...props }: Omit<Props, "empty" | "onShare"> & {
-  board: Board;
   places: schema.Membership[];
   returnLink: ReactNode;
   more: ReactNode;
@@ -74,7 +79,7 @@ export function WorkspaceShareActions({ board, places, returnLink, more, ...prop
   const { connection, ready } = sharingStatus(props.workspace, props.connections);
   return <>
     {dialog === "saved" && <p role="status">{t("Sharing settings saved.")}</p>}
-    <PersonalWorkspaceAgents {...props} empty={dialog !== "saved"} onShare={() => setDialog("open")} />
+    <PersonalWorkspaceAgents board={board} {...props} empty={dialog !== "saved"} onShare={() => setDialog("open")} />
     {!connection && more}
     {dialog === "open" && (ready || props.workspace.stopped)
       ? <WorkspaceAgentPicker board={board} workspace={props.workspace} places={places}
@@ -178,6 +183,7 @@ export function WorkspaceAgentPicker({ board, workspace, places, refresh, opener
             <DialogTitle ref={title} tabIndex={-1} className="pr-8 outline-none">{workspace.stopped ? t("Manage sharing") : t("Share my agent")}</DialogTitle>
             <DialogDescription>{workspace.stopped ? t("You can still stop sharing an agent.") : t("Choose your NyxBot or a personal specialist for {{workspace}}. You pay for its runs.", { workspace: workspace.name })}</DialogDescription>
           </DialogHeader>
+          <WorkspaceCmaAgents board={board} name={workspace.name} stopped={!!workspace.stopped} />
           {own.isPending && <p role="status">{t("Loading…")}</p>}
           {own.isError && <Button onClick={() => void own.refetch()}>{t("Retry")}</Button>}
           {own.isSuccess && !candidates?.length && <p>{t("No personal agents available.")}</p>}

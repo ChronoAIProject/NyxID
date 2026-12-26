@@ -887,6 +887,23 @@ the browser retries from the last position. A live stream can stay idle.
 Changes keep one key across identical retries and refresh
 the board on success or a stale revision.
 
+### Personal CMA links
+
+When [personal CMA links](14-guild.md#personal-cma-agents) are enabled,
+**Add an agent** offers **CMA agent**. Show the current rule set and require
+explicit agreement, with a choice of 1, 7, 14 or 30 days and the expiry date.
+Full access never asks. Guarded starts read-only and asks when an action needs
+more access. Change rules in CMA. Before confirmation explain that prior chats
+can influence work, later chats can see it and workspace participants can read
+final answers. Distinguish a grant from workspace readiness. Show both names
+when they differ. No unique match means waiting for CMA. A paused registration
+means the agent is linked but cannot take work yet. Show daily usage,
+end reason, stopping progress and separate stop and unlink controls. Explain
+ renewal next to the active expiry. Offer Renew only after permission ends.
+ While stopping, show no action. A cancelled link presents as Not linked with
+ Link agent even if an earlier grant exists. A replaced agent cannot be linked
+ again. A permanently closed link directs the person to choose another agent.
+
 ### Proposals in private NyxBot chat
 
 With the personal `assistant:workspace-setup`, Workspaces and NyxAgent
