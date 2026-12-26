@@ -369,7 +369,7 @@ struct Workspace {
     owner: Owner,
     state: Lifecycle,
     revision: Revision,
-    organization_access: Option<Access>,
+    organization_access: Option<OrganizationAccess>,
     spend_unit: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     created_at: Option<Timestamp>,
@@ -1138,10 +1138,7 @@ async fn parent_open(
     let bytes = call(state, "getWorkItem", Some(ws), Some(Resource::Item(id)))?
         .send(state, person)
         .await?;
-    Ok(matches!(
-        parse::<Parent>(&bytes)?.status,
-        Status::Backlog | Status::Queued | Status::Working | Status::Waiting | Status::InReview
-    ))
+    Ok(!parse::<Parent>(&bytes)?.status.is_terminal())
 }
 
 pub(crate) async fn change(state: &AppState, person: Person, change: Change) -> Result<Value> {

@@ -156,7 +156,9 @@ fn validate(
             _ => Effect::default(),
         };
         let event_type = match event {
-            Received::Known(event) if matches_subject(&event.body, &e.subject) => e.kind.as_str(),
+            Received::Known(event) if matches_subject(&event.body, &e.subject, workspace) => {
+                e.kind.as_str()
+            }
             Received::Unknown(_) if !EVENT_TYPES.iter().any(|t| t.name == e.kind) => "unknown",
             _ => return None,
         };
@@ -177,7 +179,7 @@ fn validate(
     Some(batch)
 }
 
-fn matches_subject(body: &EventBody, subject: &str) -> bool {
+fn matches_subject(body: &EventBody, subject: &str, workspace: &WorkspaceId) -> bool {
     use EventBody::*;
     let expected = match body {
         WorkspaceCreated(e) | WorkspaceUpdated(e) => e.change.id.as_str(),
@@ -204,7 +206,13 @@ fn matches_subject(body: &EventBody, subject: &str) -> bool {
         TriggerUpdated(e) => e.change.id.as_str(),
         TriggerFiredEvent(e) => e.id.as_str(),
         // A line limit can refer to a different root from the triggering item.
-        LimitReached(_) => return WorkItemId::try_from(subject.to_owned()).is_ok(),
+        LimitReached(e) if e.root_id.is_some() => {
+            return WorkItemId::try_from(subject.to_owned()).is_ok();
+        }
+        LimitReached(e) => e
+            .department_id
+            .as_ref()
+            .map_or(workspace.as_str(), |id| id.as_str()),
     };
     expected == subject
 }
