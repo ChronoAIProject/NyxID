@@ -46,7 +46,9 @@ enum Reason {
     Timeout,
     Limit,
     Stopped,
-    Interrupted,
+    // Keep the sealed representation readable during a rolling upgrade.
+    #[serde(rename = "Interrupted")]
+    Other,
     NoCredit,
     NoModel,
     CannotJudge,
@@ -294,14 +296,28 @@ async fn drive(
     if access.stopped().await? {
         return store::wait_for_resume(db, row).await;
     }
+    if row.phase == "sending" {
+        return publish(state, db, row, &access, ask.spend_reporter.is_some()).await;
+    }
+    if matches!(ask.body, AskBody::Unknown) {
+        // W22. Pass on the exact revision without a model, slot or meter.
+        let stored = store::save(
+            state,
+            db,
+            row,
+            &Reply {
+                decision: Err(Reason::Other),
+                usage: None,
+            },
+        )
+        .await?;
+        return publish(state, db, &stored, &access, false).await;
+    }
     let Some(at) = ask.escalates_at else {
         return Err(invalid());
     };
     let deadline =
         DateTime::from_millis(at.0.as_millisecond() - limits::SAFETY_SECONDS as i64 * 1000);
-    if row.phase == "sending" {
-        return publish(state, db, row, &access, ask.spend_reporter.is_some()).await;
-    }
     let mut current = row.clone();
     let profile = access.profile(db, row).await?;
     let retry = row.credit_wait && row.credit_reason.as_deref() == Some("provider_retry");
@@ -324,7 +340,7 @@ async fn drive(
             if row.turns.len().saturating_sub(row.unfunded_turns.len())
                 >= limits::ANSWER_ATTEMPTS =>
         {
-            Err(Reason::Interrupted)
+            Err(Reason::Other)
         }
         Some((profile, workspace)) => {
             context::load(db, row, &access, &ask, &profile, &workspace, deadline).await

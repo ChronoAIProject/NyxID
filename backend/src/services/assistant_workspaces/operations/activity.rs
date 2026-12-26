@@ -208,6 +208,9 @@ fn period(department: Option<&DepartmentId>, bytes: &[u8]) -> Result<Value> {
 // An agent or member can be named from the board. A runtime ID, external
 // reference or trigger is never a person.
 fn actor(event: &Event) -> Option<Party> {
+    if event.actortype == ActorType::Unknown {
+        return None;
+    }
     // Worker calls can name the product as the actor. The run or ask
     // identifies who actually did this work.
     match &event.body {
@@ -247,7 +250,10 @@ fn describe(body: &EventBody) -> Option<(Kind, Option<&WorkItemId>, Option<Assig
         B::GuidanceSent(e) => (
             Kind::Message,
             Some(&e.work_item_id),
-            e.to.clone().map(Assignee::Agent),
+            crate::services::guild::recipient(&e.recipient, &e.to).map(|p| match p {
+                Party::Agent(id) => Assignee::Agent(id),
+                Party::Member(id) => Assignee::Member(id),
+            }),
         ),
         B::WorkItemCreated(e) => (
             Kind::Created,

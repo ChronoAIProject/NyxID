@@ -711,7 +711,7 @@ async fn directory_uses_only_active_session_memberships_and_its_own_principal() 
                     shutdown.begin_drain();
                 }
                 ResponseTemplate::new(200)
-                    .set_body_json(json!({"workspaces":rows,"can_create_for":ids}))
+                    .set_body_json(json!({"workspaces":rows,"can_create_for":ids,"partial":!rows.as_array().unwrap().is_empty()}))
             })
             .mount(&server)
             .await;
@@ -726,6 +726,7 @@ async fn directory_uses_only_active_session_memberships_and_its_own_principal() 
     assert!(server.received_requests().await.unwrap().is_empty());
     flag(&state, &auth, true).await;
     let page = operations::read(&state, person, mine()).await.unwrap();
+    assert_eq!(page["partial"], true);
     assert_eq!(page["workspaces"], json!([place]));
     assert_eq!(
         page["can_create_for"],
@@ -1206,7 +1207,7 @@ async fn planning_facts_are_loaded_from_the_item_not_from_user_input_or_extra_fi
     let person = Person::authenticated(&auth).unwrap();
     let read =
         || serde_json::from_value(json!({"workspace":WS,"view":"item","item":ITEM})).unwrap();
-    let leader = json!({"type":"member","id":MEMBER});
+    let leader = json!({"type":"agent","id":AGENT});
     for (status, open) in [
         ("completed", false),
         ("working", true),
@@ -1419,7 +1420,7 @@ async fn departments_page_is_bounded_and_only_projects_team_facts() {
     let person = Person::authenticated(&auth).unwrap();
     let fields = json!({
         "id":DEP,"name":"Editorial","description":"<b>Copy</b>","revision":4,
-        "leader":{"type":"member","id":MEMBER},"members":[{"type":"agent","id":AGENT}],
+        "leader":{"type":"agent","id":AGENT},"members":[{"type":"agent","id":AGENT}],
         "routing":"leader","state":"active"
     });
     let mut row = fields.clone();

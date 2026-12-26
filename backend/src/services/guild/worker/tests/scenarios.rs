@@ -514,6 +514,58 @@ async fn authenticated_roles_match_at_claim_and_while_steering() {
 }
 
 #[tokio::test]
+async fn full_run_log_does_not_end_the_lease() {
+    use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
+    let remote = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(409).set_body_json(json!({
+            "type":"about:blank","title":"Limit reached","status":409,"code":"limit_reached",
+            "detail":"","limit":"run_log","request_id":"test"
+        })))
+        .mount(&remote)
+        .await;
+    let client = Client::new(reqwest::Client::new(), &remote.uri(), None);
+    let held = Held {
+        workspace_id: id("wsp").try_into().unwrap(),
+        run_id: id("run").try_into().unwrap(),
+        fence: Fence(1),
+    };
+    let body=serde_json::from_value(json!({"entries":[{"number":1,"kind":"message","at":Utc::now().to_rfc3339(),"text":"Test"}]})).unwrap();
+    let error = client.append_run_log(&held, &body).await.unwrap_err();
+    assert_eq!(guild::refusals::remote(&error), Some("limit_run_log"));
+    assert!(!remote::ends(&error));
+}
+
+#[tokio::test]
+async fn explicit_other_recipient_overrides_legacy_target_and_is_never_taken() {
+    registration::TEST_READY.scope((),Box::pin(async{
+        let (state,_,stub,server)=guild::sync::tests::fixture().await;
+        let messages: Vec<_>=[json!({"type":"member","id":id("mem")}),json!({"type":"agent","id":format!("agt_{:026}",2)})].into_iter().enumerate().map(|(i,r)|
+            json!({"id":format!("gdn_{:026}",i+1),"from":party(),"work_item_id":id("wrk"),
+              "to":id("agt"),"recipient":r,"text":"Not addressed to us","state":"pending","created_at":Utc::now().to_rfc3339()})).collect();
+        *stub.briefing.lock().unwrap()=messages.clone();
+        *stub.live.lock().unwrap()=messages;
+        let (held,session)=ready(&state).await;
+        let driver=Driver::default();
+        let (row,thread)=start(&state,&driver,&held,&session).await;
+        response(&state.db,&thread).await;
+        // The signed event carries the same recipient as the message.
+        // Keep the contradictory legacy target to exercise precedence.
+        let events=stub.live.lock().unwrap().clone();
+        for (i,message) in events.into_iter().enumerate() {
+            push(&state,2+i as u64,"guidance.sent",json!({"id":message["id"],"run_id":id("run"),
+                "work_item_id":id("wrk"),"state":"pending","recipient":message["recipient"],"to":id("agt")})).await;
+        }
+        input::deliver(&state,&state.db,&row,&session,&driver).await.unwrap();
+        assert_eq!(driver.steers.load(SeqCst),0);
+        assert!(driver.reports.lock().unwrap().iter().all(|s|!s.contains("Not addressed to us")));
+        assert_eq!(stub.taken.load(SeqCst),0);
+        server.abort();
+        state.db.drop().await.unwrap();
+    })).await;
+}
+
+#[tokio::test]
 async fn creating_agent_messages_are_untrusted_at_claim_and_while_steering() {
     let check = async {
         let (state, _, stub, server) = guild::sync::tests::fixture().await;

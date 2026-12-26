@@ -1,3 +1,4 @@
+import { workspaceLimit } from "@/lib/assistant/workspace-limit";
 import { workspaceLabels } from "@/lib/assistant/workspace-labels";
 import { Capacity, CapacityVisible } from "@/components/assistant/workspace-capacity";
 import { WorkspaceCmaAgents } from "@/components/assistant/workspace-cma-agents";
@@ -97,6 +98,8 @@ function label(code: string): string {
 
 function problem(error: unknown, command?: Command) {
   if (error instanceof ApiError) {
+    const limit = workspaceLimit(error.errorResponse.error);
+    if (limit) return limit;
     switch (error.errorResponse.error) {
       case "already_answered": return translateUi("Someone already answered this question or the work closed.");
       case "open_children": return translateUi("Finish the open plan parts first.");
@@ -105,6 +108,7 @@ function problem(error: unknown, command?: Command) {
       case "already_exists": return translateUi("This workspace already exists.");
       case "idempotency_in_flight": return translateUi("This request is still in progress.");
       case "idempotency_conflict": return translateUi("The earlier request had different details. Review the work and try again.");
+      case "partial": return translateUi("Some workspaces may be missing. Try again later.");
       case "limit_reached": return translateUi("This workspace has reached a limit.");
       case "not_independent": return translateUi("Someone who didn’t work on this item must review it.");
       case "person_required": return translateUi("Sign in again to continue.");
@@ -279,7 +283,8 @@ function Directory({ session }: { session: Session }) {
     </header>
     <InvitationLanding session={session} />
     <Feedback query={places} />
-    {places.isSuccess && (places.data.workspaces.length ? <>
+    {places.data?.partial && <p className={secondary}>{translateUi("Some workspaces may be missing. Try again later.")}</p>}
+    {places.isSuccess && (places.data.workspaces.length || places.data.partial ? <>
       {!!active.length && <WorkspaceList places={active} organizations={places.data.organizations} />}
       {!!archived.length && <details className="border-t border-hairline">
         <summary className="cursor-pointer py-3 type-section-heading">{translateUi("Archived")} ({archived.length})</summary>
@@ -474,16 +479,7 @@ function stopReason(reason: string) {
     case "assignee_gone": return translateUi("The assignee is no longer available.");
     case "no_reviewer": return translateUi("No independent reviewer is available.");
     case "blocker_failed": return translateUi("A task this work depends on failed.");
-    case "depth": return translateUi("The plan reached its depth limit.");
-    case "children": case "descendants": return translateUi("The plan reached its limit on work items.");
-    case "handoffs": return translateUi("The handoff limit was reached.");
-    case "revisions": return translateUi("The revision limit was reached.");
-    case "attempts": return translateUi("The attempt limit was reached.");
-    case "returns": return translateUi("The return limit was reached.");
-    case "runs_per_period": return translateUi("The run limit for this period was reached.");
-    case "spend_per_period": return translateUi("The spending limit for this period was reached.");
-    case "spend_per_root": return translateUi("The spending limit for this work was reached.");
-    default: return translateUi("Decision needed");
+    default: return workspaceLimit(`limit_${reason}`) ?? translateUi("Decision needed");
   }
 }
 
@@ -581,6 +577,7 @@ function Detail({ board, id, picker, writable }: { board: Board; id: string; pic
         <Network className="size-4" />{translateUi("Show on map")}
       </Link>
       {waitFor(item, picker) && <p className="mt-2 type-secondary text-primary-text">{waitFor(item, picker)}</p>}
+      {item.unknown_review && <p className={secondary}>{translateUi("Another kind of review")}</p>}
       <Capacity wait={item.local_wait} />
       {canPlan && <div className="mt-3 flex flex-wrap gap-2">
         {canStart && <Change board={board} kind="start" target={id} restart={item.status === "failed"} picker={picker} current={item.assignee} />}
@@ -607,7 +604,7 @@ function Detail({ board, id, picker, writable }: { board: Board; id: string; pic
             : item.failure?.message ?? item.result?.summary}</p>
         </section>}
         <Section title={translateUi("Questions and reviews")} query={questions} empty={translateUi("No questions yet.")}>
-          {questions.rows.map((q) => <Ask key={q.id} board={board} question={q} picker={picker}
+          {questions.rows.map((q) => <Ask key={q.id} board={board} question={q} picker={picker} unknownReview={item.unknown_review}
             answerable={writable && open && !!member && q.state === "open" && q.to.type === "member" && q.to.id === member} />)}
         </Section>
         <Section title={translateUi("Comments")} query={comments} empty={translateUi("No comments yet.")}>
@@ -644,11 +641,11 @@ function Detail({ board, id, picker, writable }: { board: Board; id: string; pic
   </>;
 }
 
-function Ask({ board, question: q, picker, answerable }: { board: Board; question: Question; picker: Picker; answerable: boolean }) {
+function Ask({ board, question: q, picker, answerable, unknownReview }: { unknownReview?: boolean; board: Board; question: Question; picker: Picker; answerable: boolean }) {
   const { who } = picker;
   const reason = passReason(q.pass_reason);
   const previous = q.state === "canceled" && q.to.type === "agent" ? q.to : q.escalated_from;
-  const options = q.body.options?.filter((v): v is Decision => ["accept","cancel","continue","reassign"].includes(v));
+  const options = q.body.options?.filter((v): v is Decision => !(unknownReview && v === "accept") && ["accept","cancel","continue","reassign"].includes(v));
   return <article className="space-y-2 rounded-lg border border-hairline p-4">
     <p className={secondary}>{who(q.from)} → {who(q.to)} · {label(q.state)}</p>
     <Capacity wait={q.local_wait} />
@@ -669,7 +666,7 @@ function Ask({ board, question: q, picker, answerable }: { board: Board; questio
     {answerable && q.body.kind === "routing" && <Change board={board} kind="route" target={q.id} picker={picker} />}
     {answerable && q.body.kind === "decision" && !!options?.length && <Change board={board} kind="decide" target={q.id} picker={picker} options={options} />}
     {answerable && q.body.kind === "question" && <Change board={board} kind="answer" target={q.id} choices={q.body.choices} />}
-    {answerable && q.body.kind === "review" && <div className="flex flex-wrap gap-2">
+    {answerable && !unknownReview && q.body.kind === "review" && <div className="flex flex-wrap gap-2">
       <Change board={board} kind="accept" target={q.id} />
       <Change board={board} kind="revise" target={q.id} />
     </div>}
@@ -678,7 +675,8 @@ function Ask({ board, question: q, picker, answerable }: { board: Board; questio
 
 type Command = "start" | "assign" | "route" | "decide" | "create" | "comment" | "cancel" | "answer" | "accept" | "revise";
 function agentChoices(picker: Picker, current?: Actor | null) {
-  return picker.agents.rows.filter((a) => a.may_start?.allowed && current?.id !== a.id)
+  return picker.agents.rows.filter((a) => a.may_start?.allowed && current?.id !== a.id
+    && a.may_start.obstacles.every((reason) => ["paused", "offline", "disconnected"].includes(reason)))
     .sort((a, b) => Number(!!a.may_start?.obstacles.length) - Number(!!b.may_start?.obstacles.length));
 }
 

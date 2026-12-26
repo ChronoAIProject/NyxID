@@ -48,7 +48,7 @@ pub(super) struct Token {
 pub(super) fn stopped_conflict(error: &guild_client::Error) -> bool {
     matches!(error, guild_client::Error::Refused(r)
         if r.problem.status == 409 && r.problem.code == guild_client::contract::error::ErrorCode::InvalidState
-            && r.problem.current.as_ref().and_then(serde_json::Value::as_str) == Some("stopped"))
+            && super::stopped(r.problem.conflict.as_ref(),r.problem.current.as_ref()))
 }
 
 fn unauthorized(error: &guild_client::Error) -> bool {
@@ -74,6 +74,7 @@ pub(super) struct Binding {
     pub info: guild_client::contract::org::Workspace,
     pub manage: bool,
     pub publish: bool,
+    pub archive_only: bool,
     pub stopped: bool,
 }
 
@@ -152,7 +153,7 @@ impl Directory {
             .await
             .map_err(|e| directory.rejected(&e))?;
         if info.id != runtime
-            || info.principal != principal
+            || info.principal.as_deref() != Some(principal.as_str())
             || info.state != Lifecycle::Active
             || info.visibility != RuntimeVisibility::Public
             || !matches!(info.delivery, Delivery::Push { .. })
@@ -199,7 +200,7 @@ impl Directory {
         kind: OwnerKind,
         labels: bool,
     ) -> Result<Option<Binding>, DirectoryError> {
-        self.scan(workspace, subject, kind, labels, false).await
+        self.scan(workspace, subject, kind, labels, None).await
     }
 
     // Only sync can see a changed owner for cleanup. Normal reads and
@@ -209,14 +210,8 @@ impl Directory {
         workspace: WorkspaceId,
         row: &Share,
     ) -> Result<Option<Binding>, DirectoryError> {
-        self.scan(
-            workspace,
-            &row.user_id,
-            row.owner_kind(),
-            false,
-            row.may_be_live,
-        )
-        .await
+        self.scan(workspace, &row.user_id, row.owner_kind(), false, Some(row))
+            .await
     }
 
     async fn scan(
@@ -225,7 +220,7 @@ impl Directory {
         subject: &str,
         kind: OwnerKind,
         labels: bool,
-        cleanup: bool,
+        cleanup: Option<&Share>,
     ) -> Result<Option<Binding>, DirectoryError> {
         let mut query = PageQuery {
             limit: Some(200),
@@ -258,19 +253,41 @@ impl Directory {
         let organization = kind == OwnerKind::Organization;
         let changed = organization
             && !matches!(&info.owner, Owner::Organization(id) if id == subject && !id.is_empty());
-        if changed && !cleanup {
+        if changed && !cleanup.is_some_and(|r| r.may_be_live) {
             return Err(Unavailable);
         }
         query.cursor = None;
         // Reuse the mandatory membership scan. Extra pages for labels
         // never affect authorization or turn a partial roster into a refusal.
         let mut names = super::owners::Names::default();
+        let manage = connection.scopes.contains(&Scope::AgentsManage);
+        let can_read = connection.scopes.contains(&Scope::WorkPerform)
+            || connection.scopes.contains(&Scope::WorkspaceRead);
         let mut member = None;
         let mut pages = 0;
         if !organization || labels {
             loop {
                 let page = match self.client.list_members(&workspace, &query).await {
                     Ok(page) => page,
+                    // This connection can retire our registration but cannot prove
+                    // membership. Only the reconciler may use this cleanup path.
+                    Err(e)
+                        if manage
+                            && !can_read
+                            && cleanup.is_some()
+                            && e.code()
+                                == Some(guild_client::contract::error::ErrorCode::Forbidden) =>
+                    {
+                        let row = cleanup.ok_or(Unavailable)?;
+                        if !row.may_be_live {
+                            return Ok(None);
+                        }
+                        let id =
+                            guild_client::contract::ids::MemberId::try_from(row.member_id.clone())
+                                .map_err(|_| Unavailable)?;
+                        member = Some((id, None));
+                        break;
+                    }
                     Err(e) if !organization && member.is_none() => return Err(self.rejected(&e)),
                     Err(_) => {
                         names = super::owners::Names::unavailable();
@@ -280,7 +297,7 @@ impl Directory {
                 pages += 1;
                 for m in page.items.into_iter().filter(|m| m.active) {
                     if !organization && m.subject == subject && member.is_none() {
-                        member = Some((m.id.clone(), m.role));
+                        member = Some((m.id.clone(), m.effective_role));
                     }
                     if labels && pages <= 3 {
                         names.add(m.id.as_str(), &m.display_name);
@@ -307,12 +324,11 @@ impl Directory {
         } else if let Some((member, role)) = member {
             (
                 AgentOwner::Member(member),
-                role != guild_client::contract::org::Role::Viewer,
+                role.is_some_and(|r| r != guild_client::contract::org::Role::Viewer),
             )
         } else {
             return Ok(None);
         };
-        let manage = connection.scopes.contains(&Scope::AgentsManage);
         let publish = may_publish
             && manage
             && connection.scopes.contains(&Scope::WorkPerform)
@@ -335,6 +351,7 @@ impl Directory {
             stopped: info.stopped.is_some(),
             info,
             manage,
+            archive_only: !can_read || !may_publish,
             publish,
         }))
     }
@@ -369,7 +386,9 @@ impl Directory {
                 .into_iter()
                 .find(|m| m.subject == actor && m.active)
             {
-                if !read_only && row.role == guild_client::contract::org::Role::Viewer {
+                if row.effective_role.is_none_or(|role| {
+                    !read_only && role == guild_client::contract::org::Role::Viewer
+                }) {
                     return Ok(None);
                 }
                 let key = serde_json::to_string(&(workspace, &row.id, row.revision))
@@ -492,6 +511,7 @@ impl Directory {
             }),
             state: Some(state),
             max_concurrent_runs: Some(active_per_agent()),
+            supports: vec![],
             capabilities: vec![],
             model: card.and_then(|c| c.model.clone()),
             skills: card

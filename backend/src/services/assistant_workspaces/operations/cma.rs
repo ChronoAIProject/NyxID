@@ -115,7 +115,11 @@ async fn membership(
                 && (!publishing || matches!(m.role, Some(Role::Admin | Role::Member | Role::Owner)))
         })
         .map(|m| m.member_id)
-        .ok_or(Error::Refused)
+        .ok_or(if me.partial {
+            Error::Reason(StatusCode::CONFLICT, "partial")
+        } else {
+            Error::Refused
+        })
 }
 
 enum Intent {

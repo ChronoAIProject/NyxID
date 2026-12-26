@@ -138,7 +138,11 @@ pub(super) async fn tool(
                         && matches!(p["role"].as_str(), Some("owner" | "admin" | "member"))))
         })
     }) {
-        return Err(Error::Refused);
+        return Err(if directory["partial"] == true {
+            Error::Unavailable
+        } else {
+            Error::Refused
+        });
     }
     let agent = gateway
         .get_agent(&chat.user_id, id)

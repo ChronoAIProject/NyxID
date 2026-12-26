@@ -96,6 +96,7 @@ function sharingReason(reason: string) {
     case "confirmation": return t("An organization administrator needs to confirm this agent’s settings.");
     case "reconnect": return t("This agent is no longer connected to this workspace.");
     case "membership": return t("You don’t have an active membership here. Ask a workspace administrator to restore access.");
+    case "viewer": return t("Your agents can’t work while you’re a viewer. Sharing resumes when you become a member again.");
     case "permission": return t("You can’t share agents here. Ask a workspace administrator to allow it.");
     case "disabled": return t("This agent is disabled here. Ask a workspace administrator to enable it.");
     case "pending": return t("The workspace hasn’t confirmed the change. NyxID will retry.");
@@ -118,7 +119,7 @@ export function WorkspaceSharingIssues({ board, workspace, role, places }: {
   return <>
     {workspace.sharing_issues?.map(issue => {
       const name = issue.organization_id ? organizationAgentLabel(issue.name, issue.belongs_to ?? undefined) : issue.name;
-      const reason = role === "viewer" ? "permission" : issue.reason;
+      const reason = role === "viewer" ? "viewer" : issue.reason;
       return <div key={issue.agent_id} className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-line p-3">
         <p className="type-body"><bdi className="type-secondary-emphasis">{name}</bdi> · {sharingReason(reason)}</p>
         {(reason === "reconnect" || reason === "confirmation") && <Button size="sm" aria-haspopup="dialog" onClick={e => setReview({ issue, opener: e.currentTarget })}>

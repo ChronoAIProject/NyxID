@@ -103,7 +103,7 @@ pub(in crate::services::guild) async fn directed(
             .map_err(|_| deferred())?;
         if let Some(g) = page.items.into_iter().find(|g| g.id.as_str() == id) {
             if g.work_item_id != *item
-                || g.to.as_ref().map(|to| to.as_str()) != Some(recipient)
+                || !matches!(super::super::recipient(&g.recipient,&g.to),Some(Party::Agent(id)) if id.as_str()==recipient)
                 || g.state != GuidanceState::Pending
                 || !matches!(g.from, Actor::Agent(_))
                 || g.from_work_item_id.as_ref() != Some(item)
@@ -129,12 +129,17 @@ pub(super) use notice::Notice;
 pub(super) enum Update {
     Work { title: String, data: Value },
     Answer(answers::Reply),
-    Limit,
+    Limit(&'static str),
 }
 
 pub(super) async fn update(a: &Access, row: &Link, d: &Delivery) -> AppResult<Option<Update>> {
     if d.kind == "limit" && row.communication.is_some() {
-        return Ok(Some(Update::Limit));
+        return Ok(Some(Update::Limit(
+            row.reason
+                .as_deref()
+                .and_then(super::super::refusals::message)
+                .unwrap_or(outgoing::LIMIT_NOTICE),
+        )));
     }
     if d.kind == "answer" {
         return Ok(Some(Update::Answer(
@@ -188,7 +193,7 @@ impl Update {
         match self {
             Self::Work { data, .. } => Some(data),
             Self::Answer(reply) => Some(&reply.data),
-            Self::Limit => None,
+            Self::Limit(_) => None,
         }
     }
 
@@ -213,7 +218,10 @@ impl Update {
 
     fn model(&self, workspace: &str, follow_up: bool, agents: Vec<Value>) -> String {
         let Some(data) = self.data() else {
-            return outgoing::LIMIT_NOTICE.to_owned();
+            let Self::Limit(reason) = self else {
+                unreachable!()
+            };
+            return (*reason).to_owned();
         };
         let mut quoted = data.to_string();
         if !agents.is_empty() && safe(&quoted) {
@@ -249,7 +257,7 @@ pub(super) async fn acknowledge(a: &Access, row: &Link, id: &str) -> AppResult<(
     if g.id != id
         || g.work_item_id != w.id
         || g.state != GuidanceState::Taken
-        || g.to.as_ref() != Some(&a.creator)
+        || super::super::recipient(&g.recipient, &g.to) != Some(Party::Agent(a.creator.clone()))
         || g.taken_by.is_some()
     {
         return Err(invalid());

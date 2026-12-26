@@ -1,3 +1,4 @@
+import { workspaceLimit } from "@/lib/assistant/workspace-limit";
 import { useState } from "react";
 import { ChevronDown, Folder } from "lucide-react";
 import { toast } from "sonner";
@@ -38,6 +39,8 @@ export function DepartmentRouting({ routing }: Pick<Department, "routing">) {
 
 function problem(error: unknown) {
   if (error instanceof ApiError) {
+    const limit = workspaceLimit(error.errorResponse.error);
+    if (limit) return limit;
     if (error.errorResponse.error === "already_exists") return t("A department already has this name.");
     if (error.errorResponse.error === "person_required") return t("Sign in again to continue.");
     if (error.errorResponse.error === "idempotency_in_flight") return t("This request is still in progress.");
@@ -65,7 +68,7 @@ export function DirectoryStatus({ query, kind }: { query: Pages; kind: "departme
 
 function departmentAgents(department: Department) {
   return [...new Set([department.leader, ...department.members]
-    .filter((p) => p.type === "agent").map((p) => p.id))];
+    .flatMap((p) => p?.type === "agent" ? [p.id] : []))];
 }
 
 export function Departments(props: Props) {
@@ -80,7 +83,8 @@ export function Departments(props: Props) {
     {ready && !departments.hasNextPage && !departments.rows.length && <p className={secondary}>{t("No departments yet.")}</p>}
     {departments.rows.map((d) => {
       const roster = departmentAgents(d);
-      const lead = d.leader.type === "agent" ? t("Lead · {{name}}", { name: who(d.leader) }) : t("Lead · A person");
+      const lead = !d.leader ? t("No leader") : d.leader.type === "unknown" ? t("Lead · Someone else")
+        : d.leader.type === "agent" ? t("Lead · {{name}}", { name: who(d.leader) }) : t("Lead · A person");
       return <details key={d.id} className="group border-b border-hairline">
         <summary className="flex cursor-pointer list-none items-center gap-2 py-3">
           <Folder className="size-4 shrink-0 text-text-tertiary" />
@@ -119,11 +123,11 @@ export function DepartmentDialog({ board, original, archive, departments, agents
   const stale = (original && (current?.revision !== original.revision || current.state !== "active")) ||
     (submit.error instanceof ApiError && submit.error.status === 412);
   const title = archive ? t("Archive department") : original ? t("Edit department") : t("Create department");
-  const legacy = original && (original.leader.type === "member" || original.members.some((p) => p.type === "member"));
+  const legacy = original && (original.leader?.type === "member" || original.members.some((p) => p.type === "member"));
   const initial = original ? departmentAgents(original) : [];
   const form = useAppForm({ defaultValues: {
     name: original?.name ?? "", description: original?.description ?? "",
-    leader: original?.leader.type === "agent" ? original.leader.id : "",
+    leader: original?.leader?.type === "agent" ? original.leader.id : "",
     members: initial, routing: original?.routing ?? "leader", replacePeople: false,
   } });
   const { name, leader, members: selected, description, routing, replacePeople } = form.watch();
@@ -189,7 +193,7 @@ export function DepartmentDialog({ board, original, archive, departments, agents
             <Textarea rows={2} maxLength={2000} className="min-h-16" {...form.register("description")} />
           </Label>
           {legacy && <div className="space-y-2 rounded-lg bg-overlay p-3">
-            {original.leader.type === "member" && <p className={secondary}>{t("Lead · A person")}</p>}
+            {original.leader?.type === "member" && <p className={secondary}>{t("Lead · A person")}</p>}
             <Label className="flex items-start gap-2">
               <Checkbox checked={replacePeople} onCheckedChange={(checked) => form.setValue("replacePeople", checked === true)} />
               <span>{t("Replace people in this department with the selected agents. Workspace access stays the same.")}</span>

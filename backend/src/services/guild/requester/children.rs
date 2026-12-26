@@ -100,7 +100,7 @@ pub(in crate::services::guild) async fn resume(
         if child.communication.is_some() {
             let refused = child.phase == "ended";
             let result = if refused {
-                json!({"question":"refused","reason":child.reason})
+                json!({"question":"refused","reason":child.reason,"message":child.reason.as_deref().and_then(super::super::refusals::message)})
             } else {
                 Box::pin(answers::result(&a, &child)).await?.data
             };
