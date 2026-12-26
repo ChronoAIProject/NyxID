@@ -5568,7 +5568,9 @@ mod tests {
     #[tokio::test]
     async fn two_issuers_service_authority_validation_audit_and_resync() {
         let db = crate::test_utils::connect_transaction_test_database("service_issuer").await;
-        let state = test_app_state(db.clone());
+        let new = "https://auth.example";
+        let mut state = test_app_state(db.clone());
+        state.config.domain_aliases.issuer_url = Some(new.into());
         let admin = seed_user(&db, true).await;
         let creator = seed_user(&db, false).await;
         let manager = seed_operator(&db, true).await;
@@ -5590,7 +5592,6 @@ mod tests {
                 Json(body),
             )
         };
-        let new = state.config.base_url.as_str();
         for (id, actor) in [
             ("managed", &manager),
             ("legacy", &manager),
