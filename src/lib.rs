@@ -46,7 +46,7 @@ mod tokens;
 pub use ask::{AgentKeyAnswer, Check, LiveToken, Membership, Profile, Role};
 pub use error::{Error, Refusal, SettingsError};
 pub use headers::{IDENTITY_HEADER, bearer, identity_token, is_agent_key};
-pub use nyxid::{Client, NyxId, Service, Settings};
+pub use nyxid::{Aliases, Client, NyxId, Service, Settings};
 pub use once::{InMemory, SeenOnce, StoreUnavailable};
 pub use rules::{Agent, AgentKey, Caller, Holder};
 pub use secret::Secret;
