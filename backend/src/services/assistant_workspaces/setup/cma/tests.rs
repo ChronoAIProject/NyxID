@@ -1,4 +1,5 @@
 use super::*;
+use crate::models::{assistant_acknowledgement as approvals, assistant_settings::AccessMode};
 use crate::{
     models::{assistant_agent, workspace_cma_link},
     services::{
@@ -234,7 +235,9 @@ async fn ending_needs_one_owner_click_or_the_normal_ask_decision() {
             let intent = Box::pin(propose(&f.state, &f.chat, "workspace_cma_end", &args))
                 .await
                 .unwrap();
-            let button_id = button(db, &f.owner, &f.row.id).await.unwrap();
+            let button_id = intent::button(db, &f.owner, &f.row.id, intent::Kind::End)
+                .await
+                .unwrap();
             let id = if mode == AccessMode::AskEveryTime {
                 assert!(button_id.is_none());
                 intent["acknowledgement_id"].as_str().unwrap()
@@ -260,7 +263,12 @@ async fn ending_needs_one_owner_click_or_the_normal_ask_decision() {
             } else {
                 assert_eq!(result["share"]["state"], "cancelled");
             }
-            assert!(button(db, &f.owner, &f.row.id).await.unwrap().is_none());
+            assert!(
+                intent::button(db, &f.owner, &f.row.id, intent::Kind::End)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
         }
         t.grant_field("access", "owner");
         t.grant_field("state", "ended");

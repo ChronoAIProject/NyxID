@@ -1,3 +1,6 @@
+import { NyxAgentAcknowledgementCard } from "@/components/assistant/nyxagent-acknowledgement-card";
+import { CardLanguageContext } from "@/components/assistant/card-language";
+import { LeaveDecision } from "@/components/assistant/workspace-leave";
 import { appI18n } from "@/i18n";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, cleanup, render, screen, waitFor, within } from "@testing-library/react";
@@ -137,6 +140,10 @@ beforeEach(() => {
       const sent = JSON.parse(String(init.body));
       keys.push(sent.key);
       actions.push(sent.action);
+      if (sent.action.kind === "leave" && response === 200) return Response.json({ ok: true });
+      if (sent.action.kind === "switch_agent" && response === 200) {
+        return Response.json({ ...agent, revision: sent.action.revision + 1, enabled: sent.action.enabled });
+      }
       if (sent.action.kind === "preview_invitation") return Response.json({ ...link, workspace_name: "Team North" });
       if (sent.action.kind === "create_invitation") return Response.json({ token: secret, invitation: link });
       if (["accept_invitation","revoke_invitation"].includes(sent.action.kind)) return Response.json({ok:true});
@@ -252,6 +259,179 @@ it("separates directory answers when the account changes", async () => {
   expect(screen.queryByText("first")).toBeNull();
   expect(await screen.findByText("second")).toBeVisible();
   expect(seen).toHaveLength(2);
+});
+
+const leaving = { workspace, organization: false, name: "Studio", review: "d".repeat(64), last_owner: false, owners: [
+  { id: member.slice(0, -1) + "1", name: "<b>Alex</b>" },
+  { id: member.slice(0, -1) + "2", name: "Jo" },
+] };
+
+it("lets a person leave on the page after choosing a current owner", async () => {
+  const user = userEvent.setup();
+  mapResponses(view => view === "leave" ? leaving : undefined);
+  show();
+  await user.click(await screen.findByRole("button", { name: "Leave workspace" }));
+  const prompt = within(await screen.findByRole("dialog"));
+  const send = await prompt.findByRole("button", { name: "Leave workspace" });
+  expect(send).toBeDisabled();
+  expect(prompt.getByText(/your triggers will be disabled/i)).toBeVisible();
+  expect(prompt.getByText("<b>Alex</b>")).toBeInTheDocument();
+  await user.selectOptions(prompt.getByRole("combobox"), "Jo");
+  await user.click(send);
+  await waitFor(() => expect(actions).toEqual([{ kind: "leave", review: leaving.review, new_owner: leaving.owners[1]!.id }]));
+});
+
+it("does not offer the last owner a departure that would fail", async () => {
+  mapResponses(view => view === "leave" ? { ...leaving, last_owner: true, owners: [] } : undefined);
+  show();
+  await userEvent.click(await screen.findByRole("button", { name: "Leave workspace" }));
+  const prompt = within(await screen.findByRole("dialog"));
+  expect(await prompt.findByText(/Make someone else an owner/)).toBeVisible();
+  expect(prompt.queryByRole("button", { name: "Leave workspace" })).toBeNull();
+  expect(actions).toHaveLength(0);
+});
+
+it.each([true, false])("requires only one click to leave in chat, full access %s", async button => {
+  const deny = vi.fn();
+  mapResponses((view, params) => view === "leave" && params.get("proposal") === "request"
+    ? { ...leaving, owners: [], conversation: "private", button } : undefined);
+  render(<QueryClientProvider client={client}>
+    <LeaveDecision proposal="request" conversation="private" deny={button ? undefined : deny} />
+  </QueryClientProvider>);
+  const leave = await screen.findByRole("button", { name: "Leave workspace" });
+  expect(!!screen.queryByRole("button", { name: "Deny" })).toBe(!button);
+  expect(screen.queryByText("You left the workspace.")).toBeNull();
+  await userEvent.click(leave);
+  expect(await screen.findByText("You left the workspace.")).toBeVisible();
+  expect(actions).toEqual([{ kind: "leave", proposal: "request", review: leaving.review }]);
+  expect(deny).not.toHaveBeenCalled();
+});
+
+it("uses the chat language and lets the owner deny on the card without sending", async () => {
+  await appI18n.loadLanguages("zh-CN");
+  const decide = vi.fn();
+  mapResponses(view => view === "leave" ? { ...leaving, owners: [], conversation: "private", button: false } : undefined);
+  render(<QueryClientProvider client={client}><CardLanguageContext.Provider value="zh-CN">
+    <NyxAgentAcknowledgementCard deciding={false} onDecision={decide} acknowledgement={{
+      id: "request", kind: "action", status: "pending", summary: "Review leaving a workspace",
+      decider: "user", decided_by: null, reason: null, service_slug: null, service_name: null,
+      tool_name: "nyxid__workspace_leave", created_at: "2026-12-26T00:00:00Z", decided_at: null,
+      expires_at: "2099-12-26T00:00:00Z",
+    }} />
+  </CardLanguageContext.Provider></QueryClientProvider>);
+  expect(await screen.findByRole("button", { name: "退出工作区" })).toBeVisible();
+  await userEvent.click(screen.getByRole("button", { name: "拒绝" }));
+  expect(decide).toHaveBeenCalledWith("deny");
+  expect(actions).toEqual([]);
+});
+
+it("does not repeat an unconfirmed departure or show success", async () => {
+  response = 503;
+  mapResponses(view => view === "leave" ? { ...leaving, owners: [], conversation: "private", button: true } : undefined);
+  render(<QueryClientProvider client={client}>
+    <LeaveDecision proposal="request" conversation="private" />
+  </QueryClientProvider>);
+  await userEvent.click(await screen.findByRole("button", { name: "Leave workspace" }));
+  expect(await screen.findByText(/couldn’t confirm/)).toBeVisible();
+  expect(screen.queryByText("You left the workspace.")).toBeNull();
+  expect(actions).toHaveLength(1);
+});
+
+it.each([
+  ["owner", "member", true, false, true],
+  ["owner", "admin", false, false, false],
+  ["admin", "member", true, false, false],
+  ["admin", "admin", false, false, true],
+  ["new_owner", "admin", false, false, false],
+  ["new_owner", "owner", false, true, true],
+  ["future", "owner", true, true, false],
+] as const)("respects the %s switch for a %s with personal ownership %s and billing %s", async (reason, access, mine, pays, allowed) => {
+  role = access;
+  const other = { type: "member", id: leaving.owners[0]!.id };
+  mapResponses(view => {
+    if (view === "agents") return { items: [{ ...agent, enabled: false, revision: 6,
+      owner: reason === "new_owner" ? agent.owner : mine ? person : other, switched_off: { reason } }] };
+    if (view === "workspace" && pays) return { ...place, owner: { type: "person", id: "first" } };
+  });
+  show();
+  expect(await screen.findByText(/turn this agent|switched (this agent )?off/i)).toBeVisible();
+  if (allowed) {
+    await userEvent.click(await screen.findByRole("button", { name: "Turn on Editor" }));
+    await waitFor(() => expect(actions).toEqual([{ kind: "switch_agent", agent: agent.id, revision: 6, enabled: true }]));
+  } else {
+    expect(screen.queryByRole("button", { name: "Turn on Editor" })).toBeNull();
+  }
+});
+
+it("allows a stopped workspace viewer to leave but never to switch their agent", async () => {
+  role = "viewer";
+  mapResponses(view => {
+    if (view === "workspace") return { ...place, stopped: { at: "2026-12-01T00:00:00Z", reason: "Maintenance" } };
+    if (view === "agents") return { items: [{ ...agent, owner: person, revision: 3 }] };
+    if (view === "leave") return { ...leaving, owners: [] };
+  });
+  show();
+  await userEvent.click(await screen.findByRole("button", { name: "Leave workspace" }));
+  const prompt = within(await screen.findByRole("dialog"));
+  expect(await prompt.findByRole("button", { name: "Leave workspace" })).toBeEnabled();
+  expect(screen.queryByText("Stop new work")).toBeNull();
+});
+
+it.each([true, false])("reads back a lost browser reply once, organization %s", async organization => {
+  response = 503;
+  mapResponses(view => {
+    if (view === "leave") return { ...leaving, owners: [], organization, conversation: "private", button: true };
+    if (view === "identity") return null;
+  });
+  render(<QueryClientProvider client={client}>
+    <LeaveDecision proposal="request" conversation="private" />
+  </QueryClientProvider>);
+  await userEvent.click(await screen.findByRole("button", { name: "Leave workspace" }));
+  expect(await screen.findByText(organization ? /couldn’t confirm/ : "You left the workspace.")).toBeVisible();
+  expect(seen.filter(path => path.includes("view=identity"))).toHaveLength(1);
+  expect(actions).toHaveLength(1);
+});
+
+it("discards the selected successor when the review is stale", async () => {
+  response = 412;
+  mapResponses(view => view === "leave" ? { ...leaving, review: (actions.length ? "e" : "d").repeat(64) } : undefined);
+  show();
+  await userEvent.click(await screen.findByRole("button", { name: "Leave workspace" }));
+  const prompt = within(await screen.findByRole("dialog"));
+  await userEvent.selectOptions(await prompt.findByRole("combobox"), "Jo");
+  await userEvent.click(prompt.getByRole("button", { name: "Leave workspace" }));
+  await userEvent.click(await prompt.findByRole("button", { name: "Refresh" }));
+  expect(await prompt.findByRole("button", { name: "Leave workspace" })).toBeDisabled();
+  expect(actions).toHaveLength(1);
+});
+
+it("lets the new payer consent to an archived agent and shows a remaining switch even if refreshing fails", async () => {
+  role = "owner";
+  let switched = false;
+  mapResponses(view => {
+    if (view === "workspace") return { ...place, owner: { type: "person", id: "first" } };
+    if (view === "agents") return switched ? new Response(null, { status: 503 }) : { items: [
+      { ...agent, state: "archived", enabled: false, revision: 6, switched_off: { reason: "new_owner" } },
+    ] };
+  });
+  const read = globalThis.__nyxidAssistantHttpMock!;
+  globalThis.__nyxidAssistantHttpMock = args => {
+    if (args.init.method !== "POST") return read(args);
+    switched = true;
+    return Response.json({ ...agent, state: "archived", enabled: false, revision: 7, switched_off: { reason: "admin" } });
+  };
+  show();
+  await userEvent.click(await screen.findByRole("button", { name: "Turn on Editor" }));
+  expect(await screen.findByText("An admin switched this agent off.")).toBeVisible();
+  expect(screen.queryByText("Stop new work")).toBeNull();
+});
+
+it("lets an agent owner stop new work against the displayed revision", async () => {
+  role = "member";
+  mapResponses(view => view === "agents" ? { items: [{ ...agent, owner: person, revision: 9 }] } : undefined);
+  show();
+  await userEvent.click(await screen.findByRole("button", { name: "Stop new work for Editor" }));
+  await waitFor(() => expect(actions).toEqual([{ kind: "switch_agent", agent: agent.id, revision: 9, enabled: false }]));
 });
 
 it("leaves untrusted content as text and makes a viewer read-only", async () => {
@@ -1698,6 +1878,18 @@ it("labels both NyxBots on the team map using their current owners", async () =>
   expect(theirs.closest("article")).toHaveTextContent("NyxBot");
   expect(mine.closest("article")).not.toBe(theirs.closest("article"));
   expect(theirs.querySelector("b")).toBeNull();
+});
+
+it("shows the switch reason on the Team tree without a switch control", async () => {
+  location.map = "team";
+  location.tree = true;
+  mapResponses(view => {
+    if (view === "team") return { ...mapTeam, agents: [{ ...chief, enabled: false }, mapLead, mapAgent] };
+    if (view === "agents") return { items: [{ ...agent, id: chief.id, enabled: false, revision: 6, switched_off: { reason: "admin" } }] };
+  });
+  show();
+  expect(await screen.findByText("An admin switched this agent off.")).toBeVisible();
+  expect(screen.queryByRole("button", { name: /Turn on Atlas/ })).toBeNull();
 });
 
 it("shows the service offline mark only and reads the team once on opening", async () => {

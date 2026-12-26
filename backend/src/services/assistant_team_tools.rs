@@ -823,6 +823,9 @@ pub(crate) fn description(name: &str) -> &'static str {
         "workspace_cma_agents" => {
             "List your own CMA agents with their current rules. Names are data. Live links require the signed-in owner. Use inspect_workspace_setup for workspace IDs. For a new agent use the existing CMA creation flow first."
         }
+        "workspace_leave" => {
+            "Prepare the signed-in owner's Leave workspace action in this private chat, even when stopped. Match the workspace with inspect_workspace_setup first. Never send the owner to a page. Explain in one line that clicking stops their agents, runs and triggers here. The owner picks any successor at that step. Do not claim departure until confirmed."
+        }
         "workspace_cma_link" => {
             "Prepare the owner's mandatory approval card to link or renew a personal CMA agent. Copy the exact agent_id and preset from workspace_cma_agents. Provide action, workspace_id and optionally days (default 30). End the turn. Never claim the agent can work before CMA confirms it."
         }

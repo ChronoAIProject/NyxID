@@ -11,6 +11,15 @@ export function organizationAgentLabel(name: string, organization?: string) {
   return t("{{agent}} of {{owner}}", { agent: name, owner: displayName(organization) || t("the workspace") });
 }
 
+export function offMessage(agent: Agent) {
+  switch (agent.switched_off?.reason) {
+    case "owner": return agent.owner.type === "workspace" ? t("An admin can turn this agent back on.") : t("Its owner switched this agent off.");
+    case "admin": return t("An admin switched this agent off.");
+    case "new_owner": return t("The new workspace owner must turn this agent on and pay for its runs.");
+    default: return t("This agent is switched off.");
+  }
+}
+
 export function workspaceLabels(
   agents: Pick<Agent, "id" | "owner" | "name">[],
   members: { id: string; display_name: string }[],
