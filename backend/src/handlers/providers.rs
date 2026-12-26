@@ -1018,6 +1018,7 @@ pub async fn list_linked_services(
         let can_manage = eligible.contains(&service.id);
         responses.push(
             super::services_helpers::service_to_response_with_known_eligibility(
+                &state.config,
                 inspection_keys,
                 service,
                 None,
@@ -1082,6 +1083,7 @@ pub async fn link_service(
     let service = super::services_helpers::fetch_service(&state, &service_id).await?;
     Ok(Json(
         super::services_helpers::service_to_response_with_eligibility(
+            &state.config,
             &state.db,
             Some(&state.encryption_keys),
             service,

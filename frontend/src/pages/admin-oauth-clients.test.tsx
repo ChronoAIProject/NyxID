@@ -297,6 +297,24 @@ describe("AdminOAuthClientsPage", () => {
     expect(screen.queryByText("issued-once")).toBeNull();
   });
 
+  it("confirms an issuer change without editing other fields", async () => {
+    const user = userEvent.setup();
+    mockUseAdminOAuthClients.mockReturnValue({
+      data: { ...clientsResponse, clients: [{
+        ...clientsResponse.clients[0], recommended_issuer: "https://new.example", available_issuers: ["https://old.example", "https://new.example"],
+      }] },
+    });
+    render(<AdminOAuthClientsPage />);
+    await user.click(screen.getByRole("combobox", { name: "Issuer in tokens" }));
+    await user.click(await screen.findByRole("option", { name: "https://new.example (recommended)" }));
+    expect(mockUpdateClient).not.toHaveBeenCalled();
+    expect(screen.getByText(/https:\/\/new\.example .*every service that checks its tokens/)).toBeVisible();
+    await user.click(screen.getByRole("button", { name: "Save" }));
+    expect(mockUpdateClient).toHaveBeenCalledWith({
+      clientId: "dcr-aevatar", data: { token_issuer: "https://new.example" },
+    });
+  });
+
   it("renders all clients including dynamic-registration clients", () => {
     render(<AdminOAuthClientsPage />);
 

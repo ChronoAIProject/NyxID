@@ -199,6 +199,7 @@ pub(crate) fn checkpoint(ok: bool) {
 
 pub(crate) struct Jobs {
     pub(crate) mongodb: Arc<mongo::Metrics>,
+    pub(crate) discovery: requests::Discovery,
     pub(crate) requests: Arc<requests::Requests>,
     pub(crate) analytics: Arc<analytics::Analytics>,
     pub(crate) capacity: capacity::Capacity,
@@ -221,6 +222,7 @@ impl Jobs {
             mongodb,
             requests: Default::default(),
             analytics: Default::default(),
+            discovery: Default::default(),
             capacity: Default::default(),
             assistant: Default::default(),
             turn_sweep: Job::new(true),

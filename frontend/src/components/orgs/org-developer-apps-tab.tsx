@@ -1,3 +1,4 @@
+import { displayedIssuer } from "@/lib/token-issuer";
 import { useUiTranslation } from "@/i18n/use-ui-translation";
 import { translateUi } from "@/i18n/use-ui-translation";
 import { translateErrorMessage } from "@/lib/error-messages";
@@ -126,6 +127,7 @@ export function OrgDeveloperAppsTab({
     "email",
   ]);
   const [secretOpen, setSecretOpen] = useState(false);
+  const [createdIssuer, setCreatedIssuer] = useState<string>();
   const [createdClientId, setCreatedClientId] = useState("");
   const [createdClientSecret, setCreatedClientSecret] = useState("");
 
@@ -165,9 +167,11 @@ export function OrgDeveloperAppsTab({
       });
 
       toast.success(translateUi("Developer app created"));
-      if (created.client_secret) {
+      const issuer = displayedIssuer(created);
+      if (created.client_secret || issuer) {
+        setCreatedIssuer(issuer);
         setCreatedClientId(created.id);
-        setCreatedClientSecret(created.client_secret);
+        setCreatedClientSecret(created.client_secret ?? "");
         setSecretOpen(true);
       }
       setCreateOpen(false);
@@ -301,6 +305,7 @@ export function OrgDeveloperAppsTab({
       <ClientSecretDialog
         open={secretOpen}
         onOpenChange={setSecretOpen}
+        issuer={createdIssuer}
         clientId={createdClientId}
         clientSecret={createdClientSecret}
       />
