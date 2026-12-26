@@ -117,7 +117,7 @@ beforeEach(() => {
     if (refusedRead) return Response.json({ error: "untrusted response" }, { status: refusedRead });
     if (path === "/inventory") return Response.json({
       ...access, cma_available: true, agents: [...current.agents.filter(a => a.id),
-        { kind: "cma", name: "Illustrator", id: "agt_new", ready: true }], organizations: [], models: [{ id: "mini", name: "Mini" }],
+        { kind: "cma", name: "Illustrator", id: "art", ready: true }], organizations: [], models: [{ id: "mini", name: "Mini" }],
     });
     return Response.json(path.endsWith("?version=1") ? { ...fixture(), current_version: current.version } : current);
   };
@@ -542,12 +542,13 @@ it("selects a personal CMA agent without copying the specialist’s permissions"
   const u = mount();
   await u.click(await screen.findByRole("button", { name: /Writer.*Write/ }));
   await u.click(click("Edit"));
-  await u.selectOptions(await screen.findByLabelText("Replace agent"), "id:agt_new");
+  const replace = await screen.findByLabelText("Replace agent");
+  await u.selectOptions(replace, within(replace).getByRole("option", { name: /Illustrator/ }));
   expect(screen.getByText("You’ll link this agent after the workspace is created.")).toBeVisible();
   await u.click(click("Save new draft"));
   await screen.findByText("Draft 2");
   expect((writes[0]!.data.plan as Plan).agents[2]).toEqual({
-    ref: "writer", kind: "cma", id: "agt_new", job: "Write", services: [], skill_ids: [], machine_ids: [],
+    ref: "writer", kind: "cma", id: "art", job: "Write", services: [], skill_ids: [], machine_ids: [],
   });
 });
 
@@ -574,4 +575,47 @@ it("requires a signed link after creation and keeps the paused registration sepa
   await act(() => client.invalidateQueries());
   expect(screen.queryByRole("button", { name: "Link agent" })).toBeNull();
   expect(writes).toEqual([{ path: "/" + id + "/cma/2", data: { review: "a".repeat(64), expires_at: "2026-12-08T12:00:00.000Z" } }]);
+});
+
+it("counts an organization publication and a CMA team choice separately from launch permission", async () => {
+  current.plan.agents[2] = { ref: "writer", kind: "cma", id: "agt_one", job: "Write", services: [], skill_ids: [], machine_ids: [] };
+  Object.assign(current.agents[2]!, { kind: "cma", id: "agt_one", cma_preset: "guarded", added: empty, mode: null, model: null, assigners: [] });
+  current.confirmed_agents = ["chief"];
+  current.can_choose_access = true;
+  current.plan.organization_id = "org";
+  current.audience = { id: "org", name: "Studio Team" };
+  Object.assign(current.agents[1]!, { payer: "org", access: "workspace",
+    organization: { id: "org", version: "v1", can_publish: true, restricted_chat: true } });
+  const u = mount();
+  await u.click(await screen.findByRole("button", { name: /Review access.*1\/3/ }));
+  await u.click(click("Approve publication"));
+  const writer = within(await screen.findByRole("dialog", { name: /Writer/ }));
+  expect(writer.getByText("Only you can give this agent work.")).toBeVisible();
+  expect(writer.getByText("You · Personal credits")).toBeVisible();
+  expect(writer.queryByText("Who can assign work")).toBeNull();
+  expect(writer.queryByText("Confirm access")).toBeNull();
+  await u.click(writer.getByRole("button", { name: "Confirm team choice" }));
+  await waitFor(() => expect(writes).toHaveLength(2));
+  expect(writes[0]?.data).toMatchObject({ agent_ref: "lead", access: "workspace", publication_version: "v1" });
+  expect(writes[1]?.data).toMatchObject({ agent_ref: "writer" });
+  expect(writes[1]?.data).not.toHaveProperty("access");
+  expect(writes[1]?.data).not.toHaveProperty("publication_version");
+  expect(writes.every(w => w.path.endsWith("/confirm"))).toBe(true);
+});
+
+it("binds organization publication to the policy shown on the individual card", async () => {
+  current.plan.organization_id = "organization";
+  current.audience = { id: "organization", name: "Studio Team" };
+  const lead = current.agents[1]!;
+  lead.payer = "organization";
+  lead.access = "workspace";
+  lead.organization = { id: "organization", version: "approved", can_publish: true, restricted_chat: true };
+  const u = mount();
+  await u.click(await screen.findByRole("button", { name: "Review access" }));
+  await u.click(click("Confirm access"));
+  const dialog = await screen.findByRole("dialog", { name: /Pixel/ });
+  expect(within(dialog).getByText(/Direct chat is restricted/)).toBeVisible();
+  expect(within(dialog).getByText("Studio Team")).toBeVisible();
+  await u.click(click("Approve publication"));
+  await waitFor(() => expect(writes[1]?.data).toMatchObject({ agent_ref: "lead", access: "workspace", publication_version: "approved" }));
 });

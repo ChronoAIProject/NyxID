@@ -279,6 +279,14 @@ async fn configure(w: &Work<'_>, ticket: &Ticket, i: usize) -> Result<()> {
 pub(super) async fn execute(w: &Work<'_>, ticket: &Ticket, s: &Step) -> Result<Option<String>> {
     let i = s.index.ok_or(Error::Changed)? as usize;
     if s.kind == "agent" {
+        let reviewed = &w.payload["resolved"]["agents"][i];
+        if reviewed["organization"].is_object() {
+            // The next step publishes this exact pre-existing agent through
+            // registration, where membership and the reviewed version are fenced.
+            return Ok(Some(
+                reviewed["id"].as_str().ok_or(Error::Changed)?.to_owned(),
+            ));
+        }
         Box::pin(configure(w, ticket, i)).await?;
         return Ok(None);
     }
@@ -293,17 +301,20 @@ pub(super) async fn execute(w: &Work<'_>, ticket: &Ticket, s: &Step) -> Result<O
             ticket,
             previous,
             // An older approved plan did not review a public description.
-            w.payload["resolved"]["agents"][i]["sharing"]["description"].as_str(),
+            &w.payload["resolved"]["agents"][i],
             w.plan.agents[i].access,
         ))
         .await?;
         return Ok(None);
     }
+    let principal = w.payload["resolved"]["agents"][i]["organization"]["id"]
+        .as_str()
+        .unwrap_or(&w.head.user_id);
     let share = w
         .state
         .db
         .collection::<guild_share::Share>(guild_share::COLLECTION_NAME)
-        .find_one(doc! {"agent_id":id,"workspace_id":ws,"user_id":&w.head.user_id,"desired":true})
+        .find_one(doc! {"agent_id":id,"workspace_id":ws,"user_id":principal,"desired":true})
         .await?
         .ok_or(Error::Changed)?;
     if Some(share.generation.to_string().as_str()) != result(w.run, "consent", s.index) {

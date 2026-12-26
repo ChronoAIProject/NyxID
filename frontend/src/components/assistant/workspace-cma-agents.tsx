@@ -12,7 +12,7 @@ import { useFeature } from "@/hooks/use-feature-flag";
 import { translateUi as t } from "@/i18n/use-ui-translation";
 import { assistantJson } from "@/lib/assistant/assistant-http";
 import { FEATURE_FLAG } from "@/lib/feature-flags";
-import { date, result, actions, feedback, when } from "./workspace-cma-link";
+import { date, result, actions, feedback, when, knownLink, ending } from "./workspace-cma-link";
 
 const path = "/assistant/nyxagent/workspaces/cma-agents";
 const row = result.extend({
@@ -33,7 +33,11 @@ function renewalNotice(grant: NonNullable<Agent["grant"]>) {
   return t("Permission ends {{date}}. You can renew after it ends or after you choose Stop taking work. Stopping interrupts ongoing work.", { date: when(grant.expires_at) });
 }
 
-function status({ grant, share, registration, replaced }: Agent) {
+function status(agent: Agent) {
+  const { grant, share, registration, replaced } = agent;
+  const reason = ending(agent);
+  if (reason) return reason;
+  if (!knownLink(agent)) return t("Unavailable");
   if (grant?.end?.phase === "stopping") return t("Being stopped");
   if (replaced) return t("Replaced by another agent in this workspace.");
   if (share?.state === "closed") return t("This agent can’t be linked to this workspace again. Choose another agent.");
@@ -149,11 +153,12 @@ function Inventory({ board, stopped }: Props) {
   return <div className="space-y-4">
     {query.data?.pages.map(({ items, now }) => items.map(agent => {
       const { share, grant } = agent;
-      const linked = share?.state === "active";
-      const active = grant?.state === "active";
+      const known = knownLink(agent);
+      const linked = known && share?.state === "active";
+      const active = linked && grant?.state === "active";
       const controls: Action[] = [];
-      if (!agent.replaced && share?.state !== "closed" && grant?.end?.phase !== "stopping") {
-        if (!stopped && (!grant || agent.renewable)) controls.push(linked && grant ? "renew" : "link");
+      if (known && !agent.replaced && share?.state !== "closed" && grant?.end?.phase !== "stopping") {
+        if (!stopped && (!grant || (grant.state === "ended" && agent.renewable))) controls.push(linked && grant ? "renew" : "link");
         if (active) controls.push("stop");
         if (linked) controls.push("unlink");
       }

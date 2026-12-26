@@ -31,6 +31,8 @@ pub(crate) enum State {
     Active,
     Cancelled,
     Closed,
+    #[serde(other)]
+    Unknown,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -53,6 +55,9 @@ pub(crate) enum Reason {
     Expired,
     ShareChanged,
     Exhausted,
+    RemovedFromWorkspace,
+    #[serde(other)]
+    Unknown,
 }
 
 #[derive(Deserialize, Serialize, PartialEq, Eq, Clone, Copy)]
@@ -60,6 +65,8 @@ pub(crate) enum Reason {
 pub(crate) enum Phase {
     Stopping,
     Done,
+    #[serde(other)]
+    Unknown,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -73,12 +80,16 @@ pub(crate) struct End {
 pub(crate) enum Status {
     Active,
     Ended,
+    #[serde(other)]
+    Unknown,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 enum Access {
     Owner,
+    #[serde(other)]
+    Unknown,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -133,19 +144,33 @@ impl Grant {
     pub fn active(&self) -> bool {
         self.state == Status::Active
     }
+    pub fn ended(&self) -> bool {
+        self.state == Status::Ended
+    }
     pub fn stopping(&self) -> bool {
         self.end
             .as_ref()
             .is_some_and(|e| e.phase == Phase::Stopping)
     }
-    fn checked(self, share: &Share) -> Result<Self> {
+    fn checked(mut self, share: &Share) -> Result<Self> {
+        // Keep an unfamiliar entry visible without interpreting it as either
+        // permission to start or proof that the previous grant has finished.
+        if share.state == State::Unknown
+            || self.access != Access::Owner
+            || self
+                .end
+                .as_ref()
+                .is_some_and(|e| e.phase == Phase::Unknown || e.reason == Reason::Unknown)
+        {
+            self.state = Status::Unknown;
+        }
         if !valid(&self.grant_id)
             || self.share_id != share.share_id
             || self.guild_workspace_id != share.guild_workspace_id
             || !valid(&self.agent_id)
             || self.mapping_version == 0
             || self.mapping_version > share.mapping_version
-            || self.active() != self.end.is_none()
+            || (self.state != Status::Unknown && self.active() != self.end.is_none())
             || (self.active()
                 && (share.state != State::Active
                     || self.agent_id != share.current_agent_id
@@ -405,11 +430,11 @@ impl<'a> Links<'a> {
         let (_, body) = self
             .send(Method::POST, &path, None, &[], Some(key), Some(payload))
             .await?;
-        let grant: Grant = decode(body)?;
+        let grant = decode::<Grant>(body)?.checked(share)?;
         if grant.expires_at != expires || !grant.active() {
             return Err(Error::Unavailable);
         }
-        grant.checked(share)
+        Ok(grant)
     }
 
     pub async fn revoke(&self, share: &Share, id: &str) -> Result<Grant> {
@@ -431,10 +456,10 @@ impl<'a> Links<'a> {
                 None,
             )
             .await?;
-        let grant: Grant = decode(body)?;
-        if grant.grant_id != id || grant.active() {
+        let grant = decode::<Grant>(body)?.checked(share)?;
+        if grant.grant_id != id || !grant.ended() {
             return Err(Error::Unavailable);
         }
-        grant.checked(share)
+        Ok(grant)
     }
 }

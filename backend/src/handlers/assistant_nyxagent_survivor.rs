@@ -120,6 +120,7 @@ pub(crate) async fn cancel(state: &AppState, row: &AssistantConversation) {
                     ),
                     Some(SERVER_TURN_POLICY),
                     None,
+                    None,
                     TurnOrigin::User,
                 )
                 .await

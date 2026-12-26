@@ -3,10 +3,17 @@ pub(crate) mod assignment;
 pub(crate) mod capacity;
 mod card;
 mod config;
+pub(crate) mod credit;
 mod directory;
+pub(crate) use directory::agent_spend;
 pub(crate) mod ingress;
 mod limits;
+pub(crate) mod organization;
 pub(crate) mod owners;
+// Consent support is advertised only by builds with the publication and
+// review handlers. Unknown capabilities fail closed on this reader.
+pub const ORG_CONSENT_READINESS: &str = "assistant:workspace-org-consent-v1";
+pub const ORG_EXECUTION_READINESS: &str = "assistant:workspace-org-execution-v1";
 mod receipts;
 pub(crate) mod record;
 pub(crate) mod registration;
@@ -21,6 +28,11 @@ pub use config::Config;
 pub(crate) use config::tests::configured;
 pub(crate) use limits::{MAX_LIVE_INPUTS, MAX_NOTE_CHARS, MAX_PUSH_BYTES, PUSH_TIMEOUT};
 pub(crate) use sync::spawn;
+
+#[cfg(test)]
+pub(crate) fn configure_for_setup_tests(state: &crate::AppState) {
+    organization::configure(&state.guild.as_ref().unwrap().runtime_id);
+}
 
 #[cfg(test)]
 pub(crate) async fn publish_one(state: &crate::AppState) -> crate::errors::AppResult<bool> {
@@ -51,6 +63,9 @@ pub const ASSIGNMENT_READINESS: &str = "assistant:workspace-assignment-v1";
 pub const LIVE_READINESS: &str = "assistant:workspace-live-v1";
 pub const GOALS_READINESS: &str = "assistant:guild-goals-v1";
 pub const REQUESTER_READINESS: &str = "assistant:guild-requester-v1";
+
+/// Reading organization ownership does not enable publication or execution.
+pub const ORG_STORAGE_READINESS: &str = "assistant:workspace-org-storage-v1";
 
 /// Request-local only. A report has no assignment, tools or approval path.
 #[derive(Clone, Debug, PartialEq, Eq)]

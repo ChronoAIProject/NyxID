@@ -12,8 +12,23 @@ use sha2::{Digest, Sha256};
 pub(crate) fn native_activity_names() -> &'static std::collections::HashSet<String> {
     static NAMES: std::sync::LazyLock<std::collections::HashSet<String>> =
         std::sync::LazyLock::new(|| {
-            let mut definitions = super::mcp_service::generate_tool_definitions(&[], None);
-            definitions.extend(crate::services::machine_tools::definitions());
+            let mut names = wrapped_native_activity_names().clone();
+            names.extend(
+                super::mcp_service::generate_tool_definitions(&[], None)
+                    .into_iter()
+                    .map(|tool| tool.name),
+            );
+            names
+        });
+    &NAMES
+}
+
+// Meta tools are direct calls. A wrapped call with the same name can
+// reach catalog resolution and must wait for its service classification.
+pub(crate) fn wrapped_native_activity_names() -> &'static std::collections::HashSet<String> {
+    static NAMES: std::sync::LazyLock<std::collections::HashSet<String>> =
+        std::sync::LazyLock::new(|| {
+            let mut definitions = crate::services::machine_tools::definitions();
             definitions.push(crate::services::assistant_resource_service::definition());
             definitions.push(crate::services::assistant_tool_result_service::definition());
             definitions.push(crate::services::assistant_upload_service::definition());

@@ -1,4 +1,4 @@
-//! A person's independent choice for one durable agent. No remote credentials.
+//! One owner's independent choice per agent and workspace. No remote credentials.
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
@@ -37,6 +37,54 @@ pub enum Assignment {
     Workspace,
 }
 
+/// The owner ID stays in user_id. A receipt carries the kind of the share
+/// that produced it, even after retirement or transfer of the specialist.
+#[derive(Clone, Copy, Default, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OwnerKind {
+    #[default]
+    Person,
+    Organization,
+}
+
+impl OwnerKind {
+    pub fn is_person(&self) -> bool {
+        *self == Self::Person
+    }
+}
+
+/// The public model selection and the exact transport approved at publication.
+/// No provider secrets or request data belong in this binding.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ModelRoute {
+    pub profile: String,
+    pub catalog: String,
+    pub slug: String,
+    pub connection: Option<String>,
+    pub credential: super::usage_meter::CredentialClass,
+    pub binding: String,
+}
+
+/// An administrator confirms this destination independently of direct chat.
+/// The publisher's identity is audit evidence only.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct OrganizationConsent {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_route: Option<ModelRoute>,
+    pub mode: super::assistant_settings::AccessMode,
+    /// Narrowing by an administrator requires fresh consent. Removing a
+    /// departing member from a list does not revoke the organization grant.
+    pub requires_confirmation: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grant_digest: Option<String>,
+    /// The server issues this receipt only for explicit administrator consent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub publication_id: Option<String>,
+    /// Exact public pins confirmed for this particular publication.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub public_skills: Vec<String>,
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Share {
     #[serde(rename = "_id")]
@@ -45,7 +93,11 @@ pub struct Share {
     pub agent_id: String,
     pub runtime_id: String,
     pub workspace_id: String,
+    /// Old readers require a string. Empty means no member and cannot
+    /// parse as a remote member ID. Only organization shares permit it.
     pub member_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub organization: Option<OrganizationConsent>,
     #[serde(default)]
     pub remote_id: Option<String>,
     #[serde(default)]
@@ -65,6 +117,9 @@ pub struct Share {
     pub sync_revision: i64,
     #[serde(default)]
     pub observed_generation: Option<i64>,
+    /// A maintainer can narrow settings within the same administrator decision.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observed_publication: Option<String>,
     /// The choice whose registration the workspace itself ended. Only the
     /// owner's next choice may publish this agent again.
     #[serde(default)]
@@ -85,4 +140,13 @@ pub struct Share {
     pub created_at: DateTime<Utc>,
     #[serde(with = "bson::serde_helpers::chrono_datetime_as_bson_datetime")]
     pub updated_at: DateTime<Utc>,
+}
+
+impl Share {
+    pub fn owner_kind(&self) -> OwnerKind {
+        match self.organization {
+            Some(_) => OwnerKind::Organization,
+            None => OwnerKind::Person,
+        }
+    }
 }

@@ -50,6 +50,11 @@ pub struct Link {
     #[serde(rename = "_id")]
     pub id: String,
     pub user_id: String,
+    #[serde(
+        default,
+        skip_serializing_if = "super::guild_share::OwnerKind::is_person"
+    )]
+    pub owner_kind: super::guild_share::OwnerKind,
     pub agent_id: String,
     pub runtime_id: String,
     pub workspace_id: String,

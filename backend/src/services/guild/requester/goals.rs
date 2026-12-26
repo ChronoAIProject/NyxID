@@ -135,7 +135,9 @@ fn eligible(c: &ChatAuthority) -> bool {
         && c.turn_id.is_some()
         && !c.guest
         && c.channel_guest.is_none()
-        && c.org_agent_access.is_none()
+        && c.org_agent_access.as_ref().is_none_or(|a| {
+            a.workspace().is_some() && matches!(&c.guild, Some(Authority::Worker(_)))
+        })
         && !c.collaboration_thread
         && !c.platform_thread
         && !c.invocation_controlled
@@ -183,15 +185,17 @@ async fn scope(
     c: &ChatAuthority,
     action: Option<decision::Action<'_>>,
 ) -> AppResult<Scope> {
+    let organization = c.org_agent_access.as_ref().and_then(|a| a.workspace());
     if !eligible(c)
-        || !registration::enabled(db, &c.user_id).await?
         || !registration::capability_ready(db, GOALS_READINESS).await?
-        || registration::agent(db, &c.user_id, &c.agent_id)
-            .await?
-            .is_none_or(|agent| {
-                (agent.kind == crate::models::assistant_agent::AgentKind::Nyxbot)
-                    != c.is_orchestrator()
-            })
+        || (organization.is_none()
+            && (!registration::enabled(db, &c.user_id).await?
+                || registration::agent(db, &c.user_id, &c.agent_id)
+                    .await?
+                    .is_none_or(|agent| {
+                        (agent.kind == crate::models::assistant_agent::AgentKind::Nyxbot)
+                            != c.is_orchestrator()
+                    })))
     {
         return Err(invalid());
     }
@@ -226,10 +230,17 @@ async fn scope(
             return Err(invalid());
         }
         let share = worker::execution_share(db, &thread, None).await?;
+        if organization.is_some() != share.organization.is_some() {
+            return Err(invalid());
+        }
+        if let Some(access) = organization {
+            access.check(&thread)?;
+        }
         filter.extend(doc! {"_id":share.id,"workspace_id":share.workspace_id,
         "runtime_id":share.runtime_id,"generation":m.share_generation});
         (None, None, None)
     } else {
+        filter.insert("organization", bson::Bson::Null);
         let ctx = Box::pin(decision::resolve(db, c, &thread, action)).await?;
         let prior = ctx.prior;
         if let Some(row) = &prior {

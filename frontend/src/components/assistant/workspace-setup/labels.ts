@@ -14,6 +14,7 @@ export function kindName(kind: PlanAgent["kind"]) {
 
 export function reasonText(reason: ResolvedAgent["reason"]) {
   switch (reason) {
+    case "An organization administrator must approve this change.": return t("An organization administrator must approve this change.");
     case "Choose a live personal agent key or ask NyxBot to request one.": return t("Choose a live personal agent key or ask NyxBot to request one.");
     case "An agent key has no verified workspace worker.": return t("This connection has no verified workspace worker.");
     case "CMA cannot take workspace assignments yet.": return t("CMA cannot take workspace assignments yet.");

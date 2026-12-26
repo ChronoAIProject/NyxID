@@ -1,5 +1,5 @@
 //! An explicit Save and continue joins one generation-zero sharing draft to
-//! one personal choice. The draft keeps references, never a second prompt.
+//! one publication. The person who asked owns the chat, even for an organization choice. The draft keeps references, never a second prompt.
 use super::*;
 use crate::{
     models::{
@@ -42,13 +42,14 @@ pub(crate) async fn issues<'a>(
             .get(&s.workspace_id)
             .is_none_or(|p| p["entered"] != true || p["state"] != "active" || p["role"] == "viewer")
     }));
-    let result = describe(state, rows, &places).await;
+    let result = describe(state, &chat.user_id, rows, &places).await;
     actor.check(state, false).await?;
     Ok(result)
 }
 
 pub(super) async fn describe(
     state: &AppState,
+    actor: &str,
     rows: Vec<&Share>,
     places: &BTreeMap<String, Value>,
 ) -> Vec<Value> {
@@ -69,7 +70,7 @@ pub(super) async fn describe(
         let checks = groups
             .by_ref()
             .take(4)
-            .map(|group| describe_group(state, group, places, ready));
+            .map(|group| describe_group(state, actor, group, places, ready));
         for issues in futures::future::join_all(checks).await {
             result.extend(issues);
         }
@@ -79,13 +80,22 @@ pub(super) async fn describe(
 
 async fn describe_group(
     state: &AppState,
+    actor: &str,
     group: Vec<&Share>,
     places: &BTreeMap<String, Value>,
     ready: bool,
 ) -> Vec<Value> {
     let first = group[0];
     let place = places.get(&first.workspace_id).unwrap_or(&Value::Null);
-    let checked = sharing::check(state, first, place).await;
+    let checked = if first.organization.is_some()
+        && !crate::services::org_service::is_admin(&state.db, actor, &first.user_id)
+            .await
+            .unwrap_or(false)
+    {
+        Err(Reason::Administrator)
+    } else {
+        sharing::check(state, actor, first, place).await
+    };
     let name = place["name"]
         .as_str()
         .filter(|name| !crate::services::assistant_team_service::looks_secret(name))
@@ -103,7 +113,7 @@ async fn describe_group(
         };
         result.push(json!({
             "agent_id":s.agent_id,"workspace_id":s.workspace_id,"name":name,
-            "reason":reason,"message":reason.message(),"reconnect":reason == Reason::Reconnect && ready
+            "reason":reason,"message":reason.message(),"reconnect":matches!(reason, Reason::Reconnect | Reason::Confirmation) && ready
         }));
     }
     result
@@ -146,6 +156,7 @@ pub(crate) async fn review(
     person: Person,
     draft: &str,
     share: &Share,
+    version: Option<&str>,
 ) -> AppResult<Save> {
     let actor = Actor::Human(person);
     actor
@@ -158,14 +169,18 @@ pub(crate) async fn review(
         .db
         .collection::<Proposal>(COLLECTION_NAME)
         .find_one(
-            doc! {"_id":draft,"user_id":&share.user_id,"phase":"proposal","generation":0_i64,
+            doc! {"_id":draft,"user_id":actor.owner(),"phase":"proposal","generation":0_i64,
             "expires_at":{"$gt":bson::DateTime::now()},"reconnect":null},
         )
         .await?
         .ok_or_else(changed)?;
     let payload = store::unseal(state, &row).await.map_err(|_| changed())?;
     if !share.desired
-        || actor.owner() != share.user_id
+        || version.is_some() != share.organization.is_some()
+        || version != payload["policy_version"].as_str()
+        || payload["organization_id"].as_str()
+            != share.organization.as_ref().map(|_| share.user_id.as_str())
+        || (version.is_none() && actor.owner() != share.user_id)
         || store::digest(&row, &payload) != row.digest
         || payload["reconnect"] != true
         || payload["agent_id"] != share.agent_id
@@ -184,6 +199,8 @@ pub(crate) async fn review(
         .flatten()
         .any(|w| {
             w["id"] == share.workspace_id
+                && (version.is_none()
+                    || (w["owner"]["type"] == "organization" && w["owner"]["id"] == share.user_id))
                 && w["entered"] == true
                 && w["role"] != "viewer"
                 && w["state"] == "active"
@@ -201,7 +218,7 @@ impl Save {
         tx: &mut ClientSession,
         s: &Share,
     ) -> AppResult<()> {
-        store::recheck(tx, db, &s.user_id, Actor::Human(self.person)).await?;
+        store::recheck(tx, db, &self.row.user_id, Actor::Human(self.person)).await?;
         let mut filter = identity(&self.row);
         filter.insert("reconnect", bson::Bson::Null);
         let ticket = doc! {"session_id":self.person.sid.to_string(),"share_id":&s.id,
@@ -224,6 +241,7 @@ pub(crate) struct Resume {
     share: Document,
     person: Person,
     agent: String,
+    organization: Option<(String, String)>,
     request: String,
 }
 impl Resume {
@@ -314,6 +332,24 @@ impl Resume {
         {
             return Err(invalid());
         }
+        if let Some((organization, agent)) = &self.organization {
+            use crate::models::assistant_agent::{AssistantAgent, COLLECTION_NAME as AGENTS};
+            use crate::services::org_agent_service::{self, MemberFence};
+            let specialist = db.collection::<AssistantAgent>(AGENTS)
+                .find_one(doc!{"_id":agent,"user_id":organization,"kind":"specialist","destroyed_at":null})
+                .session(&mut *tx).await?.ok_or_else(invalid)?;
+            let rights = org_agent_service::member_rights_in_session(
+                db,
+                tx,
+                &row.user_id,
+                &specialist,
+                MemberFence::MemberAndOrg,
+            )
+            .await?;
+            if !rights.can_govern {
+                return Err(invalid());
+            }
+        }
         let mut filter = identity(row);
         filter.insert("reconnect.session_id", self.person.sid.to_string());
         if db
@@ -349,7 +385,12 @@ async fn prepare(state: &AppState, row: Proposal) -> Result<Option<Resume>> {
         sid: r.session_id.parse().map_err(|_| Error::Changed)?,
     };
     Actor::Human(person).check(state, true).await?;
-    let mut filter = since(r, &row.user_id);
+    let payload = store::unseal(state, &row).await?;
+    if store::digest(&row, &payload) != row.digest || payload["reconnect"] != true {
+        return Err(Error::Changed);
+    }
+    let org = payload["organization_id"].as_str();
+    let mut filter = since(r, org.unwrap_or(&row.user_id));
     let share = db
         .collection::<Share>(guild_share::COLLECTION_NAME)
         .find_one(filter.clone())
@@ -365,15 +406,34 @@ async fn prepare(state: &AppState, row: Proposal) -> Result<Option<Resume>> {
     {
         return Err(Error::Changed);
     }
-    let payload = store::unseal(state, &row).await?;
-    if store::digest(&row, &payload) != row.digest
-        || payload["reconnect"] != true
+    if share.organization.is_some() != org.is_some()
         || payload["agent_id"] != share.agent_id
         || payload["workspace_id"] != share.workspace_id
         || payload["generation"] != r.generation - 1
     {
         return Err(Error::Changed);
     }
+    let organization = if let Some(org) = org {
+        let (_, policy) = Box::pin(registration::governance::draft(
+            db,
+            &row.user_id,
+            &share.agent_id,
+        ))
+        .await?
+        .ok_or(Error::Changed)?;
+        if !policy.can_publish
+            || policy.id != org
+            || payload["policy_version"] != policy.version
+            || !policy.current(&share)
+        {
+            return Err(Error::Changed);
+        }
+        filter.extend(doc!{"organization.requires_confirmation":false, "organization.publication_id":share.organization.as_ref().and_then(|o|o.publication_id.as_ref())});
+        Some((org.to_owned(), share.agent_id.clone()))
+    } else {
+        filter.insert("organization", bson::Bson::Null);
+        None
+    };
     filter.extend(doc!{"status":"active","observed_generation":r.generation,"remote_id":&share.remote_id,
         "agent_id":&share.agent_id,"workspace_id":&share.workspace_id,"member_id":&share.member_id,"runtime_id":&share.runtime_id});
     let agent = payload["source_agent"]
@@ -397,7 +457,7 @@ async fn prepare(state: &AppState, row: Proposal) -> Result<Option<Resume>> {
         .flatten()
         .find(|w| w["id"] == share.workspace_id)
         .ok_or(Error::Changed)?;
-    match sharing::explain(state, &share, place).await {
+    match sharing::explain(state, &row.user_id, &share, place).await {
         None => (),
         Some(Reason::Unavailable | Reason::Pending | Reason::Stopped) => return Ok(None),
         Some(_) => return Err(Error::Changed),
@@ -405,6 +465,7 @@ async fn prepare(state: &AppState, row: Proposal) -> Result<Option<Resume>> {
     Ok(Some(Resume {
         row,
         share: filter,
+        organization,
         person,
         agent,
         request: source.text,

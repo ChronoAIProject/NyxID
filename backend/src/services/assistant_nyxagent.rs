@@ -3496,7 +3496,7 @@ async fn begin_owner_turn_with_handoff(
         row.guest_turn = start.guest;
     }
     // Refuses destroyed agents before any write.
-    let authority = if let Some(claim) = worker.filter(|c| c.prior_run().is_some()) {
+    let mut authority = if let Some(claim) = worker.filter(|c| c.prior_run().is_some()) {
         super::assistant_agent_credential_service::synthesis_authority(db, &row, session, claim)
             .await?
     } else {
@@ -3637,6 +3637,30 @@ async fn begin_owner_turn_with_handoff(
         .await?;
         row.guild_run_id = Some(claim.marker.run_id.clone());
         row.automation_thread = true;
+        if !claim.marker.owner_kind.is_person() {
+            row.learning_epoch = None;
+            authority = authority.into_workspace(user_id)?;
+            // A resumed claim uses the specialist confirmed for this share.
+            // Never inherit a previous generation's provider session.
+            if claim.prior_run().is_some() {
+                row.model = Box::pin(super::guild::organization::model::resolve(db, agent))
+                    .await?
+                    .ok_or(AppError::AssistantModelUnavailable)?
+                    .profile;
+                let choice = super::assistant_model_policy::preference(
+                    &agent.model,
+                    agent.model_choice.as_deref(),
+                    true,
+                    true,
+                );
+                row.model_choice = Some(choice.to_owned());
+                row.reasoning_effort.clone_from(&agent.reasoning_effort);
+                row.owner_model_route.clone_from(&agent.owner_model_route);
+                row.nyxagent_session_id = None;
+                row.nyxagent_instruction_binding = None;
+                row.nyxagent_last_response_id = None;
+            }
+        }
     }
     let mut automation_work = start.automation_work.clone();
     if let Some(claim) = &start.trigger {
@@ -4163,12 +4187,21 @@ async fn begin_owner_turn_with_handoff(
     // authority from a later message by the same guest in the same room.
     let invocation_changed = (row.invocation_controlled || next_invocation.is_some())
         && row.credential_invocation_id != next_invocation;
-    if (channel_guest.is_some() || invocation_changed) && !row.credential_api_key_id.is_empty() {
+    let workspace_rotation = matches!(
+        authority,
+        super::assistant_agent_credential_service::KeyAuthority::OrgWorkspace(..)
+    );
+    if (channel_guest.is_some() || invocation_changed || workspace_rotation)
+        && !row.credential_api_key_id.is_empty()
+    {
         Box::pin(
             super::assistant_agent_credential_service::require_invocation_boundary_clear(
                 db,
                 user_id,
                 &row.id,
+                worker
+                    .filter(|c| workspace_rotation && c.checkpoint.is_none() && c.marker.round > 0)
+                    .map(|c| c.marker.run_id.as_str()),
                 &mut *session,
             ),
         )
@@ -4193,6 +4226,19 @@ async fn begin_owner_turn_with_handoff(
         ),
     )
     .await?;
+    if workspace_rotation
+        && let Some(claim) = worker
+        && claim.checkpoint.is_some()
+    {
+        super::guild::worker::authorization::reviews::rebind(
+            db,
+            session,
+            claim,
+            &row,
+            &credential.api_key_id,
+        )
+        .await?;
+    }
     if credential.newly_provisioned
         && let Some(org) = super::org_agent_service::ordinary_member_org(&row)
     {
@@ -4228,7 +4274,7 @@ async fn begin_owner_turn_with_handoff(
     }
     row.stopped_window = None;
     let credential_id = credential.api_key_id.as_str();
-    if (returning.is_some() || worker.is_some_and(|c| c.marker.round > 0))
+    if (returning.is_some() || (!workspace_rotation && worker.is_some_and(|c| c.marker.round > 0)))
         && row.credential_api_key_id != credential_id
     {
         return Err(AppError::AssistantTurnRequired);
@@ -4613,6 +4659,7 @@ async fn begin_owner_turn_with_handoff(
         )
     };
     row.active_turn = Some(ActiveTurn {
+        workspace_actions: None,
         connect_links: Vec::new(),
         supervisor_source: None,
         supervisor_sends: Vec::new(),
@@ -5021,6 +5068,7 @@ async fn begin_owner_turn_with_handoff(
         .await?;
     }
     row.updated_at = now;
+    let selected_workspace_model = workspace_rotation.then(|| row.model.clone());
     let automatic_choice = share_model
         && row
             .model_choice
@@ -5030,6 +5078,30 @@ async fn begin_owner_turn_with_handoff(
         db, session, &mut row, start, metadata,
     ))
     .await?;
+    if let Some(selected) = selected_workspace_model {
+        // An explicit choice or continuation cannot move to a different
+        // provider when policy changes or a credential disappears.
+        let route = Box::pin(super::guild::organization::model::resolve(db, agent))
+            .await?
+            .ok_or(AppError::AssistantModelUnavailable)?;
+        if row.model != route.profile {
+            return Err(AppError::AssistantModelAuthorityChanged);
+        }
+        super::guild::organization::bind_model(
+            &row,
+            agent,
+            &selected,
+            start.conversation_id.is_some(),
+        )?;
+        Box::pin(super::guild::worker::bind_organization_route(
+            db,
+            session,
+            worker.ok_or_else(not_found)?,
+            agent,
+            &route,
+        ))
+        .await?;
+    }
     if share_model && let Some(claim) = worker {
         Box::pin(super::guild::worker::bind_model(
             db,
@@ -5514,7 +5586,10 @@ pub(crate) async fn claim_turn_with_handoff(
     // Every thread belongs to an agent: the requested one for a new thread,
     // otherwise the owner's NyxBot (which also adopts legacy rows).
     let new_agent = match start.agent_id.as_deref() {
-        Some(agent_id) if start.conversation_id.is_none() => {
+        Some(agent_id)
+            if start.conversation_id.is_none()
+                || matches!(&start.guild, Some(super::guild::Start::Worker(_))) =>
+        {
             let agent = super::assistant_team_service::agent(db, user_id, agent_id).await?;
             if agent.destroyed_at.is_some() {
                 return Err(AppError::Conflict(
@@ -8327,10 +8402,15 @@ pub async fn read_attachment_for_caller(
 pub const MAX_TURN_ACTIVITIES: i64 = 40;
 pub const MAX_ACTIVITY_LABEL_CHARS: usize = 120;
 
-pub(crate) fn append_activity(entry: bson::Document) -> Vec<bson::Document> {
+pub(crate) fn append_activity(entry: bson::Document, read_only: bool) -> Vec<bson::Document> {
     let external =
         super::assistant_checking_notice::requires_check(entry.get_str("label").unwrap_or("tool"));
-    vec![doc! {"$set": {
+    let started = entry
+        .get_str("id")
+        .ok()
+        .filter(|_| entry.get_str("status") == Ok("running"))
+        .map(str::to_owned);
+    let mut fields = doc! {
         "active_turn.external_check_started": {"$or": [
             {"$ifNull": ["$active_turn.external_check_started", false]}, external,
         ]},
@@ -8348,7 +8428,25 @@ pub(crate) fn append_activity(entry: bson::Document) -> Vec<bson::Document> {
             {"$add": ["$active_turn.activity_count", 1]},
             bson::Bson::Null,
         ]},
-    }}]
+    };
+    if let Some(id) = started {
+        let pending = if read_only { Vec::new() } else { vec![id] };
+        // Preserve unclassified calls if an older turn has no tracking list.
+        let running = doc! {"$map": {
+            "input": {"$filter":{"input":{"$ifNull":["$active_turn.activities",[]]},
+                "as":"a", "cond":{"$eq":["$$a.status","running"]}}},
+            "as":"a", "in":"$$a.id"
+        }};
+        fields.insert(
+            "active_turn.workspace_actions",
+            doc! {"$cond":[
+                {"$eq":["$active_turn.guild.owner_kind","organization"]},
+                {"$setUnion":[{"$ifNull":["$active_turn.workspace_actions",running]},pending]},
+                "$$REMOVE"
+            ]},
+        );
+    }
+    vec![doc! {"$set":fields}]
 }
 
 /// Record a tool call started with the chat's key during the live turn. The
@@ -8382,6 +8480,7 @@ pub async fn activity_started_with_digest(
         digest,
         None,
         None,
+        false,
     )
     .await
 }
@@ -8396,6 +8495,7 @@ pub async fn activity_started_with_identity(
     digest: Option<&str>,
     retry_identity: Option<&str>,
     business_identity: Option<&str>,
+    read_only: bool,
 ) -> AppResult<Option<String>> {
     let id = Uuid::new_v4().to_string();
     let label = if label
@@ -8426,10 +8526,28 @@ pub async fn activity_started_with_identity(
                 "active_turn.turn_id": turn_id,
                 "active_turn.stop_requested":{"$ne":true},
             },
-            append_activity(entry),
+            append_activity(entry, read_only),
         )
         .await?;
     Ok((result.matched_count == 1).then_some(id))
+}
+
+/// Service calls start unclassified. Release only this call before dispatch,
+/// even if other activity has already pushed it out of the display.
+pub(crate) async fn workspace_read_resolved(
+    db: &Database,
+    chat: &ChatAuthority,
+    activity: &str,
+) -> AppResult<()> {
+    db.collection::<AssistantConversation>(CONVERSATIONS)
+        .update_one(
+            doc! {"_id":&chat.conversation_id, "user_id":&chat.user_id,
+            "active_turn.turn_id":&chat.turn_id, "active_turn.guild.owner_kind":"organization",
+            "active_turn.workspace_actions":activity},
+            doc! {"$pull":{"active_turn.workspace_actions":activity}},
+        )
+        .await?;
+    Ok(())
 }
 
 /// Refusal code for a retry that repeats a completed call of the turn it retries.
@@ -9118,7 +9236,7 @@ pub async fn record_retry_duplicate_with_outcome(
                 "active_turn.turn_id": turn_id,
                 "active_turn.stop_requested": {"$ne": true},
             },
-            append_activity(entry),
+            append_activity(entry, false),
         )
         .await?;
     Ok(())
@@ -9141,25 +9259,42 @@ pub async fn activity_finished_for_turn(
         conversation_id,
         turn_id,
         activity_id,
-        ok,
+        ActivityResult::Tool { ok, outcome: None },
         failure,
-        None,
     )
     .await
 }
 
-/// Settle a recorded tool call with optional metadata-only service tool outcome.
-#[allow(clippy::too_many_arguments)]
-pub async fn activity_finished_for_turn_with_outcome(
+pub(crate) enum ActivityResult<'a> {
+    Tool {
+        ok: bool,
+        outcome: Option<&'a crate::models::assistant_conversation::ServiceToolOutcome>,
+    },
+    /// Only after the raw response body ends. Local refusals can also
+    /// produce HTTP responses, so never invent downstream tool metadata.
+    ProxyResponse(axum::http::StatusCode),
+}
+
+pub(crate) async fn activity_finished_for_turn_with_outcome(
     db: &Database,
     user_id: &str,
     conversation_id: &str,
     turn_id: &str,
     activity_id: &str,
-    ok: bool,
+    result: ActivityResult<'_>,
     failure: Option<crate::models::assistant_conversation::ActivityFailure>,
-    service_outcome: Option<&crate::models::assistant_conversation::ServiceToolOutcome>,
 ) -> AppResult<()> {
+    use super::service_tool_outcome::{workspace_action_settled, workspace_response_settled};
+    let (ok, service_outcome, settled) = match result {
+        ActivityResult::Tool { ok, outcome } => {
+            (ok, outcome, workspace_action_settled(ok, outcome))
+        }
+        ActivityResult::ProxyResponse(status) => (
+            status.is_success(),
+            None,
+            workspace_response_settled(status.is_success(), status.as_u16()),
+        ),
+    };
     let mut merged = doc! {
         "status": if ok { "completed" } else { "error" },
         "ended_at": "$$NOW",
@@ -9181,9 +9316,16 @@ pub async fn activity_finished_for_turn_with_outcome(
                 "_id": conversation_id,
                 "user_id": user_id,
                 "active_turn.turn_id": turn_id,
-                "active_turn.activities.id": activity_id,
+                "$or":[{"active_turn.activities.id": activity_id},{"active_turn.workspace_actions":activity_id}],
             },
             vec![doc! {"$set": {
+                "active_turn.workspace_actions":{"$cond":[
+                    {"$isArray":"$active_turn.workspace_actions"},
+                    {"$cond":[settled,
+                        {"$setDifference":["$active_turn.workspace_actions",[{"$literal":activity_id}]]},
+                        "$active_turn.workspace_actions"]},
+                    "$$REMOVE"
+                ]},
                 "active_turn.timing.tool_ms": {"$add":[{"$ifNull":["$active_turn.timing.tool_ms",0]},
                     {"$sum":{"$map":{"input":{"$filter":{"input":{"$ifNull":["$active_turn.activities",[]]},"as":"a","cond":{"$and":[{"$eq":["$$a.id",activity_id]},{"$eq":["$$a.status","running"]}]}}},"as":"a",
                         "in":{"$max":[0,{"$subtract":["$$NOW","$$a.started_at"]}]}}}}]},

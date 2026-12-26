@@ -66,6 +66,7 @@ impl McpToolSource {
 }
 
 pub(crate) struct McpBillingRouteContextBuilder {
+    pub(crate) cleanup: Option<super::async_service_operation::WorkspaceCleanup>,
     effective_owner_id: String,
     user_service_id: Option<String>,
     is_user_service: bool,
@@ -80,6 +81,7 @@ impl McpBillingRouteContextBuilder {
         resolution: &proxy_service::UserServiceResolution,
     ) -> Self {
         Self {
+            cleanup: None,
             effective_owner_id: resolution
                 .org_routing
                 .as_ref()
@@ -98,6 +100,7 @@ impl McpBillingRouteContextBuilder {
 
     fn for_platform_service(billing_principal_user_id: &str) -> Self {
         Self {
+            cleanup: None,
             effective_owner_id: billing_principal_user_id.to_string(),
             user_service_id: None,
             is_user_service: false,
@@ -146,7 +149,7 @@ impl McpBillingRouteContextBuilder {
             None => crate::services::billing::NodeIntent::Direct,
         };
 
-        Ok(crate::services::billing::BillingRouteContext::new(
+        let mut ctx = crate::services::billing::BillingRouteContext::new(
             crate::services::billing::BillingIngress::Mcp,
             uuid::Uuid::new_v4().to_string(),
             billing_owner.owner_id,
@@ -162,7 +165,9 @@ impl McpBillingRouteContextBuilder {
             target.service.billing.as_ref(),
             billing.resale_enabled(),
         )
-        .with_operation(operation))
+        .with_operation(operation);
+        ctx.cleanup = self.cleanup;
+        Ok(ctx)
     }
 }
 
@@ -4713,6 +4718,17 @@ impl PreparedProxyCall {
         )
     }
 
+    pub(crate) fn action_facts(&self) -> super::assistant_acknowledgement_service::ActionFacts {
+        use super::assistant_acknowledgement_service as acks;
+        let effects = self.effects();
+        // A method override leaves the actual effect unknown.
+        let overridden = self.carries_method_override();
+        acks::ActionFacts::of(acks::service_action_class(
+            effects.reads && !overridden,
+            effects.destructive || overridden,
+        ))
+    }
+
     pub(crate) fn effects(&self) -> OperationEffects {
         if let Some(publication) = &self.operation.image_publication {
             let reads = publication.read_only();
@@ -6862,6 +6878,32 @@ fn execute_tool_resolved_boxed<'a>(
     ))
 }
 
+/// Keep the one-use decision available until this exact request is funded.
+pub(crate) async fn fund_action(
+    db: &mongodb::Database,
+    billing: &super::billing::BillingService,
+    billing_ctx: &super::billing::BillingRouteContext,
+    assistant_chat: Option<&super::assistant_acknowledgement_service::ChatAuthority>,
+    funded_action: Option<super::assistant_acknowledgement_service::FundedAction>,
+) -> AppResult<super::billing::MeteredProxyContext> {
+    let metered = box_mcp_forwarding(|| billing.open(billing_ctx))
+        .await?
+        .with_hold_lease(db);
+    if let Some(action) = funded_action {
+        let consumed = match (assistant_chat, billing_ctx.workspace.as_ref()) {
+            (Some(chat), Some(_)) => Box::pin(action.consume(db, chat)).await,
+            _ => Err(AppError::AssistantTurnRequired),
+        };
+        if let Err(error) = consumed {
+            billing
+                .reject_before_send(&metered, "assistant_authority_changed", false)
+                .await?;
+            return Err(error);
+        }
+    }
+    Ok(metered)
+}
+
 // Keep forwarding-only temporaries off the authorization/acknowledgement stack.
 // Invoke the constructor outside the caller's poll frame before boxing.
 fn box_mcp_forwarding<'a, F>(make: impl FnOnce() -> F) -> futures::future::BoxFuture<'a, F::Output>
@@ -7108,6 +7150,7 @@ async fn execute_tool_resolved_inner(
         None
     };
     let mut assistant_admission = None;
+    let mut funded_action = None;
     let mut assistant_auto = None;
     let deferred = prepared.service_approval.take();
     let approval_deferred = deferred.is_some();
@@ -7163,9 +7206,7 @@ async fn execute_tool_resolved_inner(
                 super::assistant_service_execution::async_contract_binding(service, endpoint)?
             );
         }
-        let effects = prepared.effects();
-        let read = effects.reads && !prepared.carries_method_override();
-        let destructive = effects.destructive || prepared.carries_method_override();
+        let facts = prepared.action_facts();
         let summary = super::cma_operation::control_confirmation(
             catalog_service_slug,
             prepared.method.as_str(),
@@ -7194,53 +7235,51 @@ async fn execute_tool_resolved_inner(
                 Some("application/json"),
             )
         };
-        let decision = if let Some(authority) = prepared.async_continuation.as_ref() {
-            authority
-                .admit(db, chat, user_service_id, &target, &operation)
-                .await?
-        } else if prepared.resource_source.is_some() {
-            super::assistant_service_execution::check_source_resource(
-                db,
-                node_ws_manager,
-                chat,
-                user_service_id,
-                effective_owner_id,
-                &operation,
-                super::assistant_acknowledgement_service::ActionFacts::of(
-                    super::assistant_acknowledgement_service::service_action_class(
-                        read,
-                        destructive,
-                    ),
-                ),
-                prepared.acknowledgement_id.as_deref(),
-                &summary,
-                &target,
-                Some(semantic_input),
-            )
-            .await?
-        } else {
-            super::assistant_service_execution::check(
-                db,
-                node_ws_manager,
-                chat,
-                user_service_id,
-                effective_owner_id,
-                &operation,
-                super::assistant_acknowledgement_service::ActionFacts::of(
-                    super::assistant_acknowledgement_service::service_action_class(
-                        read,
-                        destructive,
-                    ),
-                ),
-                prepared.acknowledgement_id.as_deref(),
-                &summary,
-                false,
-                Some(&target),
-                false,
-                Some(semantic_input),
-            )
-            .await?
-        };
+        let (decision, action) = super::assistant_acknowledgement_service::FundedAction::prepare(
+            chat,
+            Box::pin(async {
+                let decision = if let Some(authority) = prepared.async_continuation.as_ref() {
+                    authority
+                        .admit(db, chat, user_service_id, &target, &operation)
+                        .await?
+                } else if prepared.resource_source.is_some() {
+                    super::assistant_service_execution::check_source_resource(
+                        db,
+                        node_ws_manager,
+                        chat,
+                        user_service_id,
+                        effective_owner_id,
+                        &operation,
+                        facts,
+                        prepared.acknowledgement_id.as_deref(),
+                        &summary,
+                        &target,
+                        Some(semantic_input),
+                    )
+                    .await?
+                } else {
+                    super::assistant_service_execution::check(
+                        db,
+                        node_ws_manager,
+                        chat,
+                        user_service_id,
+                        effective_owner_id,
+                        &operation,
+                        facts,
+                        prepared.acknowledgement_id.as_deref(),
+                        &summary,
+                        false,
+                        Some(&target),
+                        false,
+                        Some(semantic_input),
+                    )
+                    .await?
+                };
+                Ok(decision)
+            }),
+        )
+        .await?;
+        funded_action = action;
         assistant_auto = decision.automatic;
         if let Some(refusal) = decision.refusal {
             return Ok(McpToolExecutionOutcome::Response(
@@ -7696,6 +7735,7 @@ async fn execute_tool_resolved_inner(
         request_audit.assistant(assistant_chat.as_ref());
         request_audit.business_service(assistant_chat.as_ref(), &target.service, auto_connected);
         if let Some(execute_managed) = proxy_service::protocol::managed_executor(&target) {
+
             if node_route.is_some() || !delegated.is_empty() || has_server_owned_headers {
                 return Err(AppError::BadRequest(
                     "This Telnyx platform operation requires direct managed execution".into(),
@@ -7709,7 +7749,7 @@ async fn execute_tool_resolved_inner(
                 &target,
                 (method.as_str(), &path),
                 (&billing_ctx, &resource_owner_id, assistant_chat.as_ref()),
-            )?;
+            )?.after_funding(funded_action);
             destination_audit.dispatch();
             let managed = match box_mcp_forwarding(|| execute_managed(
                 db,
@@ -7751,9 +7791,8 @@ async fn execute_tool_resolved_inner(
                     .map_err(|_| AppError::Internal("Invalid managed response encoding".into()))?,
             )));
         }
-        let metered = box_mcp_forwarding(|| billing.open(&billing_ctx))
-            .await
-            .inspect_err(|error| request_audit.admission_error(error))?.with_hold_lease(db);
+        let metered = box_mcp_forwarding(|| fund_action(db,billing,&billing_ctx,assistant_chat.as_ref(),funded_action))
+            .await.inspect_err(|error| request_audit.admission_error(error))?;
         let request_len = body.as_ref().map(|body| body.len() as i64).unwrap_or(0);
         let node_file_chat = super::assistant_tool_files::eligible(assistant_chat.as_ref())
             .filter(|_| exec_ctx.attachment_owner_key && node_route.is_some());

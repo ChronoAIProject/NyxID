@@ -500,6 +500,10 @@ rows. Stateful/provider-hosted effects, unknown request shapes, method overrides
 and destructive operations retain their checks. No inference grant is needed;
 model selection, input admission, live turn/key fences and owner billing still
 apply.
+For an [organization workspace turn](14-guild.md#organization-execution),
+the service, connection and credential class must match the route admitted
+for the administrator's model choice. The exception allows only closed model
+transport.
 For a live guest turn, the exception requires an exact server-established
 model route. A normal owner model admission during the engine's active model
 attempt records `owner_model_route` on the thread and, when its profile matches

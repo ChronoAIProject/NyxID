@@ -25,7 +25,7 @@ use crate::{
 mod admission;
 mod async_watch;
 pub(crate) mod cma;
-pub(crate) use async_watch::{AsyncContinuation, async_contract_binding};
+pub(crate) use async_watch::{AsyncContinuation, async_contract_binding, workspace_control};
 mod egress;
 mod lark_managed;
 pub(crate) use egress::{HttpEgressGuard, OwnedHttpEgressGuard};
@@ -934,7 +934,8 @@ async fn check_inner(
         }
         if let Some(need) = gate.ask()
             && let Some(refusal) =
-                acks::confirm_action(db, chat, "nyxid.service_execution", &args, &need, &summary)
+                super::guild::worker::authorization::reviews::service_card(chat, &args, semantic_input,
+                    Box::pin(acks::confirm_action(db, chat, "nyxid.service_execution", &args, &need, &summary)))
                     .await?
         {
             if refusal["error"] == "acknowledgement_required"
@@ -982,8 +983,39 @@ async fn check_inner(
     .await
 }
 
-/// Card arguments, card records and card-derived selections for an org
-/// connection use the mode-free card identity; execution keeps `binding`.
+/// Card identity excludes the temporary chat key and its expiry. Live
+/// grants, inputs, reviewer and turn authority are checked on every retry.
+pub(crate) async fn workspace_connection(
+    db: &Database,
+    owner: &str,
+    id: &str,
+) -> AppResult<Option<String>> {
+    let Some(route) = super::proxy_service::read_connection_authority(db, owner, id).await? else {
+        return Ok(None);
+    };
+    if route.org_routing.is_some() || route.pool_selection.is_some() {
+        return Ok(None);
+    }
+    let target = &route.target;
+    Ok(Some(digest(json!([
+        owner,
+        id,
+        route.api_key_id,
+        route.credential_epoch,
+        route.master_credential_revision,
+        route.master_credential,
+        route.credential_source,
+        route.node_id,
+        target.service.id,
+        target.base_url,
+        target.auth_method,
+        target.auth_key_name,
+        target.service.auth_scheme,
+        target.service.destination_targets
+    ]))))
+}
+
+/// Organization cards omit access mode. Execution keeps the live binding.
 async fn approval_binding(
     db: &Database,
     chat: &acks::ChatAuthority,
@@ -991,6 +1023,15 @@ async fn approval_binding(
     binding: &str,
     instruction_covered: bool,
 ) -> AppResult<String> {
+    if chat
+        .org_agent_access
+        .as_ref()
+        .is_some_and(|a| a.workspace().is_some())
+    {
+        return workspace_connection(db, &chat.user_id, connection_id)
+            .await?
+            .ok_or(AppError::AssistantTurnRequired);
+    }
     if instruction_covered {
         org_card_binding(db, connection_id, &chat.api_key_id).await
     } else {

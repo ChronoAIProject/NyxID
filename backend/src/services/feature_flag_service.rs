@@ -436,6 +436,13 @@ const AGENT_LEARNING_FLAG: FeatureFlagDef = FeatureFlagDef {
     default_enabled: false,
 };
 
+pub const WORKSPACE_ORG_AGENTS_FLAG_KEY: &str = "assistant:workspace-org-agents";
+const WORKSPACE_ORG_AGENTS_FLAG: FeatureFlagDef = FeatureFlagDef {
+    key: WORKSPACE_ORG_AGENTS_FLAG_KEY,
+    description: "Allow organization specialists in their organization’s workspaces after fleet readiness and explicit administrator consent.",
+    default_enabled: false,
+};
+
 pub const WORKSPACE_SETUP_FLAG_KEY: &str = "assistant:workspace-setup";
 const WORKSPACE_SETUP_FLAG: FeatureFlagDef = FeatureFlagDef {
     key: WORKSPACE_SETUP_FLAG_KEY,
@@ -687,6 +694,7 @@ pub const FEATURE_FLAGS: &[FeatureFlagDef] = &[
     WORKSPACES_FLAG,
     WORKSPACE_SETUP_FLAG,
     WORKSPACE_CMA_FLAG,
+    WORKSPACE_ORG_AGENTS_FLAG,
     ORG_AGENTS_FLAG,
     ORG_AGENT_ACCESS_FLAG,
     COMBINED_OFFER_FLAG,
@@ -784,6 +792,7 @@ pub const FEATURE_FLAGS: &[FeatureFlagDef] = &[
     WORKSPACES_FLAG,
     WORKSPACE_SETUP_FLAG,
     WORKSPACE_CMA_FLAG,
+    WORKSPACE_ORG_AGENTS_FLAG,
     ORG_AGENTS_FLAG,
     ORG_AGENT_ACCESS_FLAG,
     COMBINED_OFFER_FLAG,
@@ -837,6 +846,7 @@ pub fn find_flag(key: &str) -> Option<&'static FeatureFlagDef> {
 const FOLLOWED_FLAGS: &[(&str, &str)] = &[
     (WORKSPACES_FLAG_KEY, ASSISTANT_GUILD_FLAG_KEY),
     (WORKSPACE_SETUP_FLAG_KEY, ASSISTANT_GUILD_FLAG_KEY),
+    (WORKSPACE_ORG_AGENTS_FLAG_KEY, ASSISTANT_GUILD_FLAG_KEY),
 ];
 
 /// The flag that decides the default of `key`. It follows no flag itself.
@@ -4384,6 +4394,7 @@ mod tests {
                 "assistant:workspaces",
                 "assistant:workspace-setup",
                 "assistant:workspace-cma-agents",
+                "assistant:workspace-org-agents",
                 "assistant:org-agents",
                 "assistant:org-agent-access-lists-v1",
                 "handovers:combined-offer",

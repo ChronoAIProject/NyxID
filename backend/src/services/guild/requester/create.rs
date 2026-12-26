@@ -162,6 +162,7 @@ pub(super) async fn reserve_for(
         "operation":request.operation.to_string(),"digest":hash,"target":request.target.as_str(),
         "conversation_id":&thread.id,"turn_id":&turn.turn_id,"credential_id":&thread.credential_api_key_id,
         "created_at":DateTime::now(),"phase":"creating"}).map_err(|_|invalid())?;
+    link.owner_kind = share.owner_kind();
     if inline {
         link.epoch = 1;
     }
@@ -181,15 +182,7 @@ pub(super) async fn reserve_for(
             .await?
             .ok_or_else(invalid)?;
         link.child_card = worker::authorization::retrying();
-        if !link.child_card
-            && crate::services::assistant_acknowledgement_service::effective_mode_for_agent(
-                db,
-                &thread.user_id,
-                &share.agent_id,
-            )
-            .await?
-                == AccessMode::AskEveryTime
-        {
+        if !link.child_card && access.mode(db, &link).await? == AccessMode::AskEveryTime {
             return Err(AppError::ApprovalUnsupported);
         }
         let (depth, originator) = ancestry(&access, &link, &run).await?;
@@ -390,6 +383,7 @@ async fn save(
         "assistant.guild.create_reserved",
         Some(json!({
             "agent_id":row.agent_id,"workspace_id":row.workspace_id,"target_agent_id":row.target,
+            "owner_kind":row.owner_kind, "automated":row.parent.is_some(),
             "generation":row.generation,"link_id":row.id,"creation_class":"change",
             "decision":if row.child_card{"approved_child_card"}else if row.parent.is_some(){"standing_child_approval"}else{"authorized_root"},
             "parent":row.parent.as_ref().map(|p|&p.item)
@@ -498,15 +492,7 @@ async fn attempt(
     let mut parent = None;
     if row.parent.is_some() {
         let run = access::parent(db, row).await?;
-        if !row.child_card
-            && crate::services::assistant_acknowledgement_service::effective_mode_for_agent(
-                db,
-                &row.user_id,
-                &row.agent_id,
-            )
-            .await?
-                == AccessMode::AskEveryTime
-        {
+        if !row.child_card && access.mode(db, row).await? == AccessMode::AskEveryTime {
             return Err(invalid());
         }
         ancestry(&access, row, &run).await?;

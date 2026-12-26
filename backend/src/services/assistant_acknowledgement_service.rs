@@ -316,6 +316,13 @@ pub async fn effective_access_mode(
     db: &Database,
     chat: &ChatAuthority,
 ) -> AppResult<crate::models::assistant_settings::AccessMode> {
+    if let Some(access) = chat.org_agent_access.as_ref().and_then(|a| a.workspace()) {
+        Box::pin(access.payer.validate(db, &chat.user_id, &chat.user_id)).await?;
+        return access
+            .agent
+            .access_mode_override
+            .ok_or(AppError::AssistantTurnRequired);
+    }
     if chat
         .org_agent_access
         .as_ref()
@@ -1240,6 +1247,27 @@ async fn confirm_action_inner(
             )
             .await?;
             return Ok(Some(stale_automation_refusal(&card)));
+        }
+        if BEFORE_FUNDING.try_with(|_| ()).is_ok() {
+            let allowed=db.collection::<bson::Document>(ACKS)
+                .find_one(doc!{"_id":id,"user_id":&chat.user_id,"conversation_id":&chat.conversation_id,
+                    "api_key_id":&chat.api_key_id,"kind":"action","tool_name":tool,
+                    "arguments_digest":arguments_digest(args),"invocation_id":&chat.invocation_id,
+                    "status":"allowed","decided_by":"user","expires_at":{"$gt":bson::DateTime::now()}})
+                .projection(doc!{"_id":1}).await?.is_some();
+            if !allowed {
+                return Err(AppError::AssistantTurnRequired);
+            }
+            BEFORE_FUNDING
+                .with(|cell| {
+                    cell.set(FundedAction {
+                        tool: tool.into(),
+                        args: args.clone(),
+                        id: id.into(),
+                    })
+                })
+                .map_err(|_| AppError::AssistantTurnRequired)?;
+            return Ok(None);
         }
         if consume_action(db, chat, id, tool, args).await? {
             return Ok(None);
@@ -2367,7 +2395,9 @@ async fn chat_with_override(
     {
         return Err(AppError::AssistantTurnRequired);
     }
-    let resolved = if access.is_none() {
+    let resolved = if access.is_none() && super::guild::execution_thread(&conversation) {
+        Box::pin(super::guild::organization::conversation(db, &conversation)).await?
+    } else if access.is_none() {
         match super::org_channel_service::conversation_access(db, &conversation).await? {
             Some(access) => Some(access),
             None if agent.user_id != user => {
@@ -2426,6 +2456,8 @@ async fn chat_with_override(
     let (report_to, with_nyxbot) = live
         .map(|turn| (turn.report_to.clone(), turn.with_nyxbot))
         .unwrap_or((None, false));
+    let workspace = access.and_then(|a| a.workspace());
+    let mode = workspace.map_or(agent.access_mode_override, |w| w.agent.access_mode_override);
     let chat = ChatAuthority {
         guild: if super::guild::requester::report_only(&conversation) {
             Some(super::guild::Authority::Report)
@@ -2492,12 +2524,12 @@ async fn chat_with_override(
         turn_live,
         report_to,
         with_nyxbot,
-        machine_node_ids: if shared || org_guest {
+        machine_node_ids: if shared || org_guest || workspace.is_some() {
             Vec::new()
         } else {
             agent.machine_node_ids.clone()
         },
-        saved_login_ids: if shared || org_guest {
+        saved_login_ids: if shared || org_guest || workspace.is_some() {
             Vec::new()
         } else {
             agent.saved_login_ids.clone()
@@ -2515,7 +2547,7 @@ async fn chat_with_override(
         guest: conversation.guest_turn,
         confirmation_policy,
     };
-    Ok(Some((chat, agent.access_mode_override)))
+    Ok(Some((chat, mode)))
 }
 
 fn not_found() -> AppError {
@@ -3992,6 +4024,13 @@ async fn request_candidate_inner(
         .insert_one(&row)
         .session(&mut *session)
         .await?;
+    if chat
+        .org_agent_access
+        .as_ref()
+        .is_some_and(|a| a.workspace().is_some())
+    {
+        return Ok((row, true));
+    }
     Box::pin(
         super::assistant_notification_service::record_card_pending_in_session(
             db,
@@ -5194,6 +5233,53 @@ pub(crate) async fn decide_and_apply_machine_context(
 
 #[path = "assistant_skill_notifications.rs"]
 pub mod skill_notifications;
+
+/// A workspace tool checks the exact card before pricing. Its one-use
+/// write is deferred only across the service admission that returns this
+/// handle. No egress is allowed until consume repeats the normal fences.
+pub(crate) struct FundedAction {
+    tool: String,
+    args: Value,
+    id: String,
+}
+tokio::task_local! {
+    static BEFORE_FUNDING: std::cell::OnceCell<FundedAction>;
+}
+
+impl FundedAction {
+    pub(crate) async fn prepare<T>(
+        chat: &ChatAuthority,
+        check: impl std::future::Future<Output = AppResult<T>>,
+    ) -> AppResult<(T, Option<Self>)> {
+        if !chat
+            .org_agent_access
+            .as_ref()
+            .is_some_and(|a| a.workspace().is_some())
+            || !super::guild::worker::authorization::retrying()
+        {
+            return Ok((check.await?, None));
+        }
+        BEFORE_FUNDING
+            .scope(Default::default(), async {
+                let result = check.await?;
+                let pending = BEFORE_FUNDING.with(|cell| {
+                    cell.get().map(|r| Self {
+                        tool: r.tool.clone(),
+                        args: r.args.clone(),
+                        id: r.id.clone(),
+                    })
+                });
+                Ok((result, pending))
+            })
+            .await
+    }
+    pub(crate) async fn consume(self, db: &Database, chat: &ChatAuthority) -> AppResult<()> {
+        if !consume_action_with_reason(db, chat, &self.id, &self.tool, &self.args, None).await? {
+            return Err(AppError::AssistantTurnRequired);
+        }
+        Ok(())
+    }
+}
 
 /// Atomically consume a digest-bound action. Failures never fall through to execution.
 pub async fn consume_action(

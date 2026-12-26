@@ -7,6 +7,10 @@ function displayName(raw?: string) {
     .slice(0, 80).join("").trim();
 }
 
+export function organizationAgentLabel(name: string, organization?: string) {
+  return t("{{agent}} of {{owner}}", { agent: name, owner: displayName(organization) || t("the workspace") });
+}
+
 export function workspaceLabels(
   agents: Pick<Agent, "id" | "owner" | "name">[],
   members: { id: string; display_name: string }[],
@@ -25,7 +29,7 @@ export function workspaceLabels(
       : mine ? t("You") : people.get(owner.id ?? "");
     const duplicate = (counts.get(name) ?? 0) > 1;
     if (person && (!mine || duplicate)) lines.set(id, person);
-    names.set(id, !person || (mine && !duplicate) ? name
+    names.set(id, owner.type === "workspace" ? organizationAgentLabel(name, organization) : !person || (mine && !duplicate) ? name
       : mine ? t("{{agent}} (you)", { agent: name }) : t("{{agent}} of {{owner}}", { agent: name, owner: person }));
   }
   return { names, lines, people };

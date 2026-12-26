@@ -247,9 +247,26 @@ async fn org_deletion_request_command_counts() {
     );
     assert_eq!(
         commands.len(),
-        84,
-        "includes one identity receiver probe, the saved-login receipt delete from #3427, billing and assistant settings cleanup, pending-transfer discovery, transactional funding-link revocation, and scoped role cleanup"
+        91,
+        "includes workspace share revocation, work and answer retirement, review deletion, thread discovery and key recheck, one identity receiver probe, the saved-login receipt delete from #3427, billing and assistant settings cleanup, pending-transfer discovery, transactional funding-link revocation, and scoped role cleanup"
     );
+    for (command, collection, expected) in [
+        ("update", "guild_runs", 2),
+        ("update", "guild_answers", 1),
+        ("update", "guild_shares", 1),
+        ("delete", "guild_reviews", 1),
+        ("find", "api_keys", 1),
+        ("find", "assistant_conversations", 2),
+    ] {
+        assert_eq!(
+            commands
+                .iter()
+                .filter(|(cmd, name)| cmd == command && name == collection)
+                .count(),
+            expected,
+            "{command} {collection}"
+        );
+    }
     f.state.db.drop().await.unwrap();
 }
 
@@ -343,8 +360,8 @@ async fn org_deletion_retry_reuses_relayed_marker_without_second_requested_event
     );
     assert_eq!(
         commands.len(),
-        83,
-        "retry repeats cleanup and the receiver probe, including the saved-login receipt delete from #3427, and reuses the existing requested intent marker"
+        90,
+        "retry repeats workspace revocation, retirement, review cleanup, thread discovery and key recheck, other cleanup and the receiver probe, including the saved-login receipt delete from #3427, and reuses the existing requested intent marker"
     );
     relay_twice(&f).await;
     assert_eq!(count(&f, "audit_log", REQUESTED).await, 1);

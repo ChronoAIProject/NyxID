@@ -205,6 +205,14 @@ pub(crate) async fn fixture(native: Native, vertex: bool) -> (crate::AppState, P
         .await
         .unwrap();
     let state = test_utils::test_app_state(db);
+    let (plan, request) = install(&state, native, vertex).await;
+    (state, plan, request)
+}
+pub(crate) async fn install(
+    state: &crate::AppState,
+    native: Native,
+    vertex: bool,
+) -> (Plan, Request) {
     let (plan, request) = configuration(native, vertex);
     state
         .db
@@ -258,7 +266,7 @@ pub(crate) async fn fixture(native: Native, vertex: bool) -> (crate::AppState, P
         .insert_one(credential)
         .await
         .unwrap();
-    (state, plan, request)
+    (plan, request)
 }
 async fn token_mock(server: &MockServer) {
     Mock::given(method("POST"))

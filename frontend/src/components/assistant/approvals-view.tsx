@@ -9,6 +9,7 @@ import { toast } from "sonner";
 import { ApprovalCard } from "@/components/assistant/blocks/approval-card";
 import { BrandIcon } from "./brand-icon";
 import { Skeleton } from "@/components/ui/skeleton";
+import { WorkspaceReviews } from "./workspace-reviews";
 import { StickyTitle } from "@/components/ui/compact-title";
 import { cn } from "@/lib/utils";
 import { AssistantButton } from "./ui/button";
@@ -375,6 +376,7 @@ export function ApprovalsView() {
           </p>
         </header>
       </StickyTitle>
+      <WorkspaceReviews />
       <AssistantTabs value={tab} onValueChange={setTab}>
         <AssistantTabList aria-label={translateUi("Approval status")} className="mb-6">
           <AssistantTab value="pending">

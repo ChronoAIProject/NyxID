@@ -4917,6 +4917,7 @@ mod tests {
         let mut row = crate::models::usage_meter::UsageMeterRow {
             model_tariff: None,
             org_channel_guest: None,
+            workspace_execution: None,
             stuck_request_exit: None,
             rollup_pending: true,
             id: "row-1".to_string(),

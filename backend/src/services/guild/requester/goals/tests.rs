@@ -968,6 +968,30 @@ async fn workspace_card_uses_current_owner_without_storing_a_display_name() {
 }
 
 impl Case {
+    async fn organization_coordinator(&self) {
+        use crate::models::{org_membership, user};
+        let db = &self.state.db;
+        let org = Uuid::new_v4().to_string();
+        db.collection(user::COLLECTION_NAME)
+            .insert_one(crate::test_utils::test_user(&org, user::UserType::Org))
+            .await
+            .unwrap();
+        db.collection::<Document>(org_membership::COLLECTION_NAME)
+            .insert_one(doc! {
+                "_id": Uuid::new_v4().to_string(),
+                "org_user_id": &org,
+                "member_user_id": &self.chat.user_id,
+                "role": "member",
+                "created_at": DateTime::now(),
+            })
+            .await
+            .unwrap();
+        *self.remote.workspace_org.lock().unwrap() = Some(org);
+        self.remote.open_target.store(true, SeqCst);
+        self.remote.organization_target.store(true, SeqCst);
+        *self.remote.coordinator.lock().unwrap() = Some(other());
+    }
+
     async fn pending(&self, name: &str, args: &Value) -> String {
         let (reply, error) = self.call(name, args).await;
         assert!(error);
@@ -1204,9 +1228,26 @@ async fn enrolled_approved_report_goal_stays_on_the_same_line() {
 }
 
 async fn approved_goal(enrolled: bool, report: bool) {
+    approved_goal_for(enrolled, report, false).await;
+}
+
+#[tokio::test]
+async fn org_coordinator_keeps_the_members_own_goal_and_return_personal() {
+    for report in [false, true] {
+        approved_goal_for(true, report, true).await;
+    }
+}
+
+async fn approved_goal_for(enrolled: bool, report: bool, organization: bool) {
+    use crate::models::guild_turn::CardOrigin;
     owner_scenario("Private request", enrolled, async |c| {
         let db = &c.state.db;
         assert_eq!(c.chat.execution_task.is_some(), enrolled);
+        let member = c.chat.user_id.clone();
+        let coordinator = organization.then(other);
+        if organization {
+            c.organization_coordinator().await;
+        }
         if report {
             c.ok(CREATE, &c.goal().await).await;
             c.settle().await;
@@ -1249,11 +1290,32 @@ async fn approved_goal(enrolled: bool, report: bool) {
             .await
             .unwrap()
             .unwrap();
+        if organization {
+            assert_eq!(card.user_id, member);
+            assert!(card.summary.contains("the organization pays"));
+            if report {
+                let source = links(db)
+                    .find_one(doc! {"conversation_id":&c.thread.id,"item":id("wrk")})
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert!(matches!(card.workspace_origin.as_deref(),
+                    Some(CardOrigin::Return { source_id, receipt_id })
+                    if source_id == &source.id && source.in_flight.as_ref().is_some_and(|d| &d.receipt == receipt_id)));
+            } else {
+                assert!(matches!(
+                    card.workspace_origin.as_deref(),
+                    Some(CardOrigin::Owner)
+                ));
+            }
+        }
         assert!(card.summary.contains("Test"));
         assert!(!card.summary.contains("Compare"));
         assert_eq!(c.remote.created.lock().unwrap().len(), usize::from(report));
         let turn = c.chat.turn_id.clone();
         c.resume(&card.id, true, enrolled).await;
+        assert_eq!(c.chat.user_id, member);
+        assert!(c.chat.org_agent_access.is_none() && c.chat.guild.is_none());
         if enrolled && !report {
             assert_eq!(c.chat.execution_task.as_ref().unwrap().parent_turn_id, turn);
         }
@@ -1307,7 +1369,10 @@ async fn approved_goal(enrolled: bool, report: bool) {
             rows.iter().find(|r| r["name"] == "Studio").unwrap()["workspace"].clone()
         };
         assert!(c.call(CREATE, &changed).await.1);
-        *c.remote.coordinator.lock().unwrap() = Some(other());
+        changed = args.clone();
+        changed["agent_id"] = json!(other());
+        assert!(c.call(CREATE, &changed).await.1);
+        *c.remote.coordinator.lock().unwrap() = (!organization).then(other);
         let (reason, error) = c.call(CREATE, &args).await;
         assert!(
             error
@@ -1317,7 +1382,7 @@ async fn approved_goal(enrolled: bool, report: bool) {
                     .contains("nyxid__guild_list_workspaces"),
             "{reason}"
         );
-        *c.remote.coordinator.lock().unwrap() = None;
+        *c.remote.coordinator.lock().unwrap() = coordinator;
         let reply = c.ok(CREATE, &args).await;
         assert_eq!(reply["created"], true);
         assert!(c.call(CREATE, &args).await.1);
@@ -1330,6 +1395,17 @@ async fn approved_goal(enrolled: bool, report: bool) {
                 .len(),
             rows.len()
         );
+        if organization {
+            let link = links(&c.state.db)
+                .find_one(doc! {"conversation_id":&c.thread.id,"turn_id":&c.chat.turn_id})
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(link.owner_kind.is_person() && link.parent.is_none());
+            assert_eq!(link.user_id, member);
+            assert_eq!(link.agent_id, c.chat.agent_id);
+            assert_eq!(link.target, other());
+        }
         let calls = c.remote.created.lock().unwrap();
         assert_eq!(calls.len(), 1 + usize::from(report));
         if report {

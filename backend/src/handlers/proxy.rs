@@ -477,6 +477,14 @@ const ALLOWED_WS_FORWARD_HEADERS: &[&str] = &[
 #[derive(Clone)]
 pub(super) struct NyxAgentAdmission(pub(super) crate::models::assistant_conversation::TurnOrigin);
 
+/// The owner HTTP adapter supplies this proof only for a workspace turn.
+/// It is a request extension and never changes client authority.
+#[derive(Clone)]
+pub(super) struct WorkspaceEngine {
+    pub access: std::sync::Arc<crate::services::org_agent_service::RequestAccess>,
+    pub key: String,
+}
+
 #[derive(Clone)]
 pub(super) struct NyxAgentSubscriberControl;
 
@@ -4840,6 +4848,10 @@ async fn execute_resolved_proxy_inner<'a>(
         &target.service,
         is_auto_connected_for_approval,
     );
+    let workspace_engine = request
+        .extensions()
+        .get::<WorkspaceEngine>()
+        .filter(|_| target.service.slug == crate::services::assistant_nyxagent::SERVICE_SLUG);
     let billing_owner = state
         .billing
         .owner_resolver()
@@ -4850,7 +4862,8 @@ async fn execute_resolved_proxy_inner<'a>(
             channel_guest_skill
                 .as_ref()
                 .and_then(|permit| permit.chat.org_agent_access.as_deref())
-                .or(auth_user.org_agent_access.as_deref()),
+                .or(auth_user.org_agent_access.as_deref())
+                .or_else(|| workspace_engine.map(|w| w.access.as_ref())),
         )
         .await
         .inspect_err(|error| request_audit.admission_error(error))?;
@@ -4952,6 +4965,14 @@ async fn execute_resolved_proxy_inner<'a>(
     {
         billing_ctx.turn_usage = Some(Box::new(identity.clone()));
         billing_ctx = billing_ctx.with_assistant_provenance(false, true, false);
+    }
+    if let Some(engine) = workspace_engine {
+        let work = engine
+            .access
+            .workspace()
+            .ok_or(AppError::AssistantTurnRequired)?;
+        billing_ctx.api_key_id = Some(engine.key.clone());
+        billing_ctx.workspace = Some(work.payer.clone());
     }
     // Only the signed gateway handler can install this extension. Ordinary
     // request headers/body cannot author Machine billing identity.
@@ -18691,18 +18712,26 @@ pub(crate) mod nyxbot_readiness_tests {
         auth: &AuthUser,
         body: String,
     ) -> AppResult<Response> {
+        model_post(state, auth, body, "responses").await
+    }
+
+    pub(crate) async fn model_post(
+        state: &AppState,
+        auth: &AuthUser,
+        body: String,
+        path: &str,
+    ) -> AppResult<Response> {
+        let uri = format!("/api/v1/proxy/s/chrono-llm-public/{path}");
         let mut request = Request::builder()
             .method(Method::POST)
-            .uri("/api/v1/proxy/s/chrono-llm-public/responses")
+            .uri(uri.as_str())
             .header("content-type", "application/json")
             .header("user-agent", "codex_cli_rs/0.1")
             .body(Body::from(body))
             .unwrap();
-        request.extensions_mut().insert(axum::extract::OriginalUri(
-            "/api/v1/proxy/s/chrono-llm-public/responses"
-                .parse()
-                .unwrap(),
-        ));
+        request
+            .extensions_mut()
+            .insert(axum::extract::OriginalUri(uri.as_str().parse().unwrap()));
         request.extensions_mut().insert(
             crate::services::billing::route_inventory::BillingRoutePolicy::Metered(
                 crate::services::billing::BillingIngress::Proxy,
@@ -18713,7 +18742,7 @@ pub(crate) mod nyxbot_readiness_tests {
             state,
             auth,
             "chrono-llm-public",
-            "responses",
+            path,
             request,
             &mut resolved_slug,
         ))

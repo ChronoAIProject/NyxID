@@ -2,7 +2,7 @@
 //! proxy resolution, metering and concurrency admission as foreground calls.
 use super::*;
 use crate::models::async_service_operation::AsyncServiceOperation;
-use crate::services::async_service_operation as watches;
+use crate::services::async_service_operation::{self as watches, ControlStep};
 use crate::services::job_health::mongo::DbJob;
 
 pub(super) async fn call(
@@ -42,6 +42,17 @@ pub(super) async fn call(
             .await
             .map_err(|_| denied())?
     };
+    if let Some(work) = auth
+        .chat
+        .as_ref()
+        .and_then(|c| c.org_agent_access.as_ref())
+        .and_then(|a| a.workspace())
+        && !work
+            .payer
+            .bound(&watch.conversation_id, &watch.turn_id, &watch.api_key_id)
+    {
+        return Err(denied());
+    }
     // Old watches never borrow a newer foreground turn's enrollment or task.
     if watch.execution_task.is_none() {
         auth.execution_permission = None;
@@ -245,9 +256,10 @@ async fn tracked_cancel_outcome<F, Fut, V, Verified>(
     operation_id: Option<&str>,
     cancel_operation: Option<&str>,
     timeout: Duration,
+    step: ControlStep,
     dispatch: F,
     verify: V,
-) -> (bool, &'static str)
+) -> Result<(bool, &'static str), ControlStep>
 where
     F: FnOnce() -> Fut,
     Fut: std::future::Future<Output = crate::errors::AppResult<u16>>,
@@ -255,23 +267,172 @@ where
     Verified: std::future::Future<Output = crate::errors::AppResult<bool>>,
 {
     if operation_id.is_none() {
-        return (false, "cancellation_operation_id_missing");
+        return Ok((false, "cancellation_operation_id_missing"));
     }
     if cancel_operation.is_none() {
-        return (false, "cancellation_unsupported");
+        return Ok((false, "cancellation_unsupported"));
     }
     let outcome = tokio::time::timeout(timeout, async {
-        let status = dispatch().await?;
-        if !(200..300).contains(&status) {
-            return Ok(false);
+        if step == ControlStep::Cancel {
+            let status = dispatch().await.map_err(|e| (e, ControlStep::Cancel))?;
+            if !(200..300).contains(&status) {
+                return Ok(false);
+            }
         }
-        verify().await
+        verify().await.map_err(|e| (e, ControlStep::Verify))
     })
     .await;
     match outcome {
-        Ok(Ok(true)) => (true, "cancelled"),
-        _ => (false, "cancellation_unknown"),
+        Ok(Err((crate::errors::AppError::BillingProviderUnavailable(_), step))) => Err(step),
+        Ok(Ok(true)) => Ok((true, "cancelled")),
+        _ => Ok((false, "cancellation_unknown")),
     }
+}
+
+// This worker has no chat credential. It can only stop the submitted
+// operation and verify its status on the same organization's connection.
+async fn workspace_control(
+    state: &AppState,
+    w: &AsyncServiceOperation,
+    cancel: bool,
+    funding_deadline: tokio::time::Instant,
+) -> crate::errors::AppResult<mcp_service::ToolResponse> {
+    use crate::services::{
+        assistant_service_execution as execution, billing::route_inventory::*, proxy_service,
+    };
+    let denied = || crate::errors::AppError::Forbidden("Operation control unavailable".into());
+    let owner = &w.user_id;
+    let id = w
+        .operation_id
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(denied)?;
+    let mut auth = McpAuthContext::user(owner.clone(), AuthMethod::ApiKey);
+    auth.allow_all_services = false;
+    auth.allowed_service_ids = vec![w.service_id.clone()];
+    auth.allow_all_nodes = false;
+    auth.is_api_key = true;
+    let catalog = mcp_service::load_operation_catalog(
+        &state.db,
+        state.node_ws_manager.as_ref(),
+        owner,
+        mcp_node_scope(&auth),
+        mcp_service_scope(&auth),
+    )
+    .await?;
+    let service = catalog
+        .services
+        .iter()
+        .find(|s| s.service_id == w.service_id)
+        .ok_or_else(denied)?;
+    let mcp_service::McpToolSource::UserManaged {
+        user_service_id,
+        catalog_service_id,
+        effective_owner_id,
+        ..
+    } = &service.source
+    else {
+        return Err(denied());
+    };
+    if effective_owner_id != owner || user_service_id != &w.service_id {
+        return Err(denied());
+    }
+    let submit = service
+        .endpoints
+        .iter()
+        .find(|e| e.endpoint_id == w.submit_endpoint_id)
+        .ok_or_else(denied)?;
+    let contract = execution::async_contract_binding(service, submit)?;
+    if submit.async_operation.as_ref() != Some(&w.contract)
+        || w.contract_binding.as_ref() != Some(&contract)
+    {
+        return Err(denied());
+    }
+    let name = if cancel {
+        w.contract.cancel_operation.as_ref().ok_or_else(denied)?
+    } else {
+        &w.contract.status_operation
+    };
+    let endpoint = service
+        .endpoints
+        .iter()
+        .find(|e| e.name == *name)
+        .ok_or_else(denied)?;
+    if endpoint.async_operation.is_some()
+        || endpoint.endpoint_id == submit.endpoint_id
+        || endpoint.path == submit.path
+    {
+        return Err(denied());
+    }
+    let prepared = mcp_service::prepare_proxy_tool_call(
+        service,
+        endpoint,
+        &serde_json::json!({w.contract.id_parameter.clone():id}),
+    )?;
+    let mut route = proxy_service::resolve_proxy_target_by_user_service_id(
+        &state.db,
+        &state.encryption_keys,
+        owner,
+        user_service_id,
+        Some(&service.service_slug),
+        catalog_service_id.as_deref(),
+        proxy_service::ProxyExecutionContext::new(
+            Some(&state.connection_expiry_notifier),
+            crate::mw::rate_limit::PlatformUserRateLimitPolicy::new(
+                state.config.platform_service_rate_limit_per_second,
+                state.config.platform_service_rate_limit_burst,
+            ),
+        ),
+    )
+    .await?
+    .ok_or_else(denied)?;
+    prepared.resolve_destination(&mut route.target)?;
+    let binding = execution::workspace_control(owner, &route, &route.target)?;
+    let control = watches::WorkspaceCleanup::check(
+        &state.db,
+        w,
+        &binding,
+        &contract,
+        cancel,
+        funding_deadline,
+    )
+    .await?;
+    let mut builder =
+        mcp_service::McpBillingRouteContextBuilder::from_user_service_resolution(owner, &route);
+    builder.cleanup = Some(control);
+    let permit = enforce_billing_egress_classification(
+        Some(BillingRoutePolicy::Metered(BillingIngress::Mcp)),
+        BillingIngress::Mcp,
+    )?;
+    let mut exec = mcp_exec_context(&auth);
+    exec.response_body_limit = Some(watches::RESULT_BYTES);
+    mcp_service::execute_tool_resolved(
+        &state.http_client,
+        &state.db,
+        &state.encryption_keys,
+        &state.node_ws_manager,
+        &state.billing,
+        owner,
+        owner,
+        service,
+        endpoint,
+        prepared,
+        &state.jwt_keys,
+        &state.config,
+        &state.connection_expiry_notifier,
+        &state.token_exchange_cache,
+        &state.cloud_response_cache,
+        &exec,
+        permit,
+        route.target,
+        None,
+        route.has_server_credential,
+        builder,
+        route.catalog_service_slug.as_deref(),
+        None,
+    )
+    .await?
+    .into_response()
 }
 
 async fn step(state: &AppState, w: &AsyncServiceOperation) -> crate::errors::AppResult<()> {
@@ -295,8 +456,32 @@ async fn step(state: &AppState, w: &AsyncServiceOperation) -> crate::errors::App
         {
             return watches::defer(&state.db, w).await;
         }
-        if w.delivery.invocation_id.is_some() {
-            if !watches::begin_tracked_cancellation(&state.db, w).await? {
+        let workspace = state
+            .db
+            .collection::<bson::Document>(crate::models::async_service_operation::COLLECTION_NAME)
+            .find_one(doc! {"_id":&w.id,"workspace_owner":&w.user_id})
+            .projection(doc! {"workspace_control_retry":1,"workspace_control_attempt":1})
+            .await?;
+        let retry = workspace
+            .as_ref()
+            .and_then(|d| d.get_str("workspace_control_retry").ok());
+        let attempt = workspace
+            .as_ref()
+            .and_then(|d| d.get_i64("workspace_control_attempt").ok())
+            .unwrap_or(0);
+        let workspace = workspace.is_some();
+        if w.delivery.invocation_id.is_some() || workspace {
+            let step = if retry == Some("verify") {
+                ControlStep::Verify
+            } else {
+                ControlStep::Cancel
+            };
+            let admitted = if retry.is_some() {
+                step.resume(&state.db, w).await?
+            } else {
+                watches::begin_tracked_cancellation(&state.db, w).await?
+            };
+            if !admitted {
                 return watches::finish_tracked_cancellation(
                     &state.db,
                     w,
@@ -305,26 +490,45 @@ async fn step(state: &AppState, w: &AsyncServiceOperation) -> crate::errors::App
                 )
                 .await;
             }
-            let (confirmed, reason) = tracked_cancel_outcome(
+            // Both steps share one timeout. Leave time to distinguish an
+            // unanswered billing check from an uncertain remote call.
+            let budget = Duration::from_secs(5);
+            let funding_deadline = tokio::time::Instant::now() + budget - Duration::from_secs(1);
+            let outcome = tracked_cancel_outcome(
                 w.operation_id.as_deref(),
                 w.contract.cancel_operation.as_deref(),
-                Duration::from_secs(5),
+                budget,
+                step,
                 || async {
                     let name = w
                         .contract
                         .cancel_operation
                         .as_deref()
                         .expect("validated operation");
-                    Ok(call(state, w, name).await?.status)
+                    Ok(if workspace {
+                        workspace_control(state, w, true, funding_deadline).await?
+                    } else {
+                        call(state, w, name).await?
+                    }
+                    .status)
                 },
                 || async {
-                    let status = call(state, w, &w.contract.status_operation).await?;
+                    let status = if workspace {
+                        workspace_control(state, w, false, funding_deadline).await?
+                    } else {
+                        call(state, w, &w.contract.status_operation).await?
+                    };
                     Ok((200..300).contains(&status.status)
                         && status.text.len() <= watches::RESULT_BYTES
                         && terminal_contract_status(&w.contract, &status.text))
                 },
             )
             .await;
+            let (confirmed, reason) = match outcome {
+                Ok(result) => result,
+                Err(step) if workspace && step.retry(&state.db, w, attempt).await? => return Ok(()),
+                Err(_) => (false, "cancellation_unknown"),
+            };
             return watches::finish_tracked_cancellation(&state.db, w, confirmed, reason).await;
         }
         if let Some(name) = w.contract.cancel_operation.as_deref()
@@ -571,10 +775,12 @@ mod invocation_cancellation_tests {
                 operation,
                 endpoint,
                 budget,
+                ControlStep::Cancel,
                 || async { panic!("must not dispatch") },
                 || async { panic!("must not verify") },
             )
-            .await;
+            .await
+            .unwrap();
             assert_eq!(result, (false, reason));
         }
         for (status, confirmed) in [
@@ -589,10 +795,12 @@ mod invocation_cancellation_tests {
                     Some("id"),
                     Some("cancel"),
                     budget,
+                    ControlStep::Cancel,
                     || async { Ok(status) },
                     || async { Ok(true) }
                 )
                 .await
+                .unwrap()
                 .0,
                 confirmed
             );
@@ -603,10 +811,12 @@ mod invocation_cancellation_tests {
                     Some("id"),
                     Some("cancel"),
                     budget,
+                    ControlStep::Cancel,
                     || async { Ok(status) },
                     || async { Ok(false) }
                 )
                 .await
+                .unwrap()
                 .0
             );
         }
@@ -615,10 +825,12 @@ mod invocation_cancellation_tests {
                 Some("id"),
                 Some("cancel"),
                 budget,
+                ControlStep::Cancel,
                 std::future::pending,
                 || async { Ok(true) }
             )
             .await
+            .unwrap()
             .0
         );
     }
@@ -671,6 +883,7 @@ mod invocation_cancel_http_tests {
                 Some("fixture"),
                 Some("cancel"),
                 Duration::from_secs(2),
+                ControlStep::Cancel,
                 || async {
                     let response = client.post(&cancel).send().await.map_err(|_| {
                         crate::errors::AppError::Internal("Loopback cancel failed".into())
@@ -687,7 +900,8 @@ mod invocation_cancel_http_tests {
                     Ok(terminal_contract_status(&contract, &text))
                 },
             )
-            .await;
+            .await
+            .unwrap();
             assert_eq!(outcome.0, expected);
             server.verify().await;
         }

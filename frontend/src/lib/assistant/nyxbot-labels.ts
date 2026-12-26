@@ -181,7 +181,35 @@ function firstSentence(text: string): string {
 }
 
 export function workspaceLimitNotice(notice: string, t = translateUi) {
+  const review = "Review these agent settings in Workspaces. If you don’t have access, ask an organization administrator who is a member of the workspace to confirm.";
+  if (notice.startsWith(review + "\n")) {
+    return t("Review these agent settings in Workspaces. If you don’t have access, ask an organization administrator who is a member of the workspace to confirm.") + notice.slice(review.length);
+  }
   switch (notice) {
+    case "An organization agent changed. Confirm its settings in Workspaces to continue.":
+      return t("An organization agent changed. Confirm its settings in Workspaces to continue.");
+    case "A workspace agent needs approval. Open Approvals to review the request.":
+      return t("A workspace agent needs approval. Open Approvals to review the request.");
+    case "Workspace work is waiting. Add credits to the organization’s wallet.":
+      return t("Workspace work is waiting. Add credits to the organization’s wallet.");
+    case "Workspace work is waiting. The organization’s wallet is suspended.":
+      return t("Workspace work is waiting. The organization’s wallet is suspended.");
+    case "Workspace work is waiting. An organization payment is under review.":
+      return t("Workspace work is waiting. An organization payment is under review.");
+    case "Workspace work is waiting. Organization billing is not set up.":
+      return t("Workspace work is waiting. Organization billing is not set up.");
+    case "Your organization’s agents reached the daily question limit for one workspace goal. Questions may pass to someone else.":
+      return t("Your organization’s agents reached the daily question limit for one workspace goal. Questions may pass to someone else.");
+    case "Your organization’s agents reached the daily question limit in Workspaces. Questions may pass to someone else.":
+      return t("Your organization’s agents reached the daily question limit in Workspaces. Questions may pass to someone else.");
+    case "Your organization’s agents reached the daily start limit for one workspace goal. Queued work continues when room opens.":
+      return t("Your organization’s agents reached the daily start limit for one workspace goal. Queued work continues when room opens.");
+    case "Your organization’s agents reached the daily start limit in Workspaces. Queued work continues when room opens.":
+      return t("Your organization’s agents reached the daily start limit in Workspaces. Queued work continues when room opens.");
+    case "Your organization’s agents reached the hourly question limit in Workspaces. Questions may pass to someone else.":
+      return t("Your organization’s agents reached the hourly question limit in Workspaces. Questions may pass to someone else.");
+    case "Your organization’s agents reached the hourly start limit in Workspaces. Queued work continues when room opens.":
+      return t("Your organization’s agents reached the hourly start limit in Workspaces. Queued work continues when room opens.");
     case "Your agents reached the hourly start limit in Workspaces. Queued work continues when room opens.":
       return t("Your agents reached the hourly start limit in Workspaces. Queued work continues when room opens.");
     case "Your agents reached the daily start limit in Workspaces. Queued work continues when room opens.":

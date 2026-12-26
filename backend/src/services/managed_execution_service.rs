@@ -277,8 +277,11 @@ pub(crate) async fn prepare(
     db.collection::<ManagedExecution>(COLLECTION_NAME)
         .insert_one(&row)
         .await?;
-    let ctx = route(&row)?;
-    if let Err(error) = billing.open_managed(&ctx).await {
+    let mut priced = route(&row)?;
+    priced.workspace = ctx.workspace;
+    priced.turn_usage = ctx.turn_usage;
+    priced.assistant_source = ctx.assistant_source;
+    if let Err(error) = billing.open_managed(&priced).await {
         cancel(db, &row.id).await?;
         return Err(error);
     }
@@ -669,4 +672,4 @@ pub(crate) async fn ensure_indexes(db: &Database) -> Result<(), mongodb::error::
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

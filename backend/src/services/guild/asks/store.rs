@@ -22,6 +22,17 @@ pub(in crate::services::guild) async fn ensure_indexes(
     jobs(db)
         .create_indexes([
             capacity::wait_index(),
+            super::super::credit::index(),
+            // Keep the personal partial index in place during a rolling deployment.
+            IndexModel::builder()
+                .keys(doc! {"user_id":1, "answer_slot":1})
+                .options(
+                    IndexOptions::builder()
+                        .unique(true)
+                        .partial_filter_expression(doc! {"phase":ORG_ANSWER})
+                        .build(),
+                )
+                .build(),
             IndexModel::builder()
                 .keys(doc! {"runtime_id":1,"workspace_id":1,"ask":1,"revision":1})
                 .options(IndexOptions::builder().unique(true).build())
@@ -53,8 +64,18 @@ pub(super) fn jobs(db: &Database) -> Collection<Job> {
     db.collection(COLLECTION_NAME)
 }
 
+pub(in crate::services::guild) const ORG_ANSWER: &str = "organization_answer";
+
+fn executing(row: &Job) -> &'static str {
+    if row.owner_kind.is_person() {
+        "running"
+    } else {
+        ORG_ANSWER
+    }
+}
+
 fn ended() -> Document {
-    doc! {"phase":"ended","local_wait":null,"wait_signal":Wait::clear_signal(),"lease_until":null,"due_at":null,"sealed":null,
+    doc! {"phase":"ended","credit_wait":false,"credit_need":null,"local_wait":null,"wait_signal":Wait::clear_signal(),"lease_until":null,"due_at":null,"sealed":null,
     "expires_at":DateTime::from_chrono(Utc::now()+limits::RECEIPT_TTL)}
 }
 
@@ -125,12 +146,22 @@ pub(in crate::services::guild) async fn project(
         return Ok(());
     }
     key.insert("revision", revision);
-    jobs(db).update_one(key,doc!{"$setOnInsert":{
+    let kind = share.owner_kind();
+    let mut fields = doc! {
         "_id":uuid::Uuid::new_v4().to_string(),"user_id":share.user_id,"agent_id":share.agent_id,
         "generation":share.generation,"remote_id":remote.as_str(),"sequence":id.sequence,
         "item":ask.work_item_id.as_ref().map(|i|i.as_str()),"created_at":DateTime::from_chrono(row.received_at),
         "phase":"pending","epoch":0_i64,"due_at":DateTime::now()
-    }}).upsert(true).session(tx).await?;
+    };
+    if !kind.is_person() {
+        fields.insert("owner_kind", "organization");
+        fields.insert("requester_hash", worker::creator_hash(&ask.from));
+    }
+    jobs(db)
+        .update_one(key, doc! {"$setOnInsert":fields})
+        .upsert(true)
+        .session(tx)
+        .await?;
     Ok(())
 }
 
@@ -174,7 +205,7 @@ pub(super) async fn acquire(db: &Database, runtime: &str) -> AppResult<Option<Jo
 }
 
 fn owned(row: &Job) -> Document {
-    doc! {"_id":&row.id,"epoch":row.epoch,"phase":{"$ne":"ended"},
+    doc! {"_id":&row.id,"epoch":row.epoch,"generation":row.generation,"phase":{"$ne":"ended"},
     "$expr":{"$gt":["$lease_until","$$NOW"]}}
 }
 
@@ -198,7 +229,7 @@ pub(super) async fn wait_for_resume(db: &Database, row: &Job) -> AppResult<Optio
             owned(row),
             vec![doc! {"$set":{
                 "lease_until":null, "due_at":at, "slot_wait":false,"local_wait":null,"wait_signal":Wait::clear_signal(),
-                "phase":{"$cond":[{"$eq":["$phase","running"]},"pending","$phase"]}
+                "phase":{"$cond":[{"$eq":["$phase",executing(row)]},"pending","$phase"]}
             }}],
         )
         .await?
@@ -234,6 +265,23 @@ pub(super) async fn end(db: &Database, row: &Job) -> AppResult<()> {
     }
     Ok(())
 }
+pub(super) async fn defer_publication(
+    db: &Database,
+    row: &Job,
+    at: DateTime,
+    attempt: i64,
+) -> AppResult<()> {
+    let mut filter = owned(row);
+    filter.insert("phase", doc! {"$in":["pending","sending"]});
+    jobs(db)
+        .update_one(
+            filter,
+            doc! {"$set":{"lease_until":null,"due_at":at,"provider_attempt":attempt}},
+        )
+        .await?;
+    Ok(())
+}
+
 pub(super) async fn defer(db: &Database, row: &Job, at: DateTime) -> AppResult<()> {
     // A failed write after admission must not turn into a voluntary second
     // generation. Running rows are recoverable only by lease expiry.
@@ -245,10 +293,12 @@ pub(super) async fn defer(db: &Database, row: &Job, at: DateTime) -> AppResult<(
     Ok(())
 }
 
-pub(super) fn share(row: &Job) -> Document {
-    doc! {"runtime_id":&row.runtime_id,"workspace_id":&row.workspace_id,"remote_id":&row.remote_id,
+pub(in crate::services::guild) fn share(row: &Job) -> Document {
+    let mut filter = doc! {"runtime_id":&row.runtime_id,"workspace_id":&row.workspace_id,"remote_id":&row.remote_id,
     "user_id":&row.user_id,"agent_id":&row.agent_id,"generation":row.generation,
-    "desired":true,"status":{"$in":["active","pending","retrying"]},"observed_generation":row.generation}
+    "desired":true,"status":{"$in":["active","pending","retrying"]},"observed_generation":row.generation};
+    super::super::organization::select(row.owner_kind, &mut filter);
+    filter
 }
 
 pub(super) enum Admission {
@@ -265,12 +315,14 @@ fn next_slot_check(deadline: DateTime) -> Option<DateTime> {
 // A queued row can become due before the preceding turn finishes.
 // Only check local capacity then, without refetching workspace facts.
 pub(super) async fn still_waiting(db: &Database, row: &Job) -> AppResult<Option<DateTime>> {
+    let slots = u64::from(limits::allowance(row.owner_kind).answer_slots);
     if row.slot_wait
         && let Some(next) = row.deadline.and_then(next_slot_check)
         && jobs(db)
-            .find_one(doc! {"user_id":&row.user_id,"phase":"running"})
+            .count_documents(doc! {"user_id":&row.user_id,"phase":executing(row)})
+            .limit(slots)
             .await?
-            .is_some()
+            >= slots
     {
         defer(db, row, next).await?;
         return Ok(Some(next));
@@ -280,21 +332,36 @@ pub(super) async fn still_waiting(db: &Database, row: &Job) -> AppResult<Option<
 
 // The owner fence serializes this check with admission. A newer worker
 // finishing its facts first must not overtake an older ready question.
-async fn busy(db: &Database, tx: &mut ClientSession, row: &Job) -> AppResult<bool> {
+async fn next_slot(db: &Database, tx: &mut ClientSession, row: &Job) -> AppResult<Option<u32>> {
     let earlier = doc! {"$or":[
         {"created_at":{"$lt":row.created_at}},
         {"created_at":row.created_at,"sequence":{"$lt":row.sequence}},
         {"created_at":row.created_at,"sequence":row.sequence,"_id":{"$lt":&row.id}}
     ]};
-    let ready = doc! {"$or":[{"slot_wait":true},{"lease_until":{"$type":"date"}},{"due_at":{"$lte":DateTime::now()}}]};
-    Ok(jobs(db)
-        .find_one(doc! {"user_id":&row.user_id,"_id":{"$ne":&row.id},"$or":[
-            {"phase":"running"},
+    let ready = doc! {"credit_wait":{"$ne":true},"$or":[{"slot_wait":true},{"lease_until":{"$type":"date"}},{"due_at":{"$lte":DateTime::now()}}]};
+    let count = limits::allowance(row.owner_kind).answer_slots;
+    let mut candidates = db
+        .collection::<Document>(COLLECTION_NAME)
+        .find(doc! {"user_id":&row.user_id,"_id":{"$ne":&row.id},"$or":[
+            {"phase":executing(row)},
             {"phase":"pending","$and":[earlier,ready]}
         ]})
-        .session(tx)
-        .await?
-        .is_some())
+        .projection(doc! {"phase":1,"answer_slot":1})
+        .limit(i64::from(count))
+        .session(&mut *tx)
+        .await?;
+    let mut occupied = Vec::new();
+    let mut remaining = count;
+    while let Some(entry) = candidates.next(&mut *tx).await.transpose()? {
+        remaining -= 1;
+        if remaining == 0 {
+            return Ok(None);
+        }
+        if entry.get_str("phase").ok() == Some(executing(row)) {
+            occupied.push(entry.get_i64("answer_slot").map_err(|_| invalid())?);
+        }
+    }
+    Ok((0..count).find(|n| !occupied.contains(&i64::from(*n))))
 }
 
 pub(super) async fn admit(
@@ -329,13 +396,19 @@ async fn admit_in_session(
         .await?
         .is_none()
     {
+        if !row.owner_kind.is_person() {
+            // Re-enter the whole gate. A confirmation hold can race the
+            // directory check, and a withdrawal is terminal there.
+            return Err(invalid());
+        }
         return Ok(Admission::Pass(Reason::Stopped));
     }
-    if !matches!(row.phase.as_str(), "pending" | "running") || row.admitted_epoch == Some(row.epoch)
+    if (row.phase != "pending" && row.phase != executing(row))
+        || row.admitted_epoch == Some(row.epoch)
     {
         return Err(invalid());
     }
-    if row.turns.len() >= limits::ANSWER_ATTEMPTS {
+    if row.turns.len().saturating_sub(row.unfunded_turns.len()) >= limits::ANSWER_ATTEMPTS {
         return Ok(Admission::Pass(Reason::Interrupted));
     }
     let mut filter = owned(row);
@@ -347,14 +420,20 @@ async fn admit_in_session(
     let queue = jobs(db);
     // A lost answer gets at most one replacement for this exact revision.
     // Keep its turn receipt without charging the question a second time.
-    let windows = if row.starts.is_empty() {
+    let windows = if row.starts.is_empty() || (row.credit_wait && !row.owner_kind.is_person()) {
         let goal = root.map(|id| (row.workspace_id.as_str(), id));
         Some(
             Budget::Questions
-                .windows(db, tx, &row.user_id, goal)
+                .windows(db, tx, &row.user_id, row.owner_kind, goal)
                 .await?,
         )
     } else {
+        None
+    };
+    let slot = if row.phase == "pending" {
+        next_slot(db, tx, row).await?
+    } else {
+        // A replacement that kept its lease slot keeps the same unique key.
         None
     };
     let wait = match windows.as_ref().and_then(capacity::Windows::blocked) {
@@ -367,7 +446,7 @@ async fn admit_in_session(
             };
             Some((next, false, wait))
         }
-        None if row.phase != "running" && busy(db, tx, row).await? => {
+        None if row.phase == "pending" && slot.is_none() => {
             let Some(next) = next_slot_check(deadline) else {
                 return Ok(Admission::Pass(Reason::Limit));
             };
@@ -393,8 +472,18 @@ async fn admit_in_session(
         }
         return Ok(Admission::Wait(next));
     }
-    let mut set = doc! {"phase":"running","local_wait":null,"slot_wait":false,
+    let mut set = doc! {"phase":executing(row),"local_wait":null,"slot_wait":false,
     "admitted_epoch":row.epoch,"deadline":deadline,"root":root};
+    if !row.owner_kind.is_person() {
+        set.extend(
+            doc! {"credit_wait":false,"credit_signal":false,"credit_need":null,"stop_check":null},
+        );
+    }
+    if let Some(slot) = slot
+        && !row.owner_kind.is_person()
+    {
+        set.insert("answer_slot", i64::from(slot));
+    }
     if row.deadline.is_some() && row.phase == "pending" {
         set.insert("wait_signal", &row.workspace_id);
     }
@@ -418,7 +507,17 @@ pub(super) async fn save(
     row: &Job,
     reply: &Reply,
 ) -> AppResult<Job> {
-    let generation = row.generation.to_string();
+    seal(state, db, row, reply, false).await
+}
+
+pub(super) async fn seal(
+    state: &AppState,
+    db: &Database,
+    row: &Job,
+    reply: &Reply,
+    pending_meter: bool,
+) -> AppResult<Job> {
+    let generation = row.record_generation.unwrap_or(row.generation).to_string();
     let path = super::super::record::path("answer", &generation);
     let context =
         crate::crypto::aes::RecordContext::new(COLLECTION_NAME, &row.id, &row.user_id, &path)?;
@@ -435,7 +534,7 @@ pub(super) async fn save(
     let saved = jobs(db)
         .find_one_and_update(
             filter,
-            vec![doc! {"$set":{"phase":"sending","local_wait":null,"wait_signal":Wait::clear_signal(),"sealed":sealed}}],
+            vec![doc! {"$set":{"phase":"sending","pending_meter":pending_meter,"credit_wait":false,"credit_need":null,"local_wait":null,"wait_signal":Wait::clear_signal(),"sealed":sealed}}],
         )
         .return_document(ReturnDocument::After)
         .await?
@@ -447,7 +546,7 @@ pub(super) async fn save(
 }
 
 pub(super) async fn open(state: &AppState, row: &Job) -> AppResult<Reply> {
-    let generation = row.generation.to_string();
+    let generation = row.record_generation.unwrap_or(row.generation).to_string();
     let path = super::super::record::path("answer", &generation);
     let context =
         crate::crypto::aes::RecordContext::new(COLLECTION_NAME, &row.id, &row.user_id, &path)?;
@@ -456,4 +555,81 @@ pub(super) async fn open(state: &AppState, row: &Job) -> AppResult<Reply> {
         .decrypt_record(&row.sealed.as_ref().ok_or_else(invalid)?.bytes, &context)
         .await?;
     serde_json::from_slice(&bytes).map_err(|_| invalid())
+}
+
+// Proof could not be built. Nothing was dispatched.
+pub(super) async fn retry_admission(db: &Database, row: &Job) -> AppResult<Option<DateTime>> {
+    let turn = row.turns.last().ok_or_else(invalid)?;
+    let mut filter = owned(row);
+    filter.insert("phase", ORG_ANSWER);
+    jobs(db)
+        .update_one(filter, doc! {"$addToSet":{"unfunded_turns":turn}})
+        .await?;
+    wait_for_resume(db, row).await
+}
+
+// A failed charge is not a generation. Preserve the discovery meter IDs,
+// the original start and the one replacement for a lost generation.
+pub(super) async fn wait_for_credit(
+    db: &Database,
+    row: &Job,
+    deadline: DateTime,
+) -> AppResult<Option<DateTime>> {
+    let retry = row.credit_reason.as_deref() == Some("provider_retry");
+    let attempt = if retry && row.phase == "pending" {
+        Some(row.provider_attempt.unwrap_or(0).saturating_add(1))
+    } else {
+        row.provider_attempt
+    };
+    let (cutoff, delay) = if retry {
+        (deadline.to_chrono(), super::super::credit::delay(attempt))
+    } else {
+        (
+            deadline.to_chrono()
+                - TimeDelta::from_std(limits::ANSWER_TIMEOUT).map_err(|_| invalid())?,
+            super::super::credit::RETRY,
+        )
+    };
+    if !retry && cutoff <= Utc::now() {
+        return Ok(None);
+    }
+    let mut filter = owned(row);
+    filter.extend(doc! {"credit_wait":true,"owner_kind":"organization"});
+    let at = DateTime::from_chrono(
+        cutoff.min(Utc::now() + TimeDelta::from_std(delay).map_err(|_| invalid())?),
+    );
+    let mut fields = doc! {"phase":"pending","lease_until":null,"slot_wait":false,"wait_signal":&row.workspace_id,
+    "due_at":{"$cond":["$credit_signal","$$NOW",at]}};
+    if let Some(attempt) = attempt {
+        fields.insert("provider_attempt", attempt);
+    }
+    let matched = jobs(db)
+        .update_one(filter, vec![doc! {"$set":fields}])
+        .await?
+        .matched_count;
+    if matched != 1 {
+        return Err(invalid());
+    }
+    if row.phase == ORG_ANSWER {
+        wake_next(db, &row.user_id, None).await?;
+    }
+    Ok(Some(at))
+}
+
+pub(super) async fn funded(
+    billing: &crate::services::billing::BillingService,
+    db: &Database,
+    row: &Job,
+) -> AppResult<bool> {
+    let mut filter = owned(row);
+    filter.insert("credit_wait", true);
+    if jobs(db)
+        .update_one(filter, doc! {"$set":{"credit_signal":false}})
+        .await?
+        .matched_count
+        != 1
+    {
+        return Err(invalid());
+    }
+    super::super::credit::ready(billing, db, COLLECTION_NAME, &row.id, &row.user_id).await
 }

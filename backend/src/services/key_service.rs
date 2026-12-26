@@ -1436,6 +1436,7 @@ async fn rotate_api_key_with_scope_authorization_and_id_inner(
                             owner,
                             _,
                         ) | super::assistant_agent_credential_service::KeyAuthority::Shared(grants, scopes, owner)
+                        | super::assistant_agent_credential_service::KeyAuthority::OrgWorkspace(grants, scopes, owner)
                         | super::assistant_agent_credential_service::KeyAuthority::OrgChannelGuest(grants, scopes, owner) => {
                             successor.assistant_agent_owner_id = Some(owner.clone());
                             successor.assistant_operation_scopes = scopes.clone();

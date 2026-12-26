@@ -426,6 +426,11 @@ const REGISTRY: &[Entry] = &[
         adapter: Adapter::GuildRun,
         fields: &["sealed"],
     },
+    Entry {
+        collection: "guild_reviews",
+        adapter: Adapter::GuildRun,
+        fields: &["sealed"],
+    },
 ];
 
 /// Safe control-plane report: no database cursors, record IDs, ciphertext,
@@ -653,9 +658,20 @@ pub async fn status(db: &Database, keys: &EncryptionKeys) -> AppResult<Option<Re
                 .iter()
                 .map(|entry| (entry.collection, entry.fields)),
         )?,
-        Some("354c526c20c231aef4c64c2047ad3e6ba8a53f4b4e01039b135e63c261e050d2") => {
-            project_labels(&row, REGISTRY.iter().map(before_arguments))?
-        }
+        Some("8cc61850ad26587694563b6293e8d9ed05a502ba8b4908d587fca75bb3f73a2a") => project_labels(
+            &row,
+            REGISTRY
+                .iter()
+                .take_while(|entry| entry.collection != "guild_reviews")
+                .map(|entry| (entry.collection, entry.fields)),
+        )?,
+        Some("354c526c20c231aef4c64c2047ad3e6ba8a53f4b4e01039b135e63c261e050d2") => project_labels(
+            &row,
+            REGISTRY
+                .iter()
+                .take_while(|entry| entry.collection != "guild_reviews")
+                .map(before_arguments),
+        )?,
         Some("c44c16ce7179ec2113b60aad1c9fa5021e2fff4913688fcf60253c8fe69a90c7") => project_labels(
             &row,
             REGISTRY

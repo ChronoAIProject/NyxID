@@ -15,7 +15,7 @@ const initial = {
   name: "<b>Writer</b>", agent: "agt_one", review: "a".repeat(64), preset: "guarded",
   share: null, grant: null, registration: null, renewable: false,
 };
-const grant = { state: "active", expires_at: "2026-12-31T08:00:00Z",
+const grant = { state: "active", access: "owner", expires_at: "2026-12-31T08:00:00Z",
   daily_limit: 5, total_limit: 20, used_today: 1, used_total: 3, resets_at: "2026-12-02T00:00:00Z", end: null };
 const registration = { name: "CMA Agent 111111", state: "active", enabled: true, may_start: { allowed: true, obstacles: [] } };
 const linked = { ...initial, share: { state: "active" }, grant, registration };
@@ -121,6 +121,39 @@ it("shows the current status, including a stopped link and every end reason", as
   expect(screen.getByText(/doesn’t allow/)).toBeVisible();
   expect(screen.getAllByText(/Ended ·/)).toHaveLength(4);
   expect(screen.queryByText(/May start/)).toBeNull();
+});
+
+it("keeps unknown CMA values inert without hiding other agents", async () => {
+  const future = [
+    { ...linked, share: { state: "future" } },
+    { ...linked, grant: { ...grant, state: "future" } },
+    { ...linked, grant: { ...grant, access: "future" } },
+    { ...linked, grant: { ...grant, state: "ended", end: { phase: "future", reason: "expired" } } },
+    { ...linked, grant: { ...grant, state: "ended", end: { phase: "done", reason: "future" } } },
+    { ...initial, share: { state: "future" } },
+  ];
+  items = [...future.map((item, i) => ({ ...item, agent: "unknown" + i, renewable: true })), linked];
+  const u = show();
+  await u.click(screen.getByText("CMA agent"));
+  expect(await screen.findByText("Ended")).toBeVisible();
+  expect(screen.getAllByText("Unavailable")).toHaveLength(5);
+  expect(screen.getByText(/May start work until/)).toBeVisible();
+  expect(screen.getByRole("button", { name: "Stop taking work" })).toBeVisible();
+  expect(screen.getByRole("button", { name: "Unlink" })).toBeVisible();
+  expect(screen.queryByRole("button", { name: /Renew|Link agent/ })).toBeNull();
+});
+
+it.each([
+  ["en", "CMA agent", "This agent is no longer in the workspace. Share it again to continue."],
+  ["zh-CN", "CMA 智能体", "此智能体已不在工作区中。请重新共享以继续。"],
+  ["zh-TW", "CMA 代理程式", "此代理程式已不在工作區中。請重新分享以繼續。"],
+])("explains how to share a removed agent again in %s", async (locale, title, message) => {
+  await appI18n.changeLanguage(locale);
+  items = [{ ...linked, renewable: true, share: { state: "cancelled" },
+    grant: { ...grant, state: "ended", end: { phase: "done", reason: "removed_from_workspace" } } }];
+  const u = show();
+  await u.click(screen.getByText(title!));
+  expect(await screen.findByText(message!)).toBeVisible();
 });
 
 it("offers Link agent after cancellation and restores with the prior grant", async () => {

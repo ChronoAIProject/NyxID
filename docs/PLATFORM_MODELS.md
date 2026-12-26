@@ -190,6 +190,11 @@ viewers do not qualify. Groups use live direct `User.group_ids` membership, with
 an existing group row; parent groups are not inherited. Inactive people and
 org-principal identities cannot acquire personal entitlements. Admin role never
 bypasses execution entitlements. A membership/database error is not permission.
+For [organization workspace jobs](chat/14-guild.md#organization-execution)
+only, an active organization can use its own explicit organization entitlement.
+A matching deny wins. Personal, group and all-people grants do not qualify
+the organization itself. The approved logical offering, live workspace
+claim and scoped thread key remain independent gates.
 Membership snapshots are request-local. Listing applies policy **before** keyset
 pagination, so cursors do not disclose inaccessible model names.
 

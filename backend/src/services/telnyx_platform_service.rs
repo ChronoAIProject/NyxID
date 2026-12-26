@@ -435,6 +435,11 @@ pub(crate) fn execute<'a>(
         )
         .await?;
         let execution_id = handle.execution_id().to_owned();
+        let mut guard = guard;
+        if let Err(error) = guard.consume_funded_action().await {
+            super::managed_execution_service::reject_before_send(db, &handle).await?;
+            return Err(error.into());
+        }
         if let Some(shared) = guard.shared_execution() {
             if let Err(error) = super::shared_agent_transport::revalidate(db, shared).await {
                 super::managed_execution_service::reject_before_send(db, &handle).await?;

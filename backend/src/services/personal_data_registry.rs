@@ -1915,6 +1915,14 @@ pub static ENTRIES: &[Entry] = &[
         why: "groups is shared or coordination record and has no person-owned erasure path, so account deletion leaves it unchanged.",
     },
     Entry {
+        collection: "guild_reviews",
+        owner: OwnerSelector::NotPersonal,
+        erasure: Erasure::NotPersonal("organization workspace reviews"),
+        export: Export::Excluded(ExclusionReason::NotPersonal),
+        export_selector: ExportSelector::None,
+        why: "guild_reviews holds an organization’s encrypted action and temporary membership proof. A decision clears the request. Membership deletion invalidates the proof. Personal audit evidence follows the audit retention policy.",
+    },
+    Entry {
         collection: "guild_events",
         owner: OwnerSelector::NotPersonal,
         erasure: Erasure::NotPersonal("shared runtime event receipts"),
@@ -1944,7 +1952,7 @@ pub static ENTRIES: &[Entry] = &[
         erasure: Erasure::LocalInventory,
         export: Export::Section("assistant"),
         export_selector: ExportSelector::Person("user_id"),
-        why: "guild_answers records a personal agent's workspace decisions. Export the ask reference and status without lease, billing or reply material.",
+        why: "guild_answers records workspace decisions by agent owner. Organization rows stay with the organization. Export the ask reference and status without lease, billing or reply material.",
     },
     Entry {
         collection: "guild_links",
@@ -1952,7 +1960,7 @@ pub static ENTRIES: &[Entry] = &[
         erasure: Erasure::LocalInventory,
         export: Export::Section("assistant"),
         export_selector: ExportSelector::Person("user_id"),
-        why: "guild_links binds outgoing work to a personal conversation. Export the item and source turn without retry, delivery or credential material.",
+        why: "guild_links binds outgoing work to the agent owner’s conversation. Organization rows stay with the organization. Export the item and source turn without retry, delivery or credential material.",
     },
     Entry {
         collection: "guild_runs",
@@ -1960,7 +1968,7 @@ pub static ENTRIES: &[Entry] = &[
         erasure: Erasure::LocalInventory,
         export: Export::Section("assistant"),
         export_selector: ExportSelector::Person("user_id"),
-        why: "guild_runs records the owner's work attempts. Export status and thread references. Omit lease, retry and input material.",
+        why: "guild_runs records the agent owner's work attempts. Organization rows stay with the organization. Export status and thread references. Omit lease, retry and input material.",
     },
     Entry {
         collection: "guild_shares",
@@ -1968,7 +1976,7 @@ pub static ENTRIES: &[Entry] = &[
         erasure: Erasure::LocalInventory,
         export: Export::Section("assistant"),
         export_selector: ExportSelector::Person("user_id"),
-        why: "guild_shares records personal consent and registration. Export the choice and status. Keep the row until any remote archive obligation clears.",
+        why: "guild_shares records consent and registration by agent owner. Organization rows stay with the organization. Export the choice and status. Keep the row until any remote archive obligation clears.",
     },
     Entry {
         collection: "image_publications",

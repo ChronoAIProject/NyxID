@@ -118,21 +118,27 @@ async fn membership(
         .ok_or(Error::Refused)
 }
 
+enum Intent {
+    List,
+    Give,
+    End,
+}
+
 impl<'a> Context<'a> {
     async fn open(
         state: &'a AppState,
         auth: &AuthUser,
         workspace: &'a WorkspaceId,
-        ending: bool,
+        intent: Intent,
     ) -> Result<Self> {
         let person = Person::authenticated(auth).map_err(|_| Error::Refused)?;
         person.admit(state).await?;
         person.check(state).await?;
-        if !ending {
+        if !matches!(intent, Intent::End) {
             enabled(state, person).await?;
         }
         let links = Links::open(state, auth).await?;
-        let member = membership(state, person, workspace, false).await?;
+        let member = membership(state, person, workspace, matches!(intent, Intent::Give)).await?;
         Ok(Self {
             state,
             person,
@@ -168,6 +174,7 @@ impl<'a> Context<'a> {
         struct Registration {
             external_id: Option<String>,
             owner: AgentOwner,
+            access: Option<String>,
             name: String,
             state: AgentState,
             enabled: bool,
@@ -198,6 +205,9 @@ impl<'a> Context<'a> {
                         .entry(id)
                         .and_modify(|v| *v = Value::Null)
                         .or_insert_with(|| {
+                            if row.access.as_deref() != Some("owner") {
+                                return Value::Null;
+                            }
                             json!({
                                 "name": label(&row.name),
                                 "state": row.state,
@@ -264,9 +274,13 @@ pub(crate) fn preset(agent: &CmaAgent) -> Option<Preset> {
     serde_json::from_value(agent.profile.as_ref()?.get("permission_mode")?.clone()).ok()
 }
 
+fn known(share: Option<&Share>, grant: Option<&Grant>) -> bool {
+    share.is_none_or(|s| s.state != State::Unknown) && grant.is_none_or(|g| g.active() || g.ended())
+}
+
 fn renewable(grant: &Grant) -> bool {
     // CMA has no uninterrupted extension. Never revoke to renew.
-    !grant.active() && !grant.stopping()
+    grant.ended() && !grant.stopping()
 }
 
 pub(crate) fn label(name: &str) -> String {
@@ -276,7 +290,7 @@ pub(crate) fn label(name: &str) -> String {
 }
 
 pub(crate) async fn list(state: &AppState, auth: &AuthUser, list: List) -> Result<Value> {
-    let ctx = Context::open(state, auth, &list.workspace, false).await?;
+    let ctx = Context::open(state, auth, &list.workspace, Intent::List).await?;
     let shares = ctx.shares().await?;
     let page = ctx.links.agents(list.cursor.as_deref()).await?;
     let registrations = if shares.current.is_empty() {
@@ -309,7 +323,7 @@ pub(crate) async fn list(state: &AppState, auth: &AuthUser, list: List) -> Resul
                 "preset": preset(&agent),
                 "share": share,
                 "grant": grant,
-                "renewable": grant.as_ref().is_some_and(renewable),
+                "renewable": share.is_some_and(|s| s.state != State::Closed) && grant.as_ref().is_some_and(renewable),
                 "replaced": shares.replaced.contains(&agent.id),
                 "review": review,
                 "registration": registration,
@@ -380,8 +394,8 @@ async fn give(
                         .latest(&current)
                         .await?
                         .as_ref()
-                        .map(|g| &g.grant_id)
-                        == previous.map(|g| &g.grant_id)
+                        .map(|g| (&g.grant_id, g.state))
+                        == previous.map(|g| (&g.grant_id, g.state))
                 {
                     remap(&ctx.links, &current, false).await?;
                 }
@@ -400,7 +414,13 @@ pub(crate) async fn preview(
     ending: bool,
     deployment: &str,
 ) -> Result<Value> {
-    let ctx = Context::open(state, auth, ws, ending).await?;
+    let ctx = Context::open(
+        state,
+        auth,
+        ws,
+        if ending { Intent::End } else { Intent::Give },
+    )
+    .await?;
     if ctx.links.deployment != deployment {
         return Err(Error::Changed);
     }
@@ -425,6 +445,7 @@ pub(crate) async fn preview(
     Ok(
         json!({"workspace_name":label(&workspace.name), "agent_name":label(agent.name.as_deref().unwrap_or(id)),
         "review":review,"preset":preset(&agent),"share":share,"grant":grant,
+        "known":known(share.as_ref(),grant.as_ref()),
         "renewable": grant.as_ref().is_some_and(renewable)}),
     )
 }
@@ -475,13 +496,25 @@ pub(crate) async fn change_from(
             return Err(Error::Invalid);
         }
     }
-    let ctx = Context::open(state, auth, ws, grant.is_none()).await?;
+    let ctx = Context::open(
+        state,
+        auth,
+        ws,
+        if grant.is_none() {
+            Intent::End
+        } else {
+            Intent::Give
+        },
+    )
+    .await?;
     let share = ctx.shares().await?.take(agent)?;
     let last = match share.as_ref() {
         Some(s) => ctx.links.latest(s).await?,
         None => None,
     };
-    if &ctx.review(agent, share.as_ref(), last.as_ref()) != review {
+    if !known(share.as_ref(), last.as_ref())
+        || &ctx.review(agent, share.as_ref(), last.as_ref()) != review
+    {
         return Err(Error::Changed);
     }
     let links = &ctx.links;
@@ -505,7 +538,7 @@ pub(crate) async fn change_from(
                 Err(Error::Unavailable) => links
                     .latest(&share)
                     .await?
-                    .filter(|g| !g.active() && g.grant_id == previous.grant_id)
+                    .filter(|g| g.ended() && g.grant_id == previous.grant_id)
                     .ok_or(Error::Unavailable)?,
                 other => other?,
             }

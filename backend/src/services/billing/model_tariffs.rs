@@ -297,7 +297,7 @@ pub fn select(
         if rate.model.is_some()
             || rate.lago_metric_code != c.lago_metric_code
             || rate.retired_at.is_some()
-            || rate.synced_at > now
+            || rate.synced_at > now + chrono::Duration::seconds(30)
             || now.signed_duration_since(rate.synced_at).num_seconds()
                 > i64::try_from(ttl).unwrap_or(i64::MAX)
         {

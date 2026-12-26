@@ -57,7 +57,7 @@ impl LagoApi for FakeLago {
     }
 }
 
-fn config() -> ServiceBilling {
+pub(crate) fn config() -> ServiceBilling {
     ServiceBilling {
         platform_billable: true,
         managed_execution: Some(ManagedExecutionContract {

@@ -706,6 +706,19 @@ pub async fn agent_for_conversation(
     db: &Database,
     row: &AssistantConversation,
 ) -> AppResult<AssistantAgent> {
+    if row.active_turn.is_some()
+        && let Some(access) = Box::pin(super::guild::organization::conversation(db, row)).await?
+    {
+        return access
+            .agent(
+                db,
+                &row.user_id,
+                row.agent_id
+                    .as_deref()
+                    .ok_or(AppError::AssistantTurnRequired)?,
+            )
+            .await;
+    }
     if let Some(access) = super::org_channel_service::conversation_access(db, row).await? {
         let mut agent = access
             .channel()
@@ -2588,7 +2601,11 @@ pub(crate) async fn sync_thread_authority(
 ) -> AppResult<()> {
     let policy = super::shared_agent_service::policy(db, agent).await?;
     for row in rows {
-        let authority = if row.guest_model_setup {
+        let authority = if super::guild::execution_thread(row)
+            && super::guild::organization::owned_thread(db, row, session).await?
+        {
+            KeyAuthority::workspace(agent)
+        } else if row.guest_model_setup {
             KeyAuthority::ModelSetup(agent.user_id.clone())
         } else if let Some(origin) = super::org_channel_service::origin(row)
             && origin.org_execution.as_ref().is_some_and(|e| e.guest)

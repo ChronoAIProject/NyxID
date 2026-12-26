@@ -7,6 +7,7 @@ use mongodb::{
 };
 
 pub(crate) async fn ensure_indexes(db: &Database) -> mongodb::error::Result<()> {
+    authorization::reviews::ensure_indexes(db).await?;
     let index = |keys| IndexModel::builder().keys(keys).build();
     let unique = |keys, partial| {
         IndexModel::builder()
@@ -22,6 +23,17 @@ pub(crate) async fn ensure_indexes(db: &Database) -> mongodb::error::Result<()> 
     jobs(db)
         .create_indexes([
             capacity::wait_index(),
+            IndexModel::builder()
+                .keys(doc! {"workspace_id":1,"runtime_id":1,"remote_id":1,"item":1})
+                .options(
+                    IndexOptions::builder()
+                        .partial_filter_expression(
+                            doc! {"phase":"waiting","owner_kind":"organization"},
+                        )
+                        .build(),
+                )
+                .build(),
+            super::super::credit::index(),
             index(doc! {"user_id":1,"_id":1}),
             index(doc! {"runtime_id":1,"due_at":1}),
             index(doc! {"user_id":1,"admitted_at":1}),
@@ -76,9 +88,59 @@ pub(super) fn local(row: &Run) -> Document {
 }
 
 pub(in crate::services::guild) fn live(id: &str, epoch: i64, generation: i64) -> Document {
+    leased(id, epoch, generation, true)
+}
+
+fn leased(id: &str, epoch: i64, generation: i64, timed: bool) -> Document {
+    let mut fences = vec![
+        doc! {"$gt":["$lease_until","$$NOW"]},
+        doc! {"$gt":["$remote_until","$$NOW"]},
+    ];
+    if timed {
+        fences.push(doc! {"$gt":["$deadline","$$NOW"]});
+    }
     doc! {"_id":id,"epoch":epoch,"generation":generation,"active":true,"revoked":{"$ne":true},"reason":null,
-    "$expr":{"$and":[{"$gt":["$lease_until","$$NOW"]},{"$gt":["$remote_until","$$NOW"]},
-        {"$gt":["$deadline","$$NOW"]}]}}
+    "$expr":{"$and":fences}}
+}
+
+// This fence only seals a finished result. It never admits another turn or tool.
+pub(super) fn delivery(row: &Run) -> Document {
+    if completed_organization_turn(row) {
+        let mut filter = leased(&row.id, row.epoch, row.generation, false);
+        filter.extend(
+            doc! {"owner_kind":"organization","has_children":{"$ne":true},"phase":"settled"},
+        );
+        filter
+    } else {
+        live(&row.id, row.epoch, row.generation)
+    }
+}
+
+// Give back the replica worker. Reacquisition heartbeats this same claim.
+pub(super) async fn wait_to_deliver(db: &Database, row: &Run) -> AppResult<()> {
+    let mut filter = delivery(row);
+    if row.phase == "finishing" {
+        filter = leased(&row.id, row.epoch, row.generation, false);
+        filter.extend(
+            doc! {"owner_kind":"organization","has_children":{"$ne":true},"phase":"finishing"},
+        );
+    }
+    let delay = limits::HEARTBEAT_SECONDS as i64 * 1000;
+    let half_lease = doc! {"$divide":[{"$subtract":["$remote_until","$$NOW"]},2]};
+    let update = doc! {"$set":{
+        "delivery_wait_at":{"$ifNull":["$delivery_wait_at","$$NOW"]},
+        "wait_signal":"$workspace_id","lease_until":null,
+        "due_at":{"$add":["$$NOW",{"$min":[delay,half_lease]}]}
+    }};
+    if jobs(db)
+        .update_one(filter, vec![update])
+        .await?
+        .matched_count
+        != 1
+    {
+        return Err(invalid());
+    }
+    Ok(())
 }
 
 pub(super) async fn change(db: &Database, row: &Run, set: Document) -> AppResult<Run> {
@@ -130,7 +192,7 @@ async fn finish(db: &Database, row: &Run, reason: &str) -> AppResult<()> {
     if row.reason.as_deref() == Some(authorization::WAIT) {
         authorization::retire(db, row).await?;
     }
-    let set = doc! {"active":false,"phase":"ended","local_wait":null,"reason":reason,"sealed":null,"pending_arguments":null,
+    let set = doc! {"active":false,"phase":"ended","credit_wait":false,"credit_need":null,"local_wait":null,"reason":reason,"sealed":null,"pending_arguments":null,
     "expires_at":DateTime::from_chrono(Utc::now()+limits::RECEIPT_TTL),"lease_until":null,"due_at":null};
     if row.phase == "offered" {
         let mut filter = local(row);
@@ -168,6 +230,10 @@ async fn finish(db: &Database, row: &Run, reason: &str) -> AppResult<()> {
     }).await
 }
 
+pub(super) async fn pending(db: &Database, row: &Run) -> AppResult<bool> {
+    Ok(!row.owner_kind.is_person() && super::super::organization::pending(db, choice(row)).await?)
+}
+
 pub(super) async fn share(db: &Database, row: &Run) -> AppResult<Option<Share>> {
     Ok(observed(db, row)
         .await?
@@ -184,11 +250,8 @@ pub(super) async fn observed(db: &Database, row: &Run) -> AppResult<Option<Share
         .collection::<Share>(guild_share::COLLECTION_NAME)
         .find_one(filter)
         .await?;
-    if binding.is_none()
-        || !registration::enabled(db, &row.user_id).await?
-        || registration::agent(db, &row.user_id, &row.agent_id)
-            .await?
-            .is_none()
+    if let Some(share) = binding.as_ref()
+        && !super::super::organization::eligible(db, share).await?
     {
         return Ok(None);
     }
@@ -202,9 +265,11 @@ pub(super) fn share_filter(row: &Run) -> Document {
 }
 
 fn choice(row: &Run) -> Document {
-    doc! {"user_id":&row.user_id,"agent_id":&row.agent_id,"generation":row.generation,
+    let mut filter = doc! {"user_id":&row.user_id,"agent_id":&row.agent_id,"generation":row.generation,
     "runtime_id":&row.runtime_id,"workspace_id":&row.workspace_id,"remote_id":&row.remote_id,
-    "desired":true}
+    "desired":true};
+    super::super::organization::select(row.owner_kind, &mut filter);
+    filter
 }
 
 pub(super) async fn refreshing(db: &Database, row: &Run) -> AppResult<bool> {
@@ -273,8 +338,10 @@ async fn taken(
     let text = doc! {"$type":"string"};
     let running = vec![
         doc! {"$match":{"user_id":owner,"active":true,"item":&text}},
-        doc! {"$group":{"_id":null,"agents":{"$push":"$agent_id"},
-        "items":{"$push":{"workspace_id":"$workspace_id","item":"$item"}}}},
+        doc! {"$group":{"_id":"$agent_id","n":{"$sum":1},"items":{"$push":{"workspace_id":"$workspace_id","item":"$item"}}}},
+        doc! {"$group":{"_id":null,"agents":{"$push":{"$cond":[{"$gte":["$n",limits::active_per_agent()]},"$_id","$$REMOVE"]}},
+        "items":{"$push":"$items"}}},
+        doc! {"$set":{"items":{"$reduce":{"input":"$items","initialValue":[],"in":{"$concatArrays":["$$value","$$this"]}}}}},
     ];
     let full = vec![
         doc! {"$match":{"user_id":owner,"root":&text,"continuation":{"$ne":true},
@@ -481,7 +548,7 @@ async fn continuing(db: &Database, tx: &mut mongodb::ClientSession, row: &Run) -
         .sort(doc! {"fence":-1})
         .projection(
             doc! {"user_id":1,"runtime_id":1,"remote_id":1,"generation":1,"agent_id":1,
-            "root":1,"sequence":1,"reason":1,"answered":1,"revoked":1},
+            "root":1,"sequence":1,"reason":1,"answered":1,"credit_wait":1,"owner_kind":1,"revoked":1},
         )
         .session(tx)
         .await?;
@@ -594,12 +661,13 @@ async fn attempt_in_session(
     let mut free = slots;
     let mut pending = 0;
     let mut pending_root = 0;
+    let mut running = 0;
     let mut busy = false;
     while let Some(r) = active.next(&mut *tx).await.transpose()? {
         free -= 1;
         let here = r.get_str("workspace_id").ok() == Some(row.workspace_id.as_str());
-        busy |= r.get_str("agent_id").ok() == Some(row.agent_id.as_str())
-            || here && r.get_str("item").ok() == Some(row.item.as_str());
+        running += u32::from(r.get_str("agent_id").ok() == Some(row.agent_id.as_str()));
+        busy |= here && r.get_str("item").ok() == Some(row.item.as_str());
         if r.get_datetime("admitted_at").is_err() && r.get_bool("continuation").ok() != Some(true) {
             pending += 1;
             if here && r.get_str("root").ok() == Some(row.root.as_str()) {
@@ -608,7 +676,7 @@ async fn attempt_in_session(
         }
     }
     let continuing = continuing(db, tx, row).await?;
-    if free == 0 || busy {
+    if free == 0 || busy || running >= limits::active_per_agent() {
         return wait_for_capacity(db, tx, row, Wait::BUSY, continuing, Line::Busy).await;
     }
     // Another person's agent can still hold the item after a reassignment.
@@ -622,7 +690,13 @@ async fn attempt_in_session(
         return wait_for_capacity(db, tx, row, Wait::BUSY, continuing, Line::Pass).await;
     }
     let windows = Budget::Work
-        .windows(db, tx, &row.user_id, Some((&row.workspace_id, &row.root)))
+        .windows(
+            db,
+            tx,
+            &row.user_id,
+            row.owner_kind,
+            Some((&row.workspace_id, &row.root)),
+        )
         .await?;
     let starts = windows.owner_available().saturating_sub(pending);
     if !continuing {
@@ -684,7 +758,7 @@ pub(super) async fn seal(
     body: &impl serde::Serialize,
 ) -> AppResult<bson::Binary> {
     let bytes = zeroize::Zeroizing::new(serde_json::to_vec(body).map_err(|_| invalid())?);
-    let generation = row.generation.to_string();
+    let generation = row.record_generation.unwrap_or(row.generation).to_string();
     let parts = super::super::record::path(purpose, &generation);
     let context =
         crate::crypto::aes::RecordContext::new(COLLECTION_NAME, &row.id, &row.user_id, &parts)?;
@@ -702,7 +776,7 @@ pub(super) async fn open<T: serde::de::DeserializeOwned>(
     row: &Run,
     purpose: &str,
 ) -> AppResult<T> {
-    let generation = row.generation.to_string();
+    let generation = row.record_generation.unwrap_or(row.generation).to_string();
     let parts = super::super::record::path(purpose, &generation);
     let context =
         crate::crypto::aes::RecordContext::new(COLLECTION_NAME, &row.id, &row.user_id, &parts)?;

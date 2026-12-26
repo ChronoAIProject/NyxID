@@ -24,7 +24,7 @@ use guild_client::{
         ask::{Answer, Ask, AskBody, AskState},
         common::{Assignee, PageQuery, Party, Usage},
         ids::{AgentId, AskId, WorkspaceId},
-        runtime::{AgentOwner, AgentState},
+        runtime::AgentState,
     },
 };
 use mongodb::{
@@ -35,7 +35,7 @@ use serde::{Deserialize, Serialize};
 use std::time::Duration;
 use tokio::sync::{Notify, broadcast};
 
-pub(super) use store::{ensure_indexes, project};
+pub(super) use store::{ORG_ANSWER, ensure_indexes, project, share};
 
 fn invalid() -> AppError {
     AppError::AssistantTurnRequired
@@ -119,21 +119,27 @@ impl Access {
             .find_one(store::share(row))
             .await?
         else {
+            if !row.owner_kind.is_person()
+                && super::organization::pending(db, store::share(row)).await?
+            {
+                return Err(invalid());
+            }
             return Ok(None);
         };
-        if !registration::enabled(db, &row.user_id).await?
-            || registration::agent(db, &row.user_id, &row.agent_id)
-                .await?
-                .is_none()
-        {
+        if !super::organization::eligible(db, &share).await? {
+            if !row.owner_kind.is_person()
+                && super::organization::pending(db, store::share(row)).await?
+            {
+                return Err(invalid());
+            }
             return Ok(None);
         }
         let Some(binding) = self
             .directory
-            .binding(self.workspace.clone(), &row.user_id)
+            .binding(self.workspace.clone(), &row.user_id, row.owner_kind)
             .await
             .map_err(|_| invalid())?
-            .filter(|b| b.publish && b.member.as_str() == share.member_id)
+            .filter(|b| b.publish && b.matches(&share))
         else {
             return Ok(None);
         };
@@ -146,12 +152,12 @@ impl Access {
         Ok((agent.id == self.agent
             && agent.enabled
             && agent.state == AgentState::Active
-            && agent.owner == AgentOwner::Member(binding.member)
+            && agent.owner == binding.owner
             && agent.access == super::assignment::remote(share.access)
             && agent.external_id == row.agent_id
             && agent.runtime_id.as_str() == row.runtime_id
-            && agent.max_concurrent_runs == limits::ACTIVE_PER_AGENT)
-            .then_some((agent, binding.info.name)))
+            && agent.max_concurrent_runs == limits::active_per_agent())
+        .then_some((agent, binding.info.name)))
     }
 }
 
@@ -242,6 +248,13 @@ async fn process(
     };
     let at = match outcome {
         Ok(at) => at?,
+        Err(_) if !row.owner_kind.is_person() => {
+            let attempt = row.provider_attempt.unwrap_or(0).saturating_add(1);
+            let delay = super::credit::delay(Some(attempt));
+            let at = DateTime::from_chrono(Utc::now() + chrono::TimeDelta::from_std(delay).ok()?);
+            store::defer_publication(db, &row, at, attempt).await.ok()?;
+            at
+        }
         Err(_) => {
             tracing::warn!(stage = "answer", "Workspace answer deferred");
             let at = DateTime::from_chrono(Utc::now() + chrono::TimeDelta::seconds(3));
@@ -287,14 +300,32 @@ async fn drive(
     let deadline =
         DateTime::from_millis(at.0.as_millisecond() - limits::SAFETY_SECONDS as i64 * 1000);
     if row.phase == "sending" {
-        return publish(state, db, row, &access).await;
+        return publish(state, db, row, &access, ask.spend_reporter.is_some()).await;
     }
     let mut current = row.clone();
     let profile = access.profile(db, row).await?;
+    let retry = row.credit_wait && row.credit_reason.as_deref() == Some("provider_retry");
+    if retry && deadline <= DateTime::now() {
+        // Let the service own escalation. An outage is never an answer or a pass.
+        store::end(db, row).await?;
+        return Ok(None);
+    }
     let plan = match profile {
         None => Err(Reason::Stopped),
+        Some(_) if row.credit_wait && deadline <= DateTime::now() => Err(Reason::NoCredit),
         Some(_) if deadline <= DateTime::now() => Err(Reason::Timeout),
-        Some(_) if row.turns.len() >= limits::ANSWER_ATTEMPTS => Err(Reason::Interrupted),
+        Some(_) if row.credit_wait && !store::funded(&state.billing, db, row).await? => {
+            if let Some(at) = store::wait_for_credit(db, row, deadline).await? {
+                return Ok(Some(at));
+            }
+            Err(Reason::NoCredit)
+        }
+        Some(_)
+            if row.turns.len().saturating_sub(row.unfunded_turns.len())
+                >= limits::ANSWER_ATTEMPTS =>
+        {
+            Err(Reason::Interrupted)
+        }
         Some((profile, workspace)) => {
             context::load(db, row, &access, &ask, &profile, &workspace, deadline).await
         }
@@ -315,17 +346,27 @@ async fn drive(
             match store::admit(db, row, input.root.as_deref(), deadline).await? {
                 store::Admission::Admitted(admitted) => {
                     current = *admitted;
-                    if access.profile(db, &current).await?.is_none() {
+                    let profile = match access.profile(db, &current).await {
+                        Err(_) if !current.owner_kind.is_person() => {
+                            return store::retry_admission(db, &current).await;
+                        }
+                        result => result?,
+                    };
+                    if profile.is_none() {
                         Err(Reason::Stopped)
                     } else {
                         if access.stopped().await? {
                             return store::wait_for_resume(db, &current).await;
                         }
                         store::unchanged(db, &current).await?;
+                        let payer = match super::organization::Payer::question(db, &current).await {
+                            Ok(proof) => proof,
+                            Err(_) => return store::retry_admission(db, &current).await,
+                        };
                         tokio::select! {
                             biased;
                             () = lost.notified() => return store::wait_for_resume(db,&current).await,
-                            result = Box::pin(turn::decide(state, &current, &input)) => result,
+                            result = Box::pin(turn::decide(state, &current, &input,payer)) => result,
                         }
                     }
                 }
@@ -335,9 +376,40 @@ async fn drive(
         }
         Err(reason) => Err(reason),
     };
-    let usage = worker::answer_usage(db, &current, ask.spend_reporter.is_some()).await?;
-    let stored = store::save(state, db, &current, &Reply { decision, usage }).await?;
-    publish(state, db, &stored, &access).await
+    let mut decision = decision;
+    if current.phase == store::ORG_ANSWER && decision.is_err() {
+        current = store::check(db, &current).await?;
+        if current.credit_wait {
+            if let Some(at) = store::wait_for_credit(db, &current, deadline).await? {
+                return Ok(Some(at));
+            }
+            decision = Err(Reason::NoCredit);
+        }
+    }
+    // Persist the generated decision before collecting usage. A meter
+    // outage must retry publication without starting another model call.
+    let external = ask.spend_reporter.is_some();
+    let stored = if current.phase == store::ORG_ANSWER {
+        let reply = Reply {
+            decision,
+            usage: None,
+        };
+        let mut retries = 0;
+        loop {
+            match store::seal(state, db, &current, &reply, true).await {
+                Ok(row) => break row,
+                Err(_) if retries < 2 => {
+                    retries += 1;
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    } else {
+        let usage = worker::answer_usage(db, &current, external).await?;
+        store::save(state, db, &current, &Reply { decision, usage }).await?
+    };
+    publish(state, db, &stored, &access, external).await
 }
 
 async fn publish(
@@ -345,8 +417,13 @@ async fn publish(
     db: &Database,
     row: &Job,
     access: &Access,
+    external: bool,
 ) -> AppResult<Option<DateTime>> {
     let mut reply = store::open(state, row).await?;
+    if row.pending_meter {
+        reply.usage = worker::answer_usage(db, row, external).await?;
+        store::save(state, db, row, &reply).await?;
+    }
     // A pass has its own key. Commit it before dispatch, so losing access or
     // a definitive refusal can never revive the old answer on recovery.
     loop {

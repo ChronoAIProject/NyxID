@@ -321,6 +321,29 @@ pub fn resolve<'a>(
     }
 }
 
+/// Request the next candidate only when the live check declines a platform
+/// route. The first legacy profile (including the built-in) ends the search.
+pub(crate) fn candidates<'a>(
+    rows: &'a [Policy],
+    choice: &'a str,
+    work: Work<'a>,
+    builtin: &'a str,
+    mut unusable: HashSet<String>,
+) -> impl Iterator<Item = Resolution<'a>> {
+    let mut previous: Option<&str> = None;
+    std::iter::from_fn(move || {
+        if let Some(model) = previous {
+            if !model.starts_with("nyxid/") {
+                return None;
+            }
+            unusable.insert(model.to_owned());
+        }
+        let next = resolve(rows, choice, work, builtin, &unusable);
+        previous = Some(next.model);
+        Some(next)
+    })
+}
+
 #[derive(Clone, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Update {
@@ -664,11 +687,12 @@ pub(crate) async fn bind_turn(
         engine::DEFAULT_MODEL
     };
     let prior = row.model.clone();
-    let mut unusable = snapshot
+    let unusable = snapshot
         .map(|s| s.unavailable_profiles.clone())
         .unwrap_or_default();
+    let mut routes = candidates(rows, &choice, work, builtin, unusable);
     let resolution = loop {
-        let result = resolve(rows, &choice, work, builtin, &unusable);
+        let result = routes.next().ok_or_else(platform::unavailable)?;
         if platform::own::is_own(&choice) && result.model != choice {
             return Err(platform::unavailable());
         }
@@ -677,16 +701,20 @@ pub(crate) async fn bind_turn(
         }
         let routed = automatic(&choice) || result.model != choice;
         if routed {
-            let ttl = snapshot.and_then(|s| s.platform_rate_ttl);
+            let subject = platform::turn_subject(row);
+            let ttl = match subject {
+                super::platform_model_service::Subject::Workspace(_) => {
+                    Some(super::guild::organization::model::rate_ttl())
+                }
+                _ => snapshot.and_then(|s| s.platform_rate_ttl),
+            };
             if platform::incompatible_turn(row) || ttl.is_none() {
-                unusable.insert(result.model.into());
                 continue;
             }
-            if platform::selection_plan_for(db, &row.user_id, result.model, ttl.unwrap_or_default())
+            if platform::plan_for(db, subject, result.model, ttl.unwrap_or_default())
                 .await
                 .is_err()
             {
-                unusable.insert(result.model.into());
                 continue;
             }
         }
@@ -701,11 +729,12 @@ pub(crate) async fn bind_turn(
             ) if !platform::own::is_own(&choice)
                 && (routed || (!rows.is_empty() && start.conversation_id.is_some())) =>
             {
-                unusable.insert(result.model.into());
+                continue;
             }
             Err(e) => return Err(e),
         }
     };
+    drop(routes);
     row.model = prior.clone();
     let changed = resolution.model != prior;
     if changed {

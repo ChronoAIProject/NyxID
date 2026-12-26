@@ -100,6 +100,10 @@ export function Review({ owner, card, agent, submit, edit, pending, error }: {
     </SheetTitle>
     {agent.sharing && <h3 className="mt-3 type-secondary-emphasis">{t("Workspace description")}</h3>}
     <p className="my-3 whitespace-pre-wrap type-body">{agent.sharing?.description ?? agent.job}</p>
+    {agent.organization?.restricted_chat && <p>{t("Direct chat is restricted. Sharing can let more people give this agent work in this workspace.")}</p>}
+    {!!agent.organization?.unavailable_skills?.length && <p className="[overflow-wrap:anywhere]">
+      {t("Skills unavailable in workspaces")} · {agent.organization?.unavailable_skills.join(", ")}
+    </p>}
     {agent.sharing && <p className="type-secondary text-muted-foreground">{t("Workspace members will see this description. The model and skill names stay private.")}</p>}
     {agent.kind === "connected" && agent.ready && <p className="type-secondary">{t("Starts when its runner is connected")}</p>}
     {!agent.ready && <Blocked agent={agent} />}
@@ -120,7 +124,7 @@ export function Review({ owner, card, agent, submit, edit, pending, error }: {
     <Grants access={agent.added} />
     {agent.model && <Fact icon={Brain} label={t("Model")}>{agent.model}</Fact>}
     {(card.can_choose_access || agent.access)
-      ? <WorkspaceAssignment department={card.can_choose_department} nyxbot={agent.kind === "nyxbot"} value={access} choose={submit && !pending && card.can_choose_access ? value => form.setValue("access", value) : undefined} />
+      ? <WorkspaceAssignment department={card.can_choose_department} organization={!!agent.organization} nyxbot={agent.kind === "nyxbot"} value={access} choose={submit && !pending && card.can_choose_access ? value => form.setValue("access", value) : undefined} />
       : <Fact icon={Users} label={t("Who can assign work")}>{[t("You"), ...assigners].join(" · ")}</Fact>}
     </>}
     <Fact icon={Coins} label={t("Who pays")}>{payerName(card, owner, agent.payer)}</Fact>
@@ -128,7 +132,9 @@ export function Review({ owner, card, agent, submit, edit, pending, error }: {
     {error}
     {submit && <div className="mt-auto space-y-3 pt-6">
       {(changed || confirmed || agent.ready) && <p className="type-secondary text-muted-foreground">
-        {changed ? t("Saving creates a new draft and clears every confirmation.") : confirmed ? t("Access confirmed") :
+        {changed ? t("Saving creates a new draft and clears every confirmation.") :
+          agent.kind === "cma" ? (confirmed ? t("Team choice confirmed") : t("Confirm this agent’s place on the team. You’ll approve permission to take work separately.")) :
+          confirmed ? t("Access confirmed") :
           t("Confirm these permissions, who can assign work and who pays for {{name}} in draft {{version}}.", { name: agent.name, version: card.version })}
       </p>}
       <div className="flex flex-wrap items-center justify-between gap-2">
@@ -136,8 +142,8 @@ export function Review({ owner, card, agent, submit, edit, pending, error }: {
         {changed ? <Button disabled={pending} onClick={() => submit({ plan: { ...card.plan,
           agents: card.plan.agents.map(a => a.ref === agent.ref ? { ...a, ...(mode && { mode }), ...(card.can_choose_access && { access }) } : a),
         } })}>{t("Save new draft")}</Button>
-          : !confirmed && agent.ready && <Button disabled={pending} onClick={() => submit({ agent_ref: agent.ref, ...(agent.access && { access: agent.access }) })}>
-            <ShieldCheck />{t("Confirm access")}
+          : !confirmed && agent.ready && <Button disabled={pending} onClick={() => submit({ agent_ref: agent.ref, ...(agent.organization && { publication_version: agent.organization.version }), ...(agent.access && { access: agent.access }) })}>
+            <ShieldCheck />{agent.kind === "cma" ? t("Confirm team choice") : agent.organization ? t("Approve publication") : t("Confirm access")}
           </Button>}
       </div>
     </div>}
