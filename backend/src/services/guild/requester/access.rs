@@ -443,16 +443,16 @@ pub(super) fn cause(thread: &AssistantConversation) -> AppResult<Option<&Input>>
         }
         return Ok(None);
     };
-    let mut found = None;
-    for i in turn.events.iter().filter_map(|e| e.guild_input.as_deref()) {
-        if i.work_item_id != mark.work_item_id || i.work_item_id.is_empty() {
-            return Err(invalid());
-        }
-        if i.receipt_id == mark.receipt_id {
-            found = Some(i)
-        }
+    let mut inputs = turn.events.iter().filter_map(|e| e.guild_input.as_deref());
+    let last = inputs.next_back().ok_or_else(invalid)?;
+    if last.work_item_id.is_empty()
+        || last.work_item_id != mark.work_item_id
+        || last.receipt_id != mark.receipt_id
+        || inputs.any(|i| i.work_item_id != last.work_item_id || i.source_id != last.source_id)
+    {
+        return Err(invalid());
     }
-    found.map(Some).ok_or_else(invalid)
+    Ok(Some(last))
 }
 
 /// Recheck the line under the same conversation fence as the reservation.

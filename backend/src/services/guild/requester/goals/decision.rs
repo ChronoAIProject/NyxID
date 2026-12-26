@@ -24,6 +24,25 @@ struct Decision {
 pub(super) struct Context {
     pub origin: Box<CardOrigin>,
     pub message_card: Option<String>,
+    pub prior: Option<Box<Link>>,
+}
+
+/// Only the exact write being prepared or consumed can retain a card's
+/// earlier scope. Discovery, reads and new cards never supply this.
+pub(crate) struct Action<'a> {
+    pub id: &'a str,
+    pub tool: &'a str,
+    pub digest: &'a str,
+}
+
+impl Action<'_> {
+    fn matches(&self, card: &AssistantAcknowledgement) -> bool {
+        card.id == self.id
+            && card.kind == "action"
+            && card.status == "allowed"
+            && card.tool_name.as_deref() == Some(self.tool)
+            && card.arguments_digest.as_deref() == Some(self.digest)
+    }
 }
 
 /// Called under the conversation fence, both at issue and at consumption.
@@ -31,6 +50,7 @@ pub(crate) async fn capture(
     db: &Database,
     c: &ChatAuthority,
     thread: &AssistantConversation,
+    action: Option<Action<'_>>,
 ) -> Option<Box<CardOrigin>> {
     if !eligible(c)
         || !assistant_access_policy::same_live_turn(c, thread, Utc::now())
@@ -38,7 +58,7 @@ pub(crate) async fn capture(
     {
         return None;
     }
-    Box::pin(resolve(db, c, thread))
+    Box::pin(resolve(db, c, thread, action))
         .await
         .ok()
         .map(|ctx| ctx.origin)
@@ -112,12 +132,11 @@ async fn decision(
         }
         _ => return Ok(result),
     };
-    let card = db.collection::<AssistantAcknowledgement>(ACKS)
-        .find_one(doc! {"_id":id,"conversation_id":&c.conversation_id,"user_id":&c.user_id,
-            "api_key_id":&c.api_key_id,"requester_agent_id":&c.agent_id,"status":status,
-            "decided_by":"user","expires_at":{"$gt":DateTime::now()},
-            "invocation_id":null,"automation_work":null,"trigger_run_id":null,"voice_request_id":null})
-        .await?.ok_or_else(invalid)?;
+    let card = db
+        .collection::<AssistantAcknowledgement>(ACKS)
+        .find_one(card_filter(c, &id, status))
+        .await?
+        .ok_or_else(invalid)?;
     if card.execution_task.as_ref() != task.as_ref().filter(|task| task.parent_turn_id.is_some()) {
         return Err(invalid());
     }
@@ -125,10 +144,18 @@ async fn decision(
     Ok(result)
 }
 
+fn card_filter(c: &ChatAuthority, id: &str, status: bson::Bson) -> Document {
+    doc! {"_id":id,"conversation_id":&c.conversation_id,"user_id":&c.user_id,
+    "api_key_id":&c.api_key_id,"requester_agent_id":&c.agent_id,"status":status,
+    "decided_by":"user","expires_at":{"$gt":DateTime::now()},
+    "invocation_id":null,"automation_work":null,"trigger_run_id":null,"voice_request_id":null}
+}
+
 pub(super) async fn resolve(
     db: &Database,
     c: &ChatAuthority,
     thread: &AssistantConversation,
+    action: Option<Action<'_>>,
 ) -> AppResult<Context> {
     let t = thread.active_turn.as_ref().ok_or_else(invalid)?;
     if thread.guild_run_id.is_some() || t.guild.is_some() {
@@ -153,9 +180,32 @@ pub(super) async fn resolve(
         return Err(invalid());
     }
     let continued = card.is_some();
+    // A verified channel reply decides a card before admission. Its user
+    // message has no continuation_of. Only consider a card for this route,
+    // and still check the new message's own task and live binding below.
+    let card = if !continued
+        && t.origin == TurnOrigin::Channel
+        && let Some(a) = &action
+    {
+        let mut filter = card_filter(c, a.id, bson::bson!("allowed"));
+        filter.insert("workspace_origin.kind", "channel");
+        db.collection::<AssistantAcknowledgement>(ACKS)
+            .find_one(filter)
+            .await?
+            .filter(|card| a.matches(card))
+    } else {
+        card
+    };
+    let exact = card
+        .as_ref()
+        .zip(action.as_ref())
+        .is_some_and(|(card, a)| a.matches(card));
+    let mut current = Box::pin(current_line(db, thread, steered)).await?;
     let mut message_card = None;
+    let mut prior = None;
     let origin = if let Some(card) = card {
-        if card.tool_name.as_deref() == Some("nyxid__guild_send_message")
+        if current.is_none()
+            && card.tool_name.as_deref() == Some("nyxid__guild_send_message")
             && card.status != "denied"
             && (thread.guild_continuation.is_some()
                 || t.execution_task
@@ -168,50 +218,38 @@ pub(super) async fn resolve(
             message_card = Some(card.id);
         }
         card.workspace_origin.ok_or_else(invalid)?
-    } else if let Some(origin) = steered {
-        origin
-    } else if let Some(i) = access::cause(thread)? {
-        Box::new(CardOrigin::Return {
-            source_id: i.source_id.clone(),
-            receipt_id: i.receipt_id.clone(),
-        })
     } else if t.origin == TurnOrigin::Channel {
         let origin = t.asked_from.as_ref().ok_or_else(invalid)?;
         Box::new(CardOrigin::Channel {
             destination: access::destination(db, &c.user_id, origin).await?,
         })
+    } else if t.origin == TurnOrigin::Event {
+        let report = current.take().ok_or_else(invalid)?;
+        prior = report.prior;
+        report.origin
     } else {
         Box::new(CardOrigin::Owner)
     };
     match origin.as_ref() {
-        CardOrigin::Return {
-            receipt_id,
-            source_id,
-        } => {
-            if thread
-                .guild_continuation
-                .as_ref()
-                .is_none_or(|m| &m.receipt_id != receipt_id)
-                || (t.events.iter().any(|e| e.guild_input.is_some())
-                    && !access::cause(thread)?
-                        .is_some_and(|i| &i.source_id == source_id && &i.receipt_id == receipt_id))
-            {
-                return Err(invalid());
-            }
+        CardOrigin::Return { .. } if continued => {
+            prior = Some(Box::pin(recorded_line(db, thread, &origin, current.is_none())).await?);
         }
+        CardOrigin::Return { .. } => {} // The live report was verified above.
         CardOrigin::Channel { destination: d } => {
-            if thread.guild_continuation.is_some()
+            if (t.origin == TurnOrigin::Channel && t.asked_from.is_none())
                 || thread
                     .channel
                     .iter()
                     .chain(thread.reply_channel.iter())
                     .chain(t.asked_from.iter())
                     .any(|ch| {
-                        ch.platform != d.origin.platform
+                        ch.org_execution.is_some()
+                            || ch.thread.is_some()
+                            || ch.platform != d.origin.platform
                             || ch.partition != d.origin.partition
                             || ch.nyxbot_channel_id != d.origin.nyxbot_channel_id
                     })
-                || (continued
+                || ((continued || exact)
                     && access::destination(db, &c.user_id, &d.origin)
                         .await?
                         .binding_hash
@@ -222,7 +260,6 @@ pub(super) async fn resolve(
         }
         CardOrigin::Owner => {
             if t.origin == TurnOrigin::Channel
-                || thread.guild_continuation.is_some()
                 || thread.channel.is_some()
                 || t.asked_from.is_some()
                 || thread.reply_channel.is_some()
@@ -231,15 +268,22 @@ pub(super) async fn resolve(
             }
         }
     }
+    if current.is_none() && prior.is_none() && thread.guild_continuation.is_some() {
+        return Err(invalid());
+    }
     if let Some(task) = &t.execution_task {
+        let channel = match origin.as_ref() {
+            CardOrigin::Channel { destination } => Some(destination),
+            CardOrigin::Return { .. } => prior.as_ref().and_then(|row| row.destination.as_ref()),
+            CardOrigin::Owner => None,
+        };
         let audience = match &task.audience {
             Audience::Private { user_id } => user_id == &c.user_id && task.channel_source.is_none(),
             Audience::Channel { .. } => task.channel_source.as_ref().is_some_and(|source| {
                 source.agent_id == c.agent_id
                     && source.conversation_id == thread.id
                     && source.key_id == c.api_key_id
-                    && matches!(origin.as_ref(), CardOrigin::Channel { destination }
-                         if source.channel_id == destination.origin.nyxbot_channel_id)
+                    && channel.is_some_and(|d| source.channel_id == d.origin.nyxbot_channel_id)
             }),
             Audience::Group { .. } => false,
         };
@@ -256,45 +300,99 @@ pub(super) async fn resolve(
             Box::pin(execution_permission_channel::check(db, task)).await?;
         }
     }
+    if let Some(line) = current {
+        if let CardOrigin::Channel { destination } = origin.as_ref()
+            && line
+                .prior
+                .as_ref()
+                .and_then(|r| r.destination.as_ref())
+                .is_none_or(|d| d.binding_hash != destination.binding_hash)
+        {
+            return Err(invalid());
+        }
+        if !exact {
+            return Ok(line);
+        }
+    }
     Ok(Context {
         origin,
         message_card,
+        prior,
     })
 }
 
-/// A delivered result no longer has a live event on a browser continuation.
-/// Check the consumed receipt on its original link, including the exact
-/// generation and private reply route. History alone is never authority.
-pub(super) async fn line(
+/// A marker alone is not evidence. Live events must still belong to
+/// this turn. A Retry instead proves its applied steering on the failed turn.
+async fn current_line(
+    db: &Database,
+    thread: &AssistantConversation,
+    steered: Option<Box<CardOrigin>>,
+) -> AppResult<Option<Context>> {
+    let t = thread.active_turn.as_ref().ok_or_else(invalid)?;
+    let (origin, row) = if t.events.iter().any(|e| e.guild_input.is_some()) {
+        if steered.is_some() {
+            return Err(invalid());
+        }
+        let i = access::cause(thread)?.ok_or_else(invalid)?;
+        let row = Box::new(Box::pin(access::source(db, thread)).await?);
+        (
+            Box::new(CardOrigin::Return {
+                source_id: i.source_id.clone(),
+                receipt_id: i.receipt_id.clone(),
+            }),
+            row,
+        )
+    } else if let Some(origin) = steered {
+        let row = Box::pin(recorded_line(db, thread, &origin, true)).await?;
+        (origin, row)
+    } else {
+        return Ok(None);
+    };
+    Ok(Some(Context {
+        origin,
+        prior: Some(row),
+        message_card: None,
+    }))
+}
+
+/// A consumed receipt on the original link is required after settlement.
+/// Only a separately proven new delivery can have displaced its marker.
+async fn recorded_line(
     db: &Database,
     thread: &AssistantConversation,
     origin: &CardOrigin,
-) -> AppResult<Option<Box<Link>>> {
+    require_marker: bool,
+) -> AppResult<Box<Link>> {
     let CardOrigin::Return {
         source_id,
         receipt_id,
     } = origin
     else {
-        return Ok(None);
+        return Err(invalid());
     };
-    if thread
-        .active_turn
-        .as_ref()
-        .is_some_and(|t| t.events.iter().any(|e| e.guild_input.is_some()))
-    {
-        return Ok(Some(Box::new(Box::pin(access::source(db, thread)).await?)));
-    }
-    let mark = thread.guild_continuation.as_ref().ok_or_else(invalid)?;
-    if !live(db).await? || mark.work_item_id.is_empty() || mark.receipt_id != *receipt_id {
+    if !live(db).await? {
         return Err(invalid());
     }
     let row = links(db)
         .find_one(
             doc! {"_id":source_id,"user_id":&thread.user_id,"parent":null,
-            "item":&mark.work_item_id,"communication":null,"consumed":receipt_id},
+            "communication":null,"consumed":receipt_id},
         )
         .await?
         .ok_or_else(invalid)?;
+    let item = row
+        .item
+        .as_deref()
+        .filter(|id| !id.is_empty())
+        .ok_or_else(invalid)?;
+    if require_marker
+        && thread
+            .guild_continuation
+            .as_ref()
+            .is_none_or(|m| m.work_item_id != item || m.receipt_id != *receipt_id)
+    {
+        return Err(invalid());
+    }
     access::local(db, &row, thread).await?;
-    Ok(Some(Box::new(row)))
+    Ok(Box::new(row))
 }

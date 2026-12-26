@@ -1049,12 +1049,21 @@ An inherited task or a history marker alone proves nothing. An unproven
 continuation has no workspace tools. A decision on another service and a
 denial grant no workspace action. The current mode applies to new actions.
 
+When a result reaches a running owner or decision turn, reads, new
+cards and follow-ups use the live return. Require the latest receipt and
+one source item across all delivered inputs. Recheck the private channel
+binding on a chat app reply. Only the exact unused action approved before
+delivery keeps its original source, including its original `follows_id`
+when applicable. Check the current delivery too. Neither approval nor
+steering resets the counter or permits a second root in one turn.
+
 Retry keeps the failed turn's scope. Follow at most 32 failed owner
 turns in this chat. Each failed reply must name its successor in
 `retry_claimed_by`. Check the initiating input, inherited task and original
 card, including on a retry of a retry. A result steered into a failed
 reply needs an applied server receipt on that turn and the matching
-workspace link. Missing or conflicting evidence grants no workspace tools.
+workspace link, including when the failed turn continued a card. Missing
+or conflicting evidence grants no workspace tools.
 A Retry never restores a spent approval, clears the completed-call
 guard or starts a new line of work.
 
@@ -1213,7 +1222,7 @@ Bind a contact to turn, generation and worker epoch. Only a consumed
 one-use card for the same workspace, contact and text can carry a chat
 contact into a new turn. Allow on a W19 message preserves the line and
 its counter. The owner turn that continues that decision exposes only
-the approved send when the original event is absent. It cannot use the
+the approved send when no new result has arrived. It cannot use the
 card to start fresh work. Resolve the contact from local links and the
 held briefing. Read labels up to four at a time when listing. A send
 checks only the chosen edge. The destination for a delegated part is

@@ -1382,7 +1382,7 @@ async fn specialist_grants_and_workspace_selections_do_not_transfer() {
     scenario(async |c| {
         let db = &c.state.db;
         let private = c.goal().await;
-        let s = scope(db, &c.chat).await.unwrap();
+        let s = scope(db, &c.chat, None).await.unwrap();
         let share = &s.shares[0];
         let mut access = Access::for_share(&c.state, share).await.unwrap();
         access.info.owner = Owner::Organization("organization".into());

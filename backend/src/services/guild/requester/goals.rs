@@ -178,7 +178,11 @@ fn private_turn(thread: &AssistantConversation, c: &ChatAuthority) -> bool {
         || thread.role != c.role)
 }
 
-async fn scope(db: &Database, c: &ChatAuthority) -> AppResult<Scope> {
+async fn scope(
+    db: &Database,
+    c: &ChatAuthority,
+    action: Option<decision::Action<'_>>,
+) -> AppResult<Scope> {
     if !eligible(c)
         || !registration::enabled(db, &c.user_id).await?
         || !registration::capability_ready(db, GOALS_READINESS).await?
@@ -226,8 +230,8 @@ async fn scope(db: &Database, c: &ChatAuthority) -> AppResult<Scope> {
         "runtime_id":share.runtime_id,"generation":m.share_generation});
         (None, None, None)
     } else {
-        let ctx = Box::pin(decision::resolve(db, c, &thread)).await?;
-        let prior = Box::pin(decision::line(db, &thread, &ctx.origin)).await?;
+        let ctx = Box::pin(decision::resolve(db, c, &thread, action)).await?;
+        let prior = ctx.prior;
         if let Some(row) = &prior {
             filter.extend(access::share_filter(row));
         }
@@ -268,7 +272,7 @@ async fn scope(db: &Database, c: &ChatAuthority) -> AppResult<Scope> {
 }
 
 pub(crate) async fn visible(db: &Database, c: &ChatAuthority) -> AppResult<Vec<&'static str>> {
-    let s = Box::pin(scope(db, c)).await?;
+    let s = Box::pin(scope(db, c, None)).await?;
     let enabled = live(db).await?;
     Ok(TOOLS
         .iter()
@@ -454,7 +458,21 @@ pub(crate) async fn prepare(
     {
         return Err(unavailable());
     }
-    let scope = Box::pin(scope(&state.db, c))
+    let (tool, digest);
+    let action = if writes(name)
+        && let Some(id) = args["acknowledgement_id"].as_str()
+    {
+        tool = format!("nyxid__{name}");
+        digest = crate::services::assistant_acknowledgement_service::arguments_digest(args);
+        Some(decision::Action {
+            id,
+            tool: &tool,
+            digest: &digest,
+        })
+    } else {
+        None
+    };
+    let scope = Box::pin(scope(&state.db, c, action))
         .await
         .map_err(|_| AppError::ValidationError(
             "Workspace access could not be verified for this turn. Do not retry the action. Ask the owner to make a new request in their private chat.".into()
@@ -658,7 +676,7 @@ impl Prepared {
         } else {
             Box::pin(workspaces(state, c, &self.scope)).await?
         };
-        let current = Box::pin(scope(&state.db, c))
+        let current = Box::pin(scope(&state.db, c, None))
             .await
             .map_err(|_| unavailable())?;
         if current.shares.len() != self.scope.shares.len()
