@@ -190,7 +190,8 @@ pub(crate) async fn decision(
         current["workspace_name"]
     ]));
     let active = current["grant"]["state"] == "active";
-    let valid = current["share"]["state"] != "closed"
+    let valid = current["known"] == true
+        && current["share"]["state"] != "closed"
         && (active || current["grant"].is_null() || current["renewable"] == true);
     let Some(choice) = confirm else {
         return Ok(

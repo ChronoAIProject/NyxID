@@ -135,6 +135,10 @@ mappings. A prior agent in a mapping's `agent_lineage` is replaced. Display that
  `cma_replaced`. Read the newest launch grant per matching share. A partial share
 inventory cannot establish absence. Check registration separately using the
 workspace's `may_start_for=new` answer for the member and external share ID.
+Require owner-only access to report readiness. An unfamiliar share state,
+grant status, access, phase or end reason leaves that entry visible without
+authorizing a start, a renewal or a card claim. A completed
+`removed_from_workspace` ending permits sharing again.
 Display the registered name next to the current CMA name when they differ.
 Zero or multiple matches mean waiting for CMA. A paused registration, missing
 limits or a waiting obstacle cannot establish that a start is possible.
@@ -157,12 +161,15 @@ Store exact requests and the deployment fingerprint in encrypted proposal
 versions without a creation head, with a ten-minute expiry. Replace the previous
 button in that chat. Bind a card to the matching action and arguments. The
 owner's review includes the live names, preset, share and grant revision. The
+owner must still hold a non-viewer membership to grant access, including in
+invite-only organization workspaces. Check this before claiming a card. The
 decision transaction consumes the request once before calling CMA outside the
 transaction. If the response is uncertain, refresh current status before a
 fresh decision. Erasure removes the receipt and the encrypted request.
 
 Setup with `assistant:workspace-cma-setup-v1` accepts a personal CMA inventory
-ID. Confirming an agent in the diagram approves its place on the team. After
+ID. Resolve it in the CMA inventory even when it matches a local specialist ID.
+Confirming an agent in the diagram approves its place on the team. After
 Create obtains a workspace ID, the job pauses for a separate signed-in owner
 review on the proposal. Check the original owner, workspace, agent, deployment,
 name and preset. The owner confirms the duration and current rules. A previously
@@ -381,6 +388,9 @@ specialist is listed by name for its managers without a selectable grant
 or publication. Keep other setup choices available. Show its payer, tools,
 operations and restricted chat warning. Bind the specialist's policy version,
 mode and audience to the administrator's individual publication confirmation.
+Show only skills available to the workspace. At publication, compare the
+complete stored specialist with the row observed during revalidation.
+Recheck each explicit assignment choice when resuming setup.
 The proposal cannot change organization grants, model, memory or direct chat. The coordinator sits above up to
 12 departments. A lead belongs automatically and may join another department.
 Each agent except the coordinator can appear once in each department.

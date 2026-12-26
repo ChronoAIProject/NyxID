@@ -292,7 +292,8 @@ impl Plan {
                     if a.name.is_some() {
                         return Err(bad("name", "unexpected_field"));
                     }
-                    if !label(id, 256) || !ids.insert(id) {
+                    // CMA IDs belong to a separate inventory from local agents.
+                    if !label(id, 256) || !ids.insert((a.kind == Kind::Cma, id)) {
                         return Err(bad("id", "invalid_selection"));
                     }
                     if !human && a.mode.is_some() {

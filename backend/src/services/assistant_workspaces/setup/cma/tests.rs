@@ -141,6 +141,58 @@ async fn chat_inventory_and_owner_decision_bind_the_exact_proposal_in_every_mode
 }
 
 #[tokio::test]
+async fn invite_only_workspace_requires_live_membership_before_consuming_a_personal_cma_card() {
+    use wiremock::{Mock, ResponseTemplate, matchers::path};
+    let (f, auth, t) = Box::pin(ready(AccessMode::Nyxmode)).await;
+    let _workspace = Mock::given(path(format!("/v1/workspaces/{WS}")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id":WS,"name":"Design","state":"active","revision":1,
+            "owner":{"type":"organization","id":Uuid::new_v4()},"organization_access":"invite_only"
+        })))
+        .with_priority(1)
+        .mount_as_scoped(&t._ws)
+        .await;
+    let intent = Box::pin(propose(&f.state, &f.chat, "workspace_cma_link", &link()))
+        .await
+        .unwrap();
+    let id = intent["acknowledgement_id"].as_str().unwrap();
+    let view = Box::pin(review(&f.state, &auth, id, None)).await.unwrap();
+    assert_eq!(view["workspace_name"], "Design");
+    for memberships in [
+        json!([]),
+        json!([{"workspace_id":WS, "role":"viewer",
+        "member_id":"mem_00000000000000000000000000"}]),
+    ] {
+        let _me = Mock::given(path("/v1/me"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "subject":f.owner,"person_present":true,"memberships":memberships
+            })))
+            .with_priority(1)
+            .mount_as_scoped(&t._ws)
+            .await;
+        assert_eq!(
+            Box::pin(review(&f.state, &auth, id, accept(&view))).await,
+            Err(Error::Refused)
+        );
+        assert_eq!(t.grants(), 0);
+    }
+    t.future_mapping(true);
+    let unknown = Box::pin(review(&f.state, &auth, id, None)).await.unwrap();
+    assert_eq!(unknown["can_confirm"], false);
+    assert_eq!(
+        Box::pin(review(&f.state, &auth, id, accept(&unknown))).await,
+        Err(Error::Changed)
+    );
+    t.future_mapping(false);
+    // The same decision remains available to the invited member.
+    let granted = Box::pin(review(&f.state, &auth, id, accept(&view)))
+        .await
+        .unwrap();
+    assert_eq!(granted["grant"]["access"], "owner");
+    assert_eq!(t.grants(), 1);
+}
+
+#[tokio::test]
 async fn ending_needs_one_owner_click_or_the_normal_ask_decision() {
     for mode in [
         AccessMode::Autopilot,
@@ -334,6 +386,13 @@ async fn reviewed_team_waits_for_the_signed_owner_to_link_the_exact_cma_agent() 
     let view = Box::pin(planning::decision(&f.state, &auth, id, 1, None))
         .await
         .unwrap();
+    t.future_mapping(true);
+    let unknown = Box::pin(planning::decision(&f.state, &auth, id, 1, None))
+        .await
+        .unwrap();
+    assert_eq!(unknown["can_confirm"], false);
+    assert!(unknown["active_until"].is_null());
+    t.future_mapping(false);
     assert_eq!(view["workspace_name"], "Studio");
     assert_eq!(view["agent"], "agt_one");
     let choice = |review: &Value| {

@@ -22,10 +22,12 @@ fn fingerprint(pin: &SkillReference) -> String {
     crate::services::assistant_continuation::canonical_digest(&serde_json::json!(pin))
 }
 
+pub(crate) fn included(pin: &SkillReference, approved: &[String]) -> bool {
+    !pin.disabled && approved.contains(&fingerprint(pin))
+}
+
 pub(crate) fn restrict(agent: &mut AssistantAgent, approved: &[String]) {
-    agent
-        .skills
-        .retain(|pin| !pin.disabled && approved.contains(&fingerprint(pin)));
+    agent.skills.retain(|pin| included(pin, approved));
 }
 
 pub(crate) struct Reader<'a> {

@@ -63,7 +63,7 @@ export function PersonalWorkspaceAgents({ board, onShare, workspace, manage, con
     {!ready && cmaOnly}
     {ready
       ? <>
-        {empty && <p className="type-secondary text-text-secondary">{team ? t("Share an agent to give it work here.") : t("Share your NyxBot or a personal specialist to give it work here.")}</p>}
+        {empty && <p className="type-secondary text-text-secondary">{team || cma ? t("Share an agent to give it work here.") : t("Share your NyxBot or a personal specialist to give it work here.")}</p>}
         <Button data-workspace-share="" aria-haspopup="dialog" size="sm" onClick={(event) => onShare(event.currentTarget)}>{cma ? t("Add an agent") : team ? t("Share an agent") : t("Share my agent")}</Button>
       </>
       : <p className="type-secondary text-text-secondary">{reason}</p>}
@@ -165,6 +165,7 @@ export function WorkspaceAgentPicker({ board, workspace, places, refresh, opener
       ? organizations && owner?.type === "organization" && !!owner.id && agent.owner_id === owner.id &&
         agent.kind === "specialist" && (agent.can_govern || agent.can_maintain)
       : !agent.owner_id || agent.owner_id === board.user));
+  const cma = useFeature(FEATURE_FLAG.ASSISTANT_WORKSPACE_CMA_AGENTS);
   const withTeam = candidates?.some(a => a.owner_kind === "org");
   const fixed = suggestion ?? reconnect;
   const chosen = fixed ? own.isFetchedAfterMount && own.isSuccess &&
@@ -193,8 +194,8 @@ export function WorkspaceAgentPicker({ board, workspace, places, refresh, opener
             <DialogDescription>{own.isPending ? t("Loading…") : t("This agent is not available to you.")}</DialogDescription>
           </DialogHeader> : <>
           <DialogHeader>
-            <DialogTitle ref={title} tabIndex={-1} className="pr-8 outline-none">{workspace.stopped ? t("Manage sharing") : withTeam ? t("Share an agent") : t("Share my agent")}</DialogTitle>
-            <DialogDescription>{workspace.stopped ? t("You can still stop sharing an agent.") : withTeam
+            <DialogTitle ref={title} tabIndex={-1} className="pr-8 outline-none">{workspace.stopped ? t("Manage sharing") : cma ? t("Add an agent") : withTeam ? t("Share an agent") : t("Share my agent")}</DialogTitle>
+            <DialogDescription>{workspace.stopped ? t("You can still stop sharing an agent.") : withTeam || cma
               ? t("Choose an agent for {{workspace}}. Its owner pays for its work.", { workspace: workspace.name })
               : t("Choose your NyxBot or a personal specialist for {{workspace}}. You pay for its runs.", { workspace: workspace.name })}</DialogDescription>
           </DialogHeader>

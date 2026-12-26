@@ -211,9 +211,17 @@ async fn organization_entry(
             services.push(service(s, None, Some(&agent.operation_scopes)));
         }
     }
-    let mut agent = agent;
-    crate::services::guild::organization::skills::restrict(&mut agent, &policy.public_skills);
-    let existing = json!({"services":services,"skills":agent.skills.iter().map(skill).collect::<Vec<_>>(),"machines":[],"model":policy::preference(&agent.model,agent.model_choice.as_deref(),true,true)});
+    // Registration compares the stored agent with the exact row observed here.
+    // Filter the review projection only, preserving the publication check.
+    let skills = agent
+        .skills
+        .iter()
+        .filter(|pin| {
+            crate::services::guild::organization::skills::included(pin, &policy.public_skills)
+        })
+        .map(skill)
+        .collect::<Vec<_>>();
+    let existing = json!({"services":services,"skills":skills,"machines":[],"model":policy::preference(&agent.model,agent.model_choice.as_deref(),true,true)});
     Ok(Some((agent, json!(policy), existing)))
 }
 
@@ -515,6 +523,14 @@ async fn resolve_agent(
     let empty = json!({"services":[],"skills":[],"machines":[]});
     let mut row = json!({"ref":a.reference,"kind":a.kind,"id":a.id,"job":a.job,"assigners":assigners(plan,a),
         "existing":empty,"added":empty,"payer":owner,"ready":false,"mode":null,"model":null});
+    if let Some(choice) = a.access {
+        row["access"] = json!(choice);
+    }
+    if a.kind == Kind::Cma {
+        row["name"] = json!(a.name);
+        row["reason"] = json!(NO_CMA);
+        return Ok((row, Value::Null));
+    }
     if let Some((specialist, org, existing)) = inv.specialists.get(id) {
         if a.kind != Kind::Specialist
             || plan.organization_id.as_deref() != Some(&specialist.user_id)
@@ -541,11 +557,6 @@ async fn resolve_agent(
         row["ready"] = json!(reason.is_none());
         row["reason"] = json!(reason);
         return Ok((row, json!({"share":null,"publication":org["version"]})));
-    }
-    if a.kind == Kind::Cma {
-        row["name"] = json!(a.name);
-        row["reason"] = json!(NO_CMA);
-        return Ok((row, Value::Null));
     }
     if a.kind == Kind::Connected {
         let Some(key) = inv.keys.get(id) else {
@@ -877,17 +888,13 @@ async fn resolve_inner(
         {
             revision = Box::pin(cma::planning::resolve(state, actor, id, &mut resolved)).await?;
         }
-        if let Some(choice) = agent.access {
-            if choice == guild_share::Assignment::Department
-                && !crate::services::guild::requester::live(&state.db).await?
-                || agent.kind == Kind::Cma
-                || !crate::services::guild::registration::assignment_ready(&state.db).await?
-            {
-                return Err(schema::issue("access", "invalid_value"));
-            }
-            if !resolved.is_null() {
-                resolved["access"] = json!(choice);
-            }
+        if let Some(choice) = agent.access
+            && (agent.kind == Kind::Cma
+                || choice == guild_share::Assignment::Department
+                    && !crate::services::guild::requester::live(&state.db).await?
+                || !crate::services::guild::registration::assignment_ready(&state.db).await?)
+        {
+            return Err(schema::issue("access", "invalid_value"));
         }
         if describe
             && !resolved.is_null()
@@ -1269,7 +1276,9 @@ pub(super) async fn check_step(
             return Err(Error::Changed);
         }
     }
-    let local = if let [i] = required {
+    let local = if let [i] = required
+        && !matches!(plan.agents[*i].kind, Kind::Cma | Kind::Connected)
+    {
         result(run, "agent", Some(*i as i32)).or(plan.agents[*i].id.as_deref())
     } else {
         None

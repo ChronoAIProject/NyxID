@@ -903,6 +903,9 @@ end reason, stopping progress and separate stop and unlink controls. Explain
  While stopping, show no action. A cancelled link presents as Not linked with
  Link agent even if an earlier grant exists. A replaced agent cannot be linked
  again. A permanently closed link directs the person to choose another agent.
+If the agent was removed from the workspace, explain how to share it again.
+Show **Ended** for an unknown end reason. Unknown share and permission values
+disable actions on that agent only.
 
 A CMA action card loads its review from the signed-in owner's session. Link and
 renewal require explicit agreement to the current preset and show the same
@@ -913,7 +916,9 @@ or Unlink button. Show the current response only after the click succeeds.
 
 The proposal team picker includes the owner's CMA inventory when available.
 The diagram identifies the agent by its CMA name. Review shows the existing
-preset and both notices. After the workspace is created, the proposal presents
+preset and both notices. A CMA confirmation counts toward the team choices
+and approves only the agent's place on the team. An organization specialist
+requires its own publication decision. After the workspace is created, the proposal presents
 the personal link decision with duration and date. Pending or paused registration
 is distinct from an outstanding permission. Retry only checks registration.
 
@@ -1030,8 +1035,8 @@ offer individual agents only. Historical assignments to people stay readable.
 ### Assigning work and inviting people
 
 The [sharing address](../API.md#open-the-sharing-choice-from-another-product)
-opens **Share my agent** after sign-in and the usual access and connection
-checks. It never preselects an agent or tool level. Closing the dialog
+offers the enabled sharing choices after sign-in and the usual access checks.
+Personal CMA linking works independently of the NyxID agent connection. It never preselects an agent or tool level. Closing the dialog
 leaves the choice available to reopen. The optional return link uses
 only the server-verified address and shows its host separately from
 the untrusted application name. It remains available when personal sharing

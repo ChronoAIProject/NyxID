@@ -1,5 +1,6 @@
 import { workspaceLabels } from "@/lib/assistant/workspace-labels";
 import { Capacity, CapacityVisible } from "@/components/assistant/workspace-capacity";
+import { WorkspaceCmaAgents } from "@/components/assistant/workspace-cma-agents";
 import { WorkspaceStop } from "@/components/assistant/workspace-stop";
 import { offlineLabel, passReason } from "@/components/assistant/workspace-map/model";
 import { PendingSetups } from "@/components/assistant/workspace-setup/progress";
@@ -217,12 +218,13 @@ export function WorkspaceSharePage() {
   const enabled = useFeature(FEATURE_FLAG.ASSISTANT_WORKSPACES);
   const sharing = useFeature(FEATURE_FLAG.ASSISTANT_GUILD);
   const engine = useFeature(FEATURE_FLAG.NYXAGENT_ENGINE);
+  const cma = useFeature(FEATURE_FLAG.ASSISTANT_WORKSPACE_CMA_AGENTS);
   const revision = getAssistantIdentityRevision();
   const returnLink = useReturnLink(user, revision, client_id, return_to);
   if (!user) return null;
   const message = !workspace || !schema.workspaceId.safeParse(workspace).success
     ? translateUi("This link needs a valid workspace ID.")
-    : !enabled || !sharing || !engine
+    : !enabled || (!cma && (!sharing || !engine))
       ? translateUi("Agent sharing isn’t enabled for your account. Ask a NyxID administrator to enable it.")
       : null;
   return <div className="mx-auto w-full max-w-xl space-y-5 [overflow-wrap:anywhere]">
@@ -230,11 +232,11 @@ export function WorkspaceSharePage() {
     <h1 className={heading}>{translateUi("Workspace sharing")}</h1>
     {message || !workspace ? <><p role="alert">{message}</p>{returnLink}</>
       : <ShareWorkspace key={JSON.stringify([user, revision, workspace])}
-          board={{ user, revision, workspace }} returnLink={returnLink} />}
+          board={{ user, revision, workspace }} local={sharing && engine} returnLink={returnLink} />}
   </div>;
 }
 
-function ShareWorkspace({ board, returnLink }: { board: Board; returnLink: ReactNode }) {
+function ShareWorkspace({ board, local, returnLink }: { board: Board; local: boolean; returnLink: ReactNode }) {
   // Recheck each step on entry, even if the board is still cached.
   const directory = useWorkspaceRead({ user: board.user, revision: board.revision, view: "mine" }, schema.directory, { staleTime: 0 });
   const place = directory.data?.workspaces.find((p) => p.id === board.workspace);
@@ -243,22 +245,23 @@ function ShareWorkspace({ board, returnLink }: { board: Board; returnLink: React
   // Enter an open organization workspace as the person before checking its connections.
   const info = useWorkspaceRead({ ...board, view: "workspace" }, schema.workspace, { enabled: allowed, staleTime: 0 });
   const entered = allowed && info.isSuccess && info.isFetchedAfterMount && info.data.id === board.workspace && info.data.state === "active";
-  const connections = useWorkspacePages({ ...board, view: "connections" }, schema.connection, { enabled: entered, staleTime: 0 });
+  const connections = useWorkspacePages({ ...board, view: "connections" }, schema.connection, { enabled: entered && local, staleTime: 0 });
   const connect = useWorkspaceChange(board);
-  const current = !allowed ? directory : !entered ? info : connections;
+  const current = !allowed ? directory : !entered || !local ? info : connections;
   if (!current.isFetchedAfterMount) return <><p role="status">{translateUi("Loading…")}</p>{returnLink}</>;
   if (current.isError && !(current.error instanceof ApiError && [403, 404].includes(current.error.status))) {
     return <><Feedback query={current} />{returnLink}</>;
   }
-  if (!allowed || !entered || !connections.isSuccess) {
+  if (!allowed || !entered || (local && !connections.isSuccess)) {
     return <><p role="alert">{translateUi("You don’t have access to this workspace or action.")}</p>{returnLink}</>;
   }
   return <>
     <h2 className="type-section-heading">{info.data.name}</h2>
     <WorkspaceStop stopped={info.data.stopped} />
-    <WorkspaceShareActions board={board} workspace={info.data} places={directory.data.workspaces}
+    {local ? <WorkspaceShareActions board={board} workspace={info.data} places={directory.data.workspaces}
       connections={connections.rows} complete={!connections.hasNextPage} manage={manage} connect={connect}
       more={<More query={connections} />} returnLink={returnLink} />
+      : <><WorkspaceCmaAgents board={board} name={info.data.name} stopped={!!info.data.stopped} />{returnLink}</>}
   </>;
 }
 

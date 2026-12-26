@@ -849,6 +849,21 @@ async function checkBack() {
   expect(back.querySelector('[dir="ltr"]')).toHaveTextContent("product.example:8443");
 }
 
+it.each([true, false])("offers personal CMA linking in an organization workspace with local sharing %s", async local => {
+  const state = sharing();
+  const profile = useAuthStore.getState().user!;
+  useAuthStore.setState({ user: { ...profile, capabilities: { ...profile.capabilities!,
+    enabled_features: ["assistant:workspaces", "assistant:workspace-cma-agents",
+      ...(local ? ["assistant:guild", "assistant:nyxagent-engine", "assistant:workspace-org-agents"] : [])],
+  } } });
+  showSharingLink();
+  expect(await screen.findByRole("button", { name: "CMA agent" })).toBeVisible();
+  if (local) expect(screen.getByRole("dialog", { name: "Add an agent" })).toBeVisible();
+  else expect(seen.some(endpoint => endpoint.includes("/agents?") || endpoint.includes("view=connections"))).toBe(false);
+  await checkBack();
+  expect(state.writes).toEqual([]);
+});
+
 it("opens an unselected choice, keeps the exact return link on close and after explicit confirmation", async () => {
   const state = sharing();
   const user = userEvent.setup();

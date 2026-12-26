@@ -231,7 +231,7 @@ impl Test {
             ),
             (
                 format!("/v1/workspaces/{WS}/agents"),
-                json!({"items":[{"external_id":SHARE,"owner":{"type":"member","id":MEMBER},
+                json!({"items":[{"external_id":SHARE,"owner":{"type":"member","id":MEMBER},"access":"owner",
                     "state":"paused","enabled":false,"name":"CMA Agent 111111",
                     "may_start":{"allowed":true,"obstacles":["paused"]}}]}),
             ),
@@ -270,6 +270,12 @@ impl Test {
         test.enable(true).await;
         test
     }
+    pub(crate) fn future_mapping(&self, present: bool) {
+        let mut share = mapping("guild-share-create");
+        share["state"] = json!("future");
+        self.stub.lock().unwrap().share = present.then_some(share);
+    }
+
     pub(crate) fn stopped(&self) {
         self.stub.lock().unwrap().grant.as_mut().unwrap()["end"]["phase"] = json!("done");
     }
@@ -425,14 +431,24 @@ async fn replaced_agent_is_not_a_fresh_link_or_a_way_to_change_its_successor() {
 async fn registration_requires_one_matching_share_and_person() {
     let t = Test::new(true, true).await;
     t.send(t.request("link").await).await.unwrap();
-    let record = json!({"external_id":SHARE, "owner":{"type":"member","id":MEMBER},
+    let record = json!({"external_id":SHARE, "owner":{"type":"member","id":MEMBER},"access":"owner",
         "state":"active","enabled":true,"name":"Writer",
         "may_start":{"allowed":true,"obstacles":[]}});
     let mut foreign = record.clone();
     foreign["owner"]["id"] = json!("mem_00000000000000000000000001");
     let mut unrelated = record.clone();
     unrelated["external_id"] = json!("different");
-    for rows in [json!([foreign, unrelated]), json!([record, record])] {
+    let mut wider = record.clone();
+    wider["access"] = json!("workspace");
+    let mut organization = record.clone();
+    organization["owner"] = json!({"type":"workspace"});
+    for rows in [
+        json!([foreign, unrelated]),
+        json!([record, record]),
+        json!([wider]),
+        json!([wider, record]),
+        json!([organization]),
+    ] {
         let _guard = Mock::given(path(format!("/v1/workspaces/{WS}/agents")))
             .and(wiremock::matchers::query_param("may_start_for", "new"))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({"items":rows})))
@@ -482,6 +498,46 @@ async fn refused_renewal_leaves_a_previously_cancelled_share_cancelled() {
 }
 
 #[tokio::test]
+async fn future_cma_values_keep_the_inventory_readable_without_granting_or_renewing() {
+    let t = Test::new(true, true).await;
+    t.send(t.request("link").await).await.unwrap();
+    let share = t.stub.lock().unwrap().share.clone().unwrap();
+    let active = t.stub.lock().unwrap().grant.clone().unwrap();
+    for field in ["share", "state", "access", "reason", "phase", "no_grant"] {
+        let mut mapping = share.clone();
+        let mut grant = active.clone();
+        match field {
+            "share" | "no_grant" => mapping["state"] = json!("future"),
+            "phase" | "reason" => {
+                grant["state"] = json!("ended");
+                grant["end"] = json!({"reason":"expired","phase":"done"});
+                grant["end"][field] = json!("future");
+            }
+            _ => grant[field] = json!("future"),
+        }
+        {
+            let mut stub = t.stub.lock().unwrap();
+            stub.share = Some(mapping);
+            stub.grant = (field != "no_grant").then_some(grant);
+        }
+        let item = t.read().await.unwrap();
+        assert_ne!(item["grant"]["state"], "active", "{field}");
+        assert_eq!(item["renewable"], false, "{field}");
+        if field == "reason" {
+            assert_eq!(item["grant"]["end"]["reason"], "unknown");
+        }
+        for action in ["link", "renew"] {
+            assert_eq!(
+                t.send(t.request(action).await).await,
+                Err(Error::Changed),
+                "{field}"
+            );
+        }
+    }
+    assert_eq!(t.grants(), 1);
+}
+
+#[tokio::test]
 async fn exact_preset_expiry_and_live_ended_reasons() {
     let t = Test::new(true, true).await;
     let mut body = t.request("link").await;
@@ -496,7 +552,13 @@ async fn exact_preset_expiry_and_live_ended_reasons() {
     let stopped = t.send(t.request("stop").await).await.unwrap();
     assert_eq!(stopped["grant"]["end"]["phase"], "stopping");
     assert_eq!(t.send(t.request("renew").await).await, Err(Error::Changed));
-    for reason in ["expired", "exhausted", "revoked", "share_changed"] {
+    for reason in [
+        "expired",
+        "exhausted",
+        "revoked",
+        "share_changed",
+        "removed_from_workspace",
+    ] {
         t.stub.lock().unwrap().grant.as_mut().unwrap()["end"] =
             json!({"phase":"done","reason":reason});
         let row = t.read().await.unwrap();

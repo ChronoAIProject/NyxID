@@ -132,7 +132,9 @@ export function Review({ owner, card, agent, submit, edit, pending, error }: {
     {error}
     {submit && <div className="mt-auto space-y-3 pt-6">
       {(changed || confirmed || agent.ready) && <p className="type-secondary text-muted-foreground">
-        {changed ? t("Saving creates a new draft and clears every confirmation.") : confirmed ? t("Access confirmed") :
+        {changed ? t("Saving creates a new draft and clears every confirmation.") :
+          agent.kind === "cma" ? (confirmed ? t("Team choice confirmed") : t("Confirm this agent’s place on the team. You’ll approve permission to take work separately.")) :
+          confirmed ? t("Access confirmed") :
           t("Confirm these permissions, who can assign work and who pays for {{name}} in draft {{version}}.", { name: agent.name, version: card.version })}
       </p>}
       <div className="flex flex-wrap items-center justify-between gap-2">
@@ -141,7 +143,7 @@ export function Review({ owner, card, agent, submit, edit, pending, error }: {
           agents: card.plan.agents.map(a => a.ref === agent.ref ? { ...a, ...(mode && { mode }), ...(card.can_choose_access && { access }) } : a),
         } })}>{t("Save new draft")}</Button>
           : !confirmed && agent.ready && <Button disabled={pending} onClick={() => submit({ agent_ref: agent.ref, ...(agent.organization && { publication_version: agent.organization.version }), ...(agent.access && { access: agent.access }) })}>
-            <ShieldCheck />{agent.organization ? t("Approve publication") : t("Confirm access")}
+            <ShieldCheck />{agent.kind === "cma" ? t("Confirm team choice") : agent.organization ? t("Approve publication") : t("Confirm access")}
           </Button>}
       </div>
     </div>}

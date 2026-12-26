@@ -5,18 +5,35 @@ import { getFormattingLocale } from "@/lib/formatting-locale";
 
 export const date = z.string().datetime({ offset: true });
 const grant = z.object({
-  state: z.enum(["active", "ended"]), expires_at: date,
+  state: z.string().pipe(z.enum(["active", "ended", "unknown"]).catch("unknown")),
+  access: z.string().pipe(z.enum(["owner", "unknown"]).catch("unknown")),
+  expires_at: date,
   daily_limit: z.number().nullable(), total_limit: z.number().nullable(),
   used_today: z.number(), used_total: z.number(), resets_at: date,
   end: z.object({
-    reason: z.enum(["expired", "revoked", "share_changed", "exhausted"]),
-    phase: z.enum(["stopping", "done"]),
+    reason: z.string().pipe(z.enum(["expired", "revoked", "share_changed", "exhausted", "removed_from_workspace", "unknown"]).catch("unknown")),
+    phase: z.string().pipe(z.enum(["stopping", "done", "unknown"]).catch("unknown")),
   }).nullable(),
 });
 export const result = z.object({
-  share: z.object({ state: z.enum(["active", "cancelled", "closed"]) }).nullable(),
+  share: z.object({ state: z.string().pipe(z.enum(["active", "cancelled", "closed", "unknown"]).catch("unknown")) }).nullable(),
   grant: grant.nullable(),
 });
+
+export function knownLink({ share, grant }: z.infer<typeof result>) {
+  if (share?.state === "unknown") return false;
+  if (!grant) return true;
+  if (grant.access !== "owner") return false;
+  return grant.state === "active" ? share?.state === "active" && !grant.end
+    : grant.state === "ended" && !!grant.end && grant.end.phase !== "unknown" && grant.end.reason !== "unknown";
+}
+
+export function ending({ grant }: z.infer<typeof result>) {
+  if (grant?.end?.reason === "unknown") return t("Ended");
+  if (grant?.end?.reason === "removed_from_workspace" && grant.end.phase === "done")
+    return t("This agent is no longer in the workspace. Share it again to continue.");
+}
+
 export function when(time: string) {
   return new Date(time).toLocaleString(getFormattingLocale(), { dateStyle: "medium", timeStyle: "short" });
 }
