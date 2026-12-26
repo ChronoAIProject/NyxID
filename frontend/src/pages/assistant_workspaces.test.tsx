@@ -145,6 +145,8 @@ beforeEach(() => {
         return Response.json({ ...agent, revision: sent.action.revision + 1, enabled: sent.action.enabled });
       }
       if (sent.action.kind === "preview_invitation") return Response.json({ ...link, workspace_name: "Team North" });
+      if (response !== 200 && ["create_invitation", "accept_invitation"].includes(sent.action.kind))
+        return Response.json({ error: refusal }, { status: response });
       if (sent.action.kind === "create_invitation") return Response.json({ token: secret, invitation: link });
       if (["accept_invitation","revoke_invitation"].includes(sent.action.kind)) return Response.json({ok:true});
       return Response.json([409,403].includes(response) ? { error: refusal } :
@@ -521,6 +523,37 @@ it("shows the organization payer and keeps a single action key on retry", async 
   expect(keys[1]).toBe(keys[0]);
 });
 
+it("explains the live stream limit and refreshes on a timer until a slot opens", async () => {
+  const request = globalThis.__nyxidAssistantHttpMock!;
+  let attempts = 0;
+  globalThis.__nyxidAssistantHttpMock = args => {
+    if (args.endpoint.includes("/events?") && ++attempts <= 2) {
+      return Response.json({ error: "stream_limit" }, { status: 429 });
+    }
+    return request(args);
+  };
+  vi.useFakeTimers();
+  try {
+    const view = show();
+    const tick = (ms: number) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
+    await tick(500);
+    expect(screen.getByText(/Live update limit reached/)).toBeVisible();
+    expect(screen.queryByText("Reconnecting")).toBeNull();
+    await tick(30_000);
+    expect(attempts).toBe(2);
+    expect(seen.filter(url => url.includes("view=work&"))).toHaveLength(2);
+    expect(seen.filter(url => url.includes("view=mine"))).toHaveLength(2);
+    await tick(30_000);
+    expect(screen.getByText("Live")).toBeVisible();
+    await tick(60_000);
+    expect(attempts).toBe(3);
+    expect(seen.filter(url => url.includes("view=work&"))).toHaveLength(3);
+    view.unmount();
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
 it("closes a silent stream after 15 seconds and resumes without timing out an idle live stream", async () => {
   const request = globalThis.__nyxidAssistantHttpMock!;
   const attempts: string[] = [];
@@ -612,6 +645,31 @@ it("starts at the snapshot, refreshes on gaps and resumes a single stream until 
   expect(screen.queryByText("Prepare notes")).toBeNull();
   view.unmount();
   expect(signal?.aborted).toBe(true);
+});
+
+it("explains a reused prefix and rotates keys only after final refusals", async () => {
+  delete location.workspace;
+  const user = userEvent.setup();
+  show();
+  await user.click(await screen.findByRole("button", { name: "Create workspace" }));
+  const dialog = within(screen.getByRole("dialog"));
+  await user.type(dialog.getByLabelText("Workspace name"), "Review");
+  await user.type(dialog.getByLabelText("Work item prefix"), "ops");
+  const submit = dialog.getByRole("button", { name: "Create workspace" });
+  for (const [status, code] of [
+    [409, "already_exists"], [409, "idempotency_in_flight"], [403, "person_required"],
+    [409, "workspace_stopped"], [429, "busy"], [503, "unavailable"], [409, "limit_reached"], [200, ""],
+  ] as const) {
+    response = status;
+    refusal = code;
+    await user.click(submit);
+    if (code === "already_exists") expect(await dialog.findByRole("alert")).toHaveTextContent(
+      "You already have a workspace with this prefix. Choose another one.");
+  }
+  expect(keys).toHaveLength(8);
+  expect(keys[1]).not.toBe(keys[0]);
+  expect(new Set(keys.slice(1, 7)).size).toBe(1);
+  expect(keys[7]).not.toBe(keys[6]);
 });
 
 it("only offers creation for organizations returned by the receiver", async () => {
@@ -845,6 +903,29 @@ it("scrubs a link opened on the current directory before routing and allows dism
   await user.click(screen.getByRole("button", { name: "Dismiss" }));
   expect(screen.queryByText("Team North")).toBeNull();
   expect(actions).toHaveLength(1);
+  history.replaceState(null, "", "/");
+});
+
+it.each(["Create link", "Join workspace"])("retries %s with a new key only for a final refusal", async name => {
+  const user = userEvent.setup();
+  role = "owner";
+  if (name === "Join workspace") {
+    delete location.workspace;
+    history.replaceState(null, "", workspaceLink(workspace, link.id, secret));
+    captureWorkspaceInvite();
+  }
+  show();
+  if (name === "Create link") {
+    await user.click(await screen.findByRole("button", { name: "Workspace settings" }));
+    await user.click(await screen.findByRole("button", { name: "Invitations" }));
+  }
+  const submit = await screen.findByRole("button", { name });
+  keys.length = 0;
+  refusal = "limit_reached";
+  for (response of [503, 409, 200]) await user.click(submit);
+  expect(keys).toHaveLength(3);
+  expect(keys[1]).toBe(keys[0]);
+  expect(keys[2]).not.toBe(keys[1]);
   history.replaceState(null, "", "/");
 });
 
@@ -1952,6 +2033,21 @@ it("marks missing team pages, keeps the cursor after a failure and handles a liv
   act(() => event("refused"));
   expect(await screen.findByRole("alert")).toHaveTextContent(/don’t have access/);
   expect(screen.queryByText("Atlas")).toBeNull();
+});
+
+it.each([0, 2])("shows the newest 20 questions and counts extras with %i already omitted", async omitted => {
+  location.map = "work";
+  location.item = item;
+  location.tree = true;
+  const asks = Array.from({ length: 22 - omitted }, (_, n) => ({ kind: "question", to: n < 2 - omitted ? person : lead }));
+  mapResponses(view => view === "work_tree" ? { as_of: position, partial: false, left_out: 0,
+    root_id: item, agents: [mapLead], outside: [], items: [
+      { ...entry, asks, asks_left_out: omitted || undefined, handoffs: 0 },
+    ] } : undefined);
+  show();
+  expect(await screen.findByText(/2 more questions/)).toBeVisible();
+  expect(screen.getByText(/Waiting for Pixel/)).toBeVisible();
+  expect(screen.queryByText(/Waiting for you/)).toBeNull();
 });
 
 it("shows the goal from a child, hidden outside blockers, named waits and historical people without graph actions", async () => {

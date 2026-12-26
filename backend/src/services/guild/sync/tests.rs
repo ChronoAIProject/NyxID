@@ -134,6 +134,7 @@ struct Stub {
     hold: AtomicBool,
     active: AtomicBool,
     manage_only: AtomicBool,
+    requests: std::sync::atomic::AtomicUsize,
     manage: AtomicBool,
     enabled: AtomicBool,
     organization: AtomicBool,
@@ -357,6 +358,7 @@ async fn serve(state: &mut AppState, owner: &str) -> (Arc<Stub>, tokio::task::Jo
 
 async fn dispatch(State(stub): State<Arc<Stub>>, req: Request) -> axum::response::Response {
     use axum::response::IntoResponse;
+    stub.requests.fetch_add(1, Ordering::SeqCst);
     if req.method() == "GET" {
         if req.uri().path().ends_with("/members") && stub.manage_only.load(Ordering::SeqCst) {
             return (axum::http::StatusCode::FORBIDDEN,Json(json!({"type":"about:blank","title":"Forbidden","status":403,"code":"forbidden","detail":"","request_id":"test"}))).into_response();
@@ -431,6 +433,74 @@ pub(in crate::services::guild) async fn publish_fixture(
     let remote = stub.worker.clone();
     *remote.agent.lock().unwrap() = agent.into();
     (remote, server)
+}
+
+#[tokio::test]
+async fn workspace_tool_listing_is_local_and_skips_unavailable_coordinator_questions() {
+    use crate::services::{assistant_acknowledgement_service as acks, assistant_nyxagent as chat};
+    registration::TEST_READY
+        .scope((), async {
+            crate::test_utils::init_test_audit_chain_hmac_key();
+            let (mut state, owner, agent) = setup().await;
+            let (stub, server) = serve(&mut state, &owner).await;
+            registration::update(&state, &test_auth_user(&owner), &agent.id, Some(choice()))
+                .await
+                .unwrap();
+            assert!(one(&state, &stub.runtime).await.unwrap());
+            *stub.worker.agent.lock().unwrap() = agent.id;
+            *stub.worker.coordinator.lock().unwrap() = Some(format!("agt_{:026}", 2));
+            let mut input = crate::handlers::assistant_team::event_turn("");
+            input.origin = crate::models::assistant_conversation::TurnOrigin::User;
+            input.conversation_id = None;
+            input.text = "List workspaces".into();
+            input.owner_instruction_source = Some(chat::OwnerInstructionSource::FirstPartyOwner);
+            let thread = Box::pin(chat::begin_turn(
+                &state.db,
+                &owner,
+                input,
+                &state.encryption_keys,
+            ))
+            .await
+            .unwrap();
+            let auth = acks::chat_for_conversation(&state.db, &thread)
+                .await
+                .unwrap()
+                .unwrap();
+            stub.requests.store(0, Ordering::SeqCst);
+            let tools = Box::pin(crate::handlers::mcp_transport::chat_tool_service(
+                &state.db, &auth,
+            ))
+            .await;
+            assert_eq!(stub.requests.load(Ordering::SeqCst), 0);
+            assert!(
+                tools
+                    .endpoints
+                    .iter()
+                    .any(|e| e.name == "guild_list_contacts")
+            );
+            assert!(
+                !tools
+                    .endpoints
+                    .iter()
+                    .any(|e| e.name == "guild_ask_coordinator")
+            );
+
+            let (list, error) = Box::pin(crate::handlers::assistant_team::execute_tool(
+                &state,
+                &auth,
+                "nyxid__guild_list_workspaces",
+                &json!({}),
+            ))
+            .await;
+            assert!(!error);
+            assert_eq!(list["workspaces"][0]["name"], "Test");
+            let advice = list["communication"].as_str().unwrap();
+            assert!(advice.contains("nyxid__guild_list_contacts"));
+            assert!(!advice.contains("nyxid__guild_ask_coordinator"));
+            server.abort();
+            state.db.drop().await.unwrap();
+        })
+        .await;
 }
 
 #[tokio::test]

@@ -2880,6 +2880,18 @@ fn initialize_response(
     response
 }
 
+// Both tool listing and search use this catalog. NyxID connections do
+// not request workspace_read. Discovery must stay local even on a slow link.
+pub(crate) async fn chat_tool_service(
+    db: &mongodb::Database,
+    chat: &crate::services::assistant_acknowledgement_service::ChatAuthority,
+) -> mcp_service::McpToolService {
+    use crate::services::{assistant_account_tools, guild::requester::goals};
+    let mut service = assistant_account_tools::virtual_service_for(db, chat).await;
+    service.endpoints.retain(|e| e.name != goals::COORDINATOR);
+    service
+}
+
 async fn handle_tools_list(
     state: &AppState,
     auth: &McpAuthContext,
@@ -2890,9 +2902,10 @@ async fn handle_tools_list(
     if let Some(chat) = auth.chat.as_ref().filter(|c| c.workspace_report()) {
         use crate::services::guild::requester::goals;
         use serde_json::json;
-        let names = Box::pin(goals::visible(&state.db, chat))
+        let mut names = Box::pin(goals::visible(&state.db, chat))
             .await
             .unwrap_or_default();
+        names.retain(|name| *name != goals::COORDINATOR);
         let tools:Vec<_>=names.into_iter().map(|name|json!({"name":format!("nyxid__{name}"),"description":goals::description(name),"inputSchema":goals::schema(name)})).collect();
         return rpc_success(request.id.clone(), json!({"tools":tools}));
     }
@@ -2974,9 +2987,7 @@ async fn handle_tools_list(
             return app_error_to_rpc(request.id.clone(), &error);
         }
     } else if let Some(chat) = auth.chat.as_ref() {
-        services.push(
-            crate::services::assistant_account_tools::virtual_service_for(&state.db, chat).await,
-        );
+        services.push(chat_tool_service(&state.db, chat).await);
     }
     // Session-backed clients get meta-tools + activated service tools only.
     // Stateless (API-key) clients with no session get the full tool list up front.
@@ -6224,6 +6235,17 @@ fn native_team_tool_result(
     value: &serde_json::Value,
     is_error: bool,
 ) -> Response {
+    // An older catalog or an outstanding confirmation can still name this tool.
+    if is_error
+        && name == "nyxid__guild_ask_coordinator"
+        && value["error"] == "workspace_read_required"
+    {
+        return tool_result(
+            request_id,
+            "Use the workspace contacts to ask the agent that gave you this work.",
+            true,
+        );
+    }
     if is_error
         && matches!(
             name,
@@ -7958,9 +7980,7 @@ async fn load_all_services_for_meta_tools(
             .await?;
             return Ok(services);
         }
-        services.push(
-            crate::services::assistant_account_tools::virtual_service_for(&state.db, chat).await,
-        );
+        services.push(chat_tool_service(&state.db, chat).await);
         Ok(services)
     } else {
         Ok(filter_services_by_scope(services, auth))
@@ -9929,6 +9949,25 @@ mod tests {
     };
     use tokio::net::TcpListener;
     use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn workspace_coordinator_denial_suggests_contacts_in_plain_text() {
+        let response = native_team_tool_result(
+            None,
+            "nyxid__guild_ask_coordinator",
+            &serde_json::json!({"error":"workspace_read_required"}),
+            true,
+        );
+        let bytes = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        let envelope: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(envelope["result"]["isError"], true);
+        assert_eq!(
+            envelope["result"]["content"][0]["text"],
+            "Use the workspace contacts to ask the agent that gave you this work."
+        );
+    }
 
     #[tokio::test]
     async fn mcp_post_accepts_body_above_global_default_below_proxy_limit() {

@@ -55,12 +55,13 @@ const resolved = availability.extend({
   sharing: z.object({ description: z.string(), show_model: z.boolean(), show_skills: z.boolean() }).optional(),
 });
 const progress = z.object({
+  suggested_prefix: z.string().regex(/^[A-Z][A-Z0-9]{1,9}$/).optional(),
   status: z.enum(["running","paused","complete","stopped"]), start_goal: z.boolean(),
   workspace_id: z.string().regex(/^wsp_[0-7][0-9a-hjkmnp-tv-z]{25}$/).nullable(),
   steps: z.array(z.object({
     kind: z.enum(["workspace","connection","agent","consent","share","runtime","connect_runtime","register","bind","cma_permission","cma_registration","department","coordinator","limits","goal"]),
     index: z.number().int().min(0).max(31).nullable(), status: z.enum(["done","running","pending","blocked"]),
-    reason: z.enum(["unknown","limit","changed","access","conflict","publishing","unavailable","cma_waiting","cma_paused"]).or(z.templateLiteral(["limit_", z.string()])).nullish(),
+    reason: z.enum(["unknown","limit","changed","access","conflict","prefix_taken","publishing","unavailable","cma_waiting","cma_paused"]).or(z.templateLiteral(["limit_", z.string()])).nullish(),
   })).max(128),
 });
 const reference = z.object({

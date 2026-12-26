@@ -131,22 +131,41 @@ export async function sendInvitation<T>(
   return parsed.data;
 }
 
+// Keep only a non-secret action identity here, including for invitation acceptance.
+export function useWorkspaceKey() {
+  const pending = useRef<{ payload: string; key: string } | null>(null);
+  return async <T>(payload: string, send: (key: string) => Promise<T>) => {
+    if (pending.current?.payload !== payload) pending.current = { payload, key: crypto.randomUUID() };
+    const attempt = pending.current;
+    try {
+      const result = await send(attempt.key);
+      if (pending.current === attempt) pending.current = null;
+      return result;
+    } catch (error) {
+      if (pending.current === attempt && error instanceof ApiError && error.status >= 400 && error.status < 500 &&
+          error.status !== 401 && error.status !== 408 && error.status !== 429 &&
+          !["person_required", "idempotency_in_flight", "workspace_stopped"].includes(error.errorResponse.error)) {
+        pending.current = null;
+      }
+      throw error;
+    }
+  };
+}
+
 type LeaveReview = { workspace: string; organization: boolean };
 
 export function useWorkspaceChange(board: Session & { workspace?: string }, leave?: LeaveReview) {
   const client = useQueryClient();
-  const pending = useRef<{ payload: string; key: string } | null>(null);
+  const withKey = useWorkspaceKey();
   const refresh = () => client.invalidateQueries({ queryKey: accountKey(board) });
   return useMutation({
     retry: false, gcTime: 0,
-    mutationFn: async (action: Action) => {
-      const payload = JSON.stringify(action);
-      if (pending.current?.payload !== payload) pending.current = { payload, key: crypto.randomUUID() };
+    mutationFn: (action: Action) => withKey(JSON.stringify([board, action]), async key => {
       const authorityGuard = guard(board);
       let response: unknown;
       try {
         response = await assistantJson(path, {
-          method: "POST", body: { workspace: board.workspace, key: pending.current.key, action },
+          method: "POST", body: { workspace: board.workspace, key, action },
           authorityGuard, reportErrors: false,
         });
         authorityGuard();
@@ -178,11 +197,9 @@ export function useWorkspaceChange(board: Session & { workspace?: string }, leav
           })) }),
         );
       }
-      const id = action.kind === "create" ? z.object({ id: itemId }).parse(response).id
+      return action.kind === "create" ? z.object({ id: itemId }).parse(response).id
         : action.kind === "new_workspace" ? z.object({ id: workspaceId }).parse(response).id : undefined;
-      pending.current = null;
-      return id;
-    },
+    }),
     onSuccess: (_, action) => {
       if (action.kind === "leave") {
         // Refresh membership only. A workspace read could enter an open workspace.
@@ -198,7 +215,7 @@ export function useWorkspaceChange(board: Session & { workspace?: string }, leav
   });
 }
 
-type LiveState = "connecting" | "live" | "reconnecting" | "refused";
+type LiveState = "connecting" | "live" | "reconnecting" | "limited" | "refused";
 export function useWorkspaceStream({ user, revision, workspace }: Board, initial?: string | null) {
   const client = useQueryClient();
   const [state, setState] = useState<LiveState>("connecting");
@@ -290,6 +307,15 @@ export function useWorkspaceStream({ user, revision, workspace }: Board, initial
         if (signal.aborted) return;
         if (error instanceof ApiError && [401, 403, 404].includes(error.status)) {
           setState("refused");
+          return;
+        }
+        if (error instanceof ApiError && error.status === 429 && error.errorResponse.error === "stream_limit") {
+          setState("limited");
+          retry = window.setTimeout(() => {
+            refreshBoard();
+            refreshDirectory(true);
+            void connect();
+          }, 30_000);
           return;
         }
         if (error instanceof ApiError && error.retryAfter) delay = Math.max(delay, error.retryAfter * 1000);

@@ -1,5 +1,5 @@
 import { workspaceLimit } from "@/lib/assistant/workspace-limit";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useState } from "react";
 import { useNavigate } from "@tanstack/react-router";
 import { useQueryClient } from "@tanstack/react-query";
 import { z } from "zod";
@@ -11,7 +11,7 @@ import { translateUi as t } from "@/i18n/use-ui-translation";
 import { ApiError } from "@/lib/api-error";
 import { getFormattingLocale } from "@/lib/formatting-locale";
 import { clearWorkspaceInvite, pendingWorkspaceInvite, workspaceInviteEvent, workspaceLink } from "@/lib/workspace-invite";
-import { accountKey, sendInvitation, useWorkspacePages, type Board, type Session } from "@/hooks/use-assistant-workspaces";
+import { accountKey, sendInvitation, useWorkspaceKey, useWorkspacePages, type Board, type Session } from "@/hooks/use-assistant-workspaces";
 import { createdInvitation, invitation, invitationPreview, invitationRole, type InviteRole } from "@/schemas/assistant_workspaces";
 
 const done = z.object({ ok: z.literal(true) });
@@ -65,7 +65,7 @@ function Links({ board, owner, stopped }: { board: Board; owner: boolean; stoppe
   const [error, setError] = useState("");
   const [copied, setCopied] = useState(false);
   const [link, setLink] = useState<{ id: string; url: string }>();
-  const creation = useRef<{ role: InviteRole; key: string } | null>(null);
+  const withKey = useWorkspaceKey();
   async function save(revoke?: string) {
     setBusy(true);
     setError("");
@@ -76,9 +76,8 @@ function Links({ board, owner, stopped }: { board: Board; owner: boolean; stoppe
         if (link?.id === revoke) setLink(undefined);
       } else {
         setLink(undefined);
-        if (creation.current?.role !== role) creation.current = { role, key: crypto.randomUUID() };
-        const created = await sendInvitation(board, creation.current.key, { kind: "create_invitation", role }, createdInvitation);
-        creation.current = null;
+        const created = await withKey(role, key =>
+          sendInvitation(board, key, { kind: "create_invitation", role }, createdInvitation));
         setLink({ id: created.invitation.id, url: workspaceLink(board.workspace, created.invitation.id, created.token) });
       }
       await query.refetch();
@@ -93,7 +92,6 @@ function Links({ board, owner, stopped }: { board: Board; owner: boolean; stoppe
         <NativeSelect value={role} disabled={busy} onChange={(event) => {
           setRole(invitationRole.parse(event.target.value));
           setLink(undefined);
-          creation.current = null;
         }}>
           {invitationRole.options.filter((r) => owner || r !== "admin").map((r) =>
             <option key={r} value={r}>{roleName(r)}</option>)}
@@ -141,7 +139,7 @@ function InvitationPreview({ session }: { session: Session }) {
   const [error, setError] = useState("");
   const [attempt, setAttempt] = useState(0);
   const [joining, setJoining] = useState(false);
-  const [key] = useState(() => crypto.randomUUID());
+  const withKey = useWorkspaceKey();
   const navigate = useNavigate();
   const client = useQueryClient();
   const { user, revision } = session;
@@ -163,7 +161,8 @@ function InvitationPreview({ session }: { session: Session }) {
     setJoining(true);
     try {
       if (!preview.current_role) {
-        await sendInvitation({ ...session, workspace }, key, { kind: "accept_invitation", invitation, token }, done);
+        await withKey(invitation, key =>
+          sendInvitation({ ...session, workspace }, key, { kind: "accept_invitation", invitation, token }, done));
       }
       setInvite(null);
       void client.invalidateQueries({ queryKey: accountKey(session) });
