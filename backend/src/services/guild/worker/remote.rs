@@ -1,5 +1,5 @@
 use super::*;
-use guild_client::contract::runtime::AgentState;
+use guild_client::contract::runtime::{Agent, AgentState};
 use tokio::time::Instant;
 
 // The first admission freezes the name. Only a freshly checked share
@@ -229,6 +229,73 @@ pub(in crate::services::guild) fn ends(error: &guild_client::Error) -> bool {
         || matches!(error,guild_client::Error::Refused(r) if matches!(r.problem.status,403|404))
 }
 
+const AGENT_STOPPED: &str = "agent_stopped";
+
+async fn current_agent(row: &Run, directory: &Directory) -> AppResult<Option<Agent>> {
+    let id = AgentId::try_from(row.remote_id.clone()).map_err(|_| invalid())?;
+    match directory
+        .client
+        .get_agent(&held(row)?.workspace_id, &id, &Default::default())
+        .await
+    {
+        Ok(a)
+            if a.id == id
+                && a.external_id == row.agent_id
+                && a.runtime_id.as_str() == row.runtime_id =>
+        {
+            Ok(Some(a))
+        }
+        Err(e) if !ends(&e) => {
+            directory.rejected(&e);
+            Err(AppError::Internal(
+                "Workspace agent status unavailable".into(),
+            ))
+        }
+        _ => Ok(None),
+    }
+}
+
+// A heartbeat keeps the claim alive even after the agent stops taking
+// work. A fresh model turn (including a continuation) is a separate decision.
+pub(in crate::services::guild) async fn start_allowed(
+    db: &Database,
+    row: &Run,
+    directory: &Directory,
+) -> AppResult<bool> {
+    let reason = match current_agent(row, directory).await? {
+        Some(a) if a.enabled && a.state == AgentState::Active => return Ok(true),
+        Some(a) if matches!(a.state, AgentState::Active | AgentState::Paused) => {
+            // Keep the held parent and its receipts, including a switch
+            // between gathering the results and admitting the next turn.
+            if row.phase == "settled" && row.has_children {
+                return Ok(false);
+            }
+            AGENT_STOPPED
+        }
+        _ => "access_lost",
+    };
+    turn::latch(db, row, reason).await?;
+    Ok(false)
+}
+
+// Only the sealed finish needs the display name. A failed label read
+// cannot change the reason or prevent release of the claim.
+async fn stopped_message(state: &AppState, row: &Run, pause: bool) -> String {
+    let agent = match Directory::connect(state).await {
+        Ok(directory) => current_agent(row, &directory).await.ok().flatten(),
+        Err(_) => None,
+    };
+    let name = agent
+        .and_then(|a| super::super::owners::plain(&a.name))
+        .unwrap_or_else(|| "This agent".into());
+    let next = if pause {
+        "When it is switched on again, check what happened, then resume the work."
+    } else {
+        "The work goes on when it is switched on again."
+    };
+    format!("{name} is paused or switched off. {next}")
+}
+
 pub(super) enum Renewal {
     Active(Box<Session>),
     Retry(Duration),
@@ -456,7 +523,9 @@ pub(super) async fn settle(
     };
     let usage = usage::snapshot(db, row).await?;
     let stop = match reason {
-        Some("turn_lost" | "shutdown" | "access_lost") if row.admitted_at.is_some() => {
+        Some("turn_lost" | "shutdown" | "access_lost" | AGENT_STOPPED)
+            if row.admitted_at.is_some() =>
+        {
             recovery::guarded(db, row).await?
         }
         Some(authorization::WAIT) if row.credit_reason.as_deref() == Some("publication") => {
@@ -479,14 +548,16 @@ pub(super) async fn settle(
         recovery::require_ready(db).await?;
         // Permanent failure would close the item. Only the person can
         // authorize a fresh attempt here. This runtime never sends Resume.
-        let message = if stop == recovery::ACTIONS {
-            "This work was interrupted after it started taking actions. Check what happened, then resume the work to start it again."
+        let message = if reason == Some(AGENT_STOPPED) {
+            stopped_message(state, row, true).await
+        } else if stop == recovery::ACTIONS {
+            "This work was interrupted after it started taking actions. Check what happened, then resume the work to start it again.".into()
         } else {
-            "This work was interrupted too many times. Resume the work to start it again."
+            "This work was interrupted too many times. Resume the work to start it again.".into()
         };
         Finish::Pause(Pause {
             until: WaitFor::Authorization {
-                reason: message.into(),
+                reason: message,
                 url: None,
             },
             continuation: None,
@@ -494,9 +565,13 @@ pub(super) async fn settle(
         })
     } else {
         match reason {
-            Some("shutdown" | "capacity" | "turn_lost" | "access_lost") => {
+            Some("shutdown" | "capacity" | "turn_lost" | "access_lost" | AGENT_STOPPED) => {
                 Finish::Release(Release {
-                    reason: "Worker unavailable".into(),
+                    reason: if reason == Some(AGENT_STOPPED) {
+                        stopped_message(state, row, false).await
+                    } else {
+                        "Worker unavailable".into()
+                    },
                     counts: false,
                     continuation: None,
                     usage,

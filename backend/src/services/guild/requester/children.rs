@@ -141,9 +141,11 @@ pub(in crate::services::guild) async fn resume(
     let mut results = vec![];
     let mut batches = vec![];
     let mut expected = None;
+    let mut directory = None;
     for child in children {
         access::local(db, &child, &thread).await?;
         let a = access::Access::load(state, &child).await?;
+        directory.get_or_insert_with(|| a.directory.clone());
         if run.expects_values && expected.is_none() {
             expected = Some(
                 worker::values::expected(run, &a.client, &a.directory, &worker::held(run)?).await?,
@@ -163,7 +165,12 @@ pub(in crate::services::guild) async fn resume(
         if child.communication.is_some() {
             let refused = child.phase == "ended";
             let result = if refused {
-                json!({"question":"refused","reason":child.reason,"message":child.reason.as_deref().and_then(super::super::refusals::message)})
+                let message = match child.reason.as_deref() {
+                    Some("agent_paused") => Some(outgoing::paused_target(&a, &child).await),
+                    Some(code) => super::super::refusals::message(code).map(str::to_owned),
+                    None => None,
+                };
+                json!({"question":"refused","reason":child.reason,"message":message})
             } else {
                 Box::pin(answers::result(&a, &child)).await?.data
             };
@@ -265,5 +272,8 @@ pub(in crate::services::guild) async fn resume(
     let Some(_admission) = state.shutdown.background() else {
         return Ok(false);
     };
+    if !worker::start_allowed(db, run, &directory.ok_or_else(invalid)?).await? {
+        return Ok(false);
+    }
     engine.start(state, run, claim, text).await
 }

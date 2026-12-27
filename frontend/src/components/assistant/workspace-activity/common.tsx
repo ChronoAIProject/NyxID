@@ -6,6 +6,7 @@ import { AssistantButton as Button } from "../ui/button";
 
 type Directory<T> = WorkspacePages & { rows: T[] };
 export type Context = {
+  settings?: React.ReactNode;
   board: Board;
   workspace: ReturnType<typeof workspace.parse>;
   organization?: string;

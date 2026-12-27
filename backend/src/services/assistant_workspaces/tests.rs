@@ -825,6 +825,8 @@ async fn workspace_creation_and_settings_use_the_person_and_revision() {
             "settings",
             json!({"revision":7,"access":"invite_only"}),
         ),
+        (Some(WS), "settings", json!({"revision":7,"starts":300})),
+        (Some(WS), "settings", json!({"revision":7,"starts":12})),
     ] {
         server.reset().await;
         let mut action = fields;
@@ -855,7 +857,19 @@ async fn workspace_creation_and_settings_use_the_person_and_revision() {
             &call.headers["authorization"].to_str().unwrap()[7..]
         ));
         let body: Value = call.body_json().unwrap();
-        if workspace.is_some() {
+        if workspace.is_none() {
+            assert_eq!(
+                body["limits"],
+                json!({"period_seconds":86400,"max_runs_per_period":200})
+            );
+        }
+        if action.get("starts").is_some() {
+            assert_eq!(call.headers["if-match"], r#""7""#);
+            assert_eq!(
+                body,
+                json!({"name":"Studio","limits":{"max_runs_per_period":action["starts"]}})
+            );
+        } else if workspace.is_some() {
             assert_eq!(call.headers["if-match"], r#""7""#);
             assert_eq!(
                 body,

@@ -21,6 +21,7 @@ import { TimeLeft, URGENT_THRESHOLD_MS, remainingLabel } from "./blocks/approval
 import { cn } from "@/lib/utils";
 import { actionRiskLabel, confirmationReason } from "@/lib/assistant/nyxbot-labels";
 import { ComputerDecision } from "./workspace-computer";
+import { StartLimitDecision } from "./workspace-start-limit";
 import { LeaveDecision } from "./workspace-leave";
 import { CmaDecision } from "./workspace-setup/cma-decision";
 import type { NyxAgentAcknowledgement, NyxAgentAccessMode } from "@/schemas/assistant-nyxagent";
@@ -115,6 +116,10 @@ export function NyxAgentAcknowledgementCard({
     return <ComputerDecision proposal={acknowledgement.id} key={acknowledgement.id}
       disabled={deciding} deny={() => onDecision("deny")} />;
   }
+  if (!expired && acknowledgement.status === "pending" && acknowledgement.tool_name === "nyxid__workspace_settings") {
+    return <StartLimitDecision proposal={acknowledgement.id} key={acknowledgement.id}
+      disabled={deciding} deny={() => onDecision("deny")} />;
+  }
   if (!expired && acknowledgement.status === "pending" && acknowledgement.tool_name === "nyxid__workspace_leave") {
     return <LeaveDecision proposal={acknowledgement.id} key={acknowledgement.id}
       disabled={deciding} deny={() => onDecision("deny")} />;
@@ -134,7 +139,8 @@ export function NyxAgentAcknowledgementCard({
   const routed = acknowledgement.decider === "orchestrator";
   if (acknowledgement.status !== "pending" || confirmationsBypassed || expired) {
     const row = expired && !confirmationsBypassed ? { ...acknowledgement, status: "expired" as const } : acknowledgement;
-    const receiptSummary = row.tool_name === "nyxid__workspace_leave" ? translateUi("Leave workspace")
+    const receiptSummary = row.tool_name === "nyxid__workspace_settings" ? translateUi("Change start limit")
+      : row.tool_name === "nyxid__workspace_leave" ? translateUi("Leave workspace")
       : row.tool_name === "nyxid__workspace_add_computer" ? translateUi("Add an agent from your computer")
       : row.automation_update
       ? translateUi("Update automation: {{name}}", { name: row.automation_update.current.label })

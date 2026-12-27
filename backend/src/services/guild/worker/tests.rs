@@ -64,6 +64,9 @@ pub(in crate::services::guild) struct Remote {
     pub returns_values: std::sync::atomic::AtomicBool,
     expected: Mutex<Vec<Value>>,
     invalid_result: std::sync::atomic::AtomicBool,
+    pub switch_off_now: std::sync::atomic::AtomicBool,
+    pub move_ask_on_read: AtomicUsize,
+    pub paused_question: std::sync::atomic::AtomicBool,
     pub paused_target: std::sync::atomic::AtomicBool,
     pub team_throttled: std::sync::atomic::AtomicBool,
     pub open_target: std::sync::atomic::AtomicBool,
@@ -248,6 +251,17 @@ impl Remote {
         }
         if let Some(value) = self.ask_data.lock().unwrap().get(&path) {
             assert_eq!(req.headers()["acting-as"], id("agt"));
+            if path.contains("/asks/")
+                && self
+                    .move_ask_on_read
+                    .try_update(SeqCst, SeqCst, |n| n.checked_sub(1))
+                    == Ok(1)
+            {
+                let mut moved = value.clone();
+                moved["revision"] = json!(2);
+                moved["to"] = json!({"type":"member","id":self.owner_member()});
+                return Json(moved).into_response();
+            }
             if path.ends_with("/work-items") {
                 let query = req.uri().query().unwrap_or_default();
                 self.work_queries.lock().unwrap().push(query.into());
@@ -335,7 +349,8 @@ impl Remote {
             } else {
                 json!({"type":"member","id":owner})
             };
-            let enabled = !(external && self.stopped_target.load(SeqCst));
+            let enabled =
+                !(self.switch_off_now.load(SeqCst) || external && self.stopped_target.load(SeqCst));
             let archived = !external && self.archived_agent.load(SeqCst);
             return Json(json!({"id":if path.ends_with(&other){other}else{id("agt")},"runtime_id":runtime,"revision":1,
                 "external_id":self.agent.lock().unwrap().clone(),"name":"agent","description":"",
@@ -404,6 +419,11 @@ impl Remote {
                 .lock()
                 .unwrap()
                 .push((key.unwrap(), body.clone()));
+            if self.paused_question.swap(false, SeqCst) {
+                return (StatusCode::CONFLICT, Json(json!({
+                    "type":"about:blank","title":"Paused","status":409,"detail":"","code":"invalid_state",
+                    "conflict":{"status":"paused"},"request_id":"test","run_ended":false}))).into_response();
+            }
             match self.refused.swap(0,SeqCst) {
                 503=>return StatusCode::SERVICE_UNAVAILABLE.into_response(),
                 status @ (403|409)=>return (StatusCode::from_u16(status as u16).unwrap(),Json(json!({
@@ -534,14 +554,23 @@ impl Remote {
             let (resource, action) = path.rsplit_once('/').unwrap();
             let mut ask = self.ask_data.lock().unwrap()[resource].clone();
             let rev = ask["revision"].as_u64().unwrap();
-            assert_eq!(headers["if-match"], format!("\"{rev}\""));
+            let original = if action == "answer"
+                && ask["pass_reason"] == "agent_stopped"
+                && ask["escalated_from"] == party()
+                && ask["to"]["type"] == "member"
+            {
+                rev - 1
+            } else {
+                rev
+            };
+            assert_eq!(headers["if-match"], format!("\"{original}\""));
             assert!(!headers.contains_key("acting-run"));
             let mut body: Value = serde_json::from_slice(
                 &axum::body::to_bytes(req.into_body(), 32768).await.unwrap(),
             )
             .unwrap();
             body["key"] = json!(key.unwrap());
-            body["revision"] = json!(rev);
+            body["revision"] = json!(original);
             self.ask_writes.lock().unwrap().push(body.clone());
             let status = self.ask_status.swap(0, SeqCst);
             if status == 409 {
@@ -1023,6 +1052,36 @@ pub(in crate::services::guild) async fn response(db: &Database, thread: &Assista
         .await
         .unwrap()
     );
+}
+
+#[tokio::test]
+async fn switching_off_after_claim_prevents_the_next_turn() {
+    registration::TEST_READY
+        .scope((), async {
+            let (state, _, stub, server) = guild::sync::tests::fixture().await;
+            let (row, session) = ready(&state).await;
+            let driver = Driver::default();
+            stub.switch_off_now.store(true, SeqCst);
+            Box::pin(input::start(&state, &state.db, &row, &session, &driver))
+                .await
+                .unwrap();
+            assert_eq!(driver.starts.load(SeqCst), 0);
+            let stopped = store::owned(&state.db, &row).await.unwrap();
+            assert_eq!(stopped.reason.as_deref(), Some("agent_stopped"));
+            remote::settle(&state, &state.db, &stopped, stopped.reason.as_deref())
+                .await
+                .unwrap();
+            assert!(stub.finish_paths.lock().unwrap()[0].ends_with("/release"));
+            let release = stub.finishes.lock().unwrap()[0].1.clone();
+            assert_eq!(release["counts"], false);
+            assert_eq!(
+                release["reason"],
+                "agent is paused or switched off. The work goes on when it is switched on again."
+            );
+            server.abort();
+            state.db.drop().await.unwrap();
+        })
+        .await;
 }
 
 #[tokio::test]

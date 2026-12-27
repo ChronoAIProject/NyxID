@@ -21,7 +21,7 @@ export const directory = z.object({
   organizations: z.record(z.string(), z.string()),
 });
 export const counter = z.string().regex(/^(0|[1-9]\d{0,19})$/);
-const limits = z.object({ period: counter.nullish(), goal: counter.nullish() }).optional();
+const limits = z.object({ period_seconds: z.number().int().positive().nullish(), max_runs_per_period: z.number().int().nonnegative().nullish(), period: counter.nullish(), goal: counter.nullish() }).optional();
 export const sharingIssue = z.object({
   organization_id: z.string().optional(), belongs_to: z.string().nullish(),
   agent_id: z.string(), name: z.string(), reason: z.string(), generation: z.number().int().positive(),
@@ -173,13 +173,14 @@ export type Action =
   | { kind: "add_computer"; name: string }
   | { kind: "add_computer"; proposal: string }
   | { kind: "add_computer"; heca_key: string; proposal?: string }
+  | { kind: "start_limit"; proposal: string }
   | { kind: "leave"; proposal?: string; review: string; new_owner?: string }
-  | { kind: "new_workspace"; name: string; key_prefix: string; organization?: string; access?: Access }
+  | { kind: "new_workspace"; starts?: number; name: string; key_prefix: string; organization?: string; access?: Access }
   | { kind: "grant_creation"; agent: string; grant: string; department?: string }
   | { kind: "create_department"; grant?: string; fields: DepartmentFields }
   | { kind: "edit_department"; grant?: string; department: string; revision: number; fields: Partial<DepartmentFields> }
   | { kind: "archive_department"; department: string; revision: number }
-  | { kind: "settings"; name: string; revision: number; access?: Access;
+  | { kind: "settings"; starts?: number; name: string; revision: number; access?: Access;
       coordinator?: { action: "remove" } | { action: "appoint"; agent: string; reads_all: true; grant?: string } }
   | { kind: "create"; title: string; goal: string; assignee?: string }
   | { kind: "comment"; item: string; text: string }

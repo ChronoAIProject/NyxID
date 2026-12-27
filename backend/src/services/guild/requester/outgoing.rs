@@ -10,6 +10,24 @@ use guild_client::contract::{
 };
 use zeroize::Zeroizing;
 
+pub(super) fn paused(name: &str) -> String {
+    format!("{name} is paused. Give it work instead, or ask somebody else.")
+}
+
+pub(super) async fn paused_target(a: &Access, row: &Link) -> String {
+    let label = match row.communication.as_ref() {
+        Some(Communication::Coordinator { agent } | Communication::Question { agent, .. }) => {
+            contacts::agent_label(a, agent).await.ok()
+        }
+        _ => None,
+    };
+    paused(
+        label
+            .as_ref()
+            .map_or("This agent", |label| label.name.as_str()),
+    )
+}
+
 pub(super) fn message_text(args: &Value) -> AppResult<&str> {
     args["text"]
         .as_str()
@@ -131,6 +149,12 @@ pub(super) async fn tool(
         .find_one(doc! {"_id":saved,"user_id":&share.user_id,"conversation_id":&thread.id})
         .await?
         .ok_or_else(invalid)?;
+    if row.reason.as_deref() == Some("agent_paused") {
+        return Ok((
+            json!({"error":"agent_paused","message":paused_target(a,&row).await}),
+            true,
+        ));
+    }
     Ok(outcome(&row))
 }
 
@@ -518,7 +542,13 @@ async fn dispatch(state: &AppState, db: &Database, row: &Link) -> AppResult<Opti
             if let Some(wait) = retry {
                 return Ok(Some(wait));
             }
-            if let Some(code) = super::super::refusals::remote(&e) {
+            if edge.question()
+                && matches!(&e, guild_client::Error::Refused(r)
+                if r.problem.status == 409 && r.problem.code == guild_client::contract::error::ErrorCode::InvalidState
+                && r.problem.conflict.as_ref().and_then(|c|c.status.as_deref())==Some("paused"))
+            {
+                "agent_paused"
+            } else if let Some(code) = super::super::refusals::remote(&e) {
                 code
             } else if matches!(edge, Communication::Coordinator { .. }) && worker::denied(&e) {
                 "coordinator_denied"
@@ -527,7 +557,8 @@ async fn dispatch(state: &AppState, db: &Database, row: &Link) -> AppResult<Opti
             }
         }
     };
-    if (reason == "limit_reached" || super::super::refusals::message(reason).is_some())
+    if (matches!(reason, "limit_reached" | "agent_paused")
+        || super::super::refusals::message(reason).is_some())
         && row.epoch > 1
         && !edge.waiting()
     {

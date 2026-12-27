@@ -6,6 +6,8 @@ use wiremock::{Mock, MockServer, Request, ResponseTemplate, matchers::any};
 #[derive(Default)]
 pub(super) struct Directory {
     pub(super) organization: Option<String>,
+    held_by_limit: bool,
+    admin: bool,
     wrong_subject: bool,
     cut: bool,
     archived: bool,
@@ -29,7 +31,7 @@ impl Directory {
             assert_eq!(r.method, "POST");
             assert_eq!(r.body_json::<Value>().unwrap()["subject"], owner);
             let mut places = vec![
-                json!({"id":id("wsp"),"name":"Test","role":"member","entered":true,
+                json!({"id":id("wsp"),"name":"Test","role":if self.admin {"admin"}else{"member"},"entered":true,
                 "state":if self.archived{"archived"}else{"active"},"owner":{"type":"person","id":owner}}),
             ];
             if self.many {
@@ -68,7 +70,7 @@ impl Directory {
                 vec![]
             } else {
                 vec![
-                    json!({"workspace_id":ws,"workspace_name":"Test","member_id":id("mem"),"role":"member"}),
+                    json!({"workspace_id":ws,"workspace_name":"Test","member_id":id("mem"),"role":if self.admin {"admin"}else{"member"}}),
                 ]
             };
             if self.many {
@@ -85,6 +87,9 @@ impl Directory {
         );
         let suffix = path.strip_prefix(&format!("/v1/workspaces/{ws}")).unwrap();
         let mut job = work();
+        if self.held_by_limit {
+            job["holds"] = json!(["limit"]);
+        }
         job["assignee"] = json!({"type":"agent","id":other()});
         let (workspace_owner, agent_owner) = match &self.organization {
             Some(org) => (
@@ -105,6 +110,11 @@ impl Directory {
                 json!({"id":ws,"revision":1,"name":"Test","owner":workspace_owner,"coordinator":other(),
                     "state":"active","key_prefix":"T","escalation_contact":id("mem"),"spend_unit":"credit","limits":{},"created_at":now,"updated_at":now}),
             ),
+            "/period-use" if self.held_by_limit => ok(json!({"used_up":true,"limits":[
+                {"reason":"runs_per_period","period_seconds":86400,"limit":30,"used":30,"used_up":true,
+                 "resets_at":"2026-12-28T01:00:00Z"},
+                {"reason":"spend_per_period","period_seconds":86400,"limit":98765,"used_up":false}
+            ]})),
             "/members" => ok(json!({"items":[{"id":id("mem"),"display_name":"Me","active":true}]})),
             "/agents" => ok(json!({"items":[agent]})),
             "/team" => ok(
@@ -372,4 +382,29 @@ async fn private_owner_channel_replacement_during_item_read_withholds_answer() {
         let ((data,failed),())=tokio::join!(Box::pin(c.call(GET,&args)),swap);
         assert!(failed && !data.to_string().contains("Untrusted test input"));
     }).await
+}
+
+#[tokio::test]
+async fn private_owner_names_held_work_and_only_offers_settings_to_managers() {
+    scenario_with("Report", async |c| {
+        let (_server, remote) = service(c).await;
+        remote.lock().unwrap().held_by_limit = true;
+        for admin in [false, true] {
+            remote.lock().unwrap().admin = admin;
+            let listed = c.ok(LIST, &json!({})).await;
+            let args = json!({"workspace":listed["workspaces"][0]["workspace"]});
+            let page = c.ok(OPEN, &args).await;
+            let item = &page["items"][0];
+            assert_eq!(item["waiting_for_limit"], true);
+            let limits = item["limits_reached"].as_array().unwrap();
+            assert_eq!(limits.len(), 1);
+            assert_eq!(limits[0]["limit"], "runs_per_period");
+            assert_eq!(limits[0]["scope"], "workspace");
+            assert_eq!(limits[0]["used"], 30);
+            assert_eq!(limits[0]["maximum"], 30);
+            assert_eq!(limits[0]["room_again"], "2026-12-28T01:00:00Z");
+            assert_eq!(limits[0]["workspace_settings"].is_string(), admin);
+        }
+    })
+    .await;
 }

@@ -7,8 +7,10 @@ use guild_client::contract::{
     ask::{Answer, Ask, AskBody, AskQuery, AskState},
     lifecycle::Status,
     operation::EventOrder,
+    org::{PeriodUse, PeriodUseQuery},
     runtime::AgentQuery,
     view::Team,
+    work::Hold,
 };
 use guild_client::contract::{
     common::Page,
@@ -68,6 +70,12 @@ impl View<'_> {
             Self::Member(m, names) => {
                 names.attach(row, &AgentOwner::Member(m.member.clone()), owner)
             }
+        }
+    }
+    async fn period(&self, q: &PeriodUseQuery) -> Option<PeriodUse> {
+        match self {
+            Self::Member(m, _) => m.period(q).await.ok(),
+            Self::Agent(a) => a.client.get_period_use(&a.workspace, q).await.ok(),
         }
     }
     async fn work(&self, q: &WorkItemQuery) -> AppResult<Page<WorkItem>> {
@@ -391,7 +399,8 @@ pub(super) async fn read(
                 "capabilities_incomplete":v.capabilities.len()>12,
                 "active_runs":v.active_runs,"capacity":v.max_concurrent_runs,"connected":assignment::connected(v),"waiting":assignment::wait(v),
                 "last_seen_at":v.last_seen_at,
-                "state":v.state,"enabled":v.enabled,"eligible":reason.is_none(),"reason":reason});
+                "state":v.state,"enabled":v.enabled,"eligible":reason.is_none(),"reason":reason,
+                "paused_for_questions":assignment::paused(v)});
             view.attach(&mut row,&v.owner);
             row
         }).collect();
@@ -559,7 +568,7 @@ fn fit(data: &mut Value) -> AppResult<()> {
         ][..],
         &["title", "asks", "dependencies", "waiting_for"][..],
         &["assigned_to", "not_before", "review"][..],
-        &["belongs_to"][..],
+        &["belongs_to", "limits_reached"][..],
     ] {
         if data.to_string().len() <= BUDGET {
             return Ok(());
@@ -683,6 +692,9 @@ async fn describe(
         detail,
         &mut incomplete,
     );
+    if items.iter().any(|w| w.holds.contains(&Hold::Limit)) {
+        incomplete |= Box::pin(limit_details(view, items, &mut rows, frontend)).await;
+    }
     // The open inbox omits earlier verdicts. Read one bounded page under
     // the same authority and join only to items already visible here.
     if items.iter().any(|w| {
@@ -801,6 +813,67 @@ async fn describe(
     }
     data["details_incomplete"] = json!(incomplete);
     Ok(data)
+}
+
+// A hold can also be due to a parent or a root budget. Only name exhausted
+// meters returned by Guild. One read per distinct visible department, capped.
+async fn limit_details(
+    view: &View<'_>,
+    items: &[WorkItem],
+    rows: &mut [Value],
+    frontend: &str,
+) -> bool {
+    use guild_client::contract::ask::StopReason;
+    let mut meters = std::collections::HashMap::new();
+    let mut incomplete = false;
+    for (item, row) in items.iter().zip(rows) {
+        if !item.holds.contains(&Hold::Limit) {
+            continue;
+        }
+        let department_id = item.department_id.clone();
+        row["waiting_for_limit"] = json!(true);
+        if !meters.contains_key(&department_id) && meters.len() < 4 {
+            let q = PeriodUseQuery {
+                department_id: department_id.clone(),
+            };
+            let reading = view.period(&q).await;
+            meters.insert(department_id.clone(), reading);
+        }
+        let Some(Some(page)) = meters.get(&department_id) else {
+            incomplete = true;
+            continue;
+        };
+        let mut limits = vec![];
+        for m in page.limits.iter().filter(|m| m.used_up).take(6) {
+            if m.department_id.is_some() && m.department_id != department_id {
+                incomplete = true;
+                continue;
+            }
+            let mut entry = json!({"limit":m.reason,"used":m.used,"maximum":m.limit,
+                "period_seconds":m.period_seconds,"room_again":m.resets_at,
+                "scope":if m.department_id.is_some() {"department"} else if matches!(m.reason,StopReason::RunsPerDay|StopReason::SpendPerDay) {"deployment"} else {"workspace"}});
+            if matches!(
+                m.reason,
+                StopReason::SpendPerPeriod | StopReason::SpendPerDay
+            ) {
+                entry["unit_millionths"] = json!(text(&view.info().spend_unit, 32));
+            }
+            if matches!(view,View::Member(m,_) if m.can_manage)
+                && m.department_id.is_none()
+                && m.reason == StopReason::RunsPerPeriod
+            {
+                entry["workspace_settings"] = json!(format!(
+                    "{}/assistant/workspaces?workspace={}",
+                    frontend.trim_end_matches('/'),
+                    view.info().id
+                ));
+            }
+            limits.push(entry);
+        }
+        incomplete |= limits.is_empty();
+        row["limits_reached"] = json!(limits);
+    }
+    incomplete
 }
 
 pub(in crate::services::guild) fn work_rows(

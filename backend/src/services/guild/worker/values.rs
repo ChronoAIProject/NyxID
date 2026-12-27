@@ -140,6 +140,9 @@ pub(super) async fn start(
         guidance: row.delivered.clone(),
         events: row.inputs.clone(),
     };
+    if !remote::start_allowed(db, row, &session.directory).await? {
+        return Ok(true);
+    }
     engine.start(state, row, claim, text).await
 }
 

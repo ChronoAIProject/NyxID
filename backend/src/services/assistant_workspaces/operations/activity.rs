@@ -21,6 +21,10 @@ fn decimal<S: Serializer>(n: &Option<u64>, s: S) -> std::result::Result<S::Ok, S
 
 #[derive(Deserialize, Serialize)]
 pub(super) struct Ceilings {
+    #[serde(default)]
+    pub period_seconds: Option<u32>,
+    #[serde(default)]
+    pub max_runs_per_period: Option<u32>,
     #[serde(
         default,
         rename(deserialize = "max_spend_micros_per_period"),

@@ -42,7 +42,7 @@ use mongodb::{
     Database,
     bson::{self, DateTime, Document, doc},
 };
-pub(super) use remote::{ends as denied, held};
+pub(super) use remote::{ends as denied, held, start_allowed};
 use std::{sync::Arc, time::Duration};
 use store::{change, defer, end, jobs};
 pub(crate) use store::{ensure_indexes, slots_raised, wake_after_settlement};

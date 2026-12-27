@@ -91,6 +91,23 @@ pub(in crate::services::guild) async fn project(
         doc! {"runtime_id":&id.runtime_id,"workspace_id":&id.workspace_id,"ask":ask.id.as_str()};
     let mut older = key.clone();
     older.extend(doc! {"phase":{"$ne":"ended"},"revision":{"$lt":revision}});
+    // Guild still accepts an answer begun on the immediately preceding
+    // revision. Keep only that generation or its sealed reply.
+    if id.event_type == "ask.escalated"
+        && ask.state == AskState::Open
+        && matches!(ask.to, Party::Member(_))
+        && ask.pass_reason == Some(PassReason::AgentStopped)
+        && let Some(Party::Agent(agent)) = &ask.escalated_from
+    {
+        older.insert(
+            "$nor",
+            vec![doc! {
+                "revision":revision - 1, "remote_id":agent.as_str(),
+                "item":ask.work_item_id.as_ref().map(|item| item.as_str()),
+                "phase":{"$in":["running", ORG_ANSWER, "sending"]}, "turns.0":{"$exists":true}
+            }],
+        );
+    }
     let changed = jobs(db)
         .update_many(older.clone(), vec![doc! {"$set":ended()}])
         .session(&mut *tx)

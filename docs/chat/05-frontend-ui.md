@@ -882,6 +882,14 @@ organization access as **Unknown**. Missing access on an existing organization
 workspace means **Invitation only**. A rename leaves access unchanged unless the
 administrator explicitly selects another setting.
 
+Workspace settings let an administrator or owner edit starts for the
+existing rolling window. Show the cost implication and the old and new
+values on the single signed-in chat action. For work held by a limit,
+show the full meters and their reset times in Activity and work details.
+Offer settings only to people who can change the workspace start limit.
+When adding agents to an existing runner file, copy only the `[[agents]]`
+sections and restart the runner.
+
 Workspace settings let an administrator or owner choose a coordinator.
 Explain its workspace-wide read access before saving. Both the coordinator
 picker and the department lead picker disclose any new permission to create

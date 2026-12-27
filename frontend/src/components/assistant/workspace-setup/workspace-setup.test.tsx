@@ -690,6 +690,7 @@ it("offers one settings file with separate tools and repository access for two c
   const coder = within(await screen.findByRole("group", { name: "Coder" }));
   await u.selectOptions(coder.getByLabelText("Coding tool"), "codex");
   await u.selectOptions(coder.getByLabelText("Repository access"), "edit");
+  expect(screen.getByText("Already have a guild-runner.toml here? Copy only the [[agents]] parts into it and restart the runner.")).toBeVisible();
   expect(screen.getByLabelText("guild-runner.toml")).toHaveTextContent("runtime Coder edit codex Reviewer read");
   expect(screen.getAllByRole("button", { name: "Copy settings" })).toHaveLength(1);
 });
@@ -704,4 +705,30 @@ it("links each completed connected registration by its workspace agent ID only w
   mount();
   expect(await screen.findByRole("button", { name: /Connect your computer.*Pixel/ })).toBeVisible();
   expect(screen.queryByText(/with the personal agent key/)).toBeNull();
+});
+
+it("applies the chat start limit with one signed action and no editable arguments", async () => {
+  const proposalId = "settings-" + id;
+  globalThis.__nyxidAssistantHttpMock = ({ endpoint, init }) => {
+    if (init.method === "POST") {
+      writes.push({ path: endpoint, data: JSON.parse(String(init.body)) });
+      return Response.json({ ok: true });
+    }
+    if (endpoint.startsWith(base)) return Response.json({ proposals: [], settings_button: proposalId });
+    const url = new URL(endpoint, "http://localhost");
+    expect(url.searchParams.get("view")).toBe("start_limit");
+    expect(url.searchParams.get("proposal")).toBe(proposalId);
+    return Response.json({
+      workspace: "wsp_00000000000000000000000000", name: "Studio", conversation, button: true,
+      previous: 30, starts: 300, seconds: 7200,
+    });
+  };
+  const actor = mount();
+  expect(await screen.findByText("Studio")).toBeVisible();
+  expect(screen.getByText(/Starts in 7200 seconds · 30 → 300/)).toBeVisible();
+  expect(writes).toHaveLength(0);
+  await actor.click(click("Change start limit"));
+  expect(await screen.findByText("Start limit changed.")).toBeVisible();
+  expect(writes).toHaveLength(1);
+  expect(writes[0]!.data.action).toEqual({ kind: "start_limit", proposal: proposalId });
 });

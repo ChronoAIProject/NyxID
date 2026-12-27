@@ -69,6 +69,15 @@ pub(super) fn check(agent: &Agent) -> Result<(), Refusal> {
         .unwrap_or(Refusal::Unavailable))
 }
 
+pub(super) fn paused(agent: &Agent) -> bool {
+    !agent.enabled
+        || agent.state == guild_client::contract::runtime::AgentState::Paused
+        || agent
+            .may_start
+            .as_ref()
+            .is_some_and(|s| s.obstacles.contains(&StartObstacle::Paused))
+}
+
 pub(super) fn connected(agent: &Agent) -> bool {
     agent
         .may_start

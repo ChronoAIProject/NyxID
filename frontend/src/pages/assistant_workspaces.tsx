@@ -12,6 +12,7 @@ import { InvitationLanding, InvitationManager } from "@/components/assistant/wor
 import { DepartmentRouting, Departments, DirectoryStatus } from "@/components/assistant/workspace-departments";
 import { PersonalWorkspaceAgents, WorkspaceShareActions, WorkspaceAgentPicker, WorkspaceSharingIssues } from "@/components/assistant/workspace-agents";
 import { toast } from "sonner";
+import { LimitHold } from "@/components/assistant/workspace-activity/room";
 import { Link, useNavigate, useSearch } from "@tanstack/react-router";
 import { History, List, Network, ArrowLeft, Bot, Building2, CheckCircle2, ChevronRight, Circle, CircleDashed, CircleDot, Clock3, Layers3, Plus, UserRound } from "lucide-react";
 import { RecurringWork, RecurringReview } from "@/components/assistant/workspace-recurring";
@@ -404,6 +405,7 @@ function BoardView({ board, work, item, recurring, initial, workspace, role, pla
     return found || [label(actor.type), actor.id?.slice(-6)].filter(Boolean).join(" · ");
   };
   const picker: Picker = {
+    workspace,
     agents, departments, who, labels, setup: setup(true), connections, runtime: workspace.nyxid_runtime, manage,
     computers: new Set([...(workspace.computer_runtimes ?? []), ...connections.rows.filter(c => c.computer).map(c => c.runtime_id)]),
     member: identity.isSuccess ? identity.data : null,
@@ -449,7 +451,8 @@ function BoardView({ board, work, item, recurring, initial, workspace, role, pla
         </div>
       </header>
       {activity ? <Suspense fallback={<p role="status">{translateUi("Loading…")}</p>}>
-        <Activity board={board} workspace={workspace} organization={organization} work={work} agents={agents}
+        <Activity settings={manage && writable && <WorkspaceForm session={board} workspace={workspace} picker={picker} />}
+          board={board} workspace={workspace} organization={organization} work={work} agents={agents}
           members={members} departments={departments} me={picker.member} problem={problem} />
       </Suspense> : <div className="grid items-start gap-8 lg:grid-cols-[minmax(0,1fr)_16rem]">
         <div className="min-w-0 space-y-6">
@@ -578,6 +581,7 @@ function ResumeWork({ board, item, run }: { board: Board; item: string; run: str
 }
 
 type Picker = {
+  workspace: WorkspaceInfo;
   computers: Set<string>;
   labels: ReturnType<typeof workspaceLabels>;
   setup: ReactNode;
@@ -662,6 +666,8 @@ function Detail({ board, id, picker, writable }: { board: Board; id: string; pic
         <Network className="size-4" />{translateUi("Show on map")}
       </Link>
       {waitFor(item, picker) && <p className="mt-2 type-secondary text-primary-text">{waitFor(item, picker)}</p>}
+      {item.holds.includes("limit") && <LimitHold board={board} item={item} unit={picker.workspace.spend_unit}
+        settings={picker.manage && writable && <WorkspaceForm session={board} workspace={picker.workspace} picker={picker} />} />}
       {item.unknown_review && <p className={secondary}>{translateUi("Another kind of review")}</p>}
       {!item.unknown_review && (reviewer || item.leader_review) && <p className={secondary}>{[
         translateUi("Reviewer: {{name}}", { name: reviewer ? who(reviewer) : translateUi("Department lead") }),
@@ -962,6 +968,7 @@ function WorkspaceForm({ session, organizations = [], workspace, picker, childre
   const initialAccess: Access | "unknown" = workspace ? workspace.organization_access ?? "invite_only" : "members";
   const defaults = {
     name: workspace?.name ?? "", prefix: "", organization: workspace?.owner.type === "organization" ? workspace.owner.id : "",
+    starts: String(workspace ? workspace.limits?.max_runs_per_period ?? "" : 200),
     access: initialAccess, revision: workspace?.revision ?? 0, coordinator: workspace?.coordinator ?? "",
   };
   const form = useAppForm({ defaultValues: defaults });
@@ -976,12 +983,13 @@ function WorkspaceForm({ session, organizations = [], workspace, picker, childre
     const access = values.organization && values.access !== "unknown" && (!workspace || values.access !== initialAccess)
       ? values.access : undefined;
     const name = values.name.trim();
+    const starts = values.starts && values.starts !== defaults.starts ? Number(values.starts) : undefined;
     const action: Action = workspace
-      ? { kind: "settings", name, access, revision: values.revision,
+      ? { kind: "settings", name, access, starts, revision: values.revision,
         coordinator: !changing ? undefined : selected
           ? { action: "appoint", agent: selected, reads_all: true, grant: appoint?.grant }
           : { action: "remove" } }
-      : { kind: "new_workspace", name, key_prefix: values.prefix.toUpperCase(), organization: values.organization || undefined, access };
+      : { kind: "new_workspace", name, starts, key_prefix: values.prefix.toUpperCase(), organization: values.organization || undefined, access };
     submit.mutate(action, { onError: (error) => {
       if (error instanceof ApiError && [403, 404].includes(error.status)) toast.error(translateErrorMessage(problem(error)));
     }, onSuccess: (id) => {
@@ -1023,6 +1031,15 @@ function WorkspaceForm({ session, organizations = [], workspace, picker, childre
               <option value="invite_only">{translateUi("Invitation only")}</option>
             </NativeSelect>
           </Label>}
+          {(!workspace || workspace.limits?.max_runs_per_period != null) && <div className="space-y-1">
+            <Label className="block space-y-2">
+              <span>{workspace?.limits?.period_seconds && workspace.limits.period_seconds !== 86400
+                ? translateUi("Starts in {{seconds}} seconds", { seconds: workspace.limits.period_seconds })
+                : translateUi("Starts in 24 hours")}</span>
+              <Input type="number" min={1} max={100000} step={1} required {...form.register("starts")} />
+            </Label>
+            <p className={secondary}>{translateUi("Each run and each question to an agent counts as one start. Raising this limit can increase costs.")}</p>
+          </div>}
           {workspace && picker && <div className="space-y-2">
             <Label className="block space-y-2"><span>{translateUi("Coordinator")}</span>
               <NativeSelect {...form.register("coordinator")}>

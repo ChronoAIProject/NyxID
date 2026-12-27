@@ -1,0 +1,166 @@
+use super::*;
+use crate::{
+    models::{assistant_agent, assistant_settings::AccessMode},
+    services::{
+        assistant_acknowledgement_service as acks,
+        assistant_workspaces::{operations, tests::WS},
+    },
+};
+use std::sync::{Arc, Mutex};
+use wiremock::{Mock, ResponseTemplate, matchers::any};
+
+const ME: &str = "mem_00000000000000000000000001";
+
+struct Service {
+    role: &'static str,
+    member: &'static str,
+    revision: u32,
+    starts: u32,
+    writes: usize,
+}
+
+impl Service {
+    fn answer(&mut self, req: &wiremock::Request, subject: &str) -> ResponseTemplate {
+        use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+        let token = req.headers["authorization"].to_str().unwrap();
+        let claims: Value = serde_json::from_slice(
+            &URL_SAFE_NO_PAD
+                .decode(token.split('.').nth(1).unwrap())
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(claims["sub"], subject);
+        let person = claims["sid"].is_string() && claims.get("delegated").is_none();
+        if !person {
+            assert_eq!(claims["purpose"], "workspace_facts");
+            assert_eq!(req.method, "GET");
+        }
+        let ok = |json: Value| ResponseTemplate::new(200).set_body_json(json);
+        if req.url.path() == "/v1/me" {
+            return ok(
+                json!({"subject":subject,"person_present":person,"memberships":[{
+                "member_id":self.member,"role":self.role,"workspace_id":WS,"workspace_name":"Studio"}]}),
+            );
+        }
+        assert_eq!(req.url.path(), format!("/v1/workspaces/{WS}"));
+        if req.method == "PATCH" {
+            assert!(person);
+            assert_eq!(req.headers["if-match"], r#""7""#);
+            assert!(req.headers.contains_key("idempotency-key"));
+            let body: Value = req.body_json().unwrap();
+            assert_eq!(body, json!({"limits":{"max_runs_per_period":350}}));
+            self.starts = 350;
+            self.revision += 1;
+            self.writes += 1;
+            // Committed, but no usable receipt. Read back once.
+            return ResponseTemplate::new(200).set_body_string("truncated");
+        }
+        assert_eq!(req.method, "GET");
+        ok(
+            json!({"id":WS,"name":"Studio","owner":{"type":"person","id":subject},
+            "state":"active","key_prefix":"ST","revision":self.revision,"escalation_contact":ME,
+            "spend_unit":"credit","created_at":Utc::now(),"updated_at":Utc::now(),
+            "limits":{"max_runs_per_period":self.starts,"period_seconds":7200,"max_spend_micros_per_period":90}}),
+        )
+    }
+}
+
+#[tokio::test]
+async fn workspace_settings_requires_one_signed_click_bound_to_the_reviewed_limit_and_member() {
+    for mode in [
+        AccessMode::Nyxmode,
+        AccessMode::AskEveryTime,
+        AccessMode::Autopilot,
+    ] {
+        let (mut f, person) = tests::fixture().await;
+        let server = tests::directory_fixture(&mut f).await;
+        let remote = Arc::new(Mutex::new(Service {
+            role: "member",
+            member: ME,
+            revision: 7,
+            starts: 30,
+            writes: 0,
+        }));
+        let service = remote.clone();
+        let owner = f.owner.clone();
+        Mock::given(any())
+            .respond_with(move |r: &wiremock::Request| service.lock().unwrap().answer(r, &owner))
+            .mount(&server)
+            .await;
+        let db = &f.state.db;
+        db.collection::<Document>(assistant_agent::COLLECTION_NAME)
+            .update_one(
+                doc! {"_id":&f.chat.agent_id},
+                doc! {"$set":{"access_mode_override":bson::to_bson(&mode).unwrap()}},
+            )
+            .await
+            .unwrap();
+        let args = json!({"workspace_id":WS,"starts":350});
+        assert_eq!(
+            Box::pin(propose(&f.state, &f.chat, "workspace_settings", &args)).await,
+            Err(Error::Refused)
+        );
+        remote.lock().unwrap().role = "admin";
+        let (prepared, error) = Box::pin(crate::handlers::assistant_team::execute_tool(
+            &f.state, &f.chat, SETTINGS, &args,
+        ))
+        .await;
+        assert!(!error, "{}", prepared["error"]);
+        let card = mode == AccessMode::AskEveryTime;
+        let id = prepared[if card {
+            "acknowledgement_id"
+        } else {
+            "button_id"
+        }]
+        .as_str()
+        .unwrap();
+        if card {
+            assert!(
+                Box::pin(acks::decide(db, &f.owner, &f.row.id, id, true))
+                    .await
+                    .is_err()
+            );
+        } else {
+            let list = Box::pin(human(&f.state, person, "", Request::List(f.row.id.clone())))
+                .await
+                .unwrap();
+            assert_eq!(list["settings_button"], id);
+        }
+        let query = serde_json::from_value(json!({"view":"start_limit","proposal":id})).unwrap();
+        let view = Box::pin(operations::read(&f.state, person, query))
+            .await
+            .unwrap();
+        assert_eq!(
+            view,
+            json!({"button":!card,"conversation":f.row.id,"workspace":WS,
+            "name":"Studio","seconds":7200,"previous":30,"starts":350})
+        );
+        let apply = || {
+            Box::pin(operations::change(
+                &f.state,
+                person,
+                serde_json::from_value(
+                    json!({"key":Uuid::new_v4(),"action":{"kind":"start_limit","proposal":id}}),
+                )
+                .unwrap(),
+            ))
+        };
+        remote.lock().unwrap().role = "member";
+        assert_eq!(apply().await, Err(Error::Refused));
+        remote.lock().unwrap().role = "owner";
+        remote.lock().unwrap().member = "mem_00000000000000000000000002";
+        assert_eq!(apply().await, Err(Error::Refused));
+        remote.lock().unwrap().member = ME;
+        remote.lock().unwrap().revision = 8;
+        assert_eq!(apply().await, Err(Error::Changed));
+        remote.lock().unwrap().revision = 7;
+        remote.lock().unwrap().starts = 31;
+        assert_eq!(apply().await, Err(Error::Changed));
+        remote.lock().unwrap().starts = 30;
+        assert_eq!(remote.lock().unwrap().writes, 0);
+        assert_eq!(apply().await.unwrap(), json!({"ok":true}));
+        assert!(apply().await.is_err());
+        assert_eq!(remote.lock().unwrap().writes, 1);
+        db.drop().await.unwrap();
+    }
+}

@@ -23,7 +23,7 @@ use tokio::{
     time::{Instant, timeout_at},
 };
 
-fn plain(raw: &str) -> Option<String> {
+pub(super) fn plain(raw: &str) -> Option<String> {
     let name: String = raw.chars().filter(|c| {
         !c.is_control() && !matches!(c, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
     }).take(80).collect();
