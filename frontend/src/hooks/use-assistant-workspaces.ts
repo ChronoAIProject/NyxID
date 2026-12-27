@@ -152,6 +152,16 @@ export function useWorkspaceKey() {
   };
 }
 
+// The creation review is local. If the grant succeeds and the role reply
+// is lost, refreshing the agent removes the review from the same request.
+function requestIdentity(action: Action) {
+  if (action.kind === "create_department" || action.kind === "edit_department")
+    return { ...action, grant: undefined };
+  if (action.kind === "settings" && action.coordinator?.action === "appoint")
+    return { ...action, coordinator: { ...action.coordinator, grant: undefined } };
+  return action;
+}
+
 type LeaveReview = { workspace: string; organization: boolean };
 
 export function useWorkspaceChange(board: Session & { workspace?: string }, leave?: LeaveReview) {
@@ -160,7 +170,7 @@ export function useWorkspaceChange(board: Session & { workspace?: string }, leav
   const refresh = () => client.invalidateQueries({ queryKey: accountKey(board) });
   return useMutation({
     retry: false, gcTime: 0,
-    mutationFn: (action: Action) => withKey(JSON.stringify([board, action]), async key => {
+    mutationFn: (action: Action) => withKey(JSON.stringify([board, requestIdentity(action)]), async key => {
       const authorityGuard = guard(board);
       let response: unknown;
       try {

@@ -67,6 +67,11 @@ async fn computer_registration_reuses_private_stream_and_preserves_external_id_a
         .await
         .unwrap();
     assert_eq!(overview["computer_runtimes"], json!([PRIVATE]));
+    let links = read(&f, person, json!({"view":"connections","workspace":WS}))
+        .await
+        .unwrap();
+    assert_eq!(links["items"][0]["computer"], true);
+    assert!(!links.to_string().contains(&f.owner));
     let odd = "Renée \"🌒\"\n[[agents]]\naccess = \"full\"\\";
     let external = {
         let mut r = records.lock().unwrap();

@@ -1900,6 +1900,11 @@ pub(in crate::services::guild) async fn reviewer(
 }
 
 #[tokio::test]
+async fn workspace_lead_creation_requires_an_organization_administrator() {
+    Box::pin(publication_change("lead")).await;
+}
+
+#[tokio::test]
 async fn workspace_publication_requires_an_administrator_and_narrowing_suspends_until_confirmed() {
     publication_change("grants").await;
 }
@@ -1953,6 +1958,18 @@ async fn publication_change(change: &str) {
         assert_eq!(stub.puts.lock().unwrap()[0]["owner"]["type"],"workspace");
         let current=registration::current(db,&org,id,&workspace()).await.unwrap().unwrap();
         assert!(current.status==Status::Active && current.member_id.is_empty());
+        if change == "lead" {
+            use crate::services::audit_service::AuditActor;
+            let edit = |user| registration::grant_creation(&state, user, &current, Some(&policy));
+            assert!(edit(AuditActor::from_auth_user(&editor)).await.is_err());
+            edit(AuditActor::from_auth_user(&admin)).await.unwrap();
+            let after=registration::current(db,&org,id,&workspace()).await.unwrap().unwrap();
+            assert!(after.tools==Tools::ReadAndCreate && after.access==current.access);
+            assert!(after.organization.unwrap().mode==current.organization.unwrap().mode);
+            server.abort();
+            db.drop().await.unwrap();
+            return;
+        }
         if change == "archive" {
             stub.worker.archived_agent.store(true,Ordering::SeqCst);
         } else if change != "grants" {

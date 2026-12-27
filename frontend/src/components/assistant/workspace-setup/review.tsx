@@ -123,7 +123,7 @@ export function Review({ owner, card, agent, submit, edit, pending, error }: {
     </div>
     <Grants access={agent.added} />
     {agent.sharing?.tools === "read_and_create" && <Fact icon={Users} label={t("Work in this workspace")}>
-      {t("Can read it and give parts of it to other agents")}
+      {t("This agent will be able to create work for others in this workspace.")}
     </Fact>}
     {agent.model && <Fact icon={Brain} label={t("Model")}>{agent.model}</Fact>}
     {(card.can_choose_access || agent.access)

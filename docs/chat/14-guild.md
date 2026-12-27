@@ -438,6 +438,38 @@ reads **No leader** even if the department includes a person. An unfamiliar
 leader reads **Someone else** and confers no authority.
 Only an admin or owner can manage departments in an active workspace.
 
+Workspace settings can appoint or remove a coordinator. Appointment
+confirms that the coordinator and its runtime can read all workspace work.
+An admin or owner choosing a coordinator or department lead sees whether
+the agent can give parts of held work to other agents. A NyxID specialist
+needs `read_and_create` on the exact share. When the specialist lacks the
+grant, the signed-in owner or an authorized organization administrator
+must review it with the appointment if they can grant it. When only
+someone else can grant it, the appointment can still proceed without a
+grant. The agent can route and review work. Explain who can enable
+creation under **Agents**. Reject attempts to grant on someone else's
+behalf and block an appointment when the share cannot be verified.
+An external runtime controls its own tools.
+
+Agent pages check the viewer's personal sharing flags once per request.
+Evaluate specialist-specific organization policies up to four at a time.
+The hints confer no authority across requests.
+
+The page echoes the review from the agent row. NyxID checks the live
+agent, membership, workspace, revision and publication before applying
+the grant through the sharing transaction. The review binds the person,
+share generation, audience, tools, agent revision and organization policy.
+Changing tools preserves assignment access, mode and public details.
+The grant commits before the role request. It persists if that request
+fails or the role is later removed. Retry uses the original request key
+and never grants a second time on an already capable share.
+
+An existing coordinator or active department lead can also receive this
+grant through **Allow creation of work** on the agent row. Verify the
+role again before repair. The agent's owner can repair a personal share
+as a workspace member. Organization approval still requires an administrator.
+Viewing a role never edits consent.
+
 `create_department` takes `fields` with a name (1–100 characters), description
 (up to 2,000), `leader`, up to 200 other `members` and `routing`. Both
 `leader` and each entry in `members` must be agent IDs. The server wraps
@@ -498,7 +530,9 @@ about all work in chat or in a connected channel. A different coordinator is
 the owner's choice. The card shows assignment access alongside permission mode. A confirmation echoes any wider choice and binds it to that draft version and digest.
 A specialist that coordinates the workspace or leads a department joins with
 the tool choice `read_and_create`, because it has to give parts of its work to
-others. Its card says so before the owner confirms. Every other specialist
+others. Its card says so before the owner confirms. Setup checks both
+the reviewed grant and the current share before appointing a specialist.
+A missing or superseded grant requires review. Every other specialist
 joins with `off`. The agent
 owner pays and assigners receive no grants. Organization destinations come
 only from the same directory decision as the workspace page. An organization
@@ -602,6 +636,12 @@ stream runtime and is its principal can read a file. Use the registered
 `external_id` verbatim, never the workspace agent ID or a key. Preserve the
 assignment audience and description. The file contains only public settings
 and agent metadata. The person signs in on the computer.
+
+The person’s own runtime list and verified private stream connections
+identify computers for display. A connection lookup returns only a computer
+marker. Only the signed-in owner's private runtime list enables setup.
+Agent presence comes from the last contact time on the agent list.
+No presence polling or permission decision depends on this label.
 
 Adding to an active workspace uses the person's existing private setup runtime
 or creates one. Only an administrator or owner may establish a connection.

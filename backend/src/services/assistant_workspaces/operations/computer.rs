@@ -37,6 +37,47 @@ pub(super) async fn available(state: &AppState, person: Person) -> Result<Vec<Ru
     runtimes(state, person).await
 }
 
+// Private runtimes of other members are absent from listRuntimes. A member
+// can read a runtime on this connection. Project only its kind, never the
+// principal or any runner settings. This is not authority to configure it.
+pub(super) async fn connections(state: &AppState, person: Person, bytes: &[u8]) -> Result<Value> {
+    use futures::{StreamExt, stream};
+    let page = checked_page::<Connection>(bytes)?;
+    let mut out = value(&page)?;
+    if setup::runner_client(state).is_err() {
+        return Ok(out);
+    }
+    let local = state.guild.as_ref().map(|c| c.runtime_id.as_str());
+    let rows = page
+        .items
+        .into_iter()
+        .enumerate()
+        .filter(|(_, c)| Some(c.runtime_id.as_str()) != local);
+    let inspect = stream::iter(rows)
+        .map(|(i, c)| async move {
+            let id = &c.runtime_id;
+            let req = call(state, "getRuntime", None, Some(Resource::Runtime(id))).ok()?;
+            let runtime: Value = parse(&req.send(state, person).await.ok()?).ok()?;
+            let owner = runtime["owner_subject"].as_str()?;
+            (runtime["id"] == id.as_str()
+                && !owner.is_empty()
+                && provision::private(&runtime, owner))
+            .then_some(i)
+        })
+        .buffer_unordered(4);
+    tokio::pin!(inspect);
+    let _ = tokio::time::timeout(Duration::from_secs(2), async {
+        while let Some(index) = inspect.next().await {
+            if let Some(i) = index {
+                out["items"][i]["computer"] = json!(true);
+            }
+        }
+    })
+    .await;
+    person.revalidate(state).await?;
+    Ok(out)
+}
+
 async fn context(
     state: &AppState,
     person: Person,

@@ -1773,6 +1773,122 @@ it.each(["viewer", "member"])("shows departments and shared agents as plain text
   expect(screen.queryByRole("button", { name: /Create department|Edit|Archive/ })).toBeNull();
 });
 
+const grant = { status: "grant", review: "reviewed" };
+const grantText = "This agent will be able to create work for others in this workspace.";
+
+it("shows the creation grant before appointing a lead and blocks unavailable specialists", async () => {
+  role = "admin";
+  mapResponses(view => view === "agents" ? { items: [
+    { ...agent, leadership: { status: "unavailable" } }, { ...pixel, owner: person, leadership: grant },
+  ] } : undefined);
+  const u = userEvent.setup();
+  show();
+  await u.click(await screen.findByRole("button", { name: "Create department" }));
+  const dialog = within(screen.getByRole("dialog"));
+  await u.type(dialog.getByLabelText("Department name"), "Design");
+  const save = dialog.getByRole("button", { name: "Create department" });
+  const lead = dialog.getByLabelText("Department lead");
+  await u.selectOptions(lead, agent.id);
+  expect(dialog.getByText(/can’t take this role/)).toBeVisible();
+  expect(save).toBeDisabled();
+  await u.selectOptions(lead, pixel.id);
+  expect(dialog.getByText(grantText)).toBeVisible();
+  expect(actions).toEqual([]);
+  await u.click(save);
+  await waitFor(() => expect(actions).toEqual([{ kind: "create_department", grant: grant.review,
+    fields: { name: "Design", description: "", leader: pixel.id, members: [], routing: "leader" } }]));
+});
+
+it.each([
+  ["owner", "lead"], ["owner", "coordinator"],
+  ["administrator", "lead"], ["administrator", "coordinator"],
+])("shows who can grant creation without blocking the %s hint for a %s", async (status, roleName) => {
+  role = "admin";
+  const coordinator = roleName === "coordinator";
+  mapResponses(view => view === "agents" ? { items: [agent, { ...pixel, leadership: { status } }] } : undefined);
+  const u = userEvent.setup();
+  show();
+  await u.click(await screen.findByRole("button", { name: coordinator ? "Workspace settings" : "Create department" }));
+  const dialog = within(screen.getByRole("dialog"));
+  if (!coordinator) await u.type(dialog.getByLabelText("Department name"), "Design");
+  await u.selectOptions(dialog.getByLabelText(coordinator ? "Coordinator" : "Department lead"), pixel.id);
+  expect(dialog.getByText(status === "owner" ? /Its owner can allow/ : /An organization administrator can allow/)).toBeVisible();
+  expect(dialog.queryByRole("alert")).toBeNull();
+  const button = dialog.getByRole("button", { name: coordinator ? "Save" : "Create department" });
+  expect(button).toBeEnabled();
+  await u.click(button);
+  await waitFor(() => expect(actions).toHaveLength(1));
+  expect(actions[0]).toEqual(coordinator
+    ? { kind: "settings", name: place.name, revision: place.revision, coordinator: { action: "appoint", agent: pixel.id, reads_all: true } }
+    : { kind: "create_department", fields: { name: "Design", leader: pixel.id, description: "", routing: "leader", members: [] } });
+});
+
+it("keeps the department key after a lost response when the grant is already active", async () => {
+  role = "admin";
+  let ready = false;
+  mapResponses(view => view === "agents" ? { items: [
+    { ...pixel, owner: person, leadership: ready ? { status: "ready" } : grant },
+  ] } : undefined);
+  const u = userEvent.setup();
+  show();
+  await u.click(await screen.findByRole("button", { name: "Create department" }));
+  const dialog = within(screen.getByRole("dialog"));
+  await u.type(dialog.getByLabelText("Department name"), "Design");
+  await u.selectOptions(dialog.getByLabelText("Department lead"), pixel.id);
+  const save = dialog.getByRole("button", { name: "Create department" });
+  response = 503;
+  await u.click(save);
+  expect(await dialog.findByRole("alert")).toHaveTextContent("Workspaces cannot be reached");
+  expect(actions[0]).toMatchObject({ grant: grant.review });
+  ready = true;
+  response = 200;
+  act(() => event("changed", next));
+  await waitFor(() => expect(dialog.queryByText(grantText)).toBeNull());
+  await u.click(save);
+  await waitFor(() => expect(keys).toHaveLength(2));
+  expect(keys[1]).toBe(keys[0]);
+  expect(actions[1]).not.toHaveProperty("grant");
+});
+
+it("shows read access and creation together before a coordinator change and keeps removal separate", async () => {
+  role = "owner";
+  mapResponses(view => view === "agents" ? { items: [agent, { ...pixel, owner: person, leadership: grant }] } : undefined);
+  const u = userEvent.setup();
+  show();
+  const settings = await screen.findByRole("button", { name: "Workspace settings" });
+  await u.click(settings);
+  const dialog = within(screen.getByRole("dialog"));
+  const select = dialog.getByLabelText("Coordinator");
+  expect(select).toHaveValue(agent.id);
+  await u.selectOptions(select, pixel.id);
+  expect(dialog.getByText(/can read all work in this workspace/)).toBeVisible();
+  expect(dialog.getByText(grantText)).toBeVisible();
+  expect(actions).toEqual([]);
+  await u.click(dialog.getByRole("button", { name: "Save" }));
+  await waitFor(() => expect(actions).toEqual([{ kind: "settings", name: place.name, revision: place.revision,
+    coordinator: { action: "appoint", agent: pixel.id, reads_all: true, grant: grant.review } }]));
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  await u.click(settings);
+  await u.selectOptions(screen.getByLabelText("Coordinator"), "");
+  await u.click(screen.getByRole("button", { name: "Save" }));
+  await waitFor(() => expect(actions[1]).toMatchObject({ coordinator: { action: "remove" } }));
+});
+
+it("offers an ordinary member the repair for their own department lead", async () => {
+  role = "member";
+  departments = [department];
+  mapResponses(view => view === "agents" ? { items: [
+    { ...agent, leadership: { status: "administrator" } }, { ...pixel, owner: person, leadership: grant },
+  ] } : undefined);
+  const u = userEvent.setup();
+  show();
+  const fix = await screen.findByRole("button", { name: "Allow creation of work" });
+  expect(screen.getByText(/An organization administrator can allow/)).toBeVisible();
+  expect(actions).toEqual([]);
+  await u.click(fix);
+  await waitFor(() => expect(actions).toEqual([{ kind: "grant_creation", agent: pixel.id, department: department.id, grant: grant.review }]));
+});
+
 it("creates a department with only agents to choose as lead and workers", async () => {
   role = "admin";
   const user = userEvent.setup();
@@ -2815,6 +2931,31 @@ function computerPage(configured = true, heca = false) {
     };
   });
 }
+
+it("labels personal computers by owner and uses last contact, even with a healthy connection", async () => {
+  computerPage();
+  const other = member.slice(0, -1) + "2";
+  const remote = pixel.runtime_id.slice(0, -1) + "4";
+  mapResponses(view => {
+    if (view === "members") return { items: [{ id: other, display_name: "Alex", active: true }] };
+    if (view === "connections") return { items: [
+      { runtime_id: agent.runtime_id, delivery_state: "healthy" },
+      { runtime_id: remote, delivery_state: "healthy", computer: true },
+    ] };
+    if (view === "agents") return { items: [
+      { ...agent, owner: person },
+      { ...pixel, runtime_id: remote, owner: { type: "member", id: other }, last_seen_at: new Date().toISOString() },
+    ] };
+  });
+  const u = userEvent.setup();
+  show();
+  expect(await screen.findByText(/Active · Not connected yet/)).toBeVisible();
+  expect(await screen.findByText(/Active · Last seen a moment ago/)).toBeVisible();
+  expect(screen.queryByText(/Active · Connected/)).toBeNull();
+  await u.click(await screen.findByRole("button", { name: "Create work" }));
+  expect(screen.getByRole("option", { name: "Editor · Your computer" })).toBeVisible();
+  expect(screen.getByRole("option", { name: "Pixel · Alex’s computer" })).toBeVisible();
+});
 
 it("shows settings only for my agent, opens read only and copies the selected file without polling", async () => {
   const u = userEvent.setup();

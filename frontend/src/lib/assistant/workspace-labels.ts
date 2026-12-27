@@ -20,6 +20,20 @@ export function offMessage(agent: Agent) {
   }
 }
 
+export function appointment(agent?: Agent) {
+  const hint = agent?.leadership;
+  if (!agent || !agent.enabled || agent.state !== "active" || hint?.status === "unavailable")
+    return { blocked: true, text: t("This agent can’t take this role right now. Check its sharing settings.") };
+  if (hint?.status === "owner")
+    return { blocked: false, text: t("This agent can’t create work for others yet. Its owner can allow that under Agents.") };
+  if (hint?.status === "administrator")
+    return { blocked: false, text: t("This agent can’t create work for others yet. An organization administrator can allow that under Agents.") };
+  if (hint?.status === "grant")
+    return { blocked: false, grant: hint.review, restricted: hint.restricted_chat,
+      text: t("This agent will be able to create work for others in this workspace.") };
+  return { blocked: false };
+}
+
 export function workspaceLabels(
   agents: Pick<Agent, "id" | "owner" | "name">[],
   members: { id: string; display_name: string }[],

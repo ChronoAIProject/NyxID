@@ -1,3 +1,5 @@
+import { appointment } from "@/lib/assistant/workspace-labels";
+import { CreationNotice } from "./workspace-leadership";
 import { workspaceLimit } from "@/lib/assistant/workspace-limit";
 import { useState } from "react";
 import { ChevronDown, Folder } from "lucide-react";
@@ -152,11 +154,13 @@ export function DepartmentDialog({ board, original, archive, departments, agents
   const tooMany = (dirtyFields.members || dirtyFields.leader || replacePeople) && others.length > 200;
   const changingTeam = !original || dirtyFields.members || dirtyFields.leader || replacePeople;
   const missing = changingTeam && [...others, leader].some((id) => id && (!choices.has(id) || archived.has(id)));
+  const appoint = leader && !archive && !missing && (!original || dirtyFields.leader)
+    ? appointment(agents.rows.find(a => a.id === leader)) : undefined;
   function change(): Action | undefined {
     if (archive && original) return { kind: "archive_department", department: original.id, revision: original.revision };
-    if (!name.trim() || routing === "unknown" || tooMany || missing) return;
+    if (appoint?.blocked || !name.trim() || routing === "unknown" || tooMany || missing) return;
     if (changingTeam && (!leader || (legacy && !replacePeople))) return;
-    if (!original) return { kind: "create_department", fields: {
+    if (!original) return { kind: "create_department", grant: appoint?.grant, fields: {
       name: name.trim(), description, leader, routing, members: others,
     } };
     const edits = {
@@ -167,7 +171,7 @@ export function DepartmentDialog({ board, original, archive, departments, agents
       ...((dirtyFields.members || replacePeople) && { members: others }),
     };
     if (!Object.keys(edits).length) return;
-    return { kind: "edit_department", department: original.id, revision: original.revision, fields: edits };
+    return { kind: "edit_department", grant: appoint?.grant, department: original.id, revision: original.revision, fields: edits };
   }
   const action = stale || departments.isError ? undefined : change();
   const confirm = form.handleSubmit(() => {
@@ -205,6 +209,7 @@ export function DepartmentDialog({ board, original, archive, departments, agents
               {roster.map((id) => <option key={id} disabled={archived.has(id)} value={id}>{label(id)}</option>)}
             </NativeSelect>
           </Label>
+          <CreationNotice choice={appoint} />
           <Label className="block space-y-2"><span>{t("Who chooses the worker?")}</span>
             <NativeSelect {...form.register("routing")}>
               <option value="leader">{routingLabel("leader")}</option><option value="open">{routingLabel("open")}</option>

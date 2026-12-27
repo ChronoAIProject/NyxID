@@ -776,6 +776,7 @@ async fn workspace_setup_existing_specialist_keeps_mode_and_pins_and_own_scope()
         .unwrap();
     let id = proposal_id(&proposed);
     let card = human(state, person, id, Request::Read(None)).await.unwrap();
+    assert_eq!(card["agents"][1]["sharing"]["tools"], "read_and_create");
     assert_eq!(card["agents"][1]["name"], "copy");
     assert_eq!(card["agents"][1]["mode"], "ask_every_time");
     assert_eq!(card["agents"][1]["added"]["services"], json!([]));

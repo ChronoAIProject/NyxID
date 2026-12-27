@@ -201,7 +201,7 @@ it("confirms the displayed access one agent at a time and requires explicit coor
   expect(screen.queryByText("Work in this workspace")).toBeNull();
   await u.click(click("Confirm access"));
   await screen.findByRole("dialog", { name: /Pixel/ });
-  expect(screen.getByText("Can read it and give parts of it to other agents")).toBeVisible();
+  expect(screen.getByText("This agent will be able to create work for others in this workspace.")).toBeVisible();
   await u.click(click("Confirm access"));
   await u.click(await screen.findByRole("button", { name: "Review approval" }));
   expect(click("Approve draft 1")).toBeDisabled();

@@ -1,10 +1,11 @@
 import { workspaceLimit } from "@/lib/assistant/workspace-limit";
-import { workspaceLabels } from "@/lib/assistant/workspace-labels";
+import { appointment, workspaceLabels } from "@/lib/assistant/workspace-labels";
 import { Capacity, CapacityVisible } from "@/components/assistant/workspace-capacity";
 import { WorkspaceCmaAgents } from "@/components/assistant/workspace-cma-agents";
 import { WorkspaceStop } from "@/components/assistant/workspace-stop";
 import { offlineLabel, passReason } from "@/components/assistant/workspace-map/model";
-import { AddComputer, ConnectComputer } from "@/components/assistant/workspace-computer";
+import { CreationNotice, CreationRepair } from "@/components/assistant/workspace-leadership";
+import { AddComputer, ComputerStatus, ConnectComputer } from "@/components/assistant/workspace-computer";
 import { PendingSetups } from "@/components/assistant/workspace-setup/progress";
 import { lazy, Suspense, useState, type ReactNode } from "react";
 import { InvitationLanding, InvitationManager } from "@/components/assistant/workspace-invitations";
@@ -154,7 +155,7 @@ function Feedback({ query }: { query: Load }) {
 
 function More({ query }: { query: Pages }) {
   return query.hasNextPage ? (
-    <Button size="sm" className="mt-3" disabled={query.isFetchingNextPage} onClick={() => void query.fetchNextPage()}>
+    <Button type="button" size="sm" className="mt-3" disabled={query.isFetchingNextPage} onClick={() => void query.fetchNextPage()}>
       {translateUi("Load more")}
     </Button>
   ) : null;
@@ -401,6 +402,7 @@ function BoardView({ board, work, item, initial, workspace, role, places, activi
   };
   const picker: Picker = {
     agents, departments, who, labels, setup: setup(true), connections, runtime: workspace.nyxid_runtime, manage,
+    computers: new Set([...(workspace.computer_runtimes ?? []), ...connections.rows.filter(c => c.computer).map(c => c.runtime_id)]),
     member: identity.isSuccess ? identity.data : null,
   };
   if (live === "refused") return <><Back>{translateUi("Workspaces")}</Back><p role="alert">{translateUi("You don’t have access to this workspace or action.")}</p></>;
@@ -424,7 +426,7 @@ function BoardView({ board, work, item, initial, workspace, role, places, activi
         <div className="flex flex-wrap items-center gap-2">
           <BoardSwitch workspace={board.workspace} activity={activity} />
           {!activity && <>
-          {manage && <WorkspaceForm session={board} workspace={workspace}>
+          {manage && <WorkspaceForm session={board} workspace={workspace} picker={picker}>
             <section className="border-t border-hairline pb-4 pt-4 [overflow-wrap:anywhere] md:pb-0">
               <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
                 <h3 className="type-section-heading">{translateUi("People with access")}</h3>
@@ -478,6 +480,8 @@ function BoardView({ board, work, item, initial, workspace, role, places, activi
           {noAgents && <p className={secondary}>{translateUi("No agents in this workspace.")}</p>}
           {agents.rows.map((a) => {
             const connection = connections.rows.find((c) => c.runtime_id === a.runtime_id);
+            const led = departments.rows.find(d => d.state === "active" && d.leader?.type === "agent" && d.leader.id === a.id);
+            const coordinates = workspace.coordinator === a.id;
             return <div key={a.id} className={row}>
               <Bot className="size-4 shrink-0 text-text-tertiary" />
               <div className="min-w-0"><p className="type-secondary-emphasis">{a.name}</p>
@@ -488,7 +492,10 @@ function BoardView({ board, work, item, initial, workspace, role, places, activi
                   picker.member && a.owner.id === picker.member &&
                   <ConnectComputer board={board} agent={a.id} name={a.name} />}
                 <PublicDetails agent={a} />
-                <p className={secondary}>{a.enabled || a.state !== "active" ? label(a.state) : translateUi("Disabled")} · {connection ? label(connection.delivery_state) : translateUi("Connection unknown")}</p>
+                <p className={secondary}>{a.enabled || a.state !== "active" ? label(a.state) : translateUi("Disabled")} · {picker.computers.has(a.runtime_id)
+                  ? <ComputerStatus key={a.last_seen_at} seen={a.last_seen_at} /> : connection ? label(connection.delivery_state) : translateUi("Connection unknown")}</p>
+                {(coordinates || led) && <CreationRepair board={board} agent={a} department={coordinates ? undefined : led?.id}
+                  writable={writable} problem={problem} />}
               </div>
             </div>;
           })}
@@ -568,6 +575,7 @@ function ResumeWork({ board, item, run }: { board: Board; item: string; run: str
 }
 
 type Picker = {
+  computers: Set<string>;
   labels: ReturnType<typeof workspaceLabels>;
   setup: ReactNode;
   connections: Pages;
@@ -744,13 +752,16 @@ function agentChoices(picker: Picker, current?: Actor | null) {
 
 function agentLabel(agent: Agent, picker: Picker, duplicate: boolean) {
   const owner = picker.labels.lines.get(agent.id) ?? (agent.owner.type === "workspace" ? translateUi("the workspace") : picker.who(agent.owner));
-  const product = agent.runtime_id === picker.runtime ? translateUi("NyxID") : translateUi("Other product");
+  const computer = picker.computers.has(agent.runtime_id) && agent.owner.type === "member";
+  const product = computer
+    ? picker.member && agent.owner.id === picker.member ? translateUi("Your computer") : translateUi("{{name}}’s computer", { name: owner })
+    : agent.runtime_id === picker.runtime ? translateUi("NyxID") : translateUi("Other product");
   const obstacles = agent.may_start?.obstacles;
   const wait = obstacles?.includes("paused") ? translateUi("Paused")
     : obstacles?.includes("offline") ? offlineLabel(agent.last_seen_at)
     : obstacles?.includes("disconnected") ? translateUi("Waiting for a workspace connection")
       : obstacles?.length ? translateUi("Work may have to wait") : null;
-  return [agent.name, product, owner, duplicate && agent.id.slice(-6), wait].filter(Boolean).join(" · ");
+  return [agent.name, product, !computer && owner, duplicate && agent.id.slice(-6), wait].filter(Boolean).join(" · ");
 }
 
 function decisionLabel(choice: Decision) {
@@ -914,7 +925,8 @@ function Change({ board, kind, target = "", picker, choices = [], options = [], 
   </>;
 }
 
-function WorkspaceForm({ session, organizations = [], workspace, children }: {
+function WorkspaceForm({ session, organizations = [], workspace, picker, children }: {
+  picker?: Picker;
   session: Session; organizations?: { id: string; name: string }[]; workspace?: WorkspaceInfo; children?: ReactNode;
 }) {
   const navigate = useNavigate();
@@ -924,18 +936,25 @@ function WorkspaceForm({ session, organizations = [], workspace, children }: {
   const initialAccess: Access | "unknown" = workspace ? workspace.organization_access ?? "invite_only" : "members";
   const defaults = {
     name: workspace?.name ?? "", prefix: "", organization: workspace?.owner.type === "organization" ? workspace.owner.id : "",
-    access: initialAccess, revision: workspace?.revision ?? 0,
+    access: initialAccess, revision: workspace?.revision ?? 0, coordinator: workspace?.coordinator ?? "",
   };
   const form = useAppForm({ defaultValues: defaults });
   const organization = form.watch("organization");
+  const selected = form.watch("coordinator");
+  const changing = !!workspace && (workspace.coordinator ?? "") !== selected;
+  const candidates = picker?.agents.rows.filter(a => a.state === "active" && a.enabled) ?? [];
+  const appoint = changing && selected ? appointment(candidates.find(a => a.id === selected)) : undefined;
   const changed = workspace && workspace.revision !== form.watch("revision");
   const confirm = form.handleSubmit((values) => {
-    if (changed) return;
+    if (changed || appoint?.blocked) return;
     const access = values.organization && values.access !== "unknown" && (!workspace || values.access !== initialAccess)
       ? values.access : undefined;
     const name = values.name.trim();
     const action: Action = workspace
-      ? { kind: "settings", name, access, revision: values.revision }
+      ? { kind: "settings", name, access, revision: values.revision,
+        coordinator: !changing ? undefined : selected
+          ? { action: "appoint", agent: selected, reads_all: true, grant: appoint?.grant }
+          : { action: "remove" } }
       : { kind: "new_workspace", name, key_prefix: values.prefix.toUpperCase(), organization: values.organization || undefined, access };
     submit.mutate(action, { onError: (error) => {
       if (error instanceof ApiError && [403, 404].includes(error.status)) toast.error(translateErrorMessage(problem(error)));
@@ -978,11 +997,24 @@ function WorkspaceForm({ session, organizations = [], workspace, children }: {
               <option value="invite_only">{translateUi("Invitation only")}</option>
             </NativeSelect>
           </Label>}
+          {workspace && picker && <div className="space-y-2">
+            <Label className="block space-y-2"><span>{translateUi("Coordinator")}</span>
+              <NativeSelect {...form.register("coordinator")}>
+                <option value="">{translateUi("No coordinator")}</option>
+                {workspace.coordinator && !candidates.some(a => a.id === workspace.coordinator) &&
+                  <option disabled value={workspace.coordinator}>{picker.who({ type: "agent", id: workspace.coordinator })}</option>}
+                {candidates.map(a => <option key={a.id} value={a.id}>{picker.who({ type: "agent", id: a.id })}</option>)}
+              </NativeSelect>
+            </Label>
+            <More query={picker.agents} />
+            {changing && selected && <p className={secondary}>{translateUi("The coordinator and the service that runs it can read all work in this workspace.")}</p>}
+            <CreationNotice choice={appoint} />
+          </div>}
           {changed ? <p role="alert" className={secondary}>{translateUi("Settings changed. Reopen this dialog to review them.")}</p>
             : submit.isError && <p role="alert" className="type-secondary text-destructive">{problem(submit.error, workspace ? undefined : "new_workspace")}</p>}
           <DialogFooter>
             <Button type="button" variant="ghost" disabled={submit.isPending} onClick={() => setOpen(false)}>{translateUi("Back")}</Button>
-            <Button variant="primary" type="submit" disabled={submit.isPending || changed}>{workspace ? translateUi("Save") : title}</Button>
+            <Button variant="primary" type="submit" disabled={submit.isPending || changed || appoint?.blocked}>{workspace ? translateUi("Save") : title}</Button>
           </DialogFooter>
         </form>}
         {children}
