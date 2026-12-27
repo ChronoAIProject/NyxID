@@ -1368,6 +1368,8 @@ async fn late_result(
         state,
         thread,
         requester::create::Request {
+            reviewer: None,
+            max_revisions: None,
             expected_values: vec![],
             workspace: None,
             operation: Uuid::new_v4(),

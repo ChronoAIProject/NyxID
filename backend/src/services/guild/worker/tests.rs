@@ -1619,6 +1619,8 @@ async fn child_result_and_directed_message_resume_only_the_held_parent() {
             let operation = Uuid::new_v4();
             stub.disconnected_target.store(true, SeqCst);
             let request = || requester::create::Request {
+                reviewer: Some(id("agt").try_into().unwrap()),
+                max_revisions: Some(4),
                 expected_values: vec![],
                 workspace: None,
                 operation,
@@ -1654,6 +1656,12 @@ async fn child_result_and_directed_message_resume_only_the_held_parent() {
             assert_eq!(child.phase, "linked");
             // The child's offer is already in backoff when its lead settles.
             slots::queue_part(db,&row,child.item.as_deref().unwrap()).await;
+            {
+                let calls = stub.created.lock().unwrap();
+                assert_eq!(calls[0].1["review"], json!({"type":"reviewer","reviewer":party()}));
+                assert_eq!(calls[0].1["limits"]["max_revisions"], 4);
+                assert!(calls[0].1["limits"]["max_depth"].is_null());
+            }
             assert_eq!(stub.created.lock().unwrap()[0].1["parent_id"], id("wrk"));
             assert!(
                 stub.start_queries
@@ -2085,6 +2093,8 @@ async fn ask_every_time_overrides_child_consent_before_dispatch() {
                 .await
                 .unwrap();
             let child = requester::create::Request {
+                reviewer: None,
+                max_revisions: None,
                 expected_values: vec![],
                 workspace: None,
                 operation: Uuid::new_v4(),

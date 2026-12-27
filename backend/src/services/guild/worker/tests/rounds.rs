@@ -5,6 +5,8 @@ use crate::models::guild_link::{self, Link};
 pub(super) fn part(n: usize) -> requester::create::Request {
     requester::create::Request {
         workspace: None,
+        reviewer: None,
+        max_revisions: None,
         expected_values: vec![],
         operation: Uuid::new_v4(),
         target: format!("agt_{:026}", 2).try_into().unwrap(),

@@ -641,10 +641,17 @@ function Detail({ board, id, picker, writable }: { board: Board; id: string; pic
   const comments = useWorkspacePages({ ...request, view: "comments" }, schema.comment);
   if (!detail.isSuccess) return <Feedback query={detail} />;
   const item = detail.data;
+  const reviews = rows.filter(q => q.body.kind === "review" && q.body.round != null);
+  const current = reviews.find(q => q.state === "open");
+  const last = reviews.filter(q => q.state === "answered" && q.answer?.verdict)
+    .sort((a, b) => b.body.round! - a.body.round!)[0];
+  const reviewer = current?.to ?? item.reviewer ?? last?.to;
   const canPlan = writable && (picker.manage || (!!member && (member === item.originator ||
     (item.leader?.type === "member" && item.leader.id === member))));
   const canStart = item.status === "backlog" || (item.status === "failed" && (!item.parent_id || item.parent_open));
   const open = !finished.includes(item.status);
+  const round = current?.body.round ?? (open && item.waiting_for?.type !== "decision" && item.revisions_requested != null
+    ? item.revisions_requested + 1 : last?.body.round);
   return <>
     <header>
       <p className={secondary}>{item.key} · {label(item.status)} · {who(item.assignee)}</p>
@@ -656,6 +663,12 @@ function Detail({ board, id, picker, writable }: { board: Board; id: string; pic
       </Link>
       {waitFor(item, picker) && <p className="mt-2 type-secondary text-primary-text">{waitFor(item, picker)}</p>}
       {item.unknown_review && <p className={secondary}>{translateUi("Another kind of review")}</p>}
+      {!item.unknown_review && (reviewer || item.leader_review) && <p className={secondary}>{[
+        translateUi("Reviewer: {{name}}", { name: reviewer ? who(reviewer) : translateUi("Department lead") }),
+        round && translateUi("Round {{number}}", { number: round }),
+        last?.answer?.verdict && translateUi("Last review (round {{number}}): {{verdict}}",
+          { number: last.body.round, verdict: label(last.answer.verdict) }),
+      ].filter(Boolean).join(" · ")}</p>}
       <Capacity wait={item.local_wait} />
       {canPlan && <div className="mt-3 flex flex-wrap gap-2">
         {canStart && <Change board={board} kind="start" target={id} restart={item.status === "failed"} picker={picker} current={item.assignee} />}
@@ -727,7 +740,8 @@ function Ask({ board, question: q, picker, answerable, unknownReview, linked }: 
   const previous = q.state === "canceled" && q.to.type === "agent" ? q.to : q.escalated_from;
   const options = q.body.options?.filter((v): v is Decision => !(unknownReview && v === "accept") && ["accept","cancel","continue","reassign"].includes(v));
   return <article className="space-y-2 rounded-lg border border-hairline p-4">
-    <p className={secondary}>{who(q.from)} → {who(q.to)} · {label(q.state)}</p>
+    <p className={secondary}>{who(q.from)} → {who(q.to)} · {label(q.state)}
+      {q.body.kind === "review" && q.body.round && <> · {translateUi("Round {{number}}", { number: q.body.round })}</>}</p>
     <Capacity wait={q.local_wait} />
     {reason && <p className="type-secondary-emphasis">{[
       q.state === "open" && (q.to.type === "member" && q.to.id === picker.member

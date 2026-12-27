@@ -1669,6 +1669,21 @@ when the response is starting. Call
 worker input. Keep live messaging disabled for production until requester
 delivery and sending are verified end to end.
 
+### Review rounds
+
+Include the reviewer and limit in the approval summary and the exact create
+request. Check the reviewer separately from the assignee. Guild decides
+access and independence on creation. A request for changes continues the
+same work item with the same assignee. At the effective revision limit
+Guild waits for a decision. Do not issue a new part for each round.
+
+The work detail and chat status identify the reviewer and round, preferring
+the current open ask after a handoff. Show the last answered review with its
+round and verdict separately. Chat joins a single newest-first page of up to
+200 answered asks to visible work under the same authority. Mark incomplete
+history and omit feedback from that summary. The page shows newest asks
+first and keeps earlier rounds available through pagination.
+
 ### Expected values
 
 NyxID advertises `expected_values` on its active agent registrations only
@@ -1827,7 +1842,7 @@ overrides. Do not publish different agent names to the workspace.
 | `nyxid__guild_list_agents` | Read eligible public agent labels, capabilities and availability. Set `include_unavailable` to explain exclusions. Never return private resources or key references. |
 | `nyxid__guild_list_open_work` | Read waiting, queued, in-review, working and backlog items with assignments, holds, dependencies and visible open decisions. Show who must act when known. With `finished`, read completed, failed, canceled and rejected items instead, latest first, with the time and up to 300 characters of the result or failure. This list reads the newest 1,000 items per state at most and reports `older_work_left_out` beyond that. A cursor belongs to one of the two lists. |
 | `nyxid__guild_get_work` | Read one authorized ID or key, including the goal, result or failure. Missing and inaccessible work look alike. During a held run use `result_offset` starting at zero for the full result of a direct blocker or child. Follow `next_result_offset` in characters until null. Concatenate `result_json` as data. |
-| `nyxid__guild_create_work` | Change. Supply the workspace selection, title up to 200 characters, sent as one line, goal up to 8,000 and up to ten criteria of 1,000 characters each. Only a worker supplies a child agent ID. Ordinary mode and one-use confirmation rules apply. |
+| `nyxid__guild_create_work` | Change. Supply the workspace selection, title up to 200 characters, sent as one line, goal up to 8,000 and up to ten criteria of 1,000 characters each. Only a worker supplies a child agent ID. For a root or a part, optional `reviewer` names another eligible workspace agent. Optional `max_revisions` (0–10, default 3) sets the change-request limit, subject to tighter inherited limits. Ordinary mode and one-use confirmation rules apply. |
 | `nyxid__guild_list_contacts` | Read opaque contacts for current delegated work, the requester and neighbouring parts from the briefing. |
 | `nyxid__guild_send_message` | Send text to one listed contact. During held work this needs no card in any mode. In private chat and a W19 return this is a Change. Auto and Full access send directly. Ask every time shows the recipient, workspace and exact message on one owner card. A message cannot restart work or change access. |
 | `nyxid__guild_ask_agent` | Change. On a held item ask an eligible agent. Set wait only if blocked. |

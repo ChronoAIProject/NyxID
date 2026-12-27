@@ -84,6 +84,10 @@ pub(crate) fn schema(name: &str) -> Value {
             required.extend(["title", "goal"]);
             properties["title"] = text(200);
             properties["goal"] = text(8000);
+            properties["reviewer"] = json!({"type":"string","pattern":"^agt_[A-Za-z0-9]{26}$",
+                "description":"Independent workspace agent ID, different from the assignee. Changes return to the same agent on this item. Do not create a new part per round."});
+            properties["max_revisions"] = json!({"type":"integer","minimum":0,"maximum":10,
+                "description":"Changes requested before the work waits for a decision. Default 3. Stricter workspace or parent limits still apply."});
             properties["expected_values"] = json!({"type":"array","maxItems":30,
             "description":"Named result fields. Only for agents supporting expected_values. Mark required only when essential.",
             "items":{"type":"object","required":["name","type"],"additionalProperties":false,"properties":{
@@ -743,6 +747,29 @@ pub(crate) async fn prepare(
             .transpose()
             .map_err(|_| AppError::ValidationError("Check the expected result fields.".into()))?
             .unwrap_or_default();
+        let reviewer = args
+            .get("reviewer")
+            .cloned()
+            .map(serde_json::from_value::<AgentId>)
+            .transpose()
+            .map_err(|_| {
+                AppError::ValidationError("Choose a reviewer from the workspace agents.".into())
+            })?;
+        if reviewer.as_ref() == Some(&target) {
+            return Err(AppError::ValidationError(
+                "Choose a reviewer who is not doing this work.".into(),
+            ));
+        }
+        let max_revisions = args
+            .get("max_revisions")
+            .cloned()
+            .map(serde_json::from_value::<u32>)
+            .transpose()
+            .map_err(|_| {
+                AppError::ValidationError(
+                    "Set max_revisions to a whole number from 0 to 10.".into(),
+                )
+            })?;
         let request = create::Request {
             workspace: Some(a.workspace.clone()),
             operation: Uuid::new_v4(),
@@ -750,6 +777,8 @@ pub(crate) async fn prepare(
             target,
             title: args["title"].as_str().ok_or_else(invalid)?.into(),
             goal: args["goal"].as_str().ok_or_else(invalid)?.into(),
+            reviewer,
+            max_revisions,
             expected_values,
             criteria: args["criteria"]
                 .as_array()
@@ -768,7 +797,7 @@ pub(crate) async fn prepare(
             create::check_parts(&state.db, &run, body).await?;
         }
         let work = Box::pin(a.start_for(&state.db, share, c.guild.as_ref())).await?;
-        let agent = Box::pin(a.eligible_target(&request.target, work))
+        let agent = Box::pin(a.eligible_target(&request.target, work.clone()))
             .await?
             .agent;
         create::check_values(&state.db, &request.expected_values, &agent).await?;
@@ -789,6 +818,15 @@ pub(crate) async fn prepare(
                 "its owner"
             }
         ));
+        if let Some(summary) = &mut prepared.summary {
+            if let Some(id) = &request.reviewer {
+                let reviewer = Box::pin(a.eligible_target(id, work)).await?.agent;
+                summary.push_str(&format!(" Reviewer: {}.", facts::text(&reviewer.name, 80)));
+            }
+            if let Some(limit) = max_revisions {
+                summary.push_str(&format!(" Revision limit: {limit}."));
+            }
+        }
         prepared.request = Some(request);
     }
     prepared.selected = Some((i, a));

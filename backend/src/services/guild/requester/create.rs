@@ -59,6 +59,8 @@ pub(crate) struct Request {
     pub target: AgentId,
     pub title: String,
     pub goal: String,
+    pub reviewer: Option<AgentId>,
+    pub max_revisions: Option<u32>,
     pub expected_values: Vec<ExpectedValue>,
     pub criteria: Vec<String>,
     pub coordination: bool,
@@ -111,6 +113,8 @@ pub(super) fn body(request: &Request) -> AppResult<CreateWorkItem> {
         || title.chars().count() > 200
         || request.goal.trim().is_empty()
         || request.goal.chars().count() > limits::MAX_SUMMARY_CHARS
+        || request.reviewer.as_ref() == Some(&request.target)
+        || request.max_revisions.is_some_and(|limit| limit > 10)
         || !valid_values(&request.expected_values)
         || request.criteria.len() > 50
         || request
@@ -132,6 +136,7 @@ pub(super) fn body(request: &Request) -> AppResult<CreateWorkItem> {
         assignee: Some(Assignee::Agent(request.target.clone())),
         start: true,
         limits: Limits {
+            max_revisions: request.max_revisions,
             max_depth: Some(limits::MAX_DEPTH),
             max_children: Some(limits::CHILDREN_PER_PARENT),
             max_descendants: Some(limits::DESCENDANTS_PER_ROOT),
@@ -147,7 +152,12 @@ pub(super) fn body(request: &Request) -> AppResult<CreateWorkItem> {
         originator_subject: None,
         creator_ref: None,
         follows_id: None,
-        review: Default::default(),
+        review: match &request.reviewer {
+            Some(id) => ReviewPolicy::Reviewer {
+                reviewer: Party::Agent(id.clone()),
+            },
+            None => ReviewPolicy::None,
+        },
         due_at: None,
         not_before: None,
         resources: vec![],
@@ -321,7 +331,11 @@ pub(super) async fn reserve_for(
             )
             .await?;
         body.parent_id = Some(run.item.clone().try_into().map_err(|_| invalid())?);
-        body.limits = Default::default();
+        // Inherit tree budgets. Keep the reviewed limit for this part.
+        body.limits = Limits {
+            max_revisions: body.limits.max_revisions,
+            ..Default::default()
+        };
         link.parent = Some(Parent {
             run: run.id,
             item: run.item,

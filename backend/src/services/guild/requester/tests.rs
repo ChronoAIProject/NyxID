@@ -8,6 +8,8 @@ use std::sync::{Arc, atomic::Ordering::SeqCst};
 
 fn task(operation: Uuid) -> create::Request {
     create::Request {
+        reviewer: None,
+        max_revisions: None,
         expected_values: vec![],
         workspace: None,
         operation,
