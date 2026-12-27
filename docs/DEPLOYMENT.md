@@ -1086,7 +1086,14 @@ mongodb://user:pass@host1:27017,host2:27017,host3:27017/nyxid?authSource=admin&r
 
 ### Automatic Setup
 
-NyxID creates all required collections and indexes automatically on first startup via `db::ensure_indexes()`. No manual migration steps are needed for fresh installations.
+NyxID installs the startup schema with `db::ensure_indexes()` and the owner
+index helpers. Existing startup indexes stay in place. For collections listed
+in the startup index guard in `backend/src/db/index_tests/large_collections.rs`,
+register new indexes in `backend/src/db/background_indexes.rs`. A worker starts
+after both listeners serve, takes a renewable cluster lease per index, checks
+the live catalog and retries unfinished work. It stops waiting at drain.
+Readers using hints must check for the completed definition and handle its
+absence during rollout. Fresh installations require no manual steps.
 
 ### Upgrading large databases
 

@@ -13,6 +13,7 @@ use mongodb::{
 
 use super::ensure_indexes;
 
+mod large_collections;
 mod races;
 
 const REPLACEMENTS: &[(&str, &str)] = &[

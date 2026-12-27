@@ -4,11 +4,11 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { chainVerificationResponseSchema } from "@/schemas/admin-chain-verification";
 import { AdminIntegrityPage } from "./admin-integrity";
 
-const state = vi.hoisted(() => ({ diagnostics: [] as Record<string, unknown>[] }));
+const state = vi.hoisted(() => ({ diagnostics: [] as Record<string, unknown>[], chains: [] as Record<string, unknown>[] }));
 vi.mock("@/hooks/use-admin-chain-verification", () => ({
   useChainVerification: () => ({
     data: chainVerificationResponseSchema.parse({
-      chains: [],
+      chains: state.chains,
       startup_diagnostics: state.diagnostics,
     }),
   }),
@@ -31,7 +31,7 @@ function diagnostic(code: string, severity?: "info" | "action") {
   };
 }
 
-beforeEach(() => { state.diagnostics = []; });
+beforeEach(() => { state.diagnostics = []; state.chains = []; });
 afterEach(cleanup);
 
 it("keeps information quiet without an action card or badge", () => {
@@ -82,4 +82,26 @@ it("uses explicit severity even for a formerly informational code", () => {
   state.diagnostics = [diagnostic("billing_usage_coverage", "action")];
   render(<AdminIntegrityPage />);
   expect(screen.getByText("Action required")).toBeVisible();
+});
+
+it.each([
+  ["ok", 5, 4],
+  ["ok", 1, 8],
+  ["broken", 1, 0],
+  ["broken", 6, 5],
+] as const)("shows audit pass progress for %s at cursor %i", (outcome, cursor, checked) => {
+  state.chains = [{
+    chain: "audit_log",
+    outcome,
+    cursor_seq: cursor,
+    head_seq: 8,
+    checked_entries: 2,
+    last_full_pass_at: "2026-11-17T00:00:00Z",
+    last_run_at: "2026-11-17T01:00:00Z",
+    break_seq: outcome === "broken" ? cursor : null,
+  }];
+  render(<AdminIntegrityPage />);
+  expect(screen.getByText("Last full pass")).toBeVisible();
+  expect(screen.getByText("Audit pass progress")).toBeVisible();
+  expect(screen.getByText(`${checked} / 8`)).toBeVisible();
 });
