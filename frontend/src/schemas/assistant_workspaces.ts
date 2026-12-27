@@ -94,6 +94,7 @@ export const workItem = z.object({
   assignee: actor.nullish(), result, failure,
   expected_values: z.array(expectedValue).optional(),
   unknown_review: z.boolean().optional(),
+  reviewer: actor.optional(), leader_review: z.boolean().optional(), revisions_requested: z.number().int().nonnegative().optional(),
   originator: memberId.optional(), leader: actor.nullish(),
   root_id: itemId.nullish(), department_id: id("dep").nullish(), parent_id: itemId.nullish(), parent_open: z.boolean().nullish(),
   acceptance_criteria: z.array(z.string()), blocked_by: z.array(itemId),
@@ -111,7 +112,7 @@ export const question = z.object({
   local_wait: localWait,
   id: id("ask"), from: actor, to: actor, state: z.string(), pass_reason: z.string().nullish(), escalated_from: actor.nullish(),
   body: z.object({
-    kind: z.string(), text: z.string().optional(), choices: z.array(z.string()).optional(),
+    kind: z.string(), round: z.number().int().positive().optional(), text: z.string().optional(), choices: z.array(z.string()).optional(),
     options: z.array(z.string()).optional(), unclaimed: z.boolean().optional(),
     detail: z.string().nullish(), reason: z.string().optional(), declined_reason: z.string().nullish(),
   }),

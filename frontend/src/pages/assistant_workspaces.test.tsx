@@ -356,6 +356,21 @@ it("does not claim the workspace list is empty when the directory is partial", a
   expect(screen.queryByText("No workspaces yet")).toBeNull();
 });
 
+it("shows who reviews this work, the current round and the previous verdict", async () => {
+  location.item = item;
+  status = "in_review";
+  const reviewer = { type: "agent", id: pixel.id };
+  planning = { reviewer, revisions_requested: 1 };
+  mapResponses(view => view === "questions" ? { items: [
+    { id: "ask_00000000000000000000000002", from: person, to: reviewer, state: "open",
+      body: { kind: "review", round: 2 } },
+    { id: "ask_00000000000000000000000001", from: person, to: reviewer, state: "answered",
+      body: { kind: "review", round: 1 }, answer: { verdict: "request_changes" } },
+  ] } : undefined);
+  show();
+  expect(await screen.findByText(/Reviewer: Pixel.*Round 2.*Last review \(round 1\): Changes requested/)).toBeVisible();
+});
+
 it.each(["unknown", "review"])("shows an unfamiliar review and open %s ask without approving", async kind => {
   location.item = item;
   askKind = kind;

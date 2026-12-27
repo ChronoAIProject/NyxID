@@ -4,7 +4,7 @@ use crate::crypto::aes::RecordContext;
 use crate::services::guild::owners::Names;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use guild_client::contract::{
-    ask::{Ask, AskBody, AskQuery, AskState},
+    ask::{Answer, Ask, AskBody, AskQuery, AskState},
     lifecycle::Status,
     operation::EventOrder,
     runtime::AgentQuery,
@@ -88,6 +88,16 @@ impl View<'_> {
                 .await
                 .map_err(|e| a.error(e)),
             Self::Member(m, _) => m.agents(q).await.map_err(|_| unavailable()),
+        }
+    }
+    async fn verdicts(&self, query: &AskQuery) -> AppResult<Page<Ask>> {
+        match self {
+            Self::Agent(a) => a
+                .client
+                .list_asks(&a.workspace, query)
+                .await
+                .map_err(|e| a.error(e)),
+            Self::Member(m, _) => m.asks(query).await.map_err(|_| unavailable()),
         }
     }
     async fn details(&self, page: &AgentQuery, query: &AskQuery) -> AppResult<(Team, Page<Ask>)> {
@@ -548,7 +558,7 @@ fn fit(data: &mut Value) -> AppResult<()> {
             "values",
         ][..],
         &["title", "asks", "dependencies", "waiting_for"][..],
-        &["assigned_to", "not_before"][..],
+        &["assigned_to", "not_before", "review"][..],
         &["belongs_to"][..],
     ] {
         if data.to_string().len() <= BUDGET {
@@ -608,13 +618,17 @@ fn agent(team: &Team, id: &AgentId, owner: Option<&str>, partial: &mut bool) -> 
     value
 }
 
-fn question(team: &Team, owner: Option<&str>, ask: &Ask, partial: &mut bool) -> Value {
-    let to = match &ask.to {
+fn participant(team: &Team, owner: Option<&str>, party: &Party, partial: &mut bool) -> Value {
+    match party {
         Party::Agent(id) => agent(team, id, owner, partial),
         Party::Member(id) if owner == Some(id.as_str()) => json!("you"),
         Party::Member(_) if owner.is_some() => json!("another person"),
         Party::Member(_) => json!("a person"),
-    };
+    }
+}
+
+fn question(team: &Team, owner: Option<&str>, ask: &Ask, partial: &mut bool) -> Value {
+    let to = participant(team, owner, &ask.to, partial);
     let kind = match &ask.body {
         AskBody::Routing { .. } => "routing",
         AskBody::Review { .. } => "review",
@@ -623,6 +637,9 @@ fn question(team: &Team, owner: Option<&str>, ask: &Ask, partial: &mut bool) -> 
         AskBody::Unknown => "unknown",
     };
     let mut result = json!({"kind":kind,"waiting_for":to,"pass_reason":ask.pass_reason});
+    if let AskBody::Review { round, .. } = &ask.body {
+        result["round"] = json!(round);
+    }
     if let AskBody::Decision { reason, .. } = &ask.body {
         result["reason"] = json!(reason);
     }
@@ -666,6 +683,50 @@ async fn describe(
         detail,
         &mut incomplete,
     );
+    // The open inbox omits earlier verdicts. Read one bounded page under
+    // the same authority and join only to items already visible here.
+    if items.iter().any(|w| {
+        matches!(
+            w.review,
+            ReviewPolicy::Reviewer { .. } | ReviewPolicy::Leader
+        )
+    }) {
+        let recent = AskQuery {
+            state: Some(AskState::Answered),
+            order: Some(EventOrder::Newest),
+            ..query.clone()
+        };
+        match Box::pin(view.verdicts(&recent)).await {
+            Ok(history) => {
+                incomplete |= history.next_cursor.is_some();
+                for (w, row) in items.iter().zip(&mut rows) {
+                    if !row["review"].is_object() {
+                        continue;
+                    }
+                    if let Some((round, verdict)) = history
+                        .items
+                        .iter()
+                        .filter_map(|ask| match (&ask.body, &ask.answer) {
+                            (
+                                AskBody::Review { round, .. },
+                                Some(Answer::Review { verdict, .. }),
+                            ) if ask.state == AskState::Answered
+                                && ask.work_item_id.as_ref() == Some(&w.id) =>
+                            {
+                                Some((*round, verdict))
+                            }
+                            _ => None,
+                        })
+                        .max_by_key(|(round, _)| *round)
+                    {
+                        row["review"]["last_verdict"] = json!(verdict);
+                        row["review"]["last_round"] = json!(round);
+                    }
+                }
+            }
+            Err(_) => incomplete = true,
+        }
+    }
     // Team snapshots identify participants but do not necessarily include
     // their owners. Join just the visible IDs against one bounded roster.
     if let Ok(page) = view.agents(&page).await {
@@ -683,6 +744,12 @@ async fn describe(
             }
         };
         for row in &mut rows {
+            if let Some(reviewer) = row
+                .get_mut("review")
+                .and_then(|review| review.get_mut("reviewer"))
+            {
+                qualify(reviewer);
+            }
             qualify(&mut row["assigned_to"]);
             for ask in row["asks"].as_array_mut().into_iter().flatten() {
                 qualify(&mut ask["waiting_for"]);
@@ -797,11 +864,31 @@ pub(in crate::services::guild) fn work_rows(
         let mut row = json!({"key":w.key,"title":label(&w.title,180,partial),
             "status":w.status,"assigned_to":assigned,"holds":w.holds,"dependencies":dependencies,
             "not_before":w.not_before,"waiting_for":waiting,"asks":questions});
-        if matches!(
-            w.review,
-            guild_client::contract::work::ReviewPolicy::Unknown
-        ) {
-            row["review"] = json!("another kind of review");
+        match &w.review {
+            ReviewPolicy::None => {}
+            ReviewPolicy::Unknown => row["review"] = json!("another kind of review"),
+            policy => {
+                let current = asks.iter().find_map(|q| match q.body {
+                    AskBody::Review { round, .. }
+                        if q.state == AskState::Open && q.work_item_id.as_ref() == Some(&w.id) =>
+                    {
+                        Some((&q.to, round))
+                    }
+                    _ => None,
+                });
+                let reviewer = match (current, policy) {
+                    (Some((party, _)), _) | (_, ReviewPolicy::Reviewer { reviewer: party }) => {
+                        participant(team, owner, party, partial)
+                    }
+                    _ => json!("department lead"),
+                };
+                let round = current.map(|(_, round)| round).or_else(|| {
+                    (!w.status.is_terminal()
+                        && !matches!(w.waiting_for, Some(WaitFor::Decision { .. })))
+                    .then(|| w.revisions_requested.saturating_add(1))
+                });
+                row["review"] = json!({"reviewer":reviewer, "round":round, "max_revisions":w.limits.max_revisions});
+            }
         }
         if owner.is_some() {
             row["id"] = json!(w.id);
