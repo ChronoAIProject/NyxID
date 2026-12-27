@@ -137,7 +137,7 @@ pub async fn initialize(db: &Database) -> Result<(), mongodb::error::Error> {
     ensure_indexes(db).await?;
     tracing::info!("MongoDB indexes verified");
 
-    backfill_downstream_service_types(db).await?;
+    backfill_downstream_service_defaults(db).await?;
     migrate_legacy_api_spec_url(db).await?;
     crate::services::oracle_pool_service::migrate_legacy_default_model_label(db).await?;
     migrate_remove_org_scoped_feature_flag_overrides(db).await?;
@@ -326,7 +326,7 @@ pub async fn ensure_indexes(db: &Database) -> Result<(), mongodb::error::Error> 
 
     Box::pin(ensure_service_indexes(db)).await?;
     worker_indexes::ensure_indexes(db).await?;
-    backfill_downstream_service_types(db).await?;
+    backfill_downstream_service_defaults(db).await?;
     migrate_legacy_ssh_auth_mode(db).await?;
     backfill_org_scope_sources(db).await?;
     purge_legacy_channel_message_content(db).await?;
@@ -3328,20 +3328,25 @@ pub async fn migrate_backfill_org_slugs(db: &Database) -> Result<(), mongodb::er
     Ok(())
 }
 
-async fn backfill_downstream_service_types(db: &Database) -> Result<(), mongodb::error::Error> {
+/// Stores what readers already assume for catalog rows older than the field, so
+/// that queries on the exact value find them too.
+async fn backfill_downstream_service_defaults(db: &Database) -> Result<(), mongodb::error::Error> {
     let services = db.collection::<Document>("downstream_services");
-    let migration = services
-        .update_many(
-            doc! { "service_type": { "$exists": false } },
-            doc! { "$set": { "service_type": "http" } },
-        )
-        .await?;
-
-    if migration.modified_count > 0 {
-        tracing::info!(
-            count = migration.modified_count,
-            "Backfilled missing downstream service_type to http"
-        );
+    for (field, default) in [("service_type", "http"), ("visibility", "public")] {
+        let migration = services
+            .update_many(
+                doc! { field: { "$exists": false } },
+                doc! { "$set": { field: default } },
+            )
+            .await?;
+        if migration.modified_count > 0 {
+            tracing::info!(
+                count = migration.modified_count,
+                field,
+                default,
+                "Backfilled missing downstream service field"
+            );
+        }
     }
 
     Ok(())
@@ -5771,37 +5776,43 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn backfill_downstream_service_types_sets_http_default() {
-        let Some(db) = crate::test_utils::connect_test_database("db_infra_service_types").await
+    async fn backfill_downstream_service_defaults_fills_only_missing_fields() {
+        let Some(db) = crate::test_utils::connect_test_database("db_infra_service_defaults").await
         else {
             eprintln!("skipping db infra test: no local MongoDB available");
             return;
         };
         let services = db.collection::<Document>("downstream_services");
-        let svc_id = uuid::Uuid::new_v4().to_string();
         services
-            .insert_one(doc! {
-                "_id": &svc_id,
-                "name": "test-svc",
-                "slug": format!("test-svc-{}", &svc_id[..8]),
-                "is_active": true,
-            })
+            .insert_many([
+                doc! {"_id":"old","slug":"old","is_active":true},
+                doc! {"_id":"private","slug":"private","visibility":"private","service_type":"ssh"},
+                doc! {"_id":"half","slug":"half","service_type":"http"},
+            ])
             .await
-            .expect("insert legacy service");
+            .expect("insert catalog rows");
 
-        backfill_downstream_service_types(&db)
-            .await
-            .expect("backfill should succeed");
-
-        let updated = services
-            .find_one(doc! { "_id": &svc_id })
-            .await
-            .expect("find service")
-            .expect("service should exist");
-        assert_eq!(
-            updated.get_str("service_type").expect("service_type field"),
-            "http"
-        );
+        for _ in 0..2 {
+            backfill_downstream_service_defaults(&db)
+                .await
+                .expect("backfill should succeed");
+            for (id, service_type, visibility) in [
+                ("old", "http", "public"),
+                ("private", "ssh", "private"),
+                ("half", "http", "public"),
+            ] {
+                assert!(
+                    services
+                        .find_one(
+                            doc! {"_id":id,"service_type":service_type,"visibility":visibility}
+                        )
+                        .await
+                        .expect("find service")
+                        .is_some(),
+                    "{id}"
+                );
+            }
+        }
     }
 
     // ── legacy_ssh_auth_mode_from_downstream_doc ──
