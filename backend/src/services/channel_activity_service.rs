@@ -9,7 +9,7 @@ use crate::models::channel_message::{COLLECTION_NAME, ChannelMessage};
 
 pub const RETENTION_DAYS: i64 = 30;
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, utoipa::ToSchema)]
 pub struct ActivityDescriptor {
     pub kind: &'static str,
     pub label: &'static str,

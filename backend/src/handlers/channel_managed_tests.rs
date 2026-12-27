@@ -279,6 +279,12 @@ async fn managed_completion_success_encrypts_pin_and_reuses_registration() {
     .await
     .unwrap();
     assert_eq!(status, StatusCode::CREATED);
+    crate::api_docs::contract_tests::check_json(
+        "/api/v1/channel-bots/managed-onboarding/{platform}/complete",
+        "post",
+        "201",
+        &serde_json::to_value(&response).unwrap(),
+    );
     assert_eq!(response.credential_source, "platform");
     assert!(response.webhook_secret.is_none());
     assert!(response.setup_instructions.is_empty());

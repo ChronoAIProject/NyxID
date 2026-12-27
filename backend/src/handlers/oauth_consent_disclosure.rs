@@ -55,13 +55,16 @@ struct ServiceDisclosureResponse {
     service_id: String,
     credential_source: CredentialSourceResponse,
     credential_kind: CredentialKind,
+    #[schema(required)]
     upstream_scopes: Option<Vec<UpstreamScope>>,
+    #[schema(required)]
     known_operations: Option<KnownOperationsResponse>,
     capabilities: CapabilitiesResponse,
 }
 
 #[derive(Serialize, ToSchema)]
 #[serde(tag = "type", rename_all = "snake_case")]
+#[schema(as = DisclosureCredentialSource)]
 enum CredentialSourceResponse {
     Personal,
     Org { org_name: String },
@@ -99,7 +102,9 @@ impl From<OperationCounts> for KnownOperationsResponse {
 
 #[derive(Serialize, ToSchema)]
 struct CapabilitiesResponse {
+    #[schema(required)]
     model_calls: Option<bool>,
+    #[schema(required)]
     binary_upload: Option<bool>,
 }
 

@@ -8,7 +8,7 @@ use crate::redaction::RedactedLen;
 
 pub const COLLECTION_NAME: &str = "trigger_deliveries";
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum TriggerDeliveryRecordStatus {
     Pending,

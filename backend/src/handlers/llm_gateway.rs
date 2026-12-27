@@ -140,6 +140,17 @@ const ALLOWED_RESPONSE_HEADERS: &[&str] = &[
     "access-control-expose-headers",
 ];
 
+#[utoipa::path(
+    get,
+    path = "/api/v1/llm/status",
+    responses(
+        (status = 200, description = "LLM provider readiness and proxy URLs", body = llm_gateway_service::LlmStatusResponse),
+        (status = 401, description = "Unauthorized", body = crate::errors::ErrorResponse),
+        (status = 403, description = "Caller lacks LLM proxy access", body = crate::errors::ErrorResponse),
+        (status = 500, description = "Internal error", body = crate::errors::ErrorResponse)
+    ),
+    tag = "LLM Gateway"
+)]
 /// GET /api/v1/llm/status
 ///
 /// Return which LLM providers the user can use and their proxy URLs.
@@ -3338,6 +3349,12 @@ mod tests {
                 let response = client.get(&url).send().await.unwrap();
                 assert_eq!(response.status(), 200);
                 let body: serde_json::Value = response.json().await.unwrap();
+                crate::api_docs::contract_tests::check_json(
+                    "/api/v1/llm/status",
+                    "get",
+                    "200",
+                    &body,
+                );
                 assert_eq!(body["gateway_url"], format!("{base}/api/v1/llm/gateway/v1"));
                 assert_eq!(
                     body["supported_models"],

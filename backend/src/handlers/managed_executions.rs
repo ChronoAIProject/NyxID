@@ -54,7 +54,7 @@ fn wallet_visibility(auth: &AuthUser) -> Option<String> {
 }
 
 #[utoipa::path(
-    get,
+    get, operation_id = "managed_executions_list",
     path = "/api/v1/billing/executions",
     tag = "Billing",
     responses(
@@ -76,7 +76,7 @@ pub async fn list(
 }
 
 #[utoipa::path(
-    get,
+    get, operation_id = "managed_executions_get",
     path = "/api/v1/billing/executions/{id}",
     tag = "Billing",
     params(("id" = String, Path, description = "NyxID execution UUID")),

@@ -15,7 +15,7 @@ use crate::mw::auth::AuthUser;
 use crate::services::trigger_schedule as schedules;
 use crate::services::{audit_service, org_service, trigger_service};
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, utoipa::ToSchema)]
 pub struct CreateTriggerRequest {
     pub watch_id: Option<String>,
     #[serde(default)]
@@ -32,7 +32,7 @@ pub struct CreateTriggerRequest {
     pub target_org_id: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, utoipa::ToSchema)]
 pub struct UpdateTriggerRequest {
     pub schedule: Option<ScheduleDto>,
     pub overlap: Option<OverlapPolicy>,
@@ -41,64 +41,85 @@ pub struct UpdateTriggerRequest {
     pub delivery: Option<TriggerDelivery>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, utoipa::IntoParams)]
+#[into_params(parameter_in = Query)]
 pub struct ListTriggersQuery {
     pub org_id: Option<String>,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, utoipa::ToSchema)]
 pub struct TriggerResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub transfer_setup: Option<crate::models::trigger_schedule::TransferSetup>,
     pub source: TriggerSource,
+    #[schema(required)]
     pub last_run: Option<RunResponse>,
+    #[schema(required)]
+    #[schema(value_type = Option<crate::api_docs::TriggerScheduleOutput>)]
     pub schedule: Option<ScheduleDto>,
     pub overlap: OverlapPolicy,
     pub next_runs: Vec<String>,
+    #[schema(required)]
     pub next_run_at: Option<String>,
+    #[schema(required)]
     pub pause_reason: Option<String>,
     pub id: String,
     pub user_id: String,
     pub label: String,
+    #[schema(required)]
     pub user_service_id: Option<String>,
     pub status: TriggerStatus,
     pub verification: TriggerVerification,
+    #[schema(value_type = crate::api_docs::TriggerDeliveryOutput)]
     pub delivery: TriggerDelivery,
+    #[schema(required)]
     pub delivery_signing_key_id: Option<String>,
+    #[schema(required)]
     pub inbound_url: Option<String>,
     pub created_at: String,
     pub updated_at: String,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, utoipa::ToSchema)]
 pub struct CreateTriggerResponse {
     pub trigger: TriggerResponse,
+    #[schema(required)]
+    #[schema(value_type = Option<String>)]
     pub secret: Option<zeroize::Zeroizing<String>>,
+    #[schema(required)]
+    #[schema(value_type = Option<String>)]
     pub delivery_signing_secret: Option<zeroize::Zeroizing<String>>,
+    #[schema(required)]
     pub delivery_signing_key_id: Option<String>,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, utoipa::ToSchema)]
 pub struct UpdateTriggerResponse {
     pub trigger: TriggerResponse,
+    #[schema(required)]
+    #[schema(value_type = Option<String>)]
     pub delivery_signing_secret: Option<zeroize::Zeroizing<String>>,
+    #[schema(required)]
     pub delivery_signing_key_id: Option<String>,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, utoipa::ToSchema)]
 pub struct ListTriggersResponse {
     pub triggers: Vec<TriggerResponse>,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, utoipa::ToSchema)]
 pub struct RotateTriggerSecretResponse {
     pub trigger: TriggerResponse,
+    #[schema(value_type = String)]
     pub secret: zeroize::Zeroizing<String>,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, utoipa::ToSchema)]
 pub struct RotateTriggerDeliverySecretResponse {
     pub trigger: TriggerResponse,
+    #[schema(value_type = String)]
     pub delivery_signing_secret: zeroize::Zeroizing<String>,
     pub key_id: String,
 }
@@ -109,7 +130,8 @@ crate::errors::redacted_debug!(
     RotateTriggerDeliverySecretResponse
 );
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, utoipa::IntoParams)]
+#[into_params(parameter_in = Query)]
 pub struct ListTriggerDeliveriesQuery {
     #[serde(default = "default_page")]
     pub page: u64,
@@ -117,29 +139,33 @@ pub struct ListTriggerDeliveriesQuery {
     pub per_page: u64,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, utoipa::ToSchema)]
 pub struct TriggerDeliveryResponse {
     pub event_id: String,
     pub status: TriggerDeliveryRecordStatus,
     pub attempts: u32,
+    #[schema(required)]
     pub last_status_code: Option<u16>,
+    #[schema(required)]
     pub failure_reason: Option<String>,
     pub replay_available: bool,
     pub created_at: String,
     pub updated_at: String,
+    #[schema(required)]
     pub delivered_at: Option<String>,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, utoipa::ToSchema)]
 pub struct ListTriggerDeliveriesResponse {
     pub deliveries: Vec<TriggerDeliveryResponse>,
+    #[schema(required)]
     pub webhook: Option<WebhookDeliveryContext>,
     pub page: u64,
     pub per_page: u64,
     pub total: u64,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, utoipa::ToSchema)]
 pub struct WebhookDeliveryContext {
     pub trigger_label: String,
     pub destination_origin: String,
@@ -147,23 +173,29 @@ pub struct WebhookDeliveryContext {
     pub can_redeliver: bool,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, utoipa::ToSchema)]
 pub struct ReplayTriggerDeliveryRequest {
     pub event_id: String,
     pub expected_revision: i64,
     pub expected_attempts: u32,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, utoipa::ToSchema)]
 pub struct RedeliverTriggerResponse {
     pub delivery: TriggerDeliveryResponse,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, utoipa::ToSchema)]
 pub struct DeleteTriggerResponse {
     pub message: &'static str,
 }
 
+#[utoipa::path(
+    post, path = "/api/v1/triggers",
+    request_body = CreateTriggerRequest,
+    responses((status = 200, body = CreateTriggerResponse)),
+    tag = "Triggers"
+)]
 pub async fn create_trigger(
     State(state): State<AppState>,
     auth_user: AuthUser,
@@ -221,6 +253,12 @@ pub async fn create_trigger(
     }))
 }
 
+#[utoipa::path(
+    get, path = "/api/v1/triggers",
+    params(ListTriggersQuery),
+    responses((status = 200, body = ListTriggersResponse)),
+    tag = "Triggers"
+)]
 pub async fn list_triggers(
     State(state): State<AppState>,
     auth_user: AuthUser,
@@ -247,6 +285,12 @@ pub async fn list_triggers(
     }))
 }
 
+#[utoipa::path(
+    get, path = "/api/v1/triggers/{id}",
+    params(("id" = String, Path)),
+    responses((status = 200, body = TriggerResponse)),
+    tag = "Triggers"
+)]
 pub async fn get_trigger(
     State(state): State<AppState>,
     auth_user: AuthUser,
@@ -266,6 +310,13 @@ pub async fn get_trigger(
     )))
 }
 
+#[utoipa::path(
+    patch, path = "/api/v1/triggers/{id}",
+    params(("id" = String, Path)),
+    request_body = UpdateTriggerRequest,
+    responses((status = 200, body = UpdateTriggerResponse)),
+    tag = "Triggers"
+)]
 pub async fn update_trigger(
     State(state): State<AppState>,
     auth_user: AuthUser,
@@ -345,6 +396,12 @@ pub async fn update_trigger(
     }))
 }
 
+#[utoipa::path(
+    delete, path = "/api/v1/triggers/{id}",
+    params(("id" = String, Path)),
+    responses((status = 200, body = DeleteTriggerResponse)),
+    tag = "Triggers"
+)]
 pub async fn delete_trigger(
     State(state): State<AppState>,
     auth_user: AuthUser,
@@ -370,6 +427,12 @@ pub async fn delete_trigger(
     }))
 }
 
+#[utoipa::path(
+    post, path = "/api/v1/triggers/{id}/rotate-secret",
+    params(("id" = String, Path)),
+    responses((status = 200, body = RotateTriggerSecretResponse)),
+    tag = "Triggers"
+)]
 pub async fn rotate_trigger_secret(
     State(state): State<AppState>,
     auth_user: AuthUser,
@@ -401,6 +464,12 @@ pub async fn rotate_trigger_secret(
     }))
 }
 
+#[utoipa::path(
+    post, path = "/api/v1/triggers/{id}/rotate-delivery-secret",
+    params(("id" = String, Path)),
+    responses((status = 200, body = RotateTriggerDeliverySecretResponse)),
+    tag = "Triggers"
+)]
 pub async fn rotate_trigger_delivery_secret(
     State(state): State<AppState>,
     auth_user: AuthUser,
@@ -438,6 +507,12 @@ pub async fn rotate_trigger_delivery_secret(
     }))
 }
 
+#[utoipa::path(
+    get, path = "/api/v1/triggers/{id}/deliveries",
+    params(("id" = String, Path), ListTriggerDeliveriesQuery),
+    responses((status = 200, body = ListTriggerDeliveriesResponse)),
+    tag = "Triggers"
+)]
 pub async fn list_trigger_deliveries(
     State(state): State<AppState>,
     auth_user: AuthUser,
@@ -478,6 +553,12 @@ pub async fn list_trigger_deliveries(
     }))
 }
 
+#[utoipa::path(
+    post, path = "/api/v1/triggers/{id}/deliveries/{event_id}/redeliver",
+    params(("id" = String, Path), ("event_id" = String, Path)),
+    responses((status = 200, body = RedeliverTriggerResponse)),
+    tag = "Triggers"
+)]
 pub async fn redeliver_trigger_delivery(
     State(state): State<AppState>,
     auth_user: AuthUser,
@@ -486,6 +567,13 @@ pub async fn redeliver_trigger_delivery(
     replay_delivery(state, auth_user, id, event_id, None).await
 }
 
+#[utoipa::path(
+    post, path = "/api/v1/triggers/{id}/deliveries/replay",
+    params(("id" = String, Path)),
+    request_body = ReplayTriggerDeliveryRequest,
+    responses((status = 200, body = RedeliverTriggerResponse)),
+    tag = "Triggers"
+)]
 pub async fn replay_trigger_delivery(
     State(state): State<AppState>,
     auth_user: AuthUser,
@@ -656,17 +744,26 @@ pub(crate) async fn owner_timezone(state: &AppState, owner: &str) -> AppResult<S
     )
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
+#[schema(as = TriggerPreviewRequest)]
 pub struct PreviewRequest {
     pub schedule: ScheduleDto,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, utoipa::ToSchema)]
+#[schema(as = TriggerPreviewResponse)]
 pub struct PreviewResponse {
     pub description: String,
     pub next_runs: Vec<String>,
 }
 
+#[utoipa::path(
+    post, path = "/api/v1/triggers/preview",
+    operation_id = "trigger_preview",
+    request_body = PreviewRequest,
+    responses((status = 200, body = PreviewResponse)),
+    tag = "Triggers"
+)]
 pub async fn preview(
     State(state): State<AppState>,
     auth: AuthUser,
@@ -689,58 +786,84 @@ pub async fn preview(
     }))
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::IntoParams)]
+#[into_params(parameter_in = Query)]
 pub struct RunsQuery {
     pub before_id: Option<String>,
     pub before: Option<chrono::DateTime<chrono::Utc>>,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, utoipa::ToSchema)]
+#[schema(as = TriggerRunResponse)]
 pub struct RunResponse {
+    #[schema(required)]
     pub execution_outcome: Option<crate::models::trigger_run::RunOutcome>,
+    #[schema(required)]
     pub notification_delivery: Option<NotificationDeliveryResponse>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub coordinator_deadline: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub wait_kind: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub can_cancel: Option<bool>,
     pub id: String,
     pub scheduled_at: String,
+    #[schema(required)]
     pub started_at: Option<String>,
+    #[schema(required)]
     pub finished_at: Option<String>,
     pub outcome: crate::models::trigger_run::RunOutcome,
+    #[schema(required)]
     pub reason: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub blocking_run_id: Option<String>,
+    #[schema(required)]
     pub failure_reason: Option<RunFailureReasonResponse>,
+    #[schema(required)]
     pub thread_id: Option<String>,
+    #[schema(required)]
     pub duration_ms: Option<i64>,
+    #[schema(required)]
     pub attempts: Option<u32>,
+    #[schema(required)]
     pub capacity_wait_ms: Option<u64>,
+    #[schema(required)]
     pub missed: Option<MissedResponse>,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, utoipa::ToSchema)]
+#[schema(as = TriggerNotificationDeliveryResponse)]
 pub struct NotificationDeliveryResponse {
     pub state: String,
+    #[schema(required)]
     pub reason: Option<String>,
+    #[schema(required)]
     pub message: Option<String>,
     pub attempts: u32,
+    #[schema(required)]
     pub http_status: Option<u16>,
+    #[schema(required)]
     pub retry_at: Option<String>,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, utoipa::ToSchema)]
+#[schema(as = TriggerRunFailureReasonResponse)]
 pub struct RunFailureReasonResponse {
     pub source: String,
     pub stage: String,
     pub code: String,
+    #[schema(required)]
     pub http_status: Option<u16>,
+    #[schema(required)]
     pub nyxid_error_code: Option<u32>,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, utoipa::ToSchema)]
+#[schema(as = TriggerMissedResponse)]
 pub struct MissedResponse {
     pub count: u64,
     pub from: String,
@@ -798,18 +921,28 @@ pub(crate) fn run_response(run: crate::models::trigger_run::TriggerRun) -> RunRe
     }
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, utoipa::ToSchema)]
+#[schema(as = TriggerRunsResponse)]
 pub struct RunsResponse {
     pub runs: Vec<RunResponse>,
+    #[schema(required)]
     pub next_cursor: Option<RunsCursor>,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, utoipa::ToSchema)]
+#[schema(as = TriggerRunsCursor)]
 pub struct RunsCursor {
     pub before: String,
     pub before_id: String,
 }
 
+#[utoipa::path(
+    get, path = "/api/v1/triggers/{id}/runs",
+    operation_id = "trigger_runs",
+    params(("id" = String, Path), RunsQuery),
+    responses((status = 200, body = RunsResponse)),
+    tag = "Triggers"
+)]
 pub async fn runs(
     State(state): State<AppState>,
     auth: AuthUser,
@@ -839,6 +972,13 @@ pub async fn runs(
     Ok(Json(RunsResponse { runs, next_cursor }))
 }
 
+#[utoipa::path(
+    get, path = "/api/v1/triggers/{id}/runs/{run_id}",
+    operation_id = "trigger_run_detail",
+    params(("id" = String, Path), ("run_id" = String, Path)),
+    responses((status = 200, body = RunResponse)),
+    tag = "Triggers"
+)]
 pub async fn run_detail(
     State(state): State<AppState>,
     auth: AuthUser,
@@ -850,6 +990,13 @@ pub async fn run_detail(
     Ok(Json(run_response(run)))
 }
 
+#[utoipa::path(
+    post, path = "/api/v1/triggers/{id}/run",
+    operation_id = "trigger_run_now",
+    params(("id" = String, Path)),
+    responses((status = 200, body = RunResponse)),
+    tag = "Triggers"
+)]
 pub async fn run_now(
     State(state): State<AppState>,
     auth: AuthUser,
@@ -865,15 +1012,24 @@ pub async fn run_now(
 
 /// The setup URL contains only an opaque watch id. Instructions never enter
 /// browser history or access logs, and this endpoint returns them only to owner.
-#[derive(Serialize)]
+#[derive(Serialize, utoipa::ToSchema)]
+#[schema(as = TriggerSetupResponse)]
 pub struct SetupResponse {
     pub label: String,
     pub instruction: String,
     pub agent_id: String,
+    #[schema(required)]
     pub thread_policy: Option<crate::models::trigger_schedule::ThreadPolicy>,
     pub confirmation_policy: crate::models::trigger_schedule::ConfirmationPolicy,
 }
 
+#[utoipa::path(
+    get, path = "/api/v1/triggers/setup/{id}",
+    operation_id = "trigger_setup",
+    params(("id" = String, Path)),
+    responses((status = 200, body = SetupResponse)),
+    tag = "Triggers"
+)]
 pub async fn setup(
     State(state): State<AppState>,
     auth: AuthUser,
@@ -904,6 +1060,13 @@ pub async fn setup(
     }))
 }
 
+#[utoipa::path(
+    post, path = "/api/v1/triggers/{id}/runs/{run_id}/cancel",
+    operation_id = "trigger_cancel_run",
+    params(("id" = String, Path), ("run_id" = String, Path)),
+    responses((status = 200, body = RunResponse)),
+    tag = "Triggers"
+)]
 pub async fn cancel_run(
     State(state): State<AppState>,
     auth: AuthUser,
@@ -1010,6 +1173,25 @@ mod tests {
         )
         .await
         .expect("owner can list deliveries");
+        crate::api_docs::contract_tests::check_json(
+            "/api/v1/triggers/{id}/deliveries",
+            "get",
+            "200",
+            &serde_json::to_value(&response).unwrap(),
+        );
+        let Json(detail) = super::get_trigger(
+            State(state.clone()),
+            test_auth_user(&owner),
+            Path(trigger_id.clone()),
+        )
+        .await
+        .unwrap();
+        crate::api_docs::contract_tests::check_json(
+            "/api/v1/triggers/{id}",
+            "get",
+            "200",
+            &serde_json::to_value(&detail).unwrap(),
+        );
         assert_eq!(response.total, 1);
         assert_eq!(response.deliveries[0].event_id, "event-id");
         assert!(response.deliveries[0].replay_available);

@@ -695,7 +695,7 @@ Fetch the non-mutating anti-phishing context shown by first-party review surface
 }
 ```
 
-`client_label` and `client_user_agent` are requester-supplied free text. `client_ip` is the server-resolved request address observed at `/request`; legacy rows return `null`. All auth-device rows expire after 10 minutes.
+`client_label` and `client_user_agent` are requester-supplied free text. `client_ip` is the server-resolved request address observed at `/request`; legacy rows return `null`. A pending auth-device row expires after 10 minutes. After approval, its delivery window is reset to 60 seconds so the device can collect the grant.
 
 `supports_grant_choice` is an explicit capability advertisement. It is `true`
 only for grant-capable `/auth/device/v2/request` rows and is `false` for

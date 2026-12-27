@@ -94,6 +94,7 @@ pub struct BindingResponse {
     /// Short machine-readable reason when `is_invalid` is true:
     /// `missing_service`, `inactive_service`, or `missing_credential`.
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub invalid_reason: Option<String>,
 }
 

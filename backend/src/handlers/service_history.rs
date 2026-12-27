@@ -21,8 +21,11 @@ pub struct ActorResponse {
     pub kind: String,
     pub id: String,
     pub name: String,
+    #[schema(required)]
     pub person_id: Option<String>,
+    #[schema(required)]
     pub api_key_id: Option<String>,
+    #[schema(required)]
     pub app_id: Option<String>,
 }
 impl From<&HistoryActor> for ActorResponse {
@@ -67,14 +70,18 @@ impl From<&ServiceChangeSummary> for SummaryResponse {
 }
 #[derive(Debug, Serialize, ToSchema)]
 pub struct AuthorshipResponse {
+    #[schema(required)]
     pub created_by: Option<SummaryResponse>,
+    #[schema(required)]
     pub last_change: Option<SummaryResponse>,
 }
 #[derive(Serialize, ToSchema)]
 pub struct FieldResponse {
     pub field: String,
     pub label: String,
+    #[schema(required)]
     pub before: Option<serde_json::Value>,
+    #[schema(required)]
     pub after: Option<serde_json::Value>,
 }
 #[derive(Serialize, ToSchema)]
@@ -99,7 +106,9 @@ pub struct GroupResponse {
 pub struct HistoryResponse {
     pub service_id: String,
     pub groups: Vec<GroupResponse>,
+    #[schema(required)]
     pub next_cursor: Option<String>,
+    #[schema(required)]
     pub tracked_since: Option<String>,
     pub legacy: bool,
     pub deleted: bool,
@@ -331,6 +340,7 @@ pub struct ArchivedServiceResponse {
 #[derive(Serialize, ToSchema)]
 pub struct ArchiveResponse {
     pub services: Vec<ArchivedServiceResponse>,
+    #[schema(required)]
     pub next_cursor: Option<String>,
 }
 #[derive(Deserialize, utoipa::IntoParams)]

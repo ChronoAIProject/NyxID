@@ -331,7 +331,7 @@ pub async fn update_pool(
 }
 
 #[utoipa::path(
-    delete,
+    delete, operation_id = "service_pools_handler_delete_pool",
     path = "/api/v1/service-pools/{pool_id}",
     params(("pool_id" = String, Path, description = "Service pool ID")),
     responses(

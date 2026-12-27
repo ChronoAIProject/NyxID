@@ -94,32 +94,44 @@ impl std::fmt::Debug for PreviewConnectLinkRequest {
 #[derive(Serialize, ToSchema)]
 pub struct PreviewConnectLinkResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub auth_method: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub requesting_app_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub requesting_app_name: Option<String>,
     pub assistant_intent_locked: bool,
     pub service_name: String,
     pub service_slug: String,
+    #[schema(required)]
     pub use_platform_key: Option<bool>,
     pub scopes: Vec<String>,
+    #[schema(required)]
     pub label: Option<String>,
+    #[schema(required)]
     pub requested_by: Option<String>,
     pub created_at: String,
     pub expires_at: String,
     pub status: String,
     pub connect_method: String,
     pub auth_key_name: String,
+    #[schema(required)]
     pub token_exchange_credential_fields:
         Option<Vec<crate::models::downstream_service::CredentialFieldSpec>>,
+    #[schema(required)]
     pub endpoint_url: Option<String>,
+    #[schema(required)]
     pub credential_mode: Option<String>,
     pub has_platform_oauth_credentials: bool,
     pub requires_gateway_url: bool,
+    #[schema(required)]
     pub api_key_url: Option<String>,
+    #[schema(required)]
     pub api_key_instructions: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub callback_url: Option<String>,
 }
 
@@ -132,9 +144,11 @@ pub struct ConnectedServiceResponse {
 #[derive(Serialize, ToSchema)]
 pub struct ConnectLinkStatusResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub handover_invitation: Option<String>,
     /// Present on hosted decline responses when this request's transition is known.
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub cancelled_here: Option<bool>,
     pub id: String,
     pub status: String,
@@ -143,18 +157,25 @@ pub struct ConnectLinkStatusResponse {
     pub scopes: Vec<String>,
     pub expires_at: String,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub completed_at: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub connected_service: Option<ConnectedServiceResponse>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub callback_url: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub requesting_app_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub requesting_app_name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub last_error: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub last_error_at: Option<String>,
 }
 
@@ -220,26 +241,36 @@ impl std::fmt::Debug for CompleteConnectLinkRequest {
 #[derive(Serialize, ToSchema)]
 pub struct CompleteConnectLinkResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub handover_invitation: Option<String>,
+    #[schema(required)]
     pub credential_verification: Option<crate::services::credential_verification::VerificationView>,
     pub id: String,
     pub status: String,
     pub service_slug: String,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub user_service_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub authorization_url: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub device_user_code: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub device_verification_uri: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub device_state: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub device_interval: Option<i32>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub device_status: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub callback_url: Option<String>,
 }
 
@@ -411,6 +442,7 @@ fn created_response(
 #[utoipa::path(
     get,
     path = "/api/v1/connect-links/{id}",
+    params(("id" = String, Path)),
     responses((status = 200, body = ConnectLinkStatusResponse)),
     tag = "Connect Links"
 )]
@@ -433,6 +465,7 @@ pub async fn get_connect_link(
 #[utoipa::path(
     post,
     path = "/api/v1/connect-links/{id}/cancel",
+    params(("id" = String, Path)),
     responses((status = 200, body = ConnectLinkStatusResponse)),
     tag = "Connect Links"
 )]
@@ -1156,6 +1189,12 @@ mod tests {
         )
         .await
         .expect("create response");
+        crate::api_docs::contract_tests::check_json(
+            "/api/v1/connect-links",
+            "post",
+            "200",
+            &serde_json::to_value(&created).unwrap(),
+        );
         let token = created
             .connect_url
             .rsplit('/')

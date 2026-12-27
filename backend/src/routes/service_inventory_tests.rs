@@ -436,6 +436,7 @@ async fn unrestricted_person_keys_read_inventory_with_membership_scope_and_prove
             let (status, _, body) = f.request("GET", &path, Some(credential), None).await;
             assert_eq!(status, StatusCode::OK, "{path}: {body}");
             if path == "/api/v1/keys" || path == "/api/v1/user-services" {
+                crate::api_docs::contract_tests::check_json(&path, "get", "200", &body);
                 let field = if path.ends_with("/keys") {
                     "keys"
                 } else {
@@ -906,6 +907,14 @@ async fn inventory_writes_and_nyxid_key_management_remain_human_only() {
             {
                 let (status, _, body) = f.request(method, &path, Some(credential), None).await;
                 assert_eq!(status, StatusCode::FORBIDDEN, "{method} {path}: {body}");
+                if path == "/api/v1/api-keys" {
+                    crate::api_docs::contract_tests::check_json(
+                        &path,
+                        &method.to_ascii_lowercase(),
+                        "403",
+                        &body,
+                    );
+                }
                 assert_eq!(
                     body["message"],
                     "Forbidden: API keys cannot access this endpoint"

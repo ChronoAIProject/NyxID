@@ -22,7 +22,7 @@ use crate::telemetry::{TelemetryContext, TelemetryEvent, emit_event};
 // Request types
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, utoipa::ToSchema)]
 pub struct CreateConversationRequest {
     /// Required for bot-backed conversations (`telegram`/`discord`/`lark`/
     /// `feishu`). Must be omitted (or null) when `platform == "device"`.
@@ -52,7 +52,7 @@ pub struct CreateConversationRequest {
     pub target_org_id: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, utoipa::ToSchema)]
 pub struct UpdateConversationRequest {
     #[serde(default)]
     pub agent_api_key_id: Option<String>,
@@ -66,7 +66,8 @@ pub struct UpdateConversationRequest {
     pub is_active: Option<bool>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, utoipa::IntoParams)]
+#[into_params(parameter_in = Query)]
 pub struct ListConversationsQuery {
     pub bot_id: Option<String>,
     /// Scope the list to an org (caller must be admin of the org).
@@ -79,33 +80,38 @@ pub struct ListConversationsQuery {
 // Response types
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, utoipa::ToSchema)]
 pub struct ConversationItem {
     pub id: String,
     /// `None` for device channels (platform="device").
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub channel_bot_id: Option<String>,
     pub platform: String,
     pub platform_conversation_id: String,
     pub platform_conversation_type: String,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub platform_sender_id: Option<String>,
     pub agent_api_key_id: String,
     pub default_agent: bool,
     pub allow_agent_initiated: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub guest_access_state: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub route_warning: Option<&'static str>,
     pub capabilities: crate::services::channel_platform::ChannelCapabilities,
     pub is_active: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub last_message_at: Option<String>,
     pub created_at: String,
     pub updated_at: String,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, utoipa::ToSchema)]
 pub struct ConversationListResponse {
     pub conversations: Vec<ConversationItem>,
     pub total: u64,
@@ -282,6 +288,13 @@ async fn route_item(
 ///   `platform_conversation_id`, rejects `channel_bot_id` and
 ///   `platform_sender_id`, and does not support `default_agent`. See
 ///   NyxID#221 / nyxid-event-gateway.md.
+#[utoipa::path(
+    post, path = "/api/v1/channel-conversations",
+    operation_id = "channel_create_conversation",
+    request_body = CreateConversationRequest,
+    responses((status = 201, body = ConversationItem)),
+    tag = "Channel conversations"
+)]
 pub async fn create_conversation(
     State(state): State<AppState>,
     auth_user: AuthUser,
@@ -498,6 +511,13 @@ async fn create_device_conversation(
 }
 
 /// GET /api/v1/channel-conversations
+#[utoipa::path(
+    get, path = "/api/v1/channel-conversations",
+    operation_id = "channel_list_conversations",
+    params(ListConversationsQuery),
+    responses((status = 200, body = ConversationListResponse)),
+    tag = "Channel conversations"
+)]
 pub async fn list_conversations(
     State(state): State<AppState>,
     auth_user: AuthUser,
@@ -525,6 +545,13 @@ pub async fn list_conversations(
 }
 
 /// GET /api/v1/channel-conversations/{id}
+#[utoipa::path(
+    get, path = "/api/v1/channel-conversations/{id}",
+    operation_id = "channel_get_conversation",
+    params(("id" = String, Path)),
+    responses((status = 200, body = ConversationItem)),
+    tag = "Channel conversations"
+)]
 pub async fn get_conversation(
     State(state): State<AppState>,
     auth_user: AuthUser,
@@ -546,6 +573,14 @@ pub async fn get_conversation(
 }
 
 /// PUT /api/v1/channel-conversations/{id}
+#[utoipa::path(
+    put, path = "/api/v1/channel-conversations/{id}",
+    operation_id = "channel_update_conversation",
+    params(("id" = String, Path)),
+    request_body = UpdateConversationRequest,
+    responses((status = 200, body = ConversationItem)),
+    tag = "Channel conversations"
+)]
 pub async fn update_conversation(
     State(state): State<AppState>,
     auth_user: AuthUser,
@@ -599,6 +634,13 @@ pub async fn update_conversation(
 }
 
 /// DELETE /api/v1/channel-conversations/{id}
+#[utoipa::path(
+    delete, path = "/api/v1/channel-conversations/{id}",
+    operation_id = "channel_delete_conversation",
+    params(("id" = String, Path)),
+    responses((status = 204, description = "No content")),
+    tag = "Channel conversations"
+)]
 pub async fn delete_conversation(
     State(state): State<AppState>,
     auth_user: AuthUser,
@@ -640,7 +682,8 @@ pub async fn delete_conversation(
 // Conversation messages (owner-accessible)
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, utoipa::IntoParams)]
+#[into_params(parameter_in = Query)]
 pub struct ConversationMessagesQuery {
     #[serde(default = "default_page")]
     pub page: u64,
@@ -656,7 +699,7 @@ fn default_per_page() -> u64 {
     50
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, utoipa::ToSchema)]
 /// Metadata-only message summary for the bot-owner message-history view.
 ///
 /// **Breaking change (ADR-013):** `text` and `attachments` used to appear
@@ -664,24 +707,33 @@ fn default_per_page() -> u64 {
 /// longer persisted.
 pub struct ConversationMessageItem {
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub text_completeness: Option<crate::models::channel_message::TextCompleteness>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub delivery: Option<super::channel_relay::DeliveryItem>,
     pub id: String,
     pub direction: String,
     pub platform: String,
+    #[schema(required)]
     pub platform_message_id: Option<String>,
+    #[schema(required)]
     pub sender_platform_id: Option<String>,
+    #[schema(required)]
     pub sender_display_name: Option<String>,
     pub content_type: String,
+    #[schema(required)]
     pub agent_api_key_id: Option<String>,
+    #[schema(required)]
     pub callback_status: Option<String>,
+    #[schema(required)]
     pub callback_failure_reason: Option<String>,
+    #[schema(required)]
     pub reply_to_message_id: Option<String>,
     pub created_at: String,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, utoipa::ToSchema)]
 pub struct ConversationMessagesResponse {
     pub messages: Vec<ConversationMessageItem>,
     pub total: u64,
@@ -692,6 +744,22 @@ pub struct ConversationMessagesResponse {
 /// GET /api/v1/channel-conversations/{id}/messages
 ///
 /// List messages or resolve an exact retained source under the conversation ACL.
+#[derive(utoipa::ToSchema, Serialize)]
+#[allow(dead_code)]
+#[serde(untagged)]
+enum ConversationHistory {
+    Page(ConversationMessagesResponse),
+    /// Returned when the caller supplies source_event_id.
+    Source(ConversationSourceResult),
+}
+
+#[utoipa::path(
+    get, path = "/api/v1/channel-conversations/{id}/messages",
+    operation_id = "channel_conversation_messages",
+    params(("id" = String, Path), ConversationMessagesQuery),
+    responses((status = 200, body = ConversationHistory)),
+    tag = "Channel conversations"
+)]
 pub async fn list_conversation_messages(
     State(state): State<AppState>,
     auth_user: AuthUser,
@@ -782,16 +850,21 @@ pub async fn list_conversation_messages(
     .into_response())
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, utoipa::ToSchema)]
 struct ConversationSourceResult {
     source_event_id: String,
     inbound_message_id: String,
+    #[schema(required)]
     platform_message_id: Option<String>,
+    #[schema(required)]
     sender_platform_id: Option<String>,
+    #[schema(required)]
     response_id: Option<String>,
     turn_status: &'static str,
     reply_status: &'static str,
+    #[schema(required)]
     reply_evidence: Option<&'static str>,
+    #[schema(required)]
     reply_kind: Option<&'static str>,
 }
 

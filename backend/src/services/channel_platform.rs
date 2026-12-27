@@ -139,7 +139,7 @@ impl SendOutcome {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, utoipa::ToSchema)]
 #[serde(tag = "mode", rename_all = "snake_case")]
 pub enum Ingestion {
     Webhook,
@@ -232,7 +232,7 @@ pub struct InboundAttachment {
 }
 
 /// Adapter-declared normalized media types.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum MediaKind {
     Image,
@@ -252,7 +252,7 @@ impl MediaKind {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, utoipa::ToSchema)]
 pub struct MediaCapabilities {
     pub inbound: &'static [MediaKind],
     pub outbound: &'static [MediaKind],
@@ -279,7 +279,7 @@ impl MediaCapabilities {
 }
 
 /// Public request shape. Sources and captions never enter persistent storage.
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct OutboundAttachment {
     pub kind: MediaKind,
     pub source: OutboundMediaSource,
@@ -287,7 +287,7 @@ pub struct OutboundAttachment {
     pub mime_type: Option<String>,
     pub caption: Option<String>,
 }
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum OutboundMediaSource {
     Url { url: String },
@@ -330,7 +330,7 @@ redacted_media_debug!(
 );
 
 /// Additive discovery response, keeping the transport declaration independent.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, utoipa::ToSchema)]
 pub struct ChannelCapabilities {
     #[serde(flatten)]
     pub outbound: OutboundCapabilities,
@@ -341,15 +341,19 @@ pub struct ChannelCapabilities {
 
 /// Implemented thread operations, independent of legacy outbound flags.
 /// Missing declarations fail closed for old clients and unsupported adapters.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(default)]
 pub struct ThreadCapabilities {
+    #[schema(required)]
     pub thread_reply: bool,
+    #[schema(required)]
     pub thread_follow: bool,
+    #[schema(required)]
     pub thread_history: bool,
     /// The platform classifies the thread as private while still exposing a
     /// durable shared thread (Aurinko mailbox threads).
     #[serde(skip_serializing_if = "is_false")]
+    #[schema(required = false)]
     pub private_thread: bool,
 }
 
@@ -358,7 +362,7 @@ fn is_false(value: &bool) -> bool {
 }
 
 /// What the native outbound transport actually preserves. Contract-tested in channel_adapters.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, utoipa::ToSchema)]
 pub struct OutboundCapabilities {
     /// Can deliver to a conversation without an inbound anchor.
     pub initiated_send: bool,

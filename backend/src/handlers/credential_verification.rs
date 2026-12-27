@@ -17,6 +17,13 @@ use mongodb::bson::{self, doc};
 use std::sync::{Arc, Mutex};
 use verification::{CheckContext, VerificationView};
 
+#[utoipa::path(
+    post, path = "/api/v1/keys/{key_id}/verify",
+    operation_id = "verify_key_credential",
+    params(("key_id" = String, Path)),
+    responses((status = 200, body = VerificationView)),
+    tag = "AI Services"
+)]
 pub async fn check(
     State(state): State<AppState>,
     user: AuthUser,

@@ -42,19 +42,26 @@ fn message_content_refused(channel: Option<&NyxbotChannel>) -> bool {
     })
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, utoipa::ToSchema)]
+#[schema(as = ChannelIntake)]
 pub struct Intake {
     pub receiving_side: &'static str,
     pub state: String,
+    #[schema(required)]
     pub code: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub last_connection_failure: Option<AttemptFailure>,
+    #[schema(required)]
     pub block_reason: Option<&'static str>,
+    #[schema(required)]
     pub handed_over_at: Option<String>,
+    #[schema(required)]
     pub last_inbound_at: Option<String>,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, utoipa::ToSchema)]
+#[schema(as = ChannelAttemptFailure)]
 pub struct AttemptFailure {
     pub code: String,
     pub at: String,

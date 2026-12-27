@@ -196,7 +196,7 @@ pub async fn create(
     ))
 }
 
-#[utoipa::path(post, path = "/api/v1/channel-connect-links/preview", request_body = TokenRequest, responses((status = 200, description = "Channel connection request result", body = StatusResponse)), tag = "Channel Connect Links") ]
+#[utoipa::path(post, operation_id = "channel_connect_links_preview", path = "/api/v1/channel-connect-links/preview", request_body = TokenRequest, responses((status = 200, description = "Channel connection request result", body = StatusResponse)), tag = "Channel Connect Links") ]
 pub async fn preview(
     State(state): State<AppState>,
     ConnectInfo(addr): ConnectInfo<std::net::SocketAddr>,
@@ -247,7 +247,7 @@ pub async fn cancel(
     Ok((headers(), Json(status(link, true)?)))
 }
 
-#[utoipa::path(post, path = "/api/v1/channel-connect-links/decline", request_body = TokenRequest, responses((status = 200, description = "Channel connection request result", body = StatusResponse)), tag = "Channel Connect Links") ]
+#[utoipa::path(post, operation_id = "channel_connect_links_decline", path = "/api/v1/channel-connect-links/decline", request_body = TokenRequest, responses((status = 200, description = "Channel connection request result", body = StatusResponse)), tag = "Channel Connect Links") ]
 pub async fn decline(
     State(state): State<AppState>,
     auth: AuthUser,
