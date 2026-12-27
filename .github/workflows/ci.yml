@@ -402,6 +402,7 @@ jobs:
         with:
           toolchain: '1.100.1'
           components: rustfmt, clippy
+          targets: wasm32-unknown-unknown
       - run: cargo +1.100.1 fmt --check
       - run: cargo +1.100.1 clippy --all-targets --locked -- -D warnings
       - run: cargo +1.100.1 test --locked
@@ -411,6 +412,23 @@ jobs:
         run: |
           cargo +1.100.1 clippy --all-targets --locked --no-default-features --features rust-crypto -- -D warnings
           cargo +1.100.1 test --locked --no-default-features --features rust-crypto
+          cargo +1.100.1 test --locked --no-default-features --features aws-lc-rs
+          cargo +1.100.1 check --locked --no-default-features --features browser,rust-crypto
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '22.23.5'
+      - name: Check and test the browser client in Node
+        run: |
+          # Match wasm-bindgen in the client lock file. Avoid building the CLI from source.
+          version=0.2.130
+          archive=wasm-bindgen-$version-x86_64-unknown-linux-musl
+          curl -fsSL --retry 3 "https://github.com/wasm-bindgen/wasm-bindgen/releases/download/$version/$archive.tar.gz" -o "$RUNNER_TEMP/runner.tar.gz"
+          echo "9687f3bb551b9f66f37ed32a40d7913a00f7962db653054e56857bc306c3227f  $RUNNER_TEMP/runner.tar.gz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/runner.tar.gz" -C "$RUNNER_TEMP" "$archive/wasm-bindgen-test-runner"
+          export CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER="$RUNNER_TEMP/$archive/wasm-bindgen-test-runner"
+          wasm=(--locked --target wasm32-unknown-unknown --no-default-features --features browser,rust-crypto)
+          cargo +1.100.1 clippy "${wasm[@]}" --lib --test browser -- -D warnings
+          cargo +1.100.1 test "${wasm[@]}" --test browser
       - name: Build with the oldest supported Rust
         run: |
           rustup toolchain install 1.93.0 --profile minimal

@@ -4,13 +4,13 @@
 
 [package]
 name = "nyxid-client"
-version = "0.3.1"
+version = "0.4.0"
 edition = "2024"
 # Lower than NyxID's own, because every product that connects to NyxID builds it.
 rust-version = "1.93"
 license = "Apache-2.0"
 repository = "https://github.com/ChronoAIProject/NyxID"
-description = "Sign people in with NyxID and check who is calling, for Rust servers and desktop apps"
+description = "Sign people in with NyxID and check who is calling, for Rust servers, desktop and web apps"
 publish = false
 
 [lints.rust]
@@ -22,7 +22,8 @@ all = { level = "deny", priority = -1 }
 
 [features]
 default = ["aws-lc-rs", "reqwest"]
-reqwest = ["dep:reqwest", "tokio/net"]
+reqwest = ["dep:reqwest"]
+browser = ["dep:futures-util", "dep:gloo-timers", "dep:wasm-bindgen-futures", "dep:web-time"]
 # The library that checks signatures. Choose exactly one in the whole build.
 aws-lc-rs = ["jsonwebtoken/aws_lc_rs"]
 rust-crypto = ["jsonwebtoken/rust_crypto"]
@@ -33,17 +34,32 @@ getrandom = "0.4"
 hmac = "0.13"
 http = "1"
 jsonwebtoken = { version = "12", default-features = false }
-reqwest = { version = "0.12.24", optional = true, default-features = false, features = ["http2", "rustls-tls"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serde_urlencoded = "0.7"
 sha2 = "0.11"
 thiserror = "2"
-tokio = { version = "1", features = ["rt", "sync", "time"] }
 url = "2"
 zeroize = { version = "1", features = ["serde"] }
 
-[dev-dependencies]
+[target.'cfg(not(all(target_arch = "wasm32", target_os = "unknown")))'.dependencies]
+reqwest = { version = "0.12.24", optional = true, default-features = false, features = ["http2", "rustls-tls"] }
+tokio = { version = "1", features = ["rt", "sync", "time"] }
+
+[target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
+# Let getrandom build even when the caller needs the missing feature diagnostic.
+getrandom = { version = "0.4", features = ["wasm_js"] }
+futures-util = { version = "0.3", optional = true, default-features = false }
+gloo-timers = { version = "0.4", optional = true, features = ["futures"] }
+tokio = { version = "1", features = ["sync"] }
+wasm-bindgen-futures = { version = "0.4", optional = true }
+web-time = { version = "1", optional = true }
+
+[target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dev-dependencies]
+wasm-bindgen = "0.2"
+wasm-bindgen-test = "=0.3.80"
+
+[target.'cfg(not(all(target_arch = "wasm32", target_os = "unknown")))'.dev-dependencies]
 axum = { version = "0.8", default-features = false, features = ["form", "http1", "json", "query", "tokio"] }
 jsonwebtoken = { version = "12", default-features = false, features = ["use_pem"] }
 tokio = { version = "1", features = ["io-util", "macros", "net", "process", "rt-multi-thread", "test-util"] }

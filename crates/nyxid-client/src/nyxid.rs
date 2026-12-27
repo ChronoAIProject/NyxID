@@ -3,12 +3,13 @@ use std::{collections::HashMap, sync::Arc, time::Duration};
 use http::{HeaderValue, Request, StatusCode, header};
 use serde::{Deserialize, Deserializer, de::DeserializeOwned};
 use serde_json::Value;
-use tokio::{sync::Semaphore, time::Instant};
+use tokio::sync::Semaphore;
 use url::Url;
 
 use crate::{
     Error, NoAnswer, Secret, SettingsError, Transport,
     keys::{Keys, Need},
+    platform::{self, Instant},
     transport::default_transport,
 };
 
@@ -134,9 +135,9 @@ impl Builder {
         self
     }
 
-    /// Names your product to NyxID, as in `user-agent: my-app/1.0 nyxid-client/0.3.1`. Whoever runs
+    /// Names your product to NyxID, as in `user-agent: my-app/1.0 nyxid-client/0.4.0`. Whoever runs
     /// NyxID then sees in its logs who asks. Give no more than a name and a version, and nothing about a
-    /// person or a computer.
+    /// person or a computer. In a web page the browser sets its own user agent.
     pub fn product(mut self, name: impl Into<String>, version: impl Into<String>) -> Self {
         self.product = Some((name.into(), version.into()));
         self
@@ -326,8 +327,11 @@ impl Inner {
         about: About,
         mut request: Request<Vec<u8>>,
     ) -> Result<(StatusCode, Vec<u8>), Error> {
-        let agent = self.user_agent.clone();
-        request.headers_mut().insert(header::USER_AGENT, agent);
+        if !cfg!(all(target_arch = "wasm32", target_os = "unknown")) {
+            request
+                .headers_mut()
+                .insert(header::USER_AGENT, self.user_agent.clone());
+        }
         let room = match about {
             About::PublicKeys => None,
             About::AgentKey => Some(&self.agent_keys),
@@ -343,7 +347,7 @@ impl Inner {
             Some(room) => {
                 let wait = timeout.unwrap_or(WAIT).min(WAIT);
                 Some(
-                    tokio::time::timeout(wait, room.acquire())
+                    platform::timeout(wait, room.acquire())
                         .await
                         .map_err(|_| Error::Busy)?
                         .map_err(|_| Error::Busy)?,
@@ -353,7 +357,7 @@ impl Inner {
         };
         let send = self.transport.send(request, LONGEST_ANSWER);
         let response = match timeout {
-            Some(limit) => tokio::time::timeout(limit.saturating_sub(start.elapsed()), send)
+            Some(limit) => platform::timeout(limit.saturating_sub(start.elapsed()), send)
                 .await
                 .map_err(|_| NoAnswer::TooSlow)?,
             None => send.await,

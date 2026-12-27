@@ -10,16 +10,30 @@ use crate::{
     Client, Endpoint, Error, Jwks, NoAnswer, NyxId, Refusal, Secret,
     keys::Need,
     nyxid::{About, name, read},
-    once::now,
+    platform::now,
     rules,
     tokens::key_id,
 };
+
+/// What NyxID should ask of the person during a sign-in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Prompt {
+    /// Sign in silently or return an error.
+    None,
+    /// Ask the person to sign in again.
+    Login,
+    /// Ask for consent again.
+    Consent,
+    /// Ask for both a fresh sign-in and consent.
+    LoginConsent,
+}
 
 /// What a sign-in asks for.
 #[derive(Clone, Debug)]
 pub struct SignInRequest<'a> {
     redirect_uri: &'a str,
     scopes: &'a [&'a str],
+    prompt: Option<Prompt>,
 }
 
 impl<'a> SignInRequest<'a> {
@@ -29,12 +43,19 @@ impl<'a> SignInRequest<'a> {
         Self {
             redirect_uri,
             scopes: &[],
+            prompt: None,
         }
     }
 
     /// The scopes besides `openid`, such as `profile`, `email` or `org_memberships:read`.
     pub fn scopes(mut self, scopes: &'a [&'a str]) -> Self {
         self.scopes = scopes;
+        self
+    }
+
+    /// Set the OIDC `prompt` parameter. Omit this call to leave it out.
+    pub fn prompt(mut self, prompt: Prompt) -> Self {
+        self.prompt = Some(prompt);
         self
     }
 }
@@ -132,8 +153,8 @@ impl Person {
     }
 }
 
-/// What NyxID gives a client for a person. Keep it on the server, encrypted, and never give it to the
-/// browser.
+/// What NyxID gives a client for a person. A server must keep its tokens encrypted and never
+/// give them to the browser.
 #[derive(Clone, Debug)]
 #[non_exhaustive]
 pub struct Tokens {
@@ -334,6 +355,15 @@ impl NyxId {
             ("code_challenge", &challenge),
             ("code_challenge_method", "S256"),
         ]);
+        if let Some(prompt) = request.prompt {
+            let value = match prompt {
+                Prompt::None => "none",
+                Prompt::Login => "login",
+                Prompt::Consent => "consent",
+                Prompt::LoginConsent => "login consent",
+            };
+            address.query_pairs_mut().append_pair("prompt", value);
+        }
         SignIn { address, memory }
     }
 

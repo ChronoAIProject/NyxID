@@ -1,7 +1,8 @@
 # Rust client for NyxID
 
-`crates/nyxid-client` lets Rust servers and desktop apps sign people in with NyxID and check who is
-calling. NyxID's own backend does not use it.
+`nyxid-client` 0.4.0 lets Rust apps sign people in with NyxID on a server, on a device or
+[in a web page](#in-a-web-page). Servers can also check who is calling.
+NyxID's own backend does not use it.
 
 The [API documentation](../crates/nyxid-client/src/lib.rs) describes each function, and
 [`examples/server.rs`](../crates/nyxid-client/examples/server.rs) is a small server that uses most of
@@ -17,8 +18,8 @@ nyxid-client = { git = "https://github.com/ChronoAIProject/NyxID", rev = "<full 
 Pin a full commit of the branch
 [`nyxid-client`](https://github.com/ChronoAIProject/NyxID/commits/nyxid-client). It holds only this
 library, so Cargo downloads a few hundred kilobytes and not all of NyxID. A commit of any other branch
-works too. The library has no release tags, and it is not on crates.io. It needs Rust 1.93 and a Tokio
-runtime, and it depends on no web framework.
+works too. The library has no release tags, and it is not on crates.io. It needs Rust 1.93.
+Native apps need a Tokio runtime. No web framework is required.
 
 ```rust,ignore
 let nyxid = NyxId::builder("https://nyx-api.example.com")
@@ -33,7 +34,7 @@ Make one `NyxId` when the server starts and share it. [`check_client`](#what-nyx
 secret before the first person comes. After any other error of it, start anyway, because an outage ends by
 itself.
 
-NyxID sees `my-app/1.0 nyxid-client/0.3.1` as the user agent, so whoever runs it knows which product asks.
+NyxID sees `my-app/1.0 nyxid-client/0.4.0` as the user agent, so whoever runs it knows which product asks.
 Give a name and a version there and nothing else, above all nothing about a person or a computer.
 
 One feature chooses the library that checks signatures: `aws-lc-rs`, the default, or `rust-crypto`.
@@ -127,6 +128,43 @@ let person = verify_id_token(token, &keys, &Expected {
 With a nonce, the token must have the same one. With an access token, `at_hash` must fit it if the token
 has that. Leave out neither unless you do not have it. Reload the keys on `Refusal::UnknownKey`.
 A bad signature gives `Refusal::Signature`.
+
+## In a web page
+
+For `wasm32-unknown-unknown`, set `default-features = false` and
+`features = ["browser", "rust-crypto"]`. Use `Client::public`. A page cannot keep a client secret.
+The page needs no Tokio runtime. On native targets the `browser` feature has no effect.
+`NyxId` stays `Send + Sync + Clone` and its futures stay `Send` on both targets.
+
+Supply a transport through `Builder::transport`. Here `fetch_once` is your app's async Fetch adapter.
+It returns `Result<http::Response<Vec<u8>>, NoAnswer>` and can hold JavaScript values across
+an await. `on_page` runs it locally and returns a `Send` future.
+
+```rust,ignore
+use http::Request;
+use nyxid_client::{ResponseFuture, Transport, on_page};
+
+struct Page;
+
+impl Transport for Page {
+    fn send(&self, request: Request<Vec<u8>>, limit: usize) -> ResponseFuture<'_> {
+        on_page(fetch_once(request, limit))
+    }
+}
+```
+
+Send once with credentials omitted and redirects set to `error`. Respect the [body limit](#in-a-desktop-app).
+Keep an `AbortController` guard in `fetch_once`. When the caller drops the returned future,
+the page drops the work and the guard must abort Fetch. The library leaves `User-Agent` to the
+browser, even with `product`. Use only `content-type`, `authorization`, `accept` and `dpop`.
+
+The library stores no tokens and takes no lock across tabs. Use one lock per session across all
+tabs, for example with Web Locks. Hold it while you read the latest token, refresh and save the
+replacement. If a page closes during refresh, NyxID can return the replacement for only
+[120 seconds after the first exchange](#sign-ins-and-new-tokens). After that, sign in again.
+
+All checks remain available. Check incoming access tokens, assertions and identity events on
+your server. Use `SeenOnce` there to stop replays.
 
 ## What NyxID needs
 
@@ -229,6 +267,11 @@ Of the HTTP statuses, 408, 425, 429 and all from 500 up are always an outage. On
 
 ## Sign-ins and new tokens
 
+To ask NyxID for a fresh login and consent, use
+`SignInRequest::new(redirect_uri).prompt(Prompt::LoginConsent)`. Use `Prompt::Login` or
+`Prompt::Consent` for just one. `Prompt::None` asks for a silent sign-in. Omit the call to
+leave `prompt` out of the address.
+
 A code and a refresh token count once. The library never sends one twice, and new tokens reach you before
 anything else can fail:
 
@@ -316,6 +359,12 @@ person.name = Some("A Person".into());
 Use these only in tests, because nothing checks what you give them. Only `AgentKey::new` is also for a
 server that remembers a key. `AccessToken` has no `new`, so whoever has one knows that the library has
 checked it.
+
+## From 0.3 to 0.4
+
+Native apps need no changes. A pending sign-in works in either version. In a web page,
+[enable the browser features](#in-a-web-page) and supply your transport. You can remove
+the separate `getrandom/wasm_js` setting for this library.
 
 ## From 0.2 to 0.3
 

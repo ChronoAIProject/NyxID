@@ -1,9 +1,6 @@
-use std::{
-    collections::HashMap,
-    future::Future,
-    sync::Mutex,
-    time::{SystemTime, UNIX_EPOCH},
-};
+use std::{collections::HashMap, future::Future, sync::Mutex};
+
+use crate::platform::now;
 
 /// Remembers which identity tokens were used, so that a copied one cannot be used again.
 ///
@@ -51,11 +48,4 @@ impl SeenOnce for InMemory {
         }
         Ok(seen.insert(id.to_owned(), until).is_none())
     }
-}
-
-pub(crate) fn now() -> i64 {
-    let since = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default();
-    i64::try_from(since.as_secs()).unwrap_or(i64::MAX)
 }
