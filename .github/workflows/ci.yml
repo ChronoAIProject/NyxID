@@ -519,7 +519,8 @@ jobs:
       - run: npm install --ignore-scripts --no-package-lock --no-audit --no-fund
       - name: Ensure Ubuntu archive DNS
         run: bash "$GITHUB_WORKSPACE/.github/scripts/ensure-ubuntu-archive-dns.sh"
-      - run: npx --no-install playwright-core install --with-deps chromium
+      - run: bash "$GITHUB_WORKSPACE/.github/scripts/install-chromium.sh" playwright-core
+        timeout-minutes: 10
       - run: npm run check
       - run: npm test
       - run: npm run test:browser
@@ -989,7 +990,8 @@ jobs:
           node --test scripts/rive-export.test.mjs
       - if: matrix.lane == 'lint-and-build'
         name: Install Chromium for the production avatar worker check
-        run: npx --no-install playwright install --with-deps chromium
+        run: bash "$GITHUB_WORKSPACE/.github/scripts/install-chromium.sh" playwright
+        timeout-minutes: 10
       - if: matrix.lane == 'lint-and-build'
         name: Verify the production Rive worker and its isolated CSP
         run: node scripts/verify-rive-worker.mjs
@@ -1035,7 +1037,8 @@ jobs:
           python3 scripts/test-nginx-readiness.py
       - run: npm run build
       - name: Install Chromium for the production avatar worker check
-        run: npx --no-install playwright install --with-deps chromium
+        run: bash "$GITHUB_WORKSPACE/.github/scripts/install-chromium.sh" playwright
+        timeout-minutes: 10
       - name: Test authenticated Rive export validation
         run: node --test scripts/rive-export.test.mjs
       - name: Verify the production Rive worker and its isolated CSP
@@ -1087,7 +1090,8 @@ jobs:
           cache-dependency-path: frontend/package-lock.json
       - run: npm ci
         working-directory: frontend
-      - run: npx --no-install playwright install --with-deps chromium
+      - run: bash "$GITHUB_WORKSPACE/.github/scripts/install-chromium.sh" playwright
+        timeout-minutes: 10
         working-directory: frontend
       - name: Run isolated browser journey
         run: python3 frontend/scripts/run-core-backend-e2e.py
