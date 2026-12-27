@@ -2513,24 +2513,13 @@ async fn default_and_configured_signup_login_mfa_review_and_same_chat_confirmati
         if auto_verify {
             let (status, setup) = api(&app, "/auth/mfa/setup", &access, json!({})).await;
             assert_eq!(status, StatusCode::OK);
-            let totp = totp_rs::TOTP::new(
-                totp_rs::Algorithm::SHA1,
-                6,
-                1,
-                30,
-                totp_rs::Secret::Encoded(setup["secret"].as_str().unwrap().to_owned())
-                    .to_bytes()
-                    .unwrap(),
-                Some("NyxID".into()),
-                registered.user_id.clone(),
-            )
-            .unwrap();
+            let totp = totp_rs::Totp::from_url(setup["qr_code_url"].as_str().unwrap()).unwrap();
             assert_eq!(
                 api(
                     &app,
                     "/auth/mfa/confirm",
                     &access,
-                    json!({"code":totp.generate_current().unwrap()})
+                    json!({"code":totp.generate_current().to_string()})
                 )
                 .await
                 .0,
@@ -2568,13 +2557,13 @@ async fn default_and_configured_signup_login_mfa_review_and_same_chat_confirmati
             // boundary crossed during the handler cannot turn this into a pass.
             let step = Utc::now().timestamp() as u64 / 30;
             let excluded = (step.saturating_sub(2)..=step + 2)
-                .map(|value| totp.generate(value * 30))
+                .map(|value| totp.generate(value * 30).to_string())
                 .collect::<std::collections::HashSet<_>>();
             let wrong = (0..1_000_000)
                 .map(|value| format!("{value:06}"))
                 .find(|code| !excluded.contains(code))
                 .unwrap();
-            assert!(!totp.check_current(&wrong).unwrap());
+            assert!(totp.check_current(&wrong).is_none());
             let sessions = j
                 .state
                 .db
@@ -2654,7 +2643,9 @@ async fn default_and_configured_signup_login_mfa_review_and_same_chat_confirmati
             );
             // Enrollment consumed the current step and TOTP counters are single
             // use, so log in with the next step (inside the one-step skew).
-            let code = totp.generate((Utc::now().timestamp() as u64 / 30 + 1) * 30);
+            let code = totp
+                .generate((Utc::now().timestamp() as u64 / 30 + 1) * 30)
+                .to_string();
             let (_, Json(verified)) = crate::handlers::mfa::verify(
                 State(j.state.clone()),
                 peer,

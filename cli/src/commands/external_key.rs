@@ -30,7 +30,7 @@ pub async fn run(command: ExternalKeyCommands) -> Result<()> {
                         }
 
                         let mut table = Table::new();
-                        table.load_preset(UTF8_FULL_CONDENSED);
+                        table.load_style(UTF8_FULL_CONDENSED);
                         table.set_header(["ID", "Label", "Credential Type", "Created"]);
 
                         for key in items {

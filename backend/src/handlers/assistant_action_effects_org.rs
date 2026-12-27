@@ -3646,7 +3646,7 @@ mod wave4_effect_tests {
         .await
         .unwrap()
         .0;
-        let totp = totp_rs::TOTP::from_url(setup.qr_code_url.unwrap()).unwrap();
+        let totp = totp_rs::Totp::from_url(setup.qr_code_url.unwrap()).unwrap();
         let confirmed = setup_account_mfa(
             State(state.clone()),
             auth,
@@ -3655,7 +3655,7 @@ mod wave4_effect_tests {
                 action_request_id: "social-mfa-confirm".into(),
                 stage: AssistantMfaSetupStage::Confirm,
                 factor_id: setup.factor_id,
-                code: Some(totp.generate_current().unwrap().into()),
+                code: Some(totp.generate_current().to_string().into()),
             }),
         )
         .await

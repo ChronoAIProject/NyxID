@@ -29,7 +29,7 @@ pub async fn run(command: ProxyCommands) -> Result<()> {
                         }
 
                         let mut table = Table::new();
-                        table.load_preset(UTF8_FULL_CONDENSED);
+                        table.load_style(UTF8_FULL_CONDENSED);
                         table.set_header(["Slug", "Name", "Status", "Proxy URL"]);
 
                         for svc in items {

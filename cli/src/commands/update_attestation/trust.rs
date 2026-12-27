@@ -1,5 +1,5 @@
-//! Sigstore's public constructor hides its TUF HTTP client. Supply our transport
-//! to tough directly, retaining TUF signatures, expiry, hashes and length checks.
+//! Use tough directly for durable rollback state and resumable mirror downloads.
+//! Keep TUF signature, expiry, hash and length checks on every update.
 use anyhow::{Context, Result};
 use sigstore::trust::sigstore::SigstoreTrustRoot;
 use tough::{IntoVec, Transport, TransportError, TransportErrorKind};

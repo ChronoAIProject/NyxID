@@ -238,7 +238,7 @@ async fn run_invite_code(command: InviteCodeCommands) -> Result<()> {
                     }
 
                     let mut table = Table::new();
-                    table.load_preset(UTF8_FULL_CONDENSED);
+                    table.load_style(UTF8_FULL_CONDENSED);
                     table.set_header(["ID", "Code", "Uses", "Active", "Note", "Created"]);
 
                     for ic in items {
@@ -414,7 +414,7 @@ async fn run_user(command: AdminUserCommands) -> Result<()> {
                     }
 
                     let mut table = Table::new();
-                    table.load_preset(UTF8_FULL_CONDENSED);
+                    table.load_style(UTF8_FULL_CONDENSED);
                     table.set_header([
                         "ID", "Email", "Name", "Role", "Active", "Verified", "Created",
                     ]);

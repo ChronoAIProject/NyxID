@@ -1,7 +1,7 @@
 use crate::crypto::record_field;
 use chrono::Utc;
 use mongodb::bson::{self, doc};
-use totp_rs::{Algorithm, Secret, TOTP};
+use totp_rs::{Algorithm, Builder, Secret, Totp};
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
@@ -19,17 +19,24 @@ pub struct TotpSetupResult {
 }
 
 /// Helper to create a TOTP instance with common parameters.
-fn create_totp(secret_bytes: Vec<u8>, issuer: &str, account_name: &str) -> Result<TOTP, AppError> {
-    TOTP::new(
-        Algorithm::SHA1,
-        6,
-        1,
-        30,
-        secret_bytes,
-        Some(issuer.to_string()),
-        account_name.to_string(),
-    )
-    .map_err(|_| AppError::Internal("Failed to create TOTP".into()))
+fn create_totp(secret: Secret, issuer: &str, account_name: &str) -> AppResult<Totp> {
+    Builder::new()
+        .with_algorithm(Algorithm::SHA1)
+        .with_digits(6)
+        .with_step_duration(30)
+        // matching_totp_counter checks each step separately, newest first.
+        .with_skew(0)
+        .with_secret(secret)
+        .with_issuer(Some(issuer))
+        .with_account_name(account_name)
+        .build()
+        .map_err(|_| AppError::Internal("Failed to create TOTP".into()))
+}
+
+fn stored_totp(text: &str, owner: &str) -> AppResult<Totp> {
+    let secret = Secret::try_from_base32(text)
+        .map_err(|_| AppError::Internal("Invalid MFA secret".into()))?;
+    create_totp(secret, "NyxID", owner)
 }
 
 async fn encrypt_factor_secret(
@@ -80,14 +87,7 @@ pub(super) fn validate_factor_seed(plaintext: &[u8], owner: &str) -> AppResult<(
     }
     let text = std::str::from_utf8(plaintext)
         .map_err(|_| AppError::Internal("Invalid MFA secret".into()))?;
-    let secret = Secret::Encoded(text.to_owned());
-    let _totp = create_totp(
-        secret
-            .to_bytes()
-            .map_err(|_| AppError::Internal("Invalid MFA secret".into()))?,
-        "NyxID",
-        owner,
-    )?;
+    stored_totp(text, owner)?;
     Ok(())
 }
 
@@ -170,18 +170,13 @@ pub async fn setup_totp(
     user_id: &str,
     user_email: &str,
 ) -> AppResult<TotpSetupResult> {
-    let secret = Secret::generate_secret();
-    let secret_base32 = Zeroizing::new(secret.to_encoded().to_string());
-
-    let totp = create_totp(
-        secret
-            .to_bytes()
-            .map_err(|_| AppError::Internal("Invalid MFA secret".into()))?,
-        "NyxID",
-        user_email,
-    )?;
-
-    let qr_code_url = Zeroizing::new(totp.get_url());
+    let secret = Secret::generate();
+    let secret_base32 = Zeroizing::new(secret.to_base32());
+    let totp = create_totp(secret, "NyxID", user_email)?;
+    let qr_code_url = Zeroizing::new(
+        totp.to_url()
+            .map_err(|_| AppError::Internal("Failed to create TOTP URL".into()))?,
+    );
 
     let factor_id = Uuid::new_v4().to_string();
     let encrypted_secret = encrypt_factor_secret(
@@ -275,16 +270,7 @@ pub async fn verify_totp_setup(
     let secret_bytes = decrypt_factor_secret(encryption_keys, &factor).await?;
     let secret_str = std::str::from_utf8(&secret_bytes)
         .map_err(|_| AppError::Internal("Invalid MFA secret encoding".into()))?;
-    // Secret and TOTP own these copies and zeroize on drop via the library's
-    // enabled zeroize feature, including invalid-secret constructor failures.
-    let secret = Secret::Encoded(secret_str.to_owned());
-    let totp = create_totp(
-        secret
-            .to_bytes()
-            .map_err(|_| AppError::Internal("Invalid MFA secret".into()))?,
-        "NyxID",
-        user_id,
-    )?;
+    let totp = stored_totp(secret_str, user_id)?;
 
     let counter = matching_totp_counter(&totp, code, Utc::now().timestamp())
         .ok_or_else(|| AppError::AuthenticationFailed("Invalid TOTP code".into()))?;
@@ -618,7 +604,7 @@ impl LoginFactor {
 }
 
 /// Match the documented one-step skew and retain the highest matching counter.
-fn matching_totp_counter(totp: &TOTP, code: &str, now: i64) -> Option<i64> {
+fn matching_totp_counter(totp: &Totp, code: &str, now: i64) -> Option<i64> {
     let current = now.checked_div(30)?;
     [current + 1, current, current - 1]
         .into_iter()
@@ -626,9 +612,7 @@ fn matching_totp_counter(totp: &TOTP, code: &str, now: i64) -> Option<i64> {
             if *counter < 0 {
                 return false;
             }
-            let mut exact = totp.clone();
-            exact.skew = 0;
-            exact.check(code, (*counter as u64) * 30)
+            totp.check(code, (*counter as u64) * 30).is_some()
         })
 }
 
@@ -738,7 +722,7 @@ pub fn valid_login_code(code: &str) -> bool {
 pub struct LoginCompletion {
     pub transaction: mongodb::ClientSession,
     pub factor: LoginFactor,
-    totp_proof: Option<(TOTP, zeroize::Zeroizing<String>, i64)>,
+    totp_proof: Option<(Totp, zeroize::Zeroizing<String>, i64)>,
     challenge_expires_at: Option<chrono::DateTime<Utc>>,
 }
 impl LoginCompletion {
@@ -834,14 +818,7 @@ pub async fn begin_login_completion(
         let bytes = decrypt_factor_secret(keys, &factor).await?;
         let text = std::str::from_utf8(&bytes)
             .map_err(|_| AppError::Internal("Invalid MFA secret".into()))?;
-        let secret = Secret::Encoded(text.to_owned());
-        let totp = create_totp(
-            secret
-                .to_bytes()
-                .map_err(|_| AppError::Internal("Invalid MFA secret".into()))?,
-            "NyxID",
-            user_id,
-        )?;
+        let totp = stored_totp(text, user_id)?;
         let Some(counter) = matching_totp_counter(&totp, code, Utc::now().timestamp()) else {
             return Ok(None);
         };
@@ -1260,14 +1237,10 @@ mod tests {
     }
 
     fn current(secret: &str) -> String {
-        create_totp(
-            Secret::Encoded(secret.into()).to_bytes().unwrap(),
-            "NyxID",
-            "test",
-        )
-        .unwrap()
-        .generate_current()
-        .unwrap()
+        stored_totp(secret, "test")
+            .unwrap()
+            .generate_current()
+            .to_string()
     }
     async fn factor(
         db: &mongodb::Database,
@@ -1276,7 +1249,7 @@ mod tests {
         codes: &[&str],
     ) -> MfaFactor {
         let factor_id = Uuid::new_v4().to_string();
-        let secret = Secret::generate_secret().to_encoded().to_string();
+        let secret = Secret::generate().to_base32();
         let encrypted = encrypt_factor_secret(keys, &factor_id, id, secret.as_bytes())
             .await
             .unwrap();
@@ -1653,10 +1626,14 @@ mod tests {
     #[test]
     fn totp_library_owners_zeroize_on_drop_and_invalid_constructor_diagnostics_are_fixed() {
         fn zeroizes<T: zeroize::ZeroizeOnDrop>() {}
-        zeroizes::<TOTP>();
+        zeroizes::<Totp>();
+        zeroizes::<Builder>();
+        zeroizes::<totp_rs::Token>();
         zeroizes::<Secret>();
         let secret = "distinctive-totp-constructor-secret";
-        let error = create_totp(vec![1; 2], secret, secret).err().unwrap();
+        let error = create_totp(vec![1; 2].into(), secret, secret)
+            .err()
+            .unwrap();
         assert!(!format!("{error:?} {error}").contains(secret));
     }
 
@@ -1752,13 +1729,10 @@ mod tests {
             .unwrap();
         let next_counter =
             (enrolled.last_totp_counter.unwrap() + 1).max(Utc::now().timestamp() / 30);
-        let next = create_totp(
-            Secret::Encoded(new.secret.to_string()).to_bytes().unwrap(),
-            "NyxID",
-            "test",
-        )
-        .unwrap()
-        .generate(next_counter as u64 * 30);
+        let next = stored_totp(&new.secret, "test")
+            .unwrap()
+            .generate(next_counter as u64 * 30)
+            .to_string();
         assert_eq!(
             verify_login_factor(&db, &keys, &id, &next, None)
                 .await
@@ -1784,20 +1758,74 @@ mod tests {
             None
         );
     }
+    #[tokio::test]
+    async fn v5_enrollment_still_accepts_authenticator_and_recovery_once() {
+        use super::historical::{V5_CODES, V5_SEED, V5_URL};
+        use crate::services::saved_login_service::one_time_code;
+
+        let (db, keys, id) = fixture("mfa_v5_enrollment").await;
+        let factor_id = Uuid::new_v4().to_string();
+        let encrypted = encrypt_factor_secret(&keys, &factor_id, &id, V5_SEED.as_bytes())
+            .await
+            .unwrap();
+        let recovery = "R3c-v_12";
+        let factor = insert_factor(
+            &db,
+            &id,
+            &[recovery],
+            factor_id,
+            encrypted,
+            keys.contextual_record_writes().then_some(3),
+        )
+        .await;
+        let plaintext = decrypt_factor_secret(&keys, &factor).await.unwrap();
+        let totp = stored_totp(std::str::from_utf8(&plaintext).unwrap(), &id).unwrap();
+        for (counter, code) in (60_000_000..).zip(V5_CODES) {
+            let time = counter * 30;
+            assert_eq!(matching_totp_counter(&totp, code, time), Some(counter));
+            for saved in [V5_SEED, V5_URL] {
+                assert!(one_time_code(saved, time as u64).unwrap().as_str() == code);
+            }
+        }
+
+        let current = Totp::from_url(V5_URL)
+            .unwrap()
+            .generate_current()
+            .to_string();
+        for (code, kind) in [
+            (current.as_str(), LoginFactor::Totp),
+            (recovery, LoginFactor::Recovery),
+        ] {
+            assert_eq!(
+                verify_login_factor(&db, &keys, &id, code, None)
+                    .await
+                    .unwrap(),
+                Some(kind)
+            );
+            assert_eq!(
+                verify_login_factor(&db, &keys, &id, code, None)
+                    .await
+                    .unwrap(),
+                None
+            );
+        }
+        db.drop().await.unwrap();
+    }
+
     #[test]
     fn totp_skew_matches_exact_counter_and_excludes_expired_steps() {
-        let totp = create_totp(vec![0x42; 20], "NyxID", "skew-test").unwrap();
+        let totp = create_totp(vec![0x42; 20].into(), "NyxID", "skew-test").unwrap();
         let now = 1_800_000_000;
         let counter = now / 30;
         for offset in [-1_i64, 0, 1] {
-            let code = totp.generate(((counter + offset) * 30) as u64);
+            let code = totp.generate(((counter + offset) * 30) as u64).to_string();
             assert_eq!(
                 matching_totp_counter(&totp, &code, now),
                 Some(counter + offset)
             );
         }
         for offset in [-2_i64, 2] {
-            let code = totp.generate(((counter + offset) * 30) as u64);
+            let code = totp.generate(((counter + offset) * 30) as u64).to_string();
             assert_eq!(matching_totp_counter(&totp, &code, now), None);
         }
     }
@@ -1807,12 +1835,9 @@ mod tests {
         let (db, keys, id) = fixture("mfa_totp_replay").await;
         let stored = factor(&db, &keys, &id, &[]).await;
         let plaintext = decrypt_factor_secret(&keys, &stored).await.unwrap();
-        let secret = Secret::Encoded(std::str::from_utf8(&plaintext).unwrap().to_owned())
-            .to_bytes()
-            .unwrap();
-        let totp = create_totp(secret, "NyxID", "test").unwrap();
+        let totp = stored_totp(std::str::from_utf8(&plaintext).unwrap(), "test").unwrap();
         let counter = Utc::now().timestamp() / 30;
-        let code = totp.generate((counter * 30) as u64);
+        let code = totp.generate((counter * 30) as u64).to_string();
         let client = mongodb::Client::with_uri_str(
             std::env::var("NYXID_TEST_DATABASE_URL").expect("test URI required"),
         )
@@ -1842,14 +1867,14 @@ mod tests {
                 .unwrap(),
             None
         );
-        let previous = totp.generate(((counter - 1) * 30) as u64);
+        let previous = totp.generate(((counter - 1) * 30) as u64).to_string();
         assert_eq!(
             verify_login_factor(&db, &keys, &id, &previous, None)
                 .await
                 .unwrap(),
             None
         );
-        let next = totp.generate(((counter + 1) * 30) as u64);
+        let next = totp.generate(((counter + 1) * 30) as u64).to_string();
         assert_eq!(
             verify_login_factor(&db, &keys, &id, &next, None)
                 .await

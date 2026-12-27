@@ -177,7 +177,7 @@ pub async fn run(command: NodeCredentialAdminCommands) -> Result<()> {
                     }
 
                     let mut table = Table::new();
-                    table.load_preset(UTF8_FULL_CONDENSED);
+                    table.load_style(UTF8_FULL_CONDENSED);
                     table.set_header(["ID", "Slug", "Method", "Field", "Age", "Expires"]);
                     for item in pending {
                         if let Some(message) = item["message"].as_str() {

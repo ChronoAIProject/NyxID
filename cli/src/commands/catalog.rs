@@ -33,7 +33,7 @@ pub async fn run(command: CatalogCommands) -> Result<()> {
                         .or_else(|| catalog.as_array());
                     if let Some(items) = items {
                         let mut table = Table::new();
-                        table.load_preset(UTF8_FULL_CONDENSED);
+                        table.load_style(UTF8_FULL_CONDENSED);
                         table.set_header([
                             "Slug",
                             "Name",
@@ -384,7 +384,7 @@ pub async fn run(command: CatalogCommands) -> Result<()> {
                             eprintln!();
 
                             let mut table = Table::new();
-                            table.load_preset(UTF8_FULL_CONDENSED);
+                            table.load_style(UTF8_FULL_CONDENSED);
                             table.set_header(["Method", "Path", "Name", "Description"]);
 
                             for ep in eps {

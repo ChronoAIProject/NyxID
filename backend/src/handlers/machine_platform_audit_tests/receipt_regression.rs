@@ -185,7 +185,7 @@ async fn saved_login_receipt_conflicts_replacement_and_deleted_result() {
         ("password", json!(Uuid::new_v4().to_string())),
         (
             "totp_secret",
-            json!(totp_rs::Secret::generate_secret().to_encoded().to_string()),
+            json!(totp_rs::Secret::generate().to_base32()),
         ),
         ("label", json!("different")),
     ] {

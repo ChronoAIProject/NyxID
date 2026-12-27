@@ -129,7 +129,7 @@ pub(crate) fn text(value: &Value) -> String {
 
 pub(crate) fn table(headers: &[&str], rows: impl IntoIterator<Item = Vec<String>>) -> String {
     let mut table = Table::new();
-    table.load_preset(UTF8_FULL_CONDENSED);
+    table.load_style(UTF8_FULL_CONDENSED);
     table.set_header(headers);
     for row in rows {
         table.add_row(row);

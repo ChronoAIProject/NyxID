@@ -520,7 +520,7 @@ fn format_usage(usage: &serde_json::Value, output: OutputFormat) -> Result<Strin
     }
     if let Some(groups) = usage.get("groups").and_then(|v| v.as_array()) {
         let mut table = Table::new();
-        table.load_preset(UTF8_FULL_CONDENSED);
+        table.load_style(UTF8_FULL_CONDENSED);
         let columns = [
             ("Day", "day"),
             ("Conversation", "conversation_id"),
@@ -597,7 +597,7 @@ fn format_usage(usage: &serde_json::Value, output: OutputFormat) -> Result<Strin
     }
 
     let mut table = Table::new();
-    table.load_preset(UTF8_FULL_CONDENSED);
+    table.load_style(UTF8_FULL_CONDENSED);
     table.set_header([
         "Service",
         "Model",

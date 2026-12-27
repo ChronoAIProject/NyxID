@@ -239,7 +239,7 @@ pub async fn run(command: ChannelBotCommands) -> Result<()> {
                 OutputFormat::Json => println!("{}", serde_json::to_string_pretty(&result)?),
                 OutputFormat::Table => {
                     let mut table = Table::new();
-                    table.load_preset(UTF8_FULL_CONDENSED);
+                    table.load_style(UTF8_FULL_CONDENSED);
                     table.set_header([
                         "Platform",
                         "Enabled",
@@ -516,7 +516,7 @@ pub async fn run(command: ChannelBotCommands) -> Result<()> {
                         }
 
                         let mut table = Table::new();
-                        table.load_preset(UTF8_FULL_CONDENSED);
+                        table.load_style(UTF8_FULL_CONDENSED);
                         table.set_header([
                             "ID", "Platform", "Username", "Label", "Status", "Webhook",
                         ]);
@@ -837,7 +837,7 @@ async fn run_route(command: ChannelRouteCommands) -> Result<()> {
                         }
 
                         let mut table = Table::new();
-                        table.load_preset(UTF8_FULL_CONDENSED);
+                        table.load_style(UTF8_FULL_CONDENSED);
                         table.set_header([
                             "ID",
                             "Bot ID",

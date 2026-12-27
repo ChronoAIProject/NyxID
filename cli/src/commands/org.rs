@@ -241,7 +241,7 @@ async fn list_orgs(auth: &AuthArgs) -> Result<()> {
             }
 
             let mut table = Table::new();
-            table.load_preset(UTF8_FULL_CONDENSED);
+            table.load_style(UTF8_FULL_CONDENSED);
             table.set_header(["ID", "Slug", "Name", "Your role", "Created"]);
             for item in items {
                 let id = item["id"].as_str().unwrap_or("-");
@@ -433,7 +433,7 @@ async fn list_members(auth: &AuthArgs, org_id: &str) -> Result<()> {
             }
 
             let mut table = Table::new();
-            table.load_preset(UTF8_FULL_CONDENSED);
+            table.load_style(UTF8_FULL_CONDENSED);
             table.set_header([
                 "User ID",
                 "Name / Email",
@@ -682,7 +682,7 @@ async fn list_invites(auth: &AuthArgs, org_id: &str) -> Result<()> {
             }
 
             let mut table = Table::new();
-            table.load_preset(UTF8_FULL_CONDENSED);
+            table.load_style(UTF8_FULL_CONDENSED);
             table.set_header(["Invite ID", "Role", "Status", "Used by", "Expires"]);
             let now = chrono::Utc::now();
             for inv in items {
@@ -755,7 +755,7 @@ async fn list_role_scopes(auth: &AuthArgs, org_id: &str) -> Result<()> {
                 return Ok(());
             };
             let mut table = Table::new();
-            table.load_preset(UTF8_FULL_CONDENSED);
+            table.load_style(UTF8_FULL_CONDENSED);
             table.set_header(["Role", "Mode", "Services", "Updated", "Updated by"]);
             for s in items {
                 let role = s["role"].as_str().unwrap_or("-");

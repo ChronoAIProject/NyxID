@@ -6,3 +6,9 @@ pub(super) const UNMARKED_FACTOR: &str = concat!(
     "0490e5e74b847ade2cb03d09aa391721c27874f8e18af383cf1ee6c1e26da6bb321142ef49943ef1",
     "d271da66",
 );
+
+// Synthetic enrollment from totp-rs 5.7.1, using Secret::generate_secret,
+// TOTP::get_url and TOTP::generate at 1_800_000_000 and 1_800_000_030.
+pub(super) const V5_SEED: &str = "SZJMR7RZJ27GWHH4KLQJQ7BBDRJJYMSU";
+pub(super) const V5_URL: &str = "otpauth://totp/NyxID:fixture%40example.test?secret=SZJMR7RZJ27GWHH4KLQJQ7BBDRJJYMSU&issuer=NyxID";
+pub(super) const V5_CODES: [&str; 2] = ["794316", "004246"];

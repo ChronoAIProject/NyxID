@@ -31,13 +31,13 @@ async fn enroll(state: &AppState, id: &str) -> Vec<String> {
     let setup = mfa_service::setup_totp(&state.db, &state.encryption_keys, id, "test@example.com")
         .await
         .unwrap();
-    let totp = totp_rs::TOTP::from_url(setup.qr_code_url).unwrap();
+    let totp = totp_rs::Totp::from_url(setup.qr_code_url).unwrap();
     mfa_service::verify_totp_setup(
         &state.db,
         &state.encryption_keys,
         &setup.factor_id,
         id,
-        &totp.generate_current().unwrap(),
+        &totp.generate_current().to_string(),
         None,
         None,
     )
@@ -239,13 +239,13 @@ async fn mfa_social_enrollment_keeps_and_assures_current_session_and_revokes_oth
     .await
     .unwrap()
     .0;
-    let totp = totp_rs::TOTP::from_url(pending.qr_code_url).unwrap();
+    let totp = totp_rs::Totp::from_url(pending.qr_code_url).unwrap();
     let sidless = confirm(
         State(state.clone()),
         test_auth_user(&id),
         TelemetryContext::pre_auth(&HeaderMap::new()),
         Json(MfaConfirmRequest {
-            code: totp.generate_current().unwrap().into(),
+            code: totp.generate_current().to_string().into(),
         }),
     )
     .await;
@@ -255,7 +255,7 @@ async fn mfa_social_enrollment_keeps_and_assures_current_session_and_revokes_oth
         auth,
         TelemetryContext::pre_auth(&HeaderMap::new()),
         Json(MfaConfirmRequest {
-            code: totp.generate_current().unwrap().into(),
+            code: totp.generate_current().to_string().into(),
         }),
     )
     .await
